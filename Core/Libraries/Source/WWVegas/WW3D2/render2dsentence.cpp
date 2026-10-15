@@ -199,6 +199,23 @@ Render2DSentenceClass::Set_Shader (ShaderClass shader)
 //	Render
 //
 ////////////////////////////////////////////////////////////////////////////////////
+bool
+Render2DSentenceClass::Are_Textures_Published () const
+{
+	if (PendingSurfaces.Count () != 0) {
+		return false;
+	}
+	for (int index = 0; index < Renderers.Count (); index ++) {
+		const Render2DClass *renderer = Renderers[index].Renderer;
+		const TextureClass *texture = renderer ? renderer->Peek_Texture () : nullptr;
+		if (texture == nullptr || !texture->Is_Initialized ()) {
+			return false;
+		}
+	}
+	return true;
+}
+
+
 void
 Render2DSentenceClass::Render ()
 {

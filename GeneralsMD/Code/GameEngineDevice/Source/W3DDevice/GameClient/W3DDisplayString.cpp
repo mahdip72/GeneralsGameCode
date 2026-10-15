@@ -391,6 +391,8 @@ void W3DDisplayString::setUseHotkey( Bool useHotkey, Color hotKeyColor )
 	// Disabled hotkeys can retain a clean sentence when its renderer state agrees.
 	if( !useHotkey && !m_useHotKey && m_hotKeyColor == hotKeyColor &&
 			!m_textChanged && !m_fontChanged && !m_textRenderer.Get_Hot_Key_Parse() &&
+			m_textRenderer.Peek_Font() != nullptr &&
+			m_textRenderer.Are_Textures_Published() && m_textRendererHotKey.Are_Textures_Published() &&
 			(!TheGlobalLanguageData ||
 			 (m_textRenderer.Get_Use_Hard_Word_Wrap() == (TheGlobalLanguageData->m_useHardWrap == TRUE) &&
 			  m_textRendererHotKey.Get_Use_Hard_Word_Wrap() == (TheGlobalLanguageData->m_useHardWrap == TRUE))) )
