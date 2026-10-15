@@ -159,6 +159,8 @@ public:
 																											return false;
 																										Centered = isCentered;
 																										return true;}
+	bool Get_Hot_Key_Parse() const { return ParseHotKey; }
+	bool Get_Use_Hard_Word_Wrap() const { return useHardWordWrap; }
 	void Set_Hot_Key_Parse( bool parseHotKey ){ ParseHotKey = parseHotKey; }
 	void Set_Use_Hard_Word_Wrap( bool useHardWrap){ useHardWordWrap = useHardWrap;	}
 	//
