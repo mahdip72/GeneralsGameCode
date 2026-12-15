@@ -29,6 +29,10 @@
 
 
 #include <mmsystem.h>
+#if defined(_WIN64)
+#include <stdio.h>
+#include "Lib/ValidationProfileRoot.h"
+#endif
 
 #include "Common/GameMemory.h"
 #include "Renderer/RenderGameClient.h"
@@ -84,8 +88,11 @@ void MouseThreadClass::Thread_Function()
 	}
 }
 
-W3DMouse::W3DMouse()
+W3DMouse::W3DMouse() : m_offscreen(FALSE)
 {
+#if defined(_WIN64)
+	m_cursorPasses = m_polygonDraws = m_modelDraws = 0;
+#endif
 	// zero our event list
 	for (Int i=0; i<NUM_MOUSE_CURSORS; i++)
 	{
@@ -111,20 +118,48 @@ W3DMouse::W3DMouse()
 
 }
 
+#if defined(_WIN64)
+// Optional producer-side diagnostic. Include loading draws and write once after
+// the last draw. Frame completion is recorded separately by the render owner.
+void W3DMouse::reportOffscreenCursorDraws() const
+{
+	char root[MAX_PATH], path[MAX_PATH];
+	if (rts::validation::ReadProcessLocalProfileRoot(root, sizeof(root)) !=
+		rts::validation::PROCESS_LOCAL_PROFILE_ROOT_VALID)
+		return;
+	const DWORD pid = GetCurrentProcessId();
+	if (_snprintf_s(path, sizeof(path), _TRUNCATE, "%sRenderCursor-%lu.csv", root, pid) < 0)
+		return;
+	FILE *file = fopen(path, "wx");
+	if (file)
+	{
+		fprintf(file, "pid,w3d_mouse_passes,polygon_draws,model_draws\n%lu,%lu,%lu,%lu\n",
+			pid, m_cursorPasses, m_polygonDraws, m_modelDraws);
+		fclose(file);
+	}
+}
+#endif
+
 W3DMouse::~W3DMouse()
 {
 	// Stop the refresh thread before releasing the surfaces and textures it can
 	// observe.  This matters for D3D11 as the configured hardware-cursor mode is
 	// normalized during initialization and can otherwise race teardown.
-	thread.Stop();
-
-	// Keep the existing final Win32 cursor reset, but only touch the legacy
-	// hardware cursor while that mode is actually in use.
-	if (m_currentRedrawMode == RM_DX8 && !rts::render::IsNativeGameRendererActive())
+	if (!m_offscreen)
 	{
-		rts::render::SetGameCursorVisible(false);
+		thread.Stop();
+		if (m_currentRedrawMode == RM_DX8 && !rts::render::IsNativeGameRendererActive())
+			rts::render::SetGameCursorVisible(false);
+		Win32Mouse::setCursor(ARROW); //enable default windows cursor
 	}
-	Win32Mouse::setCursor(ARROW); //enable default windows cursor
+	else
+	{
+#if defined(_WIN64)
+		reportOffscreenCursorDraws();
+#endif
+		// Drop borrowed image pointers while the mapped collection still exists.
+		freePolygonAssets();
+	}
 
 	freeD3DAssets();
 	freeW3DAssets();
@@ -357,13 +392,17 @@ void W3DMouse::init()
 	// device and cannot display a cursor owned by the hidden legacy device.
 	const RedrawMode configuredRedrawMode = m_currentRedrawMode;
 	m_currentRedrawMode = resolveHardwareCursorMode(
-		m_currentRedrawMode, !rts::render::IsNativeGameRendererActive());
-	if (configuredRedrawMode != m_currentRedrawMode)
+		m_currentRedrawMode, !rts::render::IsNativeGameRendererActive(), m_offscreen);
+	if (configuredRedrawMode != m_currentRedrawMode ||
+		(m_offscreen && m_currentRedrawMode == RM_POLYGON))
 	{
 		freeD3DAssets();
 		initPolygonAssets();
 	}
 	setCursor(ARROW);	//set default starting cursor image
+
+	if (m_offscreen)
+		return; // No hardware cursor polling or thread priority changes.
 
 	WWASSERT(!thread.Is_Running());
 
@@ -393,7 +432,10 @@ void W3DMouse::setCursor( MouseCursor cursor )
 {
 
 	CriticalSectionClass::LockClass m(mutex);
-	if (m_currentRedrawMode == RM_DX8 &&
+	// A cursor may be requested before init() normalizes the parsed INI mode.
+	if (m_offscreen)
+		m_currentRedrawMode = resolveHardwareCursorMode(m_currentRedrawMode, FALSE, TRUE);
+	else if (m_currentRedrawMode == RM_DX8 &&
 		rts::render::IsNativeGameRendererActive())
 	{
 		// A mode change can be requested before the device transition has
@@ -461,7 +503,8 @@ void W3DMouse::setCursor( MouseCursor cursor )
 	}
 	else if (m_currentRedrawMode == RM_POLYGON)
 	{
-		SetCursor(nullptr);	//Kill Windows Cursor
+		if (!m_offscreen)
+			SetCursor(nullptr);	//Kill Windows Cursor
 		m_currentD3DCursor=NONE;
 		m_currentW3DCursor=NONE;
 		m_currentPolygonCursor = cursor;
@@ -469,7 +512,8 @@ void W3DMouse::setCursor( MouseCursor cursor )
 	}
 	else if (m_currentRedrawMode == RM_W3D)
 	{
-		SetCursor(nullptr);	//Kill Windows Cursor
+		if (!m_offscreen)
+			SetCursor(nullptr);	//Kill Windows Cursor
 		m_currentD3DCursor=NONE;
 		m_currentPolygonCursor=NONE;
 		if (cursor != m_currentW3DCursor)
@@ -562,6 +606,9 @@ void W3DMouse::draw()
 		{
 			TheDisplay->drawImage(image,m_currMouse.pos.x-m_currentHotSpot.x,m_currMouse.pos.y-m_currentHotSpot.y,
 				m_currMouse.pos.x+image->getImageWidth()-m_currentHotSpot.x, m_currMouse.pos.y+image->getImageHeight()-m_currentHotSpot.y);
+#if defined(_WIN64)
+			if (m_offscreen) ++m_polygonDraws;
+#endif
 		}
 	}
 	else if (m_currentRedrawMode == RM_WINDOWS)
@@ -616,6 +663,9 @@ void W3DMouse::draw()
 				cursorModels[m_currentW3DCursor]->Set_Transform(tm);
 
 				WW3D::Render( W3DDisplay::m_3DInterfaceScene, m_camera );
+#if defined(_WIN64)
+				if (m_offscreen) ++m_modelDraws;
+#endif
 			}
 		}
 	}
@@ -630,14 +680,17 @@ void W3DMouse::draw()
 	if (m_visible && !isThread)
 		drawTooltip();
 
+#if defined(_WIN64)
+	if (m_offscreen) ++m_cursorPasses;
+#endif
 	m_drawing = FALSE;
 }
 
 void W3DMouse::setRedrawMode(RedrawMode mode)
 {
-	mode = resolveHardwareCursorMode(mode, !rts::render::IsNativeGameRendererActive());
+	mode = resolveHardwareCursorMode(mode, !rts::render::IsNativeGameRendererActive(), m_offscreen);
 	m_currentRedrawMode = resolveHardwareCursorMode(
-		m_currentRedrawMode, !rts::render::IsNativeGameRendererActive());
+		m_currentRedrawMode, !rts::render::IsNativeGameRendererActive(), m_offscreen);
 	MouseCursor cursor = getMouseCursor();
 
 	//Turn off the previous cursor mode
@@ -649,7 +702,7 @@ void W3DMouse::setRedrawMode(RedrawMode mode)
 	{
 		case RM_WINDOWS:
 		{	//Windows mouse doesn't need an update thread.
-			if (thread.Is_Running())
+			if (!m_offscreen && thread.Is_Running())
 				thread.Stop();
 			freeD3DAssets();	//using Windows resources
 			freeW3DAssets();
@@ -663,7 +716,7 @@ void W3DMouse::setRedrawMode(RedrawMode mode)
 		case RM_W3D:
 		{	//Model mouse updated only at render time so doesn't
 			//require thread.
-			if (thread.Is_Running())
+			if (!m_offscreen && thread.Is_Running())
 				thread.Stop();
 			freeD3DAssets();	//using packed Image data, not textures.
 			freePolygonAssets();
@@ -676,7 +729,7 @@ void W3DMouse::setRedrawMode(RedrawMode mode)
 		case RM_POLYGON:
 		{	//Polygon mouse updated only at render time so doesn't
 			//require thread.
-			if (thread.Is_Running())
+			if (!m_offscreen && thread.Is_Running())
 				thread.Stop();
 			freeD3DAssets();	//using packed Image data, not textures.
 			freeW3DAssets();

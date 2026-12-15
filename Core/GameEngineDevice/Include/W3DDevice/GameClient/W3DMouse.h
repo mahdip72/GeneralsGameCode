@@ -74,7 +74,15 @@ public:
 	virtual void draw() override;		///< draw the cursor or refresh the image
 	virtual void setRedrawMode(RedrawMode mode) override;	///<set cursor drawing method.
 
+protected:
+	// The base destructor must still know whether it owns a desktop cursor.
+	Bool m_offscreen;
+
 private:
+#if defined(_WIN64)
+	unsigned long m_cursorPasses, m_polygonDraws, m_modelDraws;
+	void reportOffscreenCursorDraws() const;
+#endif
 	MouseCursor m_currentD3DCursor;	///< keep track of last cursor image sent to D3D.
 	SurfaceClass *m_currentD3DSurface[MAX_2D_CURSOR_ANIM_FRAMES];
 	ICoord2D m_currentHotSpot;

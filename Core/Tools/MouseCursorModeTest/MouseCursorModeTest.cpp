@@ -27,6 +27,17 @@ int testInvisibleHardwareCursorFallback()
 	return 0;
 }
 
+int testOffscreenCursorUsesRenderSurface()
+{
+	CHECK("offscreen Windows", Mouse::resolveHardwareCursorMode(Mouse::RM_WINDOWS, FALSE, TRUE) == Mouse::RM_POLYGON);
+	CHECK("offscreen initial Windows", Mouse::resolveHardwareCursorMode(Mouse::RM_WINDOWS, TRUE, TRUE) == Mouse::RM_POLYGON);
+	CHECK("offscreen hardware", Mouse::resolveHardwareCursorMode(Mouse::RM_DX8, FALSE, TRUE) == Mouse::RM_POLYGON);
+	CHECK("offscreen initial hardware", Mouse::resolveHardwareCursorMode(Mouse::RM_DX8, TRUE, TRUE) == Mouse::RM_POLYGON);
+	CHECK("offscreen W3D", Mouse::resolveHardwareCursorMode(Mouse::RM_W3D, FALSE, TRUE) == Mouse::RM_W3D);
+	CHECK("offscreen polygon", Mouse::resolveHardwareCursorMode(Mouse::RM_POLYGON, FALSE, TRUE) == Mouse::RM_POLYGON);
+	return 0;
+}
+
 int testVisibleHardwareCursorPreservesConfiguredMode()
 {
 	CHECK("visible hardware cursor", Mouse::resolveHardwareCursorMode(Mouse::RM_DX8, TRUE) == Mouse::RM_DX8);
@@ -39,6 +50,8 @@ int testVisibleHardwareCursorPreservesConfiguredMode()
 
 int main()
 {
+	if (testOffscreenCursorUsesRenderSurface() != 0)
+		return 1;
 	if (testInvisibleHardwareCursorFallback() != 0)
 		return 1;
 	if (testVisibleHardwareCursorPreservesConfiguredMode() != 0)

@@ -141,9 +141,36 @@ inline Keyboard *W3DGameClient::createKeyboard()
 	if (rts::render::IsOffscreenBenchmarkRequested()) return NEW OffscreenBenchmarkKeyboard;
 	return NEW DirectInputKeyboard;
 }
+// Retain INI parsing, replay cursor/position changes and the normal W3D draw path.
+// Do not register this mouse with the window procedure or synthesize idle moves.
+class OffscreenBenchmarkMouse : public W3DMouse
+{
+public:
+	OffscreenBenchmarkMouse() { m_offscreen = TRUE; }
+	virtual void initCursorResources() override {}
+	virtual void setCursor(MouseCursor cursor) override
+	{
+		// Replay camera messages supply a numeric cursor index.
+		if (cursor < NONE || cursor >= NUM_MOUSE_CURSORS)
+		{
+			rts::render::MarkOffscreenBenchmarkFailed();
+			return;
+		}
+		W3DMouse::setCursor(cursor);
+	}
+	virtual void createStreamMessages() override {}
+	// Win32Mouse::setVisibility directly invokes the desktop cursor setter.
+	virtual void setVisibility(Bool visible) override { Mouse::setVisibility(visible); }
+
+protected:
+	virtual UnsignedByte getMouseEvent(MouseIO *, Bool) override { return MOUSE_NONE; }
+	virtual void capture() override {}
+	virtual void releaseCapture() override {}
+};
+
 inline Mouse *W3DGameClient::createMouse()
 {
-	if (rts::render::IsOffscreenBenchmarkRequested()) return NEW MouseDummy;
+	if (rts::render::IsOffscreenBenchmarkRequested()) return NEW OffscreenBenchmarkMouse;
 	//return new DirectInputMouse;
 	Win32Mouse * mouse = NEW W3DMouse;
 	TheWin32Mouse = mouse;   ///< global cheat for the WndProc()

@@ -265,8 +265,12 @@ public:
 
 	// Keep hardware cursor selection restricted to backends that expose a
 	// visible hardware cursor.  Other backends use the visible polygon path.
-	static RedrawMode resolveHardwareCursorMode(RedrawMode requested, Bool hardwareCursorVisible)
+	static RedrawMode resolveHardwareCursorMode(RedrawMode requested, Bool hardwareCursorVisible,
+		Bool offscreen = FALSE)
 	{
+		// Neither Windows nor hardware cursors are part of the offscreen surface.
+		if (offscreen && (requested == RM_WINDOWS || requested == RM_DX8))
+			return RM_POLYGON;
 		return requested == RM_DX8 && !hardwareCursorVisible ? RM_POLYGON : requested;
 	}
 
