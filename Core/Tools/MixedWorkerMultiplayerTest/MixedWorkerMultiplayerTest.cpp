@@ -6,6 +6,12 @@
 #include <stdio.h>
 #include <string.h>
 
+#if !defined(_MSC_VER) || _MSC_VER >= 1300
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#endif
+
 namespace
 {
 
@@ -38,14 +44,36 @@ struct CanonicalTrace
 	unsigned physicalWorkerMask;
 };
 
+// Only the first two real ranges of the first parallel group rendezvous.
+// One worker cannot execute both ranges while the first is held here.
+struct SoakWorkerPair
+{
+#if !defined(_MSC_VER) || _MSC_VER >= 1300
+	std::mutex mutex;
+	std::condition_variable changed;
+	unsigned arrived = 0;
+
+	bool meet()
+	{
+		std::unique_lock<std::mutex> lock(mutex);
+		++arrived;
+		changed.notify_all();
+		return changed.wait_for(lock, std::chrono::seconds(5),
+			[this]() { return arrived == 2; });
+	}
+#endif
+};
+
 struct SoakRangeEvidence
 {
 	SoakRangeEvidence()
-		: physicalExecution(false),
+		: pair(0), meetTimedOut(false), physicalExecution(false),
 		  physicalWorkerIndex(rts::JOB_INVALID_PHYSICAL_WORKER_INDEX)
 	{
 	}
 
+	SoakWorkerPair *pair;
+	bool meetTimedOut;
 	bool physicalExecution;
 	unsigned physicalWorkerIndex;
 };
@@ -116,6 +144,14 @@ public:
 	{
 		m_evidence->physicalExecution = context.isPhysicalWorkerExecution();
 		m_evidence->physicalWorkerIndex = context.physicalWorkerIndex();
+#if !defined(_MSC_VER) || _MSC_VER >= 1300
+		if (m_evidence->pair && !m_evidence->pair->meet())
+		{
+			m_evidence->meetTimedOut = true;
+			context.fail();
+			return;
+		}
+#endif
 		unsigned index;
 		for (index = m_range.begin; index < m_range.end; ++index)
 		{
@@ -158,11 +194,11 @@ unsigned GetNonProductHarnessKernelMask()
 
 bool PrepareParallel(rts::JobSystem &jobs, const unsigned *snapshot,
 	unsigned *output, unsigned frame, unsigned kernelOrdinal,
-	CanonicalTrace &trace)
+	CanonicalTrace &trace, SoakWorkerPair *pair)
 {
 	const unsigned rangeCount = rts::JobSystem::chooseRangeCount(
 		SOAK_STATE_COUNT, SOAK_MINIMUM_GRAIN, jobs.workerCount());
-	if (rangeCount == 0) return false;
+	if (rangeCount == 0 || (pair && rangeCount < 2)) return false;
 	rts::JobGroup group = jobs.createGroup();
 	if (!group.isValid()) return false;
 	rts::JobHandle *handles = new rts::JobHandle[rangeCount];
@@ -178,6 +214,7 @@ bool PrepareParallel(rts::JobSystem &jobs, const unsigned *snapshot,
 			submitted = false;
 			break;
 		}
+		if (rangeIndex < 2) evidence[rangeIndex].pair = pair;
 		rts::Job *job = new SoakRangeJob(range, snapshot, output,
 			frame, kernelOrdinal, &evidence[rangeIndex]);
 		handles[rangeIndex] = jobs.trySubmit(job,
@@ -189,10 +226,14 @@ bool PrepareParallel(rts::JobSystem &jobs, const unsigned *snapshot,
 			break;
 		}
 	}
-	if (!submitted)
+	// Keep owner help out of the rendezvous. Always drain accepted jobs before
+	// releasing evidence, even after a partial submission or a timed-out fence.
+	const bool pairCompleted = !pair ||
+		(submitted && jobs.waitWithoutOwnerHelp(group, 10000));
+	if (!submitted || !pairCompleted)
 		jobs.cancel(group);
 	const bool completed = jobs.wait(group);
-	bool succeeded = submitted && completed;
+	bool succeeded = submitted && pairCompleted && completed;
 	if (succeeded)
 	{
 		for (rangeIndex = 0; rangeIndex < rangeCount; ++rangeIndex)
@@ -203,6 +244,19 @@ bool PrepareParallel(rts::JobSystem &jobs, const unsigned *snapshot,
 				break;
 			}
 		}
+	}
+	if (pair && (!succeeded || !evidence[0].physicalExecution ||
+		!evidence[1].physicalExecution ||
+		evidence[0].physicalWorkerIndex >= jobs.workerCount() ||
+		evidence[1].physicalWorkerIndex >= jobs.workerCount() ||
+		evidence[0].physicalWorkerIndex == evidence[1].physicalWorkerIndex))
+	{
+		fprintf(stderr, "FAIL: worker pair workers=%u submitted=%d fence=%d "
+			"jobs_ok=%d indices=%u,%u timeouts=%d,%d\n", jobs.workerCount(), submitted,
+			pairCompleted, succeeded, evidence[0].physicalWorkerIndex,
+			evidence[1].physicalWorkerIndex, evidence[0].meetTimedOut,
+			evidence[1].meetTimedOut);
+		succeeded = false;
 	}
 	if (succeeded)
 	{
@@ -239,6 +293,7 @@ bool RunSoakOnStartedScheduler(rts::JobSystem &jobs,
 	const rts::MultiplayerSimulationSessionPolicy &policy,
 	CanonicalTrace &trace)
 {
+	SoakWorkerPair firstPair;
 	unsigned state[SOAK_STATE_COUNT];
 	unsigned snapshot[SOAK_STATE_COUNT];
 	unsigned output[SOAK_STATE_COUNT];
@@ -274,10 +329,11 @@ bool RunSoakOnStartedScheduler(rts::JobSystem &jobs,
 					jobs.isRunning(), jobs.workerCount());
 			if (useWorkers)
 			{
+				SoakWorkerPair *pair = trace.parallelKernelMask == 0 ? &firstPair : 0;
 				trace.parallelKernelMask |=
 					static_cast<unsigned>(SOAK_KERNELS[kernelOrdinal]);
 				succeeded = PrepareParallel(jobs, snapshot, output, frame,
-					kernelOrdinal, trace);
+					kernelOrdinal, trace, pair);
 			}
 			else
 			{
@@ -745,6 +801,14 @@ int TestMixedWorkerSoak(bool localCapacity)
 			CanonicalTrace actual;
 			const bool ran = RunSoakOnStartedScheduler(jobs, fullPolicy,
 				actual);
+			if (!ran || (jobs.workerCount() > 1 &&
+				CountSetBits(actual.physicalWorkerMask) < 2))
+			{
+				fprintf(stderr, "soak requested=%u effective=%u repeat=%u "
+					"physical_jobs=%u mask=0x%08x\n", requestedWorkerCount,
+					jobs.workerCount(), repeat + 1, actual.physicalJobCount,
+					actual.physicalWorkerMask);
+			}
 			result |= Check(ran,
 				"mixed-worker repeated policy soak execution completes");
 			if (!ran)

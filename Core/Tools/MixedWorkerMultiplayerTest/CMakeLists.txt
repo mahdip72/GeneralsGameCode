@@ -10,6 +10,9 @@ set_target_properties(core_mixed_worker_multiplayer_policy_tests PROPERTIES
     CXX_STANDARD_REQUIRED YES
     CXX_EXTENSIONS NO
 )
+if(NOT IS_VS6_BUILD)
+    target_compile_features(core_mixed_worker_multiplayer_policy_tests PRIVATE cxx_std_11)
+endif()
 if(MINGW)
     target_link_options(core_mixed_worker_multiplayer_policy_tests PRIVATE -mconsole)
 endif()
