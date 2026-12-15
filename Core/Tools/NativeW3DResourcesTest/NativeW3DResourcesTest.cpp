@@ -2,6 +2,9 @@
 #include "Renderer/NativeW3DResources.h"
 #include "Renderer/ThreadedRenderDevice.h"
 #include "nativew3dbufferowner.h"
+#include "nativew3dbuffercompat.h"
+#include "dx8indexbuffer.h"
+#include "dx8vertexbuffer.h"
 #include "nativew3dtextureowner.h"
 #include "nativew3d2.h"
 
@@ -1293,6 +1296,104 @@ bool CompleteWhileOwnerPinned(Cleanup cleanup)
 	}
 	worker.join();
 	return finished;
+}
+
+int TestRigidUnlockFailureCpu()
+{
+	// Use the synchronous backend so the draw fails inside the first Unlock.
+	ResetTrackedLegacyState();
+	FakeRenderControl control;
+	control.passMode = control.rigidMode = true;
+	FakeRenderDevice device(true, &control);
+	NativeW3D2 product;
+	if (product.AttachBackend(&device, device.immediateContext()) != RENDER_RESULT_OK)
+		return Check(false, "rigid unlock fixture attaches the game owner");
+
+	DX8VertexBufferClass *vb = NEW_REF(DX8VertexBufferClass,(
+		DX8_FVF_XYZ, 3, DX8VertexBufferClass::USAGE_DYNAMIC));
+	DX8IndexBufferClass *ib = NEW_REF(DX8IndexBufferClass,(3, DX8IndexBufferClass::USAGE_DYNAMIC));
+	GpuHandle oldVertex, oldIndex, drawVertex, drawIndex;
+	void *vertexBytes = 0, *indexBytes = 0;
+	int result = Check(vb && ib && vb->Acquire_Native_Vertex_Buffer(&oldVertex) &&
+		ib->Acquire_Native_Index_Buffer(&oldIndex) && BeginPassFrame(product, false) == RENDER_RESULT_OK &&
+		vb->Lock_Buffer(0, 0, NATIVE_BUFFER_LOCK_DISCARD, &vertexBytes) && vertexBytes &&
+		ib->Lock_Buffer(0, 0, 0, &indexBytes) && indexBytes,
+		"dynamic vertex and index buffers hold simultaneous locks");
+	if (result == 0)
+	{
+		std::memset(vertexBytes, 0x31, 9 * sizeof(float));
+		std::memset(indexBytes, 0x42, 3 * sizeof(unsigned short));
+		// Capture uses independent geometry while both staging spans are live.
+		result |= Check(QueueBarrierRigidTriangle(product, &drawVertex, &drawIndex) == RENDER_RESULT_OK &&
+			ReadCount(&control.drawCalls) == 0, "rigid draw waits for the unlock barrier");
+		InterlockedExchange(&control.failDrawOnCall, 1);
+		const bool vertexPublished = vb->Unlock_Buffer();
+		const bool indexPublished = ib->Unlock_Buffer();
+		result |= Check(!vertexPublished && !indexPublished && !vb->Is_Valid() && !ib->Is_Valid() &&
+			ReadCount(&control.drawCalls) == 1 && ReadCount(&control.updateCalls) == 0,
+			"fresh and latched rigid failures both abort publication without replay");
+		result |= Check(ResetGameRenderFrameResources(true) == RENDER_RESULT_FAILED &&
+			product.FlushGameSortedTriangles() == RENDER_RESULT_FAILED,
+			"an open frame cannot reset away the rigid failure");
+		GameRenderCommand end = {};
+		end.type = GAME_RENDER_COMMAND_END_RENDER;
+		end.value0 = 1;
+		result |= Check(product.ExecuteGameRenderCommand(end) == RENDER_RESULT_FAILED &&
+			!product.Renderer().IsFrameOpen() && ReadCount(&control.endCalls) == 1 &&
+			ReadCount(&control.presentCalls) == 0, "failed End closes once without presenting");
+		GameRenderCommand invalidate = {};
+		invalidate.type = GAME_RENDER_COMMAND_INVALIDATE_RENDER_STATE_CACHE;
+		result |= Check(product.ExecuteGameRenderCommand(invalidate) == RENDER_RESULT_OK,
+			"WW3D can invalidate the state cache after reporting the failed frame");
+
+		// WW3D::Begin_Render runs TextureLoader::Update before the allocator reset.
+		NativeW3DTextureOwner texture;
+		NativeW3DTextureCandidate candidate;
+		TextureDescriptor descriptor;
+		descriptor.width = descriptor.height = 4;
+		descriptor.format = RENDER_FORMAT_R8G8B8A8_UNORM;
+		descriptor.binding = RENDER_TEXTURE_SHADER_RESOURCE;
+		descriptor.usage = RENDER_USAGE_DEFAULT;
+		unsigned char pixels[64] = {};
+		TextureSubresourceData data;
+		data.data = pixels; data.rowPitch = 16; data.slicePitch = sizeof(pixels);
+		result |= Check(texture.CreateCandidate(descriptor, &data, 1, &candidate) == RENDER_RESULT_OK &&
+			texture.PublishCandidate(&candidate, 0) == RENDER_RESULT_OK,
+			"the next texture load can publish before the display boundary");
+		result |= Check(ResetGameRenderFrameResources(true) == RENDER_RESULT_OK &&
+			product.BeginGameDisplayIteration() == RENDER_RESULT_OK &&
+			BeginPassFrame(product, false) == RENDER_RESULT_OK, "next frame resets before display admission");
+
+		const auto recover = [](auto *buffer) {
+			void *bytes = 0;
+			return !buffer->Lock_Buffer(0, 0, 0, &bytes) && !bytes &&
+				buffer->Lock_Buffer(0, 0, NATIVE_BUFFER_LOCK_DISCARD, &bytes) && bytes &&
+				buffer->Unlock_Buffer() && buffer->Is_Valid();
+		};
+		GpuHandle newVertex, newIndex;
+		result |= Check(recover(vb) && vb->Acquire_Native_Vertex_Buffer(12, 0, 0, 3, &newVertex) &&
+			newVertex != oldVertex, "vertex unlock failure rejects preserve and recovers by discard");
+		result |= Check(recover(ib) && ib->Acquire_Native_Index_Buffer(0, 0, 3, &newIndex) &&
+			newIndex != oldIndex, "index unlock failure rejects preserve and recovers by discard");
+		result |= Check(ReadCount(&control.drawCalls) == 1 && ReadCount(&control.updateCalls) == 2,
+			"only the two replacement uploads reach the backend");
+		GameRenderCommand draw = {};
+		draw.type = GAME_RENDER_COMMAND_DRAW_TRIANGLES;
+		draw.value1 = 1; draw.value3 = 3;
+		const RenderResult drawn = product.ExecuteGameRenderCommand(draw);
+		const RenderResult ended = product.ExecuteGameRenderCommand(end);
+		result |= Check(drawn == RENDER_RESULT_OK && ended == RENDER_RESULT_OK &&
+			ReadCount(&control.drawCalls) == 2 && control.draws.size() == 1 &&
+			ReadCount(&control.presentCalls) == 1, "only the new draw completes and presents");
+	}
+	REF_PTR_RELEASE(vb);
+	REF_PTR_RELEASE(ib);
+	if (drawVertex.isValid()) result |= Check(product.Resources().Destroy(drawVertex), "release rigid vertex");
+	if (drawIndex.isValid()) result |= Check(product.Resources().Destroy(drawIndex), "release rigid index");
+	result |= Check(product.Shutdown() == RENDER_RESULT_OK && device.LiveCount() == 0,
+		"rigid unlock recovery leaves no live buffers");
+	ResetTrackedLegacyState();
+	return result;
 }
 
 int TestLastFrameTicketShutdown()
@@ -3788,6 +3889,8 @@ int TestRawHandlesAcrossFreshBackends()
 
 int main(int argc, char **argv)
 {
+	if (argc == 2 && std::strcmp(argv[1], "--rigid-unlock-failure-cpu") == 0)
+		return TestRigidUnlockFailureCpu();
 	if (argc == 2 && std::strcmp(argv[1], "--pinned-resource-retirement-cpu") == 0)
 		return TestPinnedResourceRetirementCpu();
 	if (argc == 2 && std::strcmp(argv[1], "--sorted-texture-barriers-cpu") == 0)
@@ -3799,6 +3902,7 @@ int main(int argc, char **argv)
 		sizeof(benchmark)) == 1 && benchmark[0] == '1')
 		return BenchmarkThreadedAdjacentBufferPublication();
 	int result = 0;
+	result |= TestRigidUnlockFailureCpu();
 	result |= TestPinnedResourceRetirementCpu();
 	result |= TestSortedTextureBarriersCpu();
 	result |= TestSortedPassOwnershipCpu();

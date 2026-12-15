@@ -1470,6 +1470,12 @@ rts::render::RenderResult NativeW3D2::FinishGameRenderFrame(bool capture,
 			m_gameCaptureQueue.cancelCurrent(rigidBarrier);
 		m_gameCaptureRequest.clear();
 		const rts::render::RenderResult cancelled = CancelOpenThreadedFrame(rigidBarrier);
+		// WW3D publishes loaded textures and resets its allocators before the
+		// next display iteration. Once the failed frame is closed, retire only
+		// the consumed batch latch. End and the frame outcome keep the failure.
+		if (!m_renderer.IsFrameOpen() && m_renderer.CurrentThreadedFrameSequence() == 0 &&
+			!m_rigidDrawBatch.Emitting() && m_rigidDrawBatch.Count() == 0)
+			m_rigidDrawBatch.Abandon();
 		return FirstNativeThreadedFailure(rigidBarrier, cancelled);
 	}
 	using namespace rts::render;

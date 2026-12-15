@@ -506,6 +506,58 @@ int RunNativeLine3DDestroyFailureContract()
 	return result;
 }
 
+int RunDynamicBufferResetContract(FakeRenderDevice &device)
+{
+	int result = 0;
+	const unsigned int initialLive = device.LiveCount();
+	for (unsigned int failures = 1; failures <= 3; ++failures)
+	{
+		const bool failVertex = (failures & 1U) != 0;
+		const bool failIndex = (failures & 2U) != 0;
+		const unsigned int retired = unsigned(failVertex) + unsigned(failIndex);
+		{
+			DynamicVBAccessClass vb(BUFFER_TYPE_DYNAMIC_DX8, dynamic_fvf_type, 3);
+			DynamicIBAccessClass ib(BUFFER_TYPE_DYNAMIC_DX8, 3);
+			DynamicVBAccessClass::WriteLockClass vertices(&vb);
+			DynamicIBAccessClass::WriteLockClass indices(&ib);
+			result |= Check(vertices.Is_Locked() && indices.Is_Locked(),
+				"reset fixture locks both streams");
+			device.FailUpdate(failVertex);
+			const bool wroteVertices = vertices.Commit();
+			device.FailUpdate(failIndex);
+			const bool wroteIndices = indices.Commit();
+			device.FailUpdate(false);
+			result |= Check(wroteVertices == !failVertex && wroteIndices == !failIndex &&
+				vb.Is_Valid() == !failVertex && ib.Is_Valid() == !failIndex &&
+				Reset_Native_W3D_Buffer_Allocators(true) == RENDER_RESULT_INVALID_ARGUMENT,
+				"reset never invalidates a live reservation");
+		}
+		const unsigned int created = device.CreateCount();
+		result |= Check(Reset_Native_W3D_Buffer_Allocators(false) == RENDER_RESULT_FAILED &&
+			device.LiveCount() == initialLive + 2 &&
+			Reset_Native_W3D_Buffer_Allocators(true) == RENDER_RESULT_FAILED &&
+			device.LiveCount() == initialLive + 2 - retired &&
+			Reset_Native_W3D_Buffer_Allocators(true) == RENDER_RESULT_OK,
+			"only a frame boundary retires failed streams and still reports the failure");
+		{
+			DynamicVBAccessClass vb(BUFFER_TYPE_DYNAMIC_DX8, dynamic_fvf_type, 3);
+			DynamicIBAccessClass ib(BUFFER_TYPE_DYNAMIC_DX8, 3);
+			DynamicVBAccessClass::WriteLockClass vertices(&vb);
+			DynamicIBAccessClass::WriteLockClass indices(&ib);
+			GpuHandle vertex, index;
+			result |= Check(device.CreateCount() == created + retired &&
+				vertices.Commit() && indices.Commit() && vb.Get_Vertex_Buffer_Offset() == 0 &&
+				ib.Get_Index_Buffer_Offset() == 0 && vb.Acquire_Native_Vertex_Buffer(&vertex) &&
+				ib.Acquire_Native_Index_Buffer(&index),
+				"only failed streams are replaced and both ranges are usable from offset zero");
+		}
+		DynamicIBAccessClass::_Deinit();
+		DynamicVBAccessClass::_Deinit();
+		result |= Check(device.LiveCount() == initialLive, "reset fixture releases both streams");
+	}
+	return result;
+}
+
 int RunDynamicBufferPoolWrapContract(FakeRenderDevice &device)
 {
 	using namespace rts::render;
@@ -1171,6 +1223,7 @@ int main(int argc, char **argv)
 	}
 	DynamicIBAccessClass::_Deinit();
 	DynamicVBAccessClass::_Deinit();
+	result |= RunDynamicBufferResetContract(device);
 	result |= RunDynamicBufferPoolWrapContract(device);
 	DX8IndexBufferClass *nativeIndex = NEW_REF(DX8IndexBufferClass,(3));
 	DX8VertexBufferClass *nativeVertex = NEW_REF(DX8VertexBufferClass,(

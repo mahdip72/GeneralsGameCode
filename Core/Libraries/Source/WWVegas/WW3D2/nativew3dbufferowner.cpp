@@ -421,8 +421,18 @@ RenderResult NativeW3DBufferOwner::LockImpl(size_t destinationOffset,
 RenderResult NativeW3DBufferOwner::Unlock()
 {
 	const RenderResult rigidBarrier = FlushGameRigidDraws();
-	if (rigidBarrier != RENDER_RESULT_OK) return rigidBarrier;
 	NativeGameRenderOwnerScope ownerScope;
+	if (rigidBarrier != RENDER_RESULT_OK)
+	{
+		if (m_locked)
+		{
+			// Consume the lock without publishing staging. DISCARD may already
+			// have cleared the shadow, so require the same recovery as a failed upload.
+			FinishLock();
+			m_failedMutation = true;
+		}
+		return rigidBarrier;
+	}
 	if (!m_locked)
 	{
 		return RENDER_RESULT_INVALID_ARGUMENT;
