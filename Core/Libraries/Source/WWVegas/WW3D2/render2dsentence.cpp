@@ -225,6 +225,10 @@ Render2DSentenceClass::Render ()
 	// A cached sentence can render again without rebuilding its quads.
 	// Wait for all its atlases before submitting any part of it.
 	if (!Build_Textures ()) {
+#if defined(_WIN64)
+		// Keep the failed atlases for retry, but do not present a frame missing this sentence.
+		rts::render::RecordGameRenderFailure(rts::render::RENDER_RESULT_FAILED);
+#endif
 		return;
 	}
 

@@ -1,4 +1,5 @@
 #include "Utility/CppMacros.h"
+#include "nativew3d2.h"
 #include "texture.h"
 #include "surfaceclass.h"
 #include "render2dsentence.h"
@@ -159,7 +160,7 @@ public:
 	}
 	RenderResult resize(unsigned int, unsigned int) override
 		{ return RENDER_RESULT_OK; }
-	RenderResult present() override { return RENDER_RESULT_OK; }
+	RenderResult present() override { ++m_presentCount; return RENDER_RESULT_OK; }
 	RenderResult getBackBufferInfo(RenderBackBufferInfo *) const override
 		{ return RENDER_RESULT_UNSUPPORTED; }
 	RenderResult captureBackBuffer(void *, size_t, size_t,
@@ -178,6 +179,7 @@ public:
 
 	void FailWidth(unsigned int width) { m_failWidth = width; }
 	unsigned int CreationAttempts() const { return m_creationAttempts; }
+	unsigned int PresentCount() const { return m_presentCount; }
 	void FailCreation(bool fail) { m_failCreation = fail; }
 	void FailRefresh(bool fail) { m_failRefresh = fail; }
 	unsigned int LiveCount() const { return m_allocator.liveCount(); }
@@ -200,6 +202,7 @@ private:
 	bool m_operational;
 	unsigned int m_failWidth = 0;
 	unsigned int m_creationAttempts = 0;
+	unsigned int m_presentCount = 0;
 	bool m_failCreation;
 	bool m_failRefresh;
 	unsigned int m_refreshCount;
@@ -226,8 +229,21 @@ struct Render2DSentenceTestAccess
 		return data.Renderer;
 	}
 
-	static int Run(TextureTestDevice &device)
+	static bool RenderFrame(Render2DSentenceClass &sentence, NativeW3D2 &owner,
+		rts::render::RenderResult expected)
 	{
+		using namespace rts::render;
+		if (owner.BeginGameDisplayIteration() != RENDER_RESULT_OK ||
+			owner.Renderer().BeginFrame() != RENDER_RESULT_OK)
+			return false;
+		sentence.Render();
+		const RenderResult end = owner.Renderer().EndFrame(true);
+		return end == expected && !owner.Renderer().IsFrameOpen() && owner.IsOperational();
+	}
+
+	static int Run(TextureTestDevice &device, NativeW3D2 &owner)
+	{
+		using namespace rts::render;
 		int result = 0;
 		Render2DSentenceClass sentence;
 		SurfaceClass *first = new SurfaceClass(2, 1, WW3D_FORMAT_A4R4G4B4);
@@ -245,6 +261,7 @@ struct Render2DSentenceTestAccess
 		Render2DClass *b = Queue(sentence, middle);
 		Render2DClass *c = Queue(sentence, last);
 		const unsigned int start = device.CreationAttempts();
+		const unsigned int presents = device.PresentCount();
 		device.FailWidth(2);
 		const bool ready = sentence.Build_Textures();
 		TextureClass *published = b->Peek_Texture();
@@ -253,13 +270,17 @@ struct Render2DSentenceTestAccess
 			published != nullptr && published->Is_Initialized() &&
 			device.CreationAttempts() == start + 3 && device.LiveCount() == 1,
 			"a partial atlas upload defers the entire sentence");
-		sentence.Render();
+		result |= Check(RenderFrame(sentence, owner, RENDER_RESULT_FAILED) &&
+			device.PresentCount() == presents,
+			"an atlas failure fails the frame and prevents presentation");
 		result |= Check(!sentence.Are_Textures_Published() &&
 			first->Num_Refs() == 2 && middle->Num_Refs() == 1 && last->Num_Refs() == 2 &&
 			device.CreationAttempts() == start + 5 && device.LiveCount() == 1,
 			"repeated failures retain only the unpublished atlas references");
 		device.FailWidth(0);
-		sentence.Render();
+		result |= Check(RenderFrame(sentence, owner, RENDER_RESULT_OK) &&
+			device.PresentCount() == presents + 1,
+			"a successful atlas retry completes and presents the next frame");
 		const unsigned char *bytes = nullptr;
 		size_t rowPitch = 0, slicePitch = 0;
 		result |= Check(sentence.Are_Textures_Published() && device.LiveCount() == 3 &&
@@ -269,8 +290,8 @@ struct Render2DSentenceTestAccess
 			a->Peek_Texture()->Get_Native_Subresource_Data(0, 0, &bytes, &rowPitch, &slicePitch) &&
 			bytes != nullptr && rowPitch >= 8 && slicePitch >= 8 && bytes[3] == 136 && bytes[7] == 255,
 			"an unchanged sentence recovers its glyph pixels and original renderer order");
-		sentence.Render();
-		result |= Check(device.CreationAttempts() == start + 7 &&
+		result |= Check(RenderFrame(sentence, owner, RENDER_RESULT_OK) &&
+			device.PresentCount() == presents + 2 && device.CreationAttempts() == start + 7 &&
 			first->Num_Refs() == 1 && last->Num_Refs() == 1,
 			"healthy cached renders issue no new atlas uploads");
 		sentence.Reset();
@@ -278,15 +299,17 @@ struct Render2DSentenceTestAccess
 		Queue(sentence, middle);
 		Queue(sentence, first);
 		device.FailWidth(2);
-		sentence.Render();
-		result |= Check(!sentence.Are_Textures_Published() && device.LiveCount() == 1 &&
-			first->Num_Refs() == 2, "reset fixture has a pending and a published atlas");
+		result |= Check(RenderFrame(sentence, owner, RENDER_RESULT_FAILED) &&
+			device.PresentCount() == presents + 2 &&
+			!sentence.Are_Textures_Published() && device.LiveCount() == 1 &&
+			first->Num_Refs() == 2, "reset fixture retains a failed pending atlas without presentation");
 		sentence.Reset();
 		device.FailWidth(0);
-		sentence.Render();
-		result |= Check(sentence.Are_Textures_Published() && device.LiveCount() == 0 &&
-			device.CreationAttempts() == start + 9 && first->Num_Refs() == 1 &&
-			middle->Num_Refs() == 1, "reset retires both atlases and cancels retries");
+		result |= Check(RenderFrame(sentence, owner, RENDER_RESULT_OK) &&
+			device.PresentCount() == presents + 3 && sentence.Are_Textures_Published() &&
+			device.LiveCount() == 0 && device.CreationAttempts() == start + 9 &&
+			first->Num_Refs() == 1 && middle->Num_Refs() == 1,
+			"reset retires both atlases, cancels retries and permits the next frame");
 		first->Release_Ref();
 		middle->Release_Ref();
 		last->Release_Ref();
@@ -299,13 +322,26 @@ int main()
 	using namespace rts::render;
 	int result = 0;
 	TextureTestDevice device;
+	{
+		NativeW3D2 owner;
+		const RenderResult attached = owner.AttachBackend(&device, device.immediateContext());
+		result |= Check(attached == RENDER_RESULT_OK,
+			"the sentence fixture attaches a native game render owner");
+		if (attached == RENDER_RESULT_OK)
+		{
+			result |= Render2DSentenceTestAccess::Run(device, owner);
+			const bool resourcesRetired = device.LiveCount() == 0;
+			const RenderResult shutdown = owner.Shutdown();
+			result |= Check(resourcesRetired && shutdown == RENDER_RESULT_OK,
+				"the sentence fixture retires its atlases and native owner");
+		}
+	}
 	NativeW3DResourceHost host(8);
 	NativeW3DResources resources(8);
 	result |= Check(host.Attach(&device, device.immediateContext()) ==
 		RENDER_RESULT_OK && resources.BindHost(&host) == RENDER_RESULT_OK &&
 		BindNativeW3DTextureResources(&resources) == RENDER_RESULT_OK,
 		"the title texture fixture binds one native owner-thread registry");
-	result |= Render2DSentenceTestAccess::Run(device);
 	{
 		SurfaceClass *source = new SurfaceClass(2, 2, WW3D_FORMAT_A8R8G8B8);
 		const unsigned char fog[16] = {
