@@ -83,6 +83,7 @@ class CTestInventoryTests(unittest.TestCase):
              'command': [r'D:\build dir\Core\Release\core_native_w3d_render_state_tests.EXE']},
             # Unbuilt, nonselected targets can have no command in CTest JSON.
             {'name': 'core_task_runtime_tests', 'properties': []},
+            {'name': 'core_job_system_tests'},
         ]}
 
     def test_configured_inventory_accepts_each_exact_focused_registration(self):
@@ -132,16 +133,80 @@ class CTestInventoryTests(unittest.TestCase):
                     with self.assertRaisesRegex(PolicyError, 'focused CTest command'):
                         validate_ctest_inventory(inventory, pattern)
 
-    def test_extended_filter_keeps_runtime_commands_and_ignores_unbuilt_smoke_tests(self):
-        inventory = {'tests': [
+    def extended_inventory(self, root=ROOT, config='Release'):
+        simulation = f'D:/build dir/Core/{config}/core_deterministic_simulation_tests.exe'
+        pipeline = rf'D:\build dir\Core\{config}\core_pipeline_execution_policy_tests.EXE'
+        source = (root / 'Core/GameEngine/Source/Common/CommandLine.cpp').as_posix()
+        return {'tests': [
             {'name': 'core_job_system_tests', 'command': ['core_job_system_tests.exe', '--local-capacity']},
+            {'name': 'core_deterministic_simulation_test', 'command': [simulation]},
+            {'name': 'core_deterministic_simulation_parallel_startup_failure_test',
+             'command': [simulation, 'startup-failure', 'parallel']},
             {'name': 'core_deterministic_simulation_shadow_startup_failure_test',
-             'command': ['core_deterministic_simulation_tests.exe', 'startup-failure', 'shadow']},
-            {'name': 'core_pipeline_execution_policy_parser_test',
-             'command': ['core_pipeline_execution_policy_tests.exe', 'parser', 'D:/src/CommandLine.cpp']},
+             'command': [simulation, 'startup-failure', 'shadow']},
+            {'name': 'core_pipeline_execution_policy_parser_test', 'command': [pipeline, 'parser', source]},
+            {'name': 'core_pipeline_execution_policy_owner_test', 'command': [pipeline, 'owner']},
+            {'name': 'core_pipeline_execution_policy_compute_test', 'command': [pipeline, 'compute']},
+            {'name': 'core_pipeline_execution_policy_race_test', 'command': [pipeline, 'race']},
             {'name': 'core_threaded_render_device_tests'},
         ]}
-        validate_ctest_inventory(inventory, EXTENDED_FOCUSED_RUNTIME_REGEX)
+
+    def test_extended_filter_keeps_runtime_commands_and_ignores_unbuilt_smoke_tests(self):
+        inventory = self.extended_inventory()
+        validate_ctest_inventory(inventory, EXTENDED_FOCUSED_RUNTIME_REGEX, ROOT)
+        future = {'name': 'core_deterministic_simulation_future_test', 'command': ['future.exe']}
+        inventory['tests'].append(future)
+        validate_ctest_inventory(inventory, EXTENDED_FOCUSED_RUNTIME_REGEX, ROOT)
+        future['properties'] = [{'name': 'DISABLED', 'value': True}]
+        with self.assertRaisesRegex(PolicyError, 'is disabled'):
+            validate_ctest_inventory(inventory, EXTENDED_FOCUSED_RUNTIME_REGEX, ROOT)
+        del future['properties']
+        del future['command']
+        with self.assertRaisesRegex(PolicyError, 'focused CTest command'):
+            validate_ctest_inventory(inventory, EXTENDED_FOCUSED_RUNTIME_REGEX, ROOT)
+
+    def test_each_extended_registration_and_command_is_required(self):
+        inventory = self.extended_inventory()
+        for test in inventory['tests'][:-1]:
+            name = test['name']
+            with self.subTest(missing=name):
+                remaining = [entry for entry in inventory['tests'] if entry is not test]
+                with self.assertRaisesRegex(PolicyError, 'missing from .*' + name):
+                    validate_ctest_inventory({'tests': remaining}, EXTENDED_FOCUSED_RUNTIME_REGEX, ROOT)
+            command = test.pop('command')
+            for wrong in (None, [], [42], ['wrong.exe', *command[1:]], command[:-1],
+                          command + ['extra'], [*command[:-1], 'wrong'], [command[0], 'wrong', *command[2:]]):
+                with self.subTest(name=name, command=wrong):
+                    if wrong is not None:
+                        test['command'] = wrong
+                    with self.assertRaisesRegex(PolicyError, 'focused CTest command.*' + name):
+                        validate_ctest_inventory(inventory, EXTENDED_FOCUSED_RUNTIME_REGEX, ROOT)
+            test['command'] = command
+
+    def test_extended_parser_requires_the_configured_checkout(self):
+        root = Path('D:/source dir')
+        inventory = self.extended_inventory(root, 'Debug')
+        parser = next(test for test in inventory['tests'] if test['name'].endswith('_parser_test'))
+        parser['command'][-1] = r'd:\SOURCE DIR\Core\GameEngine\Source\Common\CommandLine.cpp'
+        validate_ctest_inventory(inventory, EXTENDED_FOCUSED_RUNTIME_REGEX, root)
+        for path in ('D:/source dir/CommandLine.cpp', 'Core/GameEngine/Source/Common/CommandLine.cpp',
+                     'D:/other/Core/GameEngine/Source/Common/CommandLine.cpp', None):
+            with self.subTest(path=path):
+                parser['command'][-1] = path
+                with self.assertRaisesRegex(PolicyError, 'focused CTest command'):
+                    validate_ctest_inventory(inventory, EXTENDED_FOCUSED_RUNTIME_REGEX, root)
+
+    def test_extended_inventory_cli_uses_source_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inventory_path = root / 'ctest-inventory.json'
+            inventory_path.write_text(json.dumps(self.extended_inventory(root)), encoding='utf-8')
+            result = subprocess.run([
+                sys.executable, str(Path(__file__).with_name('PRWorkflowPolicy.py')),
+                '--source-root', directory, '--ctest-inventory', str(inventory_path),
+                '--focused-test-regex', EXTENDED_FOCUSED_RUNTIME_REGEX,
+            ], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_inventory_cli_accepts_configured_json(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -451,6 +516,16 @@ class WorkflowMutationTests(unittest.TestCase):
                     lambda p, e: e['jobs']['build-native-x64-focused-runtime']['with'].update(
                         focused_test_regex=pattern),
                     'extended x64 focused runtime must retain its exact test filter')
+
+    def test_extended_runtime_cannot_skip_the_guarded_build(self):
+        job = 'build-native-x64-focused-runtime'
+        for change in ({'if': False}, {'uses': './.github/workflows/other.yml'}, {'needs': []}):
+            with self.subTest(change=change):
+                self.reject(lambda p, e: e['jobs'][job].update(change), 'guarded build')
+        for change in ({'extras': False}, {'preset': 'x64-debug-core'}, {'focused_targets': None},
+                       {'focused_targets': 'core_deterministic_simulation_tests,core_job_system_tests'}):
+            with self.subTest(change=change):
+                self.reject(lambda p, e: e['jobs'][job]['with'].update(change), 'extended x64 focused runtime')
 
     def test_mandatory_policy_steps_cannot_be_disabled_or_masked(self):
         for index in (1, 2, 3):

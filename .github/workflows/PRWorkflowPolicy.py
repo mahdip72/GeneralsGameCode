@@ -47,6 +47,7 @@ def load_yaml(text):
     return yaml.load(text, Loader=WorkflowLoader)
 
 
+SOURCE_ROOT = Path(__file__).resolve().parents[2]
 LANES = ('native-generals', 'native-zerohour', 'rendering-tools')
 REQUIRED = ('detect-changes', 'workflow-policy')
 OUTPUTS = ('generals', 'zerohour', 'shared', 'rendering_tools')
@@ -124,13 +125,38 @@ PR_SMOKE_COMMANDS = {
 }
 
 
-def validate_smoke_command(name, command):
-    target, *arguments = PR_SMOKE_COMMANDS[name]
-    require(isinstance(command, list) and command and isinstance(command[0], str),
+EXTENDED_RUNTIME_COMMANDS = {
+    'core_job_system_tests': ('core_job_system_tests', '--local-capacity'),
+    'core_deterministic_simulation_test': ('core_deterministic_simulation_tests',),
+    'core_deterministic_simulation_parallel_startup_failure_test': (
+        'core_deterministic_simulation_tests', 'startup-failure', 'parallel'),
+    'core_deterministic_simulation_shadow_startup_failure_test': (
+        'core_deterministic_simulation_tests', 'startup-failure', 'shadow'),
+    **{f'core_pipeline_execution_policy_{case}_test': ('core_pipeline_execution_policy_tests', case)
+       for case in ('parser', 'owner', 'compute', 'race')},
+}
+
+
+def validate_focused_command(name, command, source_root):
+    require(isinstance(command, list) and command and
+            all(isinstance(arg, str) for arg in command) and command[0].strip(),
             f'focused CTest command missing or malformed: {name}')
+    expected = PR_SMOKE_COMMANDS.get(name) or EXTENDED_RUNTIME_COMMANDS.get(name)
+    if expected is None:
+        # Future matches of the extended wildcard still need a runnable command.
+        return
+    target, *arguments = expected
     # The policy also runs on Linux against Windows CTest JSON.
     executable = ntpath.basename(command[0]).lower()
-    require(executable in (target, target + '.exe') and command[1:] == arguments,
+    actual = command[1:]
+    if name == 'core_pipeline_execution_policy_parser_test':
+        if not ntpath.isabs(source_root):
+            source_root = Path(source_root).resolve()
+        source = ntpath.join(source_root, 'Core/GameEngine/Source/Common/CommandLine.cpp')
+        arguments.append(ntpath.normcase(source))
+        if len(actual) == 2:
+            actual[1] = ntpath.normcase(actual[1])
+    require(executable in (target, target + '.exe') and actual == arguments,
             f'focused CTest command mismatch for {name}: expected {target} {arguments}, got {command}')
 
 
@@ -164,7 +190,7 @@ def _ctest_property_is_nonempty(value):
     return True
 
 
-def validate_ctest_inventory(document, pattern):
+def validate_ctest_inventory(document, pattern, source_root=SOURCE_ROOT):
     require(isinstance(pattern, str) and pattern.startswith('^') and pattern.endswith('$'),
             'focused CTest regex must be anchored')
     try:
@@ -198,12 +224,15 @@ def validate_ctest_inventory(document, pattern):
         by_name[name] = property_map, test.get('command')
 
     registered = {name for name in by_name if re.fullmatch(pattern, name)}
+    expected = set(exact_names or ())
+    if pattern == EXTENDED_FOCUSED_RUNTIME_REGEX:
+        # Keep the wildcard open to new cases without losing any required ones.
+        expected.update(EXTENDED_RUNTIME_COMMANDS)
+    missing = sorted(expected - registered)
+    require(not missing,
+            'focused tests are missing from the configured CTest inventory (not registered): ' +
+            ', '.join(missing))
     if exact_names is not None:
-        expected = set(exact_names)
-        missing = sorted(expected - registered)
-        require(not missing,
-                'focused tests are missing from the configured CTest inventory (not registered): ' +
-                ', '.join(missing))
         unexpected = sorted(registered - expected)
         require(not unexpected,
                 'configured CTest inventory has unexpected focused tests: ' + ', '.join(unexpected))
@@ -214,8 +243,7 @@ def validate_ctest_inventory(document, pattern):
 
     for name in names:
         properties, command = by_name[name]
-        if name in PR_SMOKE_COMMANDS:
-            validate_smoke_command(name, command)
+        validate_focused_command(name, command, source_root)
         require(not _ctest_property_is_true(properties.get('DISABLED', False)),
                 f'focused CTest is disabled in the configured inventory: {name}')
         require(not _ctest_property_is_true(properties.get('WILL_FAIL', False)),
@@ -414,13 +442,27 @@ def validate_manual_policy(extended, root):
         require(set(needs_list(jobs[name].get('needs', []))) ==
                 {'detect-changes', 'build-generals-x64', 'build-generalsmd-x64', 'stage5-execution-cohort'},
                 f'manual replay must wait for both downloaded title artifacts: {name}')
-    focused_runtime = jobs['build-native-x64-focused-runtime']
-    matrix = focused_runtime['strategy']['matrix']
-    require(matrix == {'include': [{'preset': preset} for preset in
-                                   ('x64-debug-core', 'x64-profile-core', 'x64-asan-core')]},
-            'manual Debug/Profile/ASAN matrix must retain exactly three presets')
-    require(focused_runtime.get('with', {}).get('focused_test_regex') ==
-            EXTENDED_FOCUSED_RUNTIME_REGEX,
+    focused_runtime = jobs.get('build-native-x64-focused-runtime')
+    require(isinstance(focused_runtime, dict) and
+            focused_runtime.get('uses') == './.github/workflows/build-toolchain.yml' and
+            needs_list(focused_runtime.get('needs')) == ['detect-changes'] and
+            focused_runtime.get('if') == (
+                "${{ github.event_name == 'workflow_dispatch' || needs.detect-changes.outputs.generals == 'true' || "
+                "needs.detect-changes.outputs.generalsmd == 'true' || needs.detect-changes.outputs.shared == 'true' }}"),
+            'extended x64 focused runtime must call the guarded build on dispatch')
+    strategy = focused_runtime.get('strategy')
+    require(isinstance(strategy, dict) and strategy.get('matrix') == {'include': [
+        {'preset': preset} for preset in ('x64-debug-core', 'x64-profile-core', 'x64-asan-core')]},
+        'manual Debug/Profile/ASAN matrix must retain exactly three presets')
+    settings = focused_runtime.get('with')
+    require(isinstance(settings, dict) and settings.get('preset') == '${{ matrix.preset }}' and
+            settings.get('extras') is True,
+            'extended x64 focused runtime must run extras for every matrix preset')
+    targets = settings.get('focused_targets')
+    require(isinstance(targets, str) and sorted(targets.split(',')) ==
+            sorted({command[0] for command in EXTENDED_RUNTIME_COMMANDS.values()}),
+            'extended x64 focused runtime must build all three test targets')
+    require(settings.get('focused_test_regex') == EXTENDED_FOCUSED_RUNTIME_REGEX,
             'extended x64 focused runtime must retain its exact test filter')
     manual = "github.event_name == 'workflow_dispatch'"
     conditions = {
@@ -575,7 +617,7 @@ def validate_policy(pr, extended, root, reusable=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--source-root', type=Path, default=Path(__file__).resolve().parents[2])
+    parser.add_argument('--source-root', type=Path, default=SOURCE_ROOT)
     parser.add_argument('--readiness', action='store_true')
     parser.add_argument('--ctest-inventory', type=Path)
     parser.add_argument('--focused-test-regex')
@@ -589,7 +631,7 @@ def main():
         require(args.focused_test_regex is not None,
                 '--ctest-inventory requires --focused-test-regex')
         inventory = json.loads(args.ctest_inventory.read_text(encoding='utf-8-sig'))
-        validate_ctest_inventory(inventory, args.focused_test_regex)
+        validate_ctest_inventory(inventory, args.focused_test_regex, args.source_root)
         print('Focused CTest configured inventory passed.')
     else:
         require(args.focused_test_regex is None,
