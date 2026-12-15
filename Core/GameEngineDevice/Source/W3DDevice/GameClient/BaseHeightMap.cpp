@@ -64,6 +64,7 @@
 #include "GameClient/Water.h"
 
 #include "GameLogic/AIPathfind.h"
+#include "GameLogic/GameLogic.h"
 #include "GameLogic/TerrainLogic.h"
 #include "W3DDevice/GameClient/TerrainTex.h"
 #include "W3DDevice/GameClient/W3DDynamicLight.h"
@@ -81,6 +82,7 @@
 #include "W3DDevice/GameClient/W3DShadow.h"
 #include "W3DDevice/GameClient/W3DWater.h"
 #include "W3DDevice/GameClient/W3DShroud.h"
+#include "Lib/RenderAssetTiming.h"
 #include "Renderer/RenderGameClient.h"
 #include "Renderer/RenderTexturePublication.h"
 
@@ -101,6 +103,9 @@ using rts::render::GAME_TRANSFORM_WORLD;
 
 #include "Common/UnitTimings.h" //Contains the DO_UNIT_TIMINGS define jba.
 #include "W3DDevice/GameClient/BaseHeightMap.h"
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+#include "W3DDevice/GameClient/NativeShorelineTile.h"
+#endif
 
 #include "W3DDevice/GameClient/HeightMap.h"
 #include "W3DDevice/GameClient/FlatHeightMap.h"
@@ -326,6 +331,8 @@ BaseHeightMapRenderObjClass::BaseHeightMapRenderObjClass()
 
 void BaseHeightMapRenderObjClass::scheduleFullUpdate()
 {
+	if (!m_needFullUpdate)
+		rts::render_asset_timing::markEvent(TheGameLogic ? TheGameLogic->getFrame() : 0, "terrain-dirty-request");
 	m_needFullUpdate = true;
 	if (TheTacticalView) {
 		TheTacticalView->onHeightMapChanged();
@@ -1973,12 +1980,8 @@ Int BaseHeightMapRenderObjClass::getStaticDiffuse(Int x, Int y)
 
 	RTS3DScene *pMyScene = (RTS3DScene *)Scene;
 	if (pMyScene) {
-		RefRenderObjListIterator *it = pMyScene->createLightsIterator();
-		doTheLight(&vertex, lightRay, &normalAtTexel, it, 1.0f);
-		if (it) {
-		 pMyScene->destroyLightsIterator(it);
-		 it = nullptr;
-		}
+		RefRenderObjListIterator it(pMyScene->getLightList());
+		doTheLight(&vertex, lightRay, &normalAtTexel, &it, 1.0f);
 	} else {
 		doTheLight(&vertex, lightRay, &normalAtTexel, nullptr, 1.0f);
 	}
@@ -2198,6 +2201,8 @@ void BaseHeightMapRenderObjClass::removeTerrainBibDrawable(DrawableID id)
 void BaseHeightMapRenderObjClass::staticLightingChanged()
 {
 	// Cause the terrain to get updated with new lighting.
+	if (!m_needFullUpdate)
+		rts::render_asset_timing::markEvent(TheGameLogic ? TheGameLogic->getFrame() : 0, "terrain-dirty-static-light");
 	scheduleFullUpdate();
 
 	// Cause the scorches to get updated with new lighting.
@@ -2216,6 +2221,8 @@ void BaseHeightMapRenderObjClass::staticLightingChanged()
 //=============================================================================
 void BaseHeightMapRenderObjClass::setTimeOfDay( TimeOfDay tod )
 {
+	if (!m_needFullUpdate)
+		rts::render_asset_timing::markEvent(TheGameLogic ? TheGameLogic->getFrame() : 0, "terrain-dirty-time-of-day");
 	staticLightingChanged();
 }
 
@@ -2569,6 +2576,11 @@ void BaseHeightMapRenderObjClass::renderShoreLinesSorted(CameraClass *pCamera)
 							goto flushVertexBuffer0;
 						}
 
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+						rts::render::WriteNativeShorelineTile(vb, ib, *shoreInfo, vertexCount,
+							m_map->getQuickFlipState(x,tileY));
+						vb += 4;
+#else
 						vb->x = shoreInfo->verts[0];
 						vb->y = shoreInfo->verts[1];
 						vb->z = shoreInfo->verts[2];
@@ -2639,6 +2651,7 @@ void BaseHeightMapRenderObjClass::renderShoreLinesSorted(CameraClass *pCamera)
 							ib[4]=1+vertexCount;
 							ib[5]=2+vertexCount;
 						}
+#endif
 						ib += 6;
 						vertexCount +=4;
 						indexCount +=6;
@@ -2690,6 +2703,11 @@ flushVertexBuffer0:
 							goto flushVertexBuffer1;
 						}
 
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+						rts::render::WriteNativeShorelineTile(vb, ib, *shoreInfo, vertexCount,
+							m_map->getQuickFlipState(tileX,y));
+						vb += 4;
+#else
 						vb->x = shoreInfo->verts[0];
 						vb->y = shoreInfo->verts[1];
 						vb->z = shoreInfo->verts[2];
@@ -2760,6 +2778,7 @@ flushVertexBuffer0:
 							ib[4]=1+vertexCount;
 							ib[5]=2+vertexCount;
 						}
+#endif
 						ib += 6;
 						vertexCount +=4;
 						indexCount +=6;

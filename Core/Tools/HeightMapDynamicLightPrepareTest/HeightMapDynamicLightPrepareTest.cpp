@@ -235,6 +235,77 @@ static int testDirectionalAndAlpha()
 	return 0;
 }
 
+static int testStructuralValidation()
+{
+	VertexStorage input;
+	VertexStorage output;
+	HeightMapDynamicLightSnapshot snapshot;
+	memset(&input, 0, sizeof(input));
+	memset(&output, 0x5A, sizeof(output));
+	memset(&snapshot, 0, sizeof(snapshot));
+	snapshot.width = 1;
+	snapshot.height = 2;
+	snapshot.inputStrideBytes = 5 * sizeof(HeightMapDynamicLightVertex);
+	snapshot.outputStrideBytes = 6 * sizeof(HeightMapDynamicLightVertex);
+	snapshot.vertexCount = 8;
+	snapshot.vertices = input.vertices;
+	snapshot.outputCapacityBytes = 2 * snapshot.outputStrideBytes;
+	snapshot.batchBytes = 2 * snapshot.inputStrideBytes +
+		snapshot.outputCapacityBytes;
+	HeightMapDynamicLightVertex &last = input.vertices[8];
+	HeightMapDynamicLightVertex &staged = output.vertices[9];
+	last.x = 100000000.0f;
+	last.normalZ = -100000000.0f;
+	last.applyLighting = 1;
+	input.vertices[4].applyLighting = 255; // input stride padding
+	CHECK("bounds", PrepareHeightMapDynamicLightRows(snapshot,
+		output.vertices, 0, 2));
+	CHECK("padding", output.vertices[4].applyLighting == 0x5A);
+	staged.y = -0.0f;
+	staged.diffuse ^= 0xFFFFFFu;
+	CHECK("geometry", ValidatePreparedHeightMapDynamicLightStructure(
+		snapshot, output.vertices));
+	CHECK("rgb", !ValidatePreparedHeightMapDynamicLightOutput(
+		snapshot, output.vertices));
+	staged.diffuse ^= 0xFF000000u;
+	CHECK("alpha", !ValidatePreparedHeightMapDynamicLightStructure(
+		snapshot, output.vertices));
+	staged = last;
+	staged.applyLighting = 0;
+	CHECK("mask", !ValidatePreparedHeightMapDynamicLightStructure(
+		snapshot, output.vertices));
+	staged.applyLighting = last.applyLighting = 2;
+	CHECK("invalid-mask", !ValidatePreparedHeightMapDynamicLightStructure(
+		snapshot, output.vertices));
+	staged.applyLighting = last.applyLighting = 1;
+	staged.normalX = 1.0f;
+	CHECK("normal", !ValidatePreparedHeightMapDynamicLightStructure(
+		snapshot, output.vertices));
+	staged = last;
+	staged.z = 1.0f;
+	CHECK("position", !ValidatePreparedHeightMapDynamicLightStructure(
+		snapshot, output.vertices));
+	staged = last;
+	staged.normalZ = last.normalZ = -100000008.0f;
+	CHECK("outside", !ValidatePreparedHeightMapDynamicLightStructure(
+		snapshot, output.vertices));
+	last.normalZ = 0.0f;
+	volatile Real zero = 0.0f;
+	staged.normalZ = zero / zero;
+	CHECK("nan-output", !ValidatePreparedHeightMapDynamicLightStructure(
+		snapshot, output.vertices));
+	last.normalZ = staged.normalZ;
+	CHECK("nan-pair", !ValidatePreparedHeightMapDynamicLightStructure(
+		snapshot, output.vertices));
+	memset(&output, 0x5A, sizeof(output));
+	CHECK("late-invalid", !PrepareHeightMapDynamicLightRows(snapshot,
+		output.vertices, 0, 2));
+	CHECK("preflight", output.bytes[0] == 0x5A);
+	CHECK("stripe", PrepareHeightMapDynamicLightRows(snapshot,
+		output.vertices, 0, 1));
+	return 0;
+}
+
 static int testInvalidInputDoesNotWrite()
 {
 	VertexStorage input;
@@ -628,6 +699,8 @@ static int testServiceAdapterWorkerPath()
 int main()
 {
 	if (testDirectionalAndAlpha() != 0)
+		return 1;
+	if (testStructuralValidation() != 0)
 		return 1;
 	if (testInvalidInputDoesNotWrite() != 0)
 		return 1;

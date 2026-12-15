@@ -139,6 +139,16 @@ int main()
 		originalCellHit(boundary, 19, 20) ||
 		originalCellHit(boundary, 22, 21))
 		return 3;
+	// Separate X and Y broad-phase hits do not imply a tile hit. Also
+	// exercise a single moving light with disjoint old/new axis hits.
+	const HeightMapDynamicLightBounds disjointAxes[] = {
+		rectangle(5, 90, 8, 95, 5, 90, 8, 95),
+		rectangle(90, 5, 95, 8, 90, 5, 95, 8),
+		rectangle(5, 90, 8, 95, 90, 5, 95, 8)
+	};
+	if (!check(32, 32, 0, 0, 63, 63, 0, 0, 0, disjointAxes, 2) ||
+		!check(32, 32, 0, 0, 63, 63, 0, 0, 0, disjointAxes + 2, 1))
+		return 4;
 	HeightMapDynamicLightBounds cases[] = {
 		boundary, // exact current and previous inclusive boundaries
 		rectangle(10, 10, 14, 14, 10, 10, 14, 14), // normal

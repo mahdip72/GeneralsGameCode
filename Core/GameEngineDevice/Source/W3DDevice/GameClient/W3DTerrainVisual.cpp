@@ -46,6 +46,7 @@
 
 #include "GameLogic/Object.h"
 #include "GameLogic/GameLogic.h"
+#include "Lib/RenderAssetTiming.h"
 
 #include "W3DDevice/GameClient/W3DScene.h"
 #include "W3DDevice/GameClient/W3DTerrainVisual.h"
@@ -607,25 +608,20 @@ Bool W3DTerrainVisual::load( AsciiString filename )
 	}
 
 
-	RefRenderObjListIterator *it = W3DDisplay::m_3DScene ? W3DDisplay::m_3DScene->createLightsIterator() : nullptr;
-	// apply the heightmap to the terrain render object
-
+	// Apply the heightmap to the terrain render object.
 #ifdef DO_SEISMIC_SIMULATIONS
-	m_terrainRenderObject->initHeightData( m_clientHeightMap->getDrawWidth(),
-																				 m_clientHeightMap->getDrawHeight(),
-																				 m_clientHeightMap,
-																				 it);
+	WorldHeightMap *heightMap = m_clientHeightMap;
 #else
-	m_terrainRenderObject->initHeightData( m_logicHeightMap->getDrawWidth(),
-																				 m_logicHeightMap->getDrawHeight(),
-																				 m_logicHeightMap,
-																				 it);
+	WorldHeightMap *heightMap = m_logicHeightMap;
 #endif
-
-
-	if (it) {
-	 W3DDisplay::m_3DScene->destroyLightsIterator(it);
-	 it = nullptr;
+	if (W3DDisplay::m_3DScene != nullptr)
+	{
+		RefRenderObjListIterator it(W3DDisplay::m_3DScene->getLightList());
+		m_terrainRenderObject->initHeightData(heightMap->getDrawWidth(), heightMap->getDrawHeight(), heightMap, &it);
+	}
+	else
+	{
+		m_terrainRenderObject->initHeightData(heightMap->getDrawWidth(), heightMap->getDrawHeight(), heightMap, nullptr);
 	}
 	// add our terrain render object to the scene
 	if (W3DDisplay::m_3DScene != nullptr)
@@ -903,6 +899,8 @@ void W3DTerrainVisual::setRawMapHeight(const ICoord2D *gridPos, Int height)
  		if (m_logicHeightMap->getHeight(x,y) > height)
 		{
 			m_logicHeightMap->setRawHeight(x, y, height);
+			if (!m_terrainRenderObject->doesNeedFullUpdate())
+				rts::render_asset_timing::markEvent(TheGameLogic ? TheGameLogic->getFrame() : 0, "terrain-dirty-raw-height");
 			m_terrainRenderObject->staticLightingChanged(); // OOH! this could benefit from the new Seismic update code
 
 

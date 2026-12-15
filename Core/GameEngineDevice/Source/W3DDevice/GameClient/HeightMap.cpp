@@ -63,11 +63,18 @@
 #include <WW3D2/camera.h>
 #include "Common/GlobalData.h"
 #include "Common/PerfTimer.h"
+#include "Lib/PipelineExecutionPolicy.h"
+#include "Lib/RenderAssetTiming.h"
 
 #include "GameClient/TerrainVisual.h"
 #include "GameClient/View.h"
 #include "GameClient/Water.h"
 
+#if defined(_WIN64)
+#include <xmmintrin.h>
+#include <WW3D2/ww3d.h>
+#include "GameLogic/GameLogic.h"
+#endif
 #include "GameLogic/AIPathfind.h"
 #include "GameLogic/TerrainLogic.h"
 #include "W3DDevice/GameClient/TerrainTex.h"
@@ -130,6 +137,56 @@ static ShaderClass detailOpaqueShader(SC_DETAIL_BLEND);
 #define ADJUST_FROM_INDEX_TO_REAL(k) ((k-m_map->getBorderSizeInline())*MAP_XY_FACTOR)
 inline Int IABS(Int x) {	if (x>=0) return x; return -x;};
 
+#if defined(_WIN64)
+// A successful full-tile publication ties these exact worker inputs to one
+// native VB generation. The static backup alone cannot prove a match because
+// dynamic lights write the VB independently. Never cache a partial publication.
+struct HeightMapRenderObjClass::StaticTileInputs
+{
+	enum { MaxSceneLights = 32 };
+	unsigned generation;
+	bool hasWindow;
+	HeightMapTerrainWindow window;
+	unsigned floatControl;
+	HeightMapTerrainSnapshot key;
+	HeightMapTerrainGlobalLight globals[HEIGHTMAP_TERRAIN_MAX_GLOBAL_LIGHTS];
+	HeightMapTerrainSceneLight scene[MaxSceneLights];
+	HeightMapTerrainCellInput cells[VERTEX_BUFFER_TILE_LENGTH * VERTEX_BUFFER_TILE_LENGTH];
+
+	bool matches(const HeightMapTerrainSnapshot &s, unsigned control) const
+	{
+		// Batch initialization zeroes the PODs, including padding. Normalize
+		// allocation addresses and compare the pointees in capture order.
+		HeightMapTerrainSnapshot current;
+		memcpy(&current, &s, sizeof(current));
+		current.cells = nullptr;
+		current.globalLights = nullptr;
+		current.sceneLights = nullptr;
+		return control == floatControl && !memcmp(&key, &current, sizeof(key)) &&
+			(!s.globalLightCount || !memcmp(globals, s.globalLights,
+				s.globalLightCount * sizeof(globals[0]))) &&
+			(!s.sceneLightCount || !memcmp(scene, s.sceneLights,
+				s.sceneLightCount * sizeof(scene[0]))) &&
+			!memcmp(cells, s.cells, sizeof(cells));
+	}
+
+	void remember(const HeightMapTerrainSnapshot &s, unsigned control, unsigned version)
+	{
+		memcpy(&key, &s, sizeof(key));
+		key.cells = nullptr;
+		key.globalLights = nullptr;
+		key.sceneLights = nullptr;
+		if (s.globalLightCount)
+			memcpy(globals, s.globalLights, s.globalLightCount * sizeof(globals[0]));
+		if (s.sceneLightCount)
+			memcpy(scene, s.sceneLights, s.sceneLightCount * sizeof(scene[0]));
+		memcpy(cells, s.cells, sizeof(cells));
+		floatControl = control;
+		generation = version;
+	}
+};
+#endif
+
 class RadarTerrainConsumerLeaseScope
 {
 public:
@@ -174,6 +231,10 @@ void HeightMapRenderObjClass::freeIndexVertexBuffers()
 		m_vertexBufferTiles = nullptr;
 	}
 
+#if defined(_WIN64)
+	delete[] m_staticTileInputs;
+	m_staticTileInputs = nullptr;
+#endif
 	delete[] m_vertexBufferBackup;
 	m_vertexBufferBackup = nullptr;
 
@@ -401,10 +462,12 @@ void HeightMapRenderObjClass::applyHeightMapTerrainDiagnostics(
 }
 
 Bool HeightMapRenderObjClass::captureHeightMapTerrainBatch(
-	HeightMapTerrainBatch &batch, Int x0, Int y0, Int x1, Int y1,
+	HeightMapTerrainBatch &batch, const HeightMapTerrainCellInput *cachedCells,
+	Int x0, Int y0, Int x1, Int y1,
 	Int originX, Int originY, WorldHeightMap *pMap,
 	RefRenderObjListIterator *pLightsIterator)
 {
+	rts::render_asset_timing::Scope captureTiming("terrain-tile-capture");
 	unsigned sceneLightCount = 0;
 	Int globalLightCount;
 	unsigned cellIndex = 0;
@@ -431,7 +494,11 @@ Bool HeightMapRenderObjClass::captureHeightMapTerrainBatch(
 
 	globalLightCount = TheGlobalData->m_numGlobalLights;
 	if (globalLightCount < 0 || globalLightCount > HEIGHTMAP_TERRAIN_MAX_GLOBAL_LIGHTS ||
+#if defined(_WIN64)
+		!batch.beginCapture(static_cast<unsigned>(x1-x0),
+#else
 		!batch.initialize(static_cast<unsigned>(x1-x0),
+#endif
 			static_cast<unsigned>(y1-y0), static_cast<unsigned>(globalLightCount),
 			sceneLightCount))
 		return false;
@@ -506,6 +573,19 @@ Bool HeightMapRenderObjClass::captureHeightMapTerrainBatch(
 	if (sceneLightIndex != sceneLightCount)
 		return false;
 
+#if defined(_WIN64)
+	// Scene lights and parameters above are always captured afresh. The
+	// normal snapshot, generation and native-resource checks still apply.
+	if (cachedCells)
+	{
+		memcpy(batch.cells(), cachedCells, batch.snapshot().cellCount * sizeof(*cachedCells));
+		rts::render_asset_timing::markEvent(TheGameLogic ? TheGameLogic->getFrame() : 0,
+			"terrain-tile-capture-reused");
+		return batch.markComplete();
+	}
+#else
+	(void)cachedCells;
+#endif
 	for (j=y0; j<y1; ++j)
 	{
 		const Int mapY = getYWithOrigin(j);
@@ -555,12 +635,20 @@ Int HeightMapRenderObjClass::updateVB(
 }
 
 Int HeightMapRenderObjClass::updateVBWithTerrainPreparation(
+	HeightMapTerrainBatch &batch,
 	DX8VertexBufferClass *pVB, VERTEX_FORMAT *data, Int x0, Int y0, Int x1,
 	Int y1, Int originX, Int originY, WorldHeightMap *pMap,
 	RefRenderObjListIterator *pLightsIterator,
 	RadarTerrainPrepareService *service, Bool *leaseHeld)
 {
-	HeightMapTerrainBatch batch;
+#if defined(_WIN64)
+	StaticTileInputs *tile = m_staticTileInputs ?
+		&m_staticTileInputs[(originY / VERTEX_BUFFER_TILE_LENGTH) * m_numVBTilesX +
+			originX / VERTEX_BUFFER_TILE_LENGTH] : nullptr;
+	const unsigned previousGeneration = tile ? tile->generation : 0;
+	if (tile)
+		tile->generation = 0; // All fallback and failure exits invalidate reuse.
+#endif
 	const unsigned width = x1 > x0 ? static_cast<unsigned>(x1-x0) : 0;
 	const unsigned height = y1 > y0 ? static_cast<unsigned>(y1-y0) : 0;
 	const unsigned destinationRowStrideBytes =
@@ -585,9 +673,38 @@ Int HeightMapRenderObjClass::updateVBWithTerrainPreparation(
 		return updateVBSerial(pVB, data, x0, y0, x1, y1, originX, originY,
 			pMap, pLightsIterator);
 	REF_PTR_SET(m_map, pMap);
+	const HeightMapTerrainCellInput *cachedCells = nullptr;
+#if defined(_WIN64)
+	HeightMapTerrainWindow window;
+	bool haveWindow = false;
+#ifndef EVAL_TILING_MODES
+	// In game, texture indices, blend/cliff metadata and atlas layout are
+	// fixed for the retained atlas lifetime. Both UV paths additionally
+	// consult the four corner heights and the cliff-adjustment option.
+	// World Builder edits these tables in place and always recaptures.
+	if (tile && pMap && m_treeBuffer && m_stageZeroTexture && TheGlobalData &&
+		!TheGlobalData->m_isWorldBuilder && !m_showImpassableAreas &&
+		x0 == originX && y0 == originY &&
+		width == HeightMapTerrainWindow::Length && height == HeightMapTerrainWindow::Length &&
+		width == VERTEX_BUFFER_TILE_LENGTH && height == VERTEX_BUFFER_TILE_LENGTH)
+	{
+		const Int dx = pMap->getDrawOrgX(), dy = pMap->getDrawOrgY();
+		haveWindow = window.capture(pMap->getDataPtr(), pMap->getXExtent(),
+			pMap->getYExtent(), getXWithOrigin(x0)+dx, getYWithOrigin(y0)+dy,
+			getXWithOrigin(x1-1)+dx, getYWithOrigin(y1-1)+dy,
+			getXWithOrigin(x1)+dx, getYWithOrigin(y1)+dy,
+			pMap->getBorderSizeInline(), TheGlobalData->m_adjustCliffTextures != 0);
+		if (haveWindow && previousGeneration && tile->hasWindow &&
+			tile->floatControl == (_mm_getcsr() & ~0x3fu) &&
+			tile->window.matches(window))
+			cachedCells = tile->cells;
+	}
+#endif
+#endif
 	if (!service || !leaseHeld || width == 0 || height < 2 ||
-		width * height < 512 || !captureHeightMapTerrainBatch(batch, x0, y0,
-			x1, y1, originX, originY, pMap, pLightsIterator))
+		width * height < 512 || !service->isInitialized() || !rts::UseParallelPipelines() ||
+		!captureHeightMapTerrainBatch(batch, cachedCells, x0, y0, x1, y1, originX, originY,
+			pMap, pLightsIterator))
 	{
 		return updateVBSerial(pVB, data, x0, y0, x1, y1, originX, originY,
 			pMap, pLightsIterator);
@@ -599,30 +716,61 @@ Int HeightMapRenderObjClass::updateVBWithTerrainPreparation(
 				originY, pMap, pLightsIterator);
 		*leaseHeld = true;
 	}
-	if (!RunHeightMapTerrainBatch(batch, *service, true, &ranParallel) ||
-		!ranParallel)
+	const HeightMapTerrainSnapshot &snapshot = batch.snapshot();
+#if defined(_WIN64)
+	// Workers inherit the owner's MXCSR. Ignore sticky exception status only.
+	const unsigned floatControl = _mm_getcsr() & ~0x3fu;
+	// Only reuse synchronous terrain publications made outside rendering.
+	if (!pVB || !data || WW3D::Is_Rendering() || m_showImpassableAreas ||
+		x0 != originX || y0 != originY ||
+		width != VERTEX_BUFFER_TILE_LENGTH || height != VERTEX_BUFFER_TILE_LENGTH ||
+		pVB->Get_Vertex_Count() != HEIGHTMAP_VERTEX_NUM ||
+		pVB->FVF_Info().Get_FVF_Size() != sizeof(VERTEX_FORMAT) ||
+		snapshot.sceneLightCount > StaticTileInputs::MaxSceneLights ||
+		snapshot.outputStrideBytes != destinationRowStrideBytes ||
+		snapshot.outputCapacityBytes != destinationCapacityBytes)
+		tile = nullptr;
+	rts::render::GpuHandle validated;
+	if (tile && previousGeneration && previousGeneration == pVB->Get_Generation() &&
+		tile->matches(snapshot, floatControl) &&
+		pVB->Acquire_Native_Vertex_Buffer(sizeof(VERTEX_FORMAT), 0, 0, HEIGHTMAP_VERTEX_NUM, &validated))
+	{
+		tile->generation = previousGeneration;
+		rts::render_asset_timing::markEvent(TheGameLogic ? TheGameLogic->getFrame() : 0, "terrain-tile-reused");
+		return 0;
+	}
+#endif
+	bool prepared;
+	{
+		rts::render_asset_timing::Scope workerTiming("terrain-tile-worker");
+		prepared = RunHeightMapTerrainBatch(batch, *service, true, &ranParallel);
+	}
+	if (!prepared || !ranParallel)
 	{
 		return updateVBSerial(pVB, data, x0, y0, x1, y1, originX, originY,
 			pMap, pLightsIterator);
 	}
 
 	HeightMapTerrainVertex *staged = batch.output();
-	for (unsigned row=0; row<height; ++row)
+	if (m_showImpassableAreas)
 	{
-		HeightMapTerrainVertex *destination = staged +
-			row * width * HEIGHTMAP_TERRAIN_VERTEX_COUNT;
-		for (unsigned column=0; column<width; ++column)
+		for (unsigned row=0; row<height; ++row)
 		{
-			const Int cellX = x0 + static_cast<Int>(column);
-			const Int cellY = y0 + static_cast<Int>(row);
-			const Int mapX = getXWithOrigin(cellX);
-			const Int mapY = getYWithOrigin(cellY);
-			applyHeightMapTerrainDiagnostics(destination +
-				column * HEIGHTMAP_TERRAIN_VERTEX_COUNT, mapX, mapY,
-				mapX + pMap->getDrawOrgX(), mapY + pMap->getDrawOrgY(), pMap);
+			HeightMapTerrainVertex *destination = staged +
+				row * width * HEIGHTMAP_TERRAIN_VERTEX_COUNT;
+			for (unsigned column=0; column<width; ++column)
+			{
+				const Int cellX = x0 + static_cast<Int>(column);
+				const Int cellY = y0 + static_cast<Int>(row);
+				const Int mapX = getXWithOrigin(cellX);
+				const Int mapY = getYWithOrigin(cellY);
+				applyHeightMapTerrainDiagnostics(destination +
+					column * HEIGHTMAP_TERRAIN_VERTEX_COUNT, mapX, mapY,
+					mapX + pMap->getDrawOrgX(), mapY + pMap->getDrawOrgY(), pMap);
+			}
 		}
 	}
-	if (!ValidatePreparedHeightMapTerrainOutput(batch.snapshot(), staged))
+	if (!ValidatePreparedHeightMapTerrainOutput(snapshot, staged))
 	{
 		return updateVBSerial(pVB, data, x0, y0, x1, y1, originX, originY,
 			pMap, pLightsIterator);
@@ -630,6 +778,7 @@ Int HeightMapRenderObjClass::updateVBWithTerrainPreparation(
 
 	if (pVB && data)
 	{
+		rts::render_asset_timing::Scope publishTiming("terrain-tile-publish");
 		DX8VertexBufferClass::WriteLockClass lockVtxBuffer(pVB);
 		void *hardware = lockVtxBuffer.Get_Vertex_Array();
 		if (!hardware)
@@ -637,10 +786,23 @@ Int HeightMapRenderObjClass::updateVBWithTerrainPreparation(
 			m_needFullUpdate = true;
 			return -1;
 		}
-		if (hardware)
+		if (x0 == originX && y0 == originY &&
+			width == VERTEX_BUFFER_TILE_LENGTH && height == VERTEX_BUFFER_TILE_LENGTH &&
+			pVB->Get_Vertex_Count() == HEIGHTMAP_VERTEX_NUM &&
+			pVB->FVF_Info().Get_FVF_Size() == sizeof(VERTEX_FORMAT) &&
+			snapshot.outputStrideBytes == destinationRowStrideBytes &&
+			snapshot.outputCapacityBytes == destinationCapacityBytes)
+		{
+			// A complete tile fills the separate backup and locked buffer in
+			// the validated output order without rechecking each row.
+			memcpy(data, staged, destinationCapacityBytes);
+			memcpy(hardware, staged, destinationCapacityBytes);
+			hardwareReady = true;
+		}
+		else
 		{
 			hardwareReady = ScatterPreparedHeightMapTerrainRows(
-				batch.snapshot(), staged,
+				snapshot, staged,
 				static_cast<unsigned>(y0-originY),
 				static_cast<unsigned>(x0-originX) *
 					HEIGHTMAP_TERRAIN_VERTEX_COUNT *
@@ -657,6 +819,15 @@ Int HeightMapRenderObjClass::updateVBWithTerrainPreparation(
 	if (!hardwareReady)
 		return updateVBSerial(pVB, data, x0, y0, x1, y1, originX, originY,
 			pMap, pLightsIterator);
+#if defined(_WIN64)
+	if (tile)
+	{
+		tile->remember(snapshot, floatControl, pVB->Get_Generation());
+		tile->hasWindow = haveWindow;
+		if (haveWindow)
+			tile->window = window;
+	}
+#endif
 	return 0;
 }
 
@@ -1635,7 +1806,16 @@ Int HeightMapRenderObjClass::updateBlock(Int x0, Int y0, Int x1, Int y1,  WorldH
 #endif
 	Invalidate_Cached_Bounding_Volumes();
 	if (pMap && m_treeBuffer != nullptr) {
-		REF_PTR_SET(m_stageZeroTexture, pMap->getTerrainTexture());
+		TextureClass *atlas = pMap->getTerrainTexture();
+#if defined(_WIN64)
+		// Compare while the renderer still holds its old reference, so a
+		// recycled address cannot masquerade as the same texture layout.
+		if (m_staticTileInputs && (!atlas || atlas != m_stageZeroTexture ||
+			!TheGlobalData || TheGlobalData->m_isWorldBuilder))
+			for (Int n=0; n<m_numVertexBufferTiles; ++n)
+				m_staticTileInputs[n].hasWindow = false;
+#endif
+		REF_PTR_SET(m_stageZeroTexture, atlas);
 		REF_PTR_SET(m_stageOneTexture, pMap->getAlphaTerrainTexture());
 	}
 
@@ -1645,6 +1825,9 @@ Int HeightMapRenderObjClass::updateBlock(Int x0, Int y0, Int x1, Int y1,  WorldH
 	Bool terrainLeaseHeld = false;
 	RadarTerrainConsumerLeaseScope terrainLease(terrainService,
 		terrainLeaseHeld);
+#if defined(_WIN64)
+	HeightMapTerrainBatch batch;
+#endif
 	//step through each vertex buffer that needs updating
 	for (j=0; j<m_numVBTilesY; j++)
 	{
@@ -1670,18 +1853,12 @@ Int HeightMapRenderObjClass::updateBlock(Int x0, Int y0, Int x1, Int y1,  WorldH
 			}
 			DX8VertexBufferClass *pVB = getVertexBufferTile(i, j);
 			VERTEX_FORMAT *pData = getVertexBufferBackup(i, j);
-			if (terrainLeaseHeld)
-			{
-				updateVBWithTerrainPreparation(pVB, pData, xMin, yMin, xMax,
-					yMax, originX, originY, pMap, pLightsIterator,
-					&terrainService, &terrainLeaseHeld);
-			}
-			else
-			{
-				updateVBWithTerrainPreparation(pVB, pData, xMin, yMin, xMax,
-					yMax, originX, originY, pMap, pLightsIterator,
-					&terrainService, &terrainLeaseHeld);
-			}
+#if !defined(_WIN64)
+			HeightMapTerrainBatch batch;
+#endif
+			updateVBWithTerrainPreparation(batch, pVB, pData, xMin, yMin,
+				xMax, yMax, originX, originY, pMap, pLightsIterator,
+				&terrainService, &terrainLeaseHeld);
 		}
 	}
 
@@ -1718,6 +1895,9 @@ m_numVisibleExtraBlendTiles(0),
 m_extraBlendTilePositionsSize(0),
 m_vertexBufferTiles(nullptr),
 m_vertexBufferBackup(nullptr),
+#if defined(_WIN64)
+m_staticTileInputs(nullptr),
+#endif
 m_originX(0),
 m_originY(0),
 m_desiredDrawWidth(WorldHeightMap::NORMAL_DRAW_WIDTH),
@@ -1995,6 +2175,18 @@ Int HeightMapRenderObjClass::initHeightData(Int x, Int y, WorldHeightMap *pMap, 
 
 		m_vertexBufferTiles = NEW DX8VertexBufferClass*[m_numVertexBufferTiles];
 		m_vertexBufferBackup = NEW VERTEX_FORMAT [m_numVertexBufferTiles * HEIGHTMAP_VERTEX_NUM];
+#if defined(_WIN64)
+		// Bound optional storage independently of oversized cinematic windows.
+		if (m_numVertexBufferTiles > 0 && static_cast<size_t>(m_numVertexBufferTiles) <=
+			(16u * 1024u * 1024u) / sizeof(StaticTileInputs))
+		{
+			try { m_staticTileInputs = NEW StaticTileInputs[m_numVertexBufferTiles]; }
+			catch (...) { m_staticTileInputs = nullptr; }
+			if (m_staticTileInputs)
+				for (i=0; i<m_numVertexBufferTiles; ++i)
+					m_staticTileInputs[i].generation = 0;
+		}
+#endif
 
 		for (i=0; i<m_numVertexBufferTiles; i++) {
 #ifdef USE_NORMALS
@@ -2218,21 +2410,25 @@ void HeightMapRenderObjClass::On_Frame_Update()
 						m_map->getDrawOrgY() - m_map->getBorderSizeInline();
 				}
 				HeightMapDynamicLightEnvelope envelope;
-				if (HeightMapFindDynamicLightEnvelope(xCoords,
-					VERTEX_BUFFER_TILE_LENGTH, yCoords,
+				const bool hasLightCells = HeightMapFindDynamicLightEnvelope(
+					xCoords, VERTEX_BUFFER_TILE_LENGTH, yCoords,
 					VERTEX_BUFFER_TILE_LENGTH, lightBounds, numDynaLights,
-					envelope))
+					envelope);
+				if (hasLightCells)
 				{
 					xMin = originX + envelope.x0;
 					xMax = originX + envelope.x1;
 					yMin = originY + envelope.y0;
 					yMax = originY + envelope.y1;
 				}
-				// An empty tile still takes the old lock/Commit path so a failed
-				// buffer can request a full update.
 #endif
 				DX8VertexBufferClass *pVB = getVertexBufferTile(i, j);
 				VERTEX_FORMAT *pData = getVertexBufferBackup(i, j);
+#if defined(_WIN64)
+				// Clear before even attempting a dynamic write, including failed locks.
+				if (m_staticTileInputs)
+					m_staticTileInputs[j*m_numVBTilesX+i].generation = 0;
+#endif
 				RadarTerrainPrepareService &lightService =
 					GetRadarTerrainPrepareService();
 				Bool lightLeaseHeld = false;
@@ -2244,7 +2440,10 @@ void HeightMapRenderObjClass::On_Frame_Update()
 				updateVBForLight(pVB, pData, xMin, yMin, xMax, yMax, originX,
 					originY, enabledLights, numDynaLights);
 #else
-				if (lightService.tryAcquire(5))
+				// Different lights can pass the broad X and Y checks yet hit no
+				// cell. Keep the serial lock/Commit and retry path for these tiles
+				// without capturing and validating a whole batch of untouched vertices.
+				if (hasLightCells && lightService.tryAcquire(5))
 				{
 					lightLeaseHeld = true;
 					updateVBForLightWithPreparation(pVB, pData, xMin, yMin,
@@ -2377,7 +2576,10 @@ void HeightMapRenderObjClass::updateCenter(CameraClass *camera, const Vector3 *c
 	if (m_vertexBufferTiles ==nullptr)
 		return;		//did not initialize resources yet.
 
-	BaseHeightMapRenderObjClass::updateCenter(camera, cameraPivot, pLightsIterator);
+	{
+		rts::render_asset_timing::Scope baseTiming("terrain-center-base");
+		BaseHeightMapRenderObjClass::updateCenter(camera, cameraPivot, pLightsIterator);
+	}
 
 	m_updating = true;
 
@@ -2385,6 +2587,7 @@ void HeightMapRenderObjClass::updateCenter(CameraClass *camera, const Vector3 *c
 	{
 		if (m_needFullUpdate)
 		{
+			rts::render_asset_timing::Scope rebuildTiming("terrain-center-dirty-block", "whole-map");
 			m_needFullUpdate = false;
 			updateBlock(0, 0, m_x-1, m_y-1, m_map, pLightsIterator);
 		}
@@ -2512,6 +2715,7 @@ void HeightMapRenderObjClass::updateCenter(CameraClass *camera, const Vector3 *c
 
 	if (m_needFullUpdate)
 	{
+		rts::render_asset_timing::Scope rebuildTiming("terrain-center-dirty-block", "visible-window");
 		m_needFullUpdate = false;
 		m_map->setDrawArea(newDrawArea);
 		updateBlock(0, 0, m_x-1, m_y-1, m_map, pLightsIterator);

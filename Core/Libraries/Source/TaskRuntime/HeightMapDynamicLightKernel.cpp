@@ -3,6 +3,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stddef.h>
+#include <string.h>
 
 namespace
 {
@@ -25,7 +26,15 @@ static bool checkedAdd(unsigned left, unsigned right, unsigned *result)
 
 static bool finiteReal(Real value)
 {
+#if defined(_WIN64)
+	// For binary32, sign-cleared bits are ordered by magnitude. Infinities
+	// and all NaNs sort above 100000000.0f. Avoid six conversions per vertex.
+	unsigned bits;
+	memcpy(&bits, &value, sizeof(bits));
+	return (bits & 0x7FFFFFFFu) <= 0x4CBEBC20u;
+#else
 	return value == value && fabs(static_cast<double>(value)) <= 100000000.0;
+#endif
 }
 
 static bool finiteDouble(double value)
@@ -120,7 +129,27 @@ static bool validVertex(const HeightMapDynamicLightVertex &vertex)
 		finiteReal(vertex.normalY) && finiteReal(vertex.normalZ);
 }
 
-static bool validateInput(const HeightMapDynamicLightSnapshot &snapshot,
+// The caller validates the input vertex first. Identical coordinates and
+// normals inherit those bounds. Never compare diffuse, mask or padding here.
+static bool sameVertexGeometry(const HeightMapDynamicLightVertex &input,
+	const HeightMapDynamicLightVertex &output)
+{
+	const size_t normalOffset = offsetof(HeightMapDynamicLightVertex, normalX);
+	const size_t normalBytes = offsetof(HeightMapDynamicLightVertex, normalZ) +
+		sizeof(Real) - normalOffset;
+	if (memcmp(&input, &output, offsetof(HeightMapDynamicLightVertex, diffuse)) == 0 &&
+		memcmp(reinterpret_cast<const unsigned char *>(&input) + normalOffset,
+			reinterpret_cast<const unsigned char *>(&output) + normalOffset,
+			normalBytes) == 0)
+		return true;
+
+	// Preserve numeric equality for different encodings, including +/- zero.
+	return validVertex(output) && output.x == input.x && output.y == input.y &&
+		output.z == input.z && output.normalX == input.normalX &&
+		output.normalY == input.normalY && output.normalZ == input.normalZ;
+}
+
+static bool validateLayoutAndLights(const HeightMapDynamicLightSnapshot &snapshot,
 	const HeightMapDynamicLightVertex *output, unsigned yBegin,
 	unsigned yEnd)
 {
@@ -138,7 +167,6 @@ static bool validateInput(const HeightMapDynamicLightSnapshot &snapshot,
 	size_t lightEnd;
 	size_t snapshotBegin;
 	size_t snapshotEnd;
-	unsigned row;
 	unsigned column;
 
 	if (snapshot.width == 0 || snapshot.height == 0 || yBegin > yEnd ||
@@ -191,7 +219,18 @@ static bool validateInput(const HeightMapDynamicLightSnapshot &snapshot,
 			if (!validLight(snapshot.lights[column]))
 				return false;
 	}
+	return true;
+}
 
+// Workers must validate the entire requested stripe before the first write.
+static bool validateInput(const HeightMapDynamicLightSnapshot &snapshot,
+	const HeightMapDynamicLightVertex *output, unsigned yBegin,
+	unsigned yEnd)
+{
+	unsigned row;
+	unsigned column;
+	if (!validateLayoutAndLights(snapshot, output, yBegin, yEnd))
+		return false;
 	for (row = yBegin; row < yEnd; ++row)
 	{
 		const unsigned char *inputRow = reinterpret_cast<const unsigned char *>(
@@ -433,7 +472,8 @@ static bool validatePreparedHeightMapDynamicLightStructure(
 {
 	unsigned row;
 	unsigned column;
-	if (!validateInput(snapshot, output, 0, snapshot.height))
+	// Check the input and its staged counterpart together in one pass.
+	if (!validateLayoutAndLights(snapshot, output, 0, snapshot.height))
 		return false;
 	for (row = 0; row < snapshot.height; ++row)
 	{
@@ -448,12 +488,9 @@ static bool validatePreparedHeightMapDynamicLightStructure(
 				reinterpret_cast<const HeightMapDynamicLightVertex *>(inputRow)[column];
 			const HeightMapDynamicLightVertex &vertex =
 				reinterpret_cast<const HeightMapDynamicLightVertex *>(outputRow)[column];
-			if (!validVertex(vertex) || vertex.x != inputVertex.x ||
-				vertex.y != inputVertex.y || vertex.z != inputVertex.z ||
-				vertex.normalX != inputVertex.normalX ||
-				vertex.normalY != inputVertex.normalY ||
-				vertex.normalZ != inputVertex.normalZ ||
+			if (!validVertex(inputVertex) ||
 				vertex.applyLighting != inputVertex.applyLighting ||
+				!sameVertexGeometry(inputVertex, vertex) ||
 				(vertex.diffuse & 0xFF000000u) !=
 					(inputVertex.diffuse & 0xFF000000u))
 				return false;

@@ -44,6 +44,7 @@
 #include "Renderer/NativeW3DResources.h"
 #include "Lib/JobSystem.h"
 #include "Lib/PipelineExecutionPolicy.h"
+#include "Lib/RenderAssetTiming.h"
 #define RTS_ASYNC_RESOURCE_IO 1
 #include "Lib/ResourceIoPipeline.h"
 #include "Lib/ModelAssetBytes.h"
@@ -582,6 +583,8 @@ void TextureLoader::Request_Foreground_Loading(TextureBaseClass *tc)
 	TextureLoadTaskClass *task_thumb = tc->ThumbnailLoadTask;
 
 	if (Is_DX8_Thread()) {
+		rts::render_asset_timing::Scope timing("texture-foreground-load", tc->Get_Texture_Name().str());
+
 
 		// since we're in the render-owner thread, we can load the entire
 		// texture right now.

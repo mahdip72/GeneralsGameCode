@@ -1996,6 +1996,69 @@ static int testOwnerBatchFallbackFailuresAndCleanup()
 	return 0;
 }
 
+#if defined(_WIN64)
+static int testTerrainWindowAndBatchRecapture()
+{
+	const char *testName = "testTerrainWindowAndBatchRecapture";
+	enum { W = 80, H = 85, X = 41, Y = 44, L = HeightMapTerrainWindow::Length };
+	UnsignedByte map[W * H];
+	HeightMapTerrainWindow previous, current;
+	memset(map, 0, sizeof(map));
+	// The last column and row have distant wrapped neighbours. Mutate
+	// every central corner, every local and distant halo, and unrelated
+	// samples. A single touched sample must be enough to reject a hit.
+	CHECK(testName, previous.capture(map, W, H, X, Y, X+L-1, Y+L-1, 3, 4, 1, true));
+	for (Int y=0; y<H; ++y)
+		for (Int x=0; x<W; ++x)
+		{
+			map[y*W+x] = 255;
+			CHECK(testName, current.capture(map, W, H, X, Y, X+L-1, Y+L-1, 3, 4, 1, true));
+			const bool included = (x == 4 || (x >= X-1 && x <= X+L)) &&
+				(y == 5 || (y >= Y-1 && y <= Y+L));
+			CHECK(testName, previous.matches(current) == !included);
+			map[y*W+x] = 0;
+		}
+	CHECK(testName, !current.capture(map, W, H, X, Y, 2, Y+L-1, 3, 4, 1, true));
+	CHECK(testName, !current.capture(map, W, H, X, Y, X+L-1, 3, 3, 4, 1, true));
+	CHECK(testName, !current.capture(map, W, H, W-L, Y, W-1, Y+L-1, 3, 4, 1, true));
+	CHECK(testName, current.capture(map, W, H, X, Y, X+L-1, Y+L-1, 3, 4, 2, true));
+	CHECK(testName, !previous.matches(current));
+	CHECK(testName, current.capture(map, W, H, X, Y, X+L-1, Y+L-1, 3, 4, 1, false));
+	CHECK(testName, !previous.matches(current));
+	CHECK(testName, current.capture(map, W, H, X, Y, X+L-1, Y+L-1, 4, 4, 1, true));
+	CHECK(testName, !previous.matches(current));
+	CHECK(testName, current.capture(map, W, H, X-1, Y, X+L-2, Y+L-1, 3, 4, 1, true));
+	CHECK(testName, !previous.matches(current));
+	CHECK(testName, current.capture(map, L+1, L+1, 0, 0, L-1, L-1, L, L, 0, true));
+	CHECK(testName, current.right == L && current.bottom == L);
+	map[L*(L+1)+L] = 1;
+	CHECK(testName, previous.capture(map, L+1, L+1, 0, 0, L-1, L-1, L, L, 0, true));
+	CHECK(testName, !previous.matches(current));
+
+	HeightMapTerrainBatch batch;
+	CHECK(testName, batch.beginCapture(32, 32, 1, 1));
+	HeightMapTerrainCellInput *cells = batch.cells();
+	HeightMapTerrainVertex *output = batch.output();
+	cells[1023].flip = 1;
+	batch.globalLights()[0].rayX = 1;
+	batch.sceneLights()[0].range = 9;
+	memset(output, 0, batch.snapshot().outputCapacityBytes);
+	CHECK(testName, batch.markComplete());
+	CHECK(testName, !batch.initialize(32, 32, 1, 1));
+	CHECK(testName, batch.beginCapture(32, 32, 1, 1));
+	CHECK(testName, !batch.isComplete() && batch.cells() == cells && batch.output() == output);
+	CHECK(testName, !cells[1023].flip && batch.globalLights()[0].rayX == 0 &&
+		batch.sceneLights()[0].range == 0);
+	for (unsigned i=0; i<batch.snapshot().outputCapacityBytes; ++i)
+		CHECK(testName, reinterpret_cast<const UnsignedByte *>(output)[i] == 0xff);
+	CHECK(testName, batch.beginCapture(16, 32, 0, 0));
+	CHECK(testName, batch.snapshot().cellCount == 512 && !batch.globalLights() && !batch.sceneLights());
+	CHECK(testName, !batch.beginCapture(UINT_MAX, 2, 0, 0));
+	CHECK(testName, !batch.isAllocated());
+	return 0;
+}
+#endif
+
 int main()
 {
 	int result = 0;
@@ -2003,6 +2066,9 @@ int main()
 	result |= testNamedLegacyGeometryFixtures();
 	result |= testAsymmetricNonPlanarGoldenGeometry();
 	result |= testCapturedWrapAndClampCells();
+#if defined(_WIN64)
+	result |= testTerrainWindowAndBatchRecapture();
+#endif
 	result |= testOwnerCaptureCellSeam();
 	result |= testPaddedRowsAndFiniteScan();
 	result |= testStaticAmbientGlobalAndDirectionalLighting();
