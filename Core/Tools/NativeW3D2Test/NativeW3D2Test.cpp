@@ -3644,6 +3644,9 @@ int TestOffOwnerAggregatePublication(HWND window)
 int TestCompactShadowVolumeCommand(HWND window)
 {
 	using namespace rts::render;
+#ifdef _WIN64
+	CountingResizeHook recoveryHook; // Outlive the owner even on a failed rebuild.
+#endif
 	NativeW3D2 owner;
 	NativeW3DRendererDescriptor descriptor;
 	descriptor.width = descriptor.height = 64;
@@ -3786,6 +3789,95 @@ int TestCompactShadowVolumeCommand(HWND window)
 	result |= Check(begin() && owner.ExecuteGameRenderCommand(ordinary) == RENDER_RESULT_OK &&
 		capture() && HasNativeCapturePixel(16, 32, 0, 255, 0),
 		"later ordinary draw uses the shadow command's retained buffers and base vertex");
+
+#ifdef _WIN64
+	// Fence a faulted copy, leaving the threaded producer frame open. Enter
+	// the owner directly to model removal after the client's readiness check.
+	// Neither a polling loop nor an actual adapter reset is needed.
+	auto recoverOnDraw = [&](bool compact) {
+		RenderBackBufferInfo info;
+		if (!owner.Renderer().IsThreaded() ||
+			owner.GetGameRenderTargetInfo(&info) != RENDER_RESULT_OK)
+			return false;
+		TextureDescriptor texture;
+		texture.width = info.width;
+		texture.height = info.height;
+		texture.mipCount = texture.arrayCount = 1;
+		texture.dimension = RENDER_TEXTURE_2D;
+		texture.format = info.format;
+		texture.binding = RENDER_TEXTURE_SHADER_RESOURCE;
+		texture.usage = RENDER_USAGE_DEFAULT;
+		GpuHandle target;
+		if (owner.Resources().CreateTexture(texture, 0, 0, &target) != RENDER_RESULT_OK)
+			return false;
+
+		auto prepare = [&]() {
+			if (compact) return true;
+			GameRenderCommand index = {}, transform = {}, vertex = {};
+			index.type = GAME_RENDER_COMMAND_SET_INDEX_BUFFER;
+			index.resource0 = shadow.resource1;
+			index.value0 = RENDER_FORMAT_R16_UINT;
+			index.signedValue0 = shadow.signedValue0;
+			transform.type = GAME_RENDER_COMMAND_SET_TRANSFORM;
+			transform.value0 = LEGACY_TRANSFORM_WORLD;
+			transform.input = &world;
+			transform.inputBytes = sizeof(world);
+			vertex.type = GAME_RENDER_COMMAND_SET_VERTEX_BUFFER;
+			vertex.resource0 = shadow.resource0;
+			vertex.value0 = GAME_VERTEX_XYZ;
+			vertex.value1 = sizeof(Position);
+			return owner.ExecuteGameRenderCommand(index) == RENDER_RESULT_OK &&
+				owner.ExecuteGameRenderCommand(transform) == RENDER_RESULT_OK &&
+				owner.ExecuteGameRenderCommand(vertex) == RENDER_RESULT_OK;
+		};
+		const GameRenderCommand &draw = compact ? shadow : ordinary;
+		recoveryHook.releaseCalls = recoveryHook.reacquireCalls = 0;
+		owner.SetGameCleanupHook(&recoveryHook);
+		if (NativeW3DRecoveryTestAccess::ConfigureResourceFault(&owner.Renderer(),
+			RENDER_RESOURCE_FAULT_TEXTURE_COPY_AFTER_ISSUE, 1,
+			RENDER_RESULT_DEVICE_REMOVED) != RENDER_RESULT_OK || !begin() || !prepare())
+			return false;
+		const NativeW3DSubmissionSequence sequence = owner.Renderer().CurrentThreadedFrameSequence();
+		NativeW3DGpuContentLease lease;
+		if (Check(sequence != 0 && owner.Resources().CopyActiveColorTargetToTexture(target, &lease) ==
+			RENDER_RESULT_DEVICE_REMOVED && !lease.isValid() && !owner.IsOperational() &&
+			owner.Renderer().IsFrameOpen() && owner.Renderer().CurrentThreadedFrameSequence() == sequence &&
+			recoveryHook.releaseCalls == 0 && recoveryHook.reacquireCalls == 0,
+			"copy fence reports removal without sealing the frame or invoking cleanup"))
+			return false;
+
+		// The stale draw must service recovery itself, then reject the now
+		// closed frame. Check the callbacks before any other service boundary.
+		if (Check(owner.ExecuteGameRenderCommand(draw) == RENDER_RESULT_INVALID_ARGUMENT &&
+			recoveryHook.releaseCalls == 1 && recoveryHook.reacquireCalls == 1 &&
+			owner.IsOperational() && !owner.Renderer().IsFrameOpen() &&
+			owner.Renderer().CurrentThreadedFrameSequence() == 0 &&
+			owner.Renderer().LastThreadedSubmissionSequence() == sequence,
+			"shadow draw seals the removed frame and completes both resource callbacks"))
+			return false;
+		if (Check(owner.BeginGameDisplayIteration() == RENDER_RESULT_DEVICE_REMOVED &&
+			owner.BeginGameDisplayIteration() == RENDER_RESULT_OK &&
+			recoveryHook.releaseCalls == 1 && recoveryHook.reacquireCalls == 1,
+			"the next boundary reports removal once without repeating cleanup"))
+			return false;
+		owner.SetGameCleanupHook(0);
+		pipeline.textureFactor = compact ? 0xffff0000U : 0xff00ff00U;
+		TrackLegacyPipelineState(pipeline);
+		std::remove("D3D11RendererCapture.tga");
+		return owner.Resources().Destroy(target) && begin() && prepare() &&
+			owner.ExecuteGameRenderCommand(draw) == RENDER_RESULT_OK &&
+			NativeW3DRecoveryTestAccess::HasShadowBindings(&owner, vb, ib, 3) &&
+			capture() && HasNativeCapturePixel(16, 32, 0, compact ? 0 : 255, compact ? 255 : 0);
+	};
+	result |= Check(recoverOnDraw(true), "compact shadow draw services open-frame removal and renders again");
+	if (!result)
+		result |= Check(recoverOnDraw(false), "ordinary shadow draw services open-frame removal and renders again");
+	if (result)
+	{
+		(void)owner.Shutdown();
+		return result;
+	}
+#endif
 
 	// A/B/A uses the same non-world state but distinct worlds. The third
 	// draw uses the other triangle in the same buffers, so its visible pixel
