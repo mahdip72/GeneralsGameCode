@@ -273,11 +273,28 @@ def strict_marker_fields(marker, label, prefix, expected_keys=None, required_key
         req(set(required_keys).issubset(keys),label+" is missing required fields")
     return fields(marker["_line"])
 
+def check_placement_fields(values, label, expected):
+    # Compact named reports omit some native placement details.
+    for key,value in expected.items():
+        if key in values:
+            req(values[key]==str(value),label+" contradicts the profile: "+key)
+
 def rendered_battle_layout(records, profile, preflight):
     layout_lines=[r for r in records if r["_line"].startswith("RENDERED_BATTLE_BENCHMARK_LAYOUT")]
     is_me512=profile is not None and profile["profile_id"]=="mechanized_512"
     if not is_me512:
         req(not layout_lines,"ME512 layout marker appears without the mechanized_512 profile")
+        if profile:
+            pv=strict_marker_fields(preflight,"R2 Fortress preflight",
+                                    "RENDERED_BATTLE_DIAGNOSTIC_PREFLIGHT_SUMMARY ")
+            check_placement_fields(pv,"R2 Fortress preflight",{
+                "placement_schema":6,"grid_inset_x":503,"grid_inset_y":460,
+                "formation_x":459,"formation_y":416,"height_limit":8,"path_diameter_cells":4,
+                "local_trials":9,"max_valid_units":profile["total_units"]})
+            if "search_schema" in pv:
+                req(pv["search_schema"] in ("named_profile_geometry_cached_local9_mrv_v6",
+                                            "dense512_grid52_band208_cached_local9_mrv_v6"),
+                    "R2 Fortress preflight search schema mismatch")
         return None
     req(len(layout_lines)==1 and layout_lines[0]["_line"].startswith(ME512_LAYOUT_MARKER_PREFIX),
         "mechanized_512 requires exactly one well-formed v2 layout marker")
@@ -309,6 +326,7 @@ def rendered_battle_layout(records, profile, preflight):
     pv=strict_marker_fields(preflight,"ME512 v2 preflight marker",
                             "RENDERED_BATTLE_DIAGNOSTIC_PREFLIGHT_SUMMARY ",
                             required_keys=preflight_keys)
+    check_placement_fields(pv,"ME512 preflight",{"local_trials":9,"max_valid_units":profile["total_units"]})
     preflight_expected={"placement_schema":"9","search_schema":ME512_SEARCH_SCHEMA,
                         "grid_inset_x":"790","grid_inset_y":"322",
                         "formation_x":"746","formation_y":"278",
@@ -633,12 +651,21 @@ def rendered_battle_rosters(rec, profile):
                 "R2 roster marker identity mismatch")
             req(marker.get("unit_type_sequence")==profile["unit_type_sequence"],
                 "R2 roster unit sequence differs from its immutable profile contract")
-        for prefix in ("RENDERED_BATTLE_BENCHMARK_GEOMETRY_PASS ",
-            "RENDERED_BATTLE_BENCHMARK_PLANNER_SUMMARY "):
-            marker=one(rec,prefix)
+        # ME512 geometry already requires the full versioned layout above.
+        geometry={}
+        if profile["profile_id"]!="mechanized_512":
+            geometry={
+                "nominal_units":expected_units,"nominal_pairs":expected_units*(expected_units-1)//2,
+                "grid_step":52,"band_step":208,"formation_x":459,"formation_y":416}
+        for prefix,expected in (
+            ("RENDERED_BATTLE_BENCHMARK_GEOMETRY_PASS ",geometry),
+            ("RENDERED_BATTLE_BENCHMARK_PLANNER_SUMMARY ",{"domain_trials_per_arena":9*expected_units}),
+        ):
+            marker=strict_marker_fields(one(rec,prefix),"R2 placement marker",prefix)
             req(marker.get("profile_id")==profile["profile_id"] and
                 marker.get("roster_contract")==profile["roster_contract"],
                 "R2 placement marker identity mismatch")
+            check_placement_fields(marker,prefix.strip(),expected)
     else:
         for marker in rosters:
             req(not any(key in marker for key in ("profile_id","roster_contract","phase_contract")),

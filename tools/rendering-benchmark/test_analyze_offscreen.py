@@ -153,14 +153,21 @@ def battle_lines(profile=None, phases=None):
                      "search_schema=mechanized512_rect16x4_refined10_mapwide100x104_local9_mrv_v9 "
                      "grid_inset_x=790 grid_inset_y=322 formation_x=746 formation_y=278 "
                      "height_limit=8 path_diameter_cells=4")
+    elif profile:
+        preflight += (" placement_schema=6 search_schema=named_profile_geometry_cached_local9_mrv_v6 "
+                      "grid_inset_x=503 grid_inset_y=460 formation_x=459 formation_y=416 "
+                      "height_limit=8 path_diameter_cells=4")
     if profile:
+        preflight += f" local_trials=9 max_valid_units={8 * units}"
+        geometry = ("grid_step=42 band_step=148 formation_x=746 formation_y=278" if arena else
+                    "grid_step=52 band_step=208 formation_x=459 formation_y=416")
         lines.append("RENDERED_BATTLE_BENCHMARK_GEOMETRY_PASS vehicle_radius=18.028 infantry_radius=10.000 "
                      f"nominal_units={8 * units} nominal_pairs={8 * units * (8 * units - 1) // 2} "
-                     f"grid_step=42 band_step=148 formation_x=746 formation_y=278 {identity}\n")
+                     f"{geometry} {identity}\n")
     lines.append("RENDERED_BATTLE_DIAGNOSTIC_PREFLIGHT_SUMMARY in_game=1 loading=0 "
                  f"loaded_identity_valid=1 {preflight}\n")
     if profile:
-        lines.append(f"RENDERED_BATTLE_BENCHMARK_PLANNER_SUMMARY {identity}\n")
+        lines.append(f"RENDERED_BATTLE_BENCHMARK_PLANNER_SUMMARY domain_trials_per_arena={8 * units * 9} {identity}\n")
     factions = ("FactionAmerica", "FactionChina", "FactionGLA", "FactionAmerica")
     for slot in range(8):
         names = analyzer.r1.ROSTER_TEMPLATES[(slot % 4) % 3]
@@ -755,6 +762,27 @@ class OffscreenAnalyzerTests(unittest.TestCase):
                 result = self.analyze()
                 self.assertTrue(result["valid"], result.get("issues"))
                 self.assertEqual(result["phase"]["profile_id"], profile)
+
+    def test_named_fortress_placement_matches_density_and_geometry(self):
+        for profile in ("combined_arms_256", "combined_arms_512", "mechanized_256",
+                        "infantry_line_256", "infantry_line_512"):
+            total = int(profile.rsplit("_", 1)[1])
+            pairs = total * (total - 1) // 2
+            for old, new in (
+                (f"nominal_units={total}", f"nominal_units={512 if total == 256 else 256}"),
+                (f"nominal_pairs={pairs}", f"nominal_pairs={pairs - 1}"),
+                ("grid_step=52", "grid_step=42"), ("band_step=208", "band_step=148"),
+                ("formation_x=459", "formation_x=746"), ("formation_y=416", "formation_y=278"),
+                (f"domain_trials_per_arena={9 * total}", "domain_trials_per_arena=1"),
+                (f"max_valid_units={total}", "max_valid_units=1"),
+            ):
+                with self.subTest(profile=profile, field=old):
+                    lines = battle_lines(profile)
+                    index = next(i for i, line in enumerate(lines) if old in line)
+                    lines[index] = lines[index].replace(old, new)
+                    write_battle(self.battle, lines)
+                    with self.assertRaisesRegex(ValueError, old.partition("=")[0]):
+                        self.analyze()
 
     def test_battle_setup_records_must_be_unique_complete_and_before_warmup(self):
         for name in ("DIAGNOSTIC_BEGIN", "DIAGNOSTIC_START", "DIAGNOSTIC_PREFLIGHT_SUMMARY",

@@ -707,6 +707,36 @@ class VisualCaptureTests(unittest.TestCase):
                 with self.assertRaises(r1.Reject):
                     r1.diagnostic(self.path, self.ready)
 
+    def test_fortress_compact_placement_checks_each_reported_field(self):
+        for marker, detail in (
+            ("BENCHMARK_GEOMETRY_PASS", "nominal_units=512"),
+            ("BENCHMARK_GEOMETRY_PASS", "nominal_pairs=130816"),
+            ("BENCHMARK_GEOMETRY_PASS", "nominal_pairs=032640"),
+            ("BENCHMARK_GEOMETRY_PASS", "nominal_units=512 nominal_units=256"),
+            ("BENCHMARK_GEOMETRY_PASS", "nominal_pairs="),
+            ("BENCHMARK_PLANNER_SUMMARY", "domain_trials_per_arena=4608"),
+            ("DIAGNOSTIC_PREFLIGHT_SUMMARY", "placement_schema=9"),
+            ("DIAGNOSTIC_PREFLIGHT_SUMMARY", "search_schema=" + r1.ME512_SEARCH_SCHEMA),
+            ("DIAGNOSTIC_PREFLIGHT_SUMMARY", "formation_x=746"),
+            ("DIAGNOSTIC_PREFLIGHT_SUMMARY", "grid_inset_y=322"),
+        ):
+            with self.subTest(marker=marker, detail=detail):
+                self.lines = self.profile_fixture("combined_arms_256")
+                index = next(i for i, line in enumerate(self.lines) if line.startswith("RENDERED_BATTLE_" + marker + " "))
+                self.lines[index] += " " + detail
+                self.write()
+                with self.assertRaises(r1.Reject):
+                    r1.diagnostic(self.path, self.ready)
+
+        self.lines = self.profile_fixture("combined_arms_256")
+        for index, line in enumerate(self.lines):
+            if line.startswith("RENDERED_BATTLE_BENCHMARK_GEOMETRY_PASS "):
+                self.lines[index] += " nominal_pairs=32640"
+            if line.startswith("RENDERED_BATTLE_DIAGNOSTIC_PREFLIGHT_SUMMARY "):
+                self.lines[index] += " search_schema=dense512_grid52_band208_cached_local9_mrv_v6"
+        self.write()
+        self.assertIsNone(r1.diagnostic(self.path, self.ready)["layout_contract"])
+
     def test_other_five_profiles_reject_a_me512_only_layout_marker(self):
         marker = self.profile_fixture("mechanized_512")
         layout = next(line for line in marker
