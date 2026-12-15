@@ -29,6 +29,13 @@ int testInvisibleHardwareCursorFallback()
 
 int testOffscreenCursorUsesRenderSurface()
 {
+	CHECK("hidden shell", !Mouse::wantsOffscreenCursor(FALSE, Mouse::ARROW));
+	CHECK("loading", !Mouse::wantsOffscreenCursor(FALSE, Mouse::NORMAL));
+	CHECK("disabled cursor", !Mouse::wantsOffscreenCursor(TRUE, Mouse::NONE));
+	CHECK("negative cursor", !Mouse::wantsOffscreenCursor(TRUE, Mouse::INVALID_MOUSE_CURSOR));
+	CHECK("upper cursor bound", !Mouse::wantsOffscreenCursor(TRUE, Mouse::NUM_MOUSE_CURSORS));
+	CHECK("visible arrow", Mouse::wantsOffscreenCursor(TRUE, Mouse::ARROW));
+	CHECK("visible normal", Mouse::wantsOffscreenCursor(TRUE, Mouse::NORMAL));
 	CHECK("offscreen Windows", Mouse::resolveHardwareCursorMode(Mouse::RM_WINDOWS, FALSE, TRUE) == Mouse::RM_POLYGON);
 	CHECK("offscreen initial Windows", Mouse::resolveHardwareCursorMode(Mouse::RM_WINDOWS, TRUE, TRUE) == Mouse::RM_POLYGON);
 	CHECK("offscreen hardware", Mouse::resolveHardwareCursorMode(Mouse::RM_DX8, FALSE, TRUE) == Mouse::RM_POLYGON);

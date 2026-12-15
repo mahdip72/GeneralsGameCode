@@ -274,6 +274,12 @@ public:
 		return requested == RM_DX8 && !hardwareCursorVisible ? RM_POLYGON : requested;
 	}
 
+	// The shell can keep its pointer hidden until the player reveals the menu.
+	static Bool wantsOffscreenCursor(Bool visible, MouseCursor cursor)
+	{
+		return visible && cursor >= FIRST_CURSOR && cursor < NUM_MOUSE_CURSORS;
+	}
+
 	CursorInfo m_cursorInfo[NUM_MOUSE_CURSORS];
 
 public:

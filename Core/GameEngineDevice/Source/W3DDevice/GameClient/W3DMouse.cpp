@@ -35,6 +35,9 @@
 #endif
 
 #include "Common/GameMemory.h"
+#if defined(_WIN64)
+#include "Common/FileSystem.h"
+#endif
 #include "Renderer/RenderGameClient.h"
 #include "WW3D2/rendobj.h"
 #include "WW3D2/hanim.h"
@@ -61,6 +64,85 @@ static TextureClass *cursorTextures[Mouse::NUM_MOUSE_CURSORS][MAX_2D_CURSOR_ANIM
 static const Image *cursorImages[Mouse::NUM_MOUSE_CURSORS];			///<Images for use with the RM_POLYGON method.
 static RenderObjClass *cursorModels[Mouse::NUM_MOUSE_CURSORS];	///< W3D models for each cursor type
 static HAnimClass			*cursorAnims[Mouse::NUM_MOUSE_CURSORS];		///< W3D animations for each cursor type
+
+#if defined(_WIN64)
+// Mouse.ini can name a standalone texture without a matching MappedImage.
+// Keep these owned resources separate from borrowed mapped images. Like the
+// other cursor tables, access is confined to the mouse's lifetime and lock.
+struct OffscreenCursorAsset
+{
+	TextureClass *texture;
+	Image *image;
+	Bool unavailable;
+};
+static OffscreenCursorAsset offscreenAssets[Mouse::NUM_MOUSE_CURSORS];
+
+static const Image *offscreenCursorImage(Mouse::MouseCursor cursor, const CursorInfo &info)
+{
+	if (cursor == Mouse::NONE || info.numFrames != 1 || info.numDirections != 1 ||
+		info.textureName.isEmpty())
+		return nullptr;
+
+	OffscreenCursorAsset &asset = offscreenAssets[cursor];
+	if (asset.unavailable)
+		return nullptr;
+
+	if (!asset.texture)
+	{
+		WW3DAssetManager *manager = WW3DAssetManager::Get_Instance();
+		if (!manager || !TheFileSystem)
+			return nullptr;
+
+		// Some Windows cursors have only an ANI. Do not queue a missing
+		// texture or present the renderer's placeholder as cursor geometry.
+		AsciiString path;
+		path.format("Art\\Textures\\%s.dds", info.textureName.str());
+		if (!TheFileSystem->doesFileExist(path.str()))
+		{
+			path.format("Art\\Textures\\%s.tga", info.textureName.str());
+			if (!TheFileSystem->doesFileExist(path.str()))
+			{
+				asset.unavailable = TRUE;
+				return nullptr;
+			}
+		}
+
+		// Same basename convention as loadD3DCursorTextures. The W3D loader
+		// resolves compressed DDS content from the logical TGA filename.
+		AsciiString name;
+		name.format("%s.tga", info.textureName.str());
+		asset.texture = manager->Get_Texture(name.str(), MIP_LEVELS_1,
+			WW3D_FORMAT_UNKNOWN, true, TextureBaseClass::TEX_REGULAR, false);
+		if (!asset.texture)
+			return nullptr;
+	}
+
+	TextureClass *texture = asset.texture;
+	if (!texture->Is_Initialized())
+		texture->Init();
+	if (!texture->Is_Initialized() || texture->Is_Missing_Texture() ||
+		texture->Get_Width() <= 0 || texture->Get_Height() <= 0)
+		return nullptr;
+
+	if (!asset.image)
+	{
+		// drawImage borrows raw textures. Retain Get_Texture's reference
+		// until freePolygonAssets, including across queued UI draws.
+		asset.image = newInstance(Image);
+		if (!asset.image)
+			return nullptr;
+		asset.image->setStatus(IMAGE_STATUS_RAW_TEXTURE);
+		asset.image->setRawTextureData(texture);
+		ICoord2D size;
+		size.x = texture->Get_Width();
+		size.y = texture->Get_Height();
+		asset.image->setTextureWidth(size.x);
+		asset.image->setTextureHeight(size.y);
+		asset.image->setImageSize(&size);
+	}
+	return asset.image;
+}
+#endif
 
 ///Mouse polling/update thread function
 static class MouseThreadClass : public ThreadClass
@@ -91,7 +173,7 @@ void MouseThreadClass::Thread_Function()
 W3DMouse::W3DMouse() : m_offscreen(FALSE)
 {
 #if defined(_WIN64)
-	m_cursorPasses = m_polygonDraws = m_modelDraws = 0;
+	m_cursorPasses = m_visibleCursorPasses = m_polygonDraws = m_modelDraws = 0;
 #endif
 	// zero our event list
 	for (Int i=0; i<NUM_MOUSE_CURSORS; i++)
@@ -133,8 +215,8 @@ void W3DMouse::reportOffscreenCursorDraws() const
 	FILE *file = fopen(path, "wx");
 	if (file)
 	{
-		fprintf(file, "pid,w3d_mouse_passes,polygon_draws,model_draws\n%lu,%lu,%lu,%lu\n",
-			pid, m_cursorPasses, m_polygonDraws, m_modelDraws);
+		fprintf(file, "pid,w3d_mouse_passes,visible_cursor_passes,polygon_draws,model_draws\n"
+			"%lu,%lu,%lu,%lu,%lu\n", pid, m_cursorPasses, m_visibleCursorPasses, m_polygonDraws, m_modelDraws);
 		fclose(file);
 	}
 }
@@ -193,6 +275,17 @@ void W3DMouse::freePolygonAssets()
 	for (Int i=0; i<NUM_MOUSE_CURSORS; i++)
 	{
 		cursorImages[i]=nullptr;
+#if defined(_WIN64)
+		if (m_offscreen)
+		{
+			OffscreenCursorAsset &asset = offscreenAssets[i];
+			if (asset.image)
+				deleteInstance(asset.image);
+			asset.image = nullptr;
+			REF_PTR_RELEASE(asset.texture);
+			asset.unavailable = FALSE;
+		}
+#endif
 	}
 }
 
@@ -562,6 +655,10 @@ void W3DMouse::draw()
 
 	//make sure the correct cursor image is selected
 	setCursor(m_currentCursor);
+#if defined(_WIN64)
+	const Bool drawCursor = !m_offscreen || wantsOffscreenCursor(m_visible, m_currentCursor);
+	if (m_offscreen && drawCursor) ++m_visibleCursorPasses;
+#endif
 
 	if (m_currentRedrawMode == RM_DX8 &&
 		!rts::render::IsNativeGameRendererActive() &&
@@ -602,6 +699,12 @@ void W3DMouse::draw()
 	else if (m_currentRedrawMode == RM_POLYGON)
 	{
 		const Image *image=cursorImages[m_currentPolygonCursor];
+#if defined(_WIN64)
+		if (!drawCursor)
+			image = nullptr;
+		else if (m_offscreen && !image)
+			image = offscreenCursorImage(m_currentPolygonCursor, m_cursorInfo[m_currentPolygonCursor]);
+#endif
 		if (image)
 		{
 			TheDisplay->drawImage(image,m_currMouse.pos.x-m_currentHotSpot.x,m_currMouse.pos.y-m_currentHotSpot.y,

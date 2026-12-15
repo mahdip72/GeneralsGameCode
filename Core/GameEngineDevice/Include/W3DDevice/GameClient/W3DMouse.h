@@ -80,7 +80,7 @@ protected:
 
 private:
 #if defined(_WIN64)
-	unsigned long m_cursorPasses, m_polygonDraws, m_modelDraws;
+	unsigned long m_cursorPasses, m_visibleCursorPasses, m_polygonDraws, m_modelDraws;
 	void reportOffscreenCursorDraws() const;
 #endif
 	MouseCursor m_currentD3DCursor;	///< keep track of last cursor image sent to D3D.
