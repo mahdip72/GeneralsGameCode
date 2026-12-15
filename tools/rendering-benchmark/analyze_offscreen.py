@@ -41,6 +41,10 @@ GAP_LIMIT_MS = 500
 # Includes GetTickCount quantization and work between its read and the phase QPC.
 # Larger disagreements make the elapsed measurement interval ambiguous.
 BATTLE_QPC_TICK_TOLERANCE_MS = 100
+# GameEngine can carry a partial logic step and credit one capped update
+# spanning a marker. Allow two 30 Hz steps plus a third for clock granularity
+# and rounding, once per interval. Stalls can only increase the duration.
+BATTLE_LOGIC_TOLERANCE_MS = 100
 FRAME_INTEGRITY_HEADER = "pid,mode,requested,submitted,failed_begins,terminal,successful".split(",")
 
 
@@ -342,16 +346,23 @@ def battle_phase(path, process_id):
     # The producer reads each DWORD tick before its QPC; a roster walk and
     # diagnostic work may intervene. Compare elapsed times, not clock epochs,
     # using a bounded allowance for that work and GetTickCount resolution.
+    frames = (warmup_frame, begin_frame, end_frame)
     ticks = [unsigned(row.get("tick"), "battle phase tick") for row in phases]
     clocks = [phase[key] for key in ("warmup_begin_qpc", "begin_qpc", "stop_qpc")]
     names = ("warmup_begin", "measurement_begin", "measurement_stop")
     frequency = phase["cpu_qpc_frequency"]
     for first, last in ((0, 1), (1, 2), (0, 2)):
         tick_ms = (ticks[last] - ticks[first]) & 0xffffffff
-        difference = abs((clocks[last] - clocks[first]) * 1000 - tick_ms * frequency)
+        elapsed_qpc = clocks[last] - clocks[first]
+        difference = abs(elapsed_qpc * 1000 - tick_ms * frequency)
         require(difference <= BATTLE_QPC_TICK_TOLERANCE_MS * frequency,
                 f"battle phase QPC/tick elapsed mismatch: {names[first]} to {names[last]} "
                 f"exceeds {BATTLE_QPC_TICK_TOLERANCE_MS} ms")
+        advances = frames[last] - frames[first]
+        minimum_ms = advances * 1000 // 30 - BATTLE_LOGIC_TOLERANCE_MS
+        require(tick_ms >= minimum_ms and elapsed_qpc * 1000 >= minimum_ms * frequency,
+                f"battle phase faster than 30 Hz: {names[first]} to {names[last]} "
+                f"requires at least {minimum_ms} ms on both clocks")
     return phase
 
 

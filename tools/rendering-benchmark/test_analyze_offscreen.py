@@ -80,18 +80,23 @@ def battle_sample(frame, elapsed, alive, attacking=10):
             f"position_sum0=20.000 position_sum1=20.000 attacking={attacking} camera=combat\n")
 
 
-def battle_phases(profile=None):
+def battle_phases(profile=None, *, warmup_ms=5000, measured_ms=30000):
+    stop_ms = warmup_ms + measured_ms
     lines = [
         "RENDERED_BATTLE_BENCHMARK_PHASE phase=warmup_begin frame=1 tick=1 qpc=16000 qpc_frequency=1000 warmup_frames=150 measure_frames=450 logic_target_hz=30 render_pacing=uncapped resolution=1920x1080 windowed=1 fps_source=present_trace\n",
         "RENDERED_BATTLE_DIAGNOSTIC_STAGED seed=637808953 frame=1 tick=1 created=512 camera=(0.0,0.0,0.0) yaw=default pitch=default zoom=1 scripted_camera=stopped camera_lock=none local_reveal_radius=700 frame_cap=600 wall_cap_ms=45000 map_crc=12345678 map_size=1000\n",
         battle_sample(1, 0, 256, attacking=0),
-        "RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_begin frame=151 tick=5001 qpc=21000 qpc_frequency=1000 alive0=256 alive1=256 attacking=10\n",
-        battle_sample(151, 5000, 256),
-        battle_sample(301, 15000, 250),
-        battle_sample(451, 25000, 250),
-        battle_sample(601, 35000, 250),
-        "RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_stop frame=601 tick=35001 qpc=51000 qpc_frequency=1000 complete=1 warmup_frames=150 requested_measure_frames=450 actual_measure_frames=450 measured_attack_samples=4 measured_loss_samples=3 alive0=250 alive1=250 attacking=10 fps_source=present_trace\n",
-        "RENDERED_BATTLE_DIAGNOSTIC_STOP reason=frame_cap frame=601 tick=35001 alive0=250 alive1=250\n",
+        "RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_begin frame=151 "
+        f"tick={warmup_ms + 1} qpc={16000 + warmup_ms} qpc_frequency=1000 alive0=256 alive1=256 attacking=10\n",
+        battle_sample(151, warmup_ms, 256),
+        battle_sample(301, warmup_ms + measured_ms // 3, 250),
+        battle_sample(451, warmup_ms + 2 * measured_ms // 3, 250),
+        battle_sample(601, stop_ms, 250),
+        "RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_stop frame=601 "
+        f"tick={stop_ms + 1} qpc={16000 + stop_ms} qpc_frequency=1000 complete=1 "
+        "warmup_frames=150 requested_measure_frames=450 actual_measure_frames=450 "
+        "measured_attack_samples=4 measured_loss_samples=3 alive0=250 alive1=250 attacking=10 fps_source=present_trace\n",
+        f"RENDERED_BATTLE_DIAGNOSTIC_STOP reason=frame_cap frame=601 tick={stop_ms + 1} alive0=250 alive1=250\n",
         "RENDERED_BATTLE_DIAGNOSTIC_COMPLETE seed=637808953 reason=frame_cap created=512 end_frame=601 attack_samples=4 loss_samples=3 executable_sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa engine_exit_code=0 diagnostic_exit_code=0 terminal_sample=fresh_cap_sample acceptance=not_ai_or_replay heavy_conflict=requires_sample_review\n",
     ]
     if profile:
@@ -669,6 +674,48 @@ class OffscreenAnalyzerTests(unittest.TestCase):
         write_battle(self.battle, battle_lines(phases=lines))
         with self.assertRaisesRegex(ValueError, "battle phase QPC/tick elapsed mismatch"):
             analyzer.read_phase(self.battle)
+
+    def test_battle_logic_duration_bounds_with_coherent_clocks_and_events(self):
+        warmup = "warmup_begin to measurement_begin"
+        measurement = "measurement_begin to measurement_stop"
+        full = "warmup_begin to measurement_stop"
+        for warmup_ms, measured_ms, failure in (
+                (1000, 3000, warmup), (1000, 30000, warmup), (20000, 3000, measurement),
+                (4900, 15100, None), (4899, 15100, warmup),
+                (5100, 14900, None), (5100, 14899, measurement),
+                (4950, 14950, None), (4950, 14949, full),
+                (5000, 15000, None)):
+            for profile in (None, "combined_arms_512"):
+                with self.subTest(warmup=warmup_ms, measured=measured_ms, profile=profile):
+                    lines = battle_phases(profile, warmup_ms=warmup_ms, measured_ms=measured_ms)
+                    write_battle(self.battle, battle_lines(profile, lines))
+                    begin = 16000 + warmup_ms
+                    stop = begin + measured_ms
+                    self.write_rows(timing_rows([(t, t + 1) for t in range(16000, stop, 10)]))
+                    if failure:
+                        with self.assertRaisesRegex(ValueError, "battle phase faster than 30 Hz: " + failure):
+                            self.analyze()
+                    else:
+                        result = self.analyze()
+                        self.assertTrue(result["valid"], result["issues"])
+                        self.assertEqual(result["phase"]["duration_seconds"], measured_ms / 1000)
+
+    def test_battle_logic_minimum_checks_each_clock_without_rounding(self):
+        # Keep the clocks within 1 ms while moving each across the warmup limit.
+        for tick_ms, qpc_ticks, valid in ((4900, 49000, True), (4900, 48999, False),
+                                          (4899, 49000, False)):
+            with self.subTest(tick_ms=tick_ms, qpc_ticks=qpc_ticks):
+                lines = battle_phases(warmup_ms=tick_ms)
+                for index, old, qpc in ((0, 16000, 160000), (3, 16000 + tick_ms, 160000 + qpc_ticks),
+                                        (8, 46000 + tick_ms, 460000 + qpc_ticks)):
+                    lines[index] = lines[index].replace(f"qpc={old} qpc_frequency=1000 ",
+                                                        f"qpc={qpc} qpc_frequency=10000 ")
+                write_battle(self.battle, battle_lines(phases=lines))
+                if valid:
+                    analyzer.read_phase(self.battle)
+                else:
+                    with self.assertRaisesRegex(ValueError, "battle phase faster than 30 Hz"):
+                        analyzer.read_phase(self.battle)
 
     def test_battle_elapsed_clock_check_does_not_assume_nominal_logic_fps(self):
         lines = battle_phases("combined_arms_512")
