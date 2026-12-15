@@ -91,7 +91,9 @@ size_t g_nativeSortingGeometryBytes = 0;
 class GeometryCache
 {
 	static constexpr size_t MaxSlots = 4096;
-	static constexpr size_t MaxBufferBytes = 64U * 1024U;
+	// A full sorted particle batch contains 512 quads of 44-byte vertices.
+	static constexpr size_t MaxVertexBytes = 512U * 4U * 44U;
+	static constexpr size_t MaxIndexBytes = 64U * 1024U;
 	static constexpr size_t MaxBytes = 4U * 1024U * 1024U;
 	std::vector<SortedGeometry> slots;
 	size_t bytes = 0;
@@ -109,10 +111,10 @@ class GeometryCache
 	}
 
 	template <typename T>
-	void Return(std::vector<T> &slot, std::vector<T> &in) noexcept
+	void Return(std::vector<T> &slot, std::vector<T> &in, size_t limit) noexcept
 	{
 		// A shifted retry tail may now occupy an already cached position.
-		if (in.capacity() > MaxBufferBytes / sizeof(T) ||
+		if (in.capacity() > limit / sizeof(T) ||
 			in.capacity() <= slot.capacity())
 			return;
 		const size_t growth = (in.capacity() - slot.capacity()) * sizeof(T);
@@ -127,7 +129,7 @@ public:
 	void Acquire(size_t index, size_t vertexBytes, size_t indexBytes,
 		SortedGeometry &out)
 	{
-		if (index < MaxSlots && (vertexBytes <= MaxBufferBytes || indexBytes <= MaxBufferBytes))
+		if (index < MaxSlots && (vertexBytes <= MaxVertexBytes || indexBytes <= MaxIndexBytes))
 		{
 			if (index >= slots.size())
 			{
@@ -150,8 +152,8 @@ public:
 		const size_t end = std::min(slots.size(), start + count);
 		for (size_t i = start; i < end; ++i)
 		{
-			Return(slots[i].vertices, submissions[i].vertices);
-			Return(slots[i].indices, submissions[i].indices);
+			Return(slots[i].vertices, submissions[i].vertices, MaxVertexBytes);
+			Return(slots[i].indices, submissions[i].indices, MaxIndexBytes);
 		}
 #if defined(RTS_NATIVE_SORTING_TESTS)
 		g_nativeSortingGeometryBytes = bytes;

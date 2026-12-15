@@ -2692,10 +2692,25 @@ void TestGeometryPoolOversizeAndBudget()
 {
 	const unsigned long long limit = 4ULL * 1024ULL * 1024ULL;
 	const std::vector<unsigned short> triangle = {0, 1, 2};
-	std::vector<TestVertex> small(3), bigVertices(4097); // 65552 bytes
+	// Exercise the byte limit independently of the vertex layout.
+	const size_t fullBatchBytes = 512U * 4U * 44U;
+	const size_t vertexCount = fullBatchBytes / sizeof(TestVertex);
+	CHECK(vertexCount * sizeof(TestVertex) == fullBatchBytes);
+	std::vector<TestVertex> small(3), bigVertices(vertexCount + 1);
 	std::vector<unsigned short> bigIndices(32769); // 65538 bytes, whole triangles
 	for (size_t i = 0; i < bigIndices.size(); ++i)
 		bigIndices[i] = static_cast<unsigned short>(i % 3);
+	{
+		NativeSortingRenderer renderer;
+		std::vector<TestVertex> fullBatch(vertexCount);
+		QueueOne(renderer, 1, fullBatch, triangle, 0);
+		renderer.Clear();
+		CHECK(NativeSortingRendererTestGeometryBytes() >= fullBatchBytes);
+		NativeSortingRendererTestResetGeometryHits();
+		QueueOne(renderer, 2, fullBatch, triangle, 0);
+		CHECK(NativeSortingRendererTestGeometryHits() == 2);
+		renderer.Clear();
+	}
 	{
 		NativeSortingRenderer renderer;
 		QueueOne(renderer, 1, bigVertices, triangle, 0);
