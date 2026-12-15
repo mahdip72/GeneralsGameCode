@@ -61,6 +61,10 @@ Remove-Item Env:RTS_RENDER_VISUAL_CAPTURE_SAMPLES, Env:RTS_RENDERED_BATTLE_VISUA
 
 Use `launcher.lcf` for the game executable and pass the benchmark options once. Offscreen mode requires the explicit `-win`, `-nologo`, D3D11, and 1920×1080 arguments and exactly one benchmark mode. For battle, leave `RTS_RENDERED_BATTLE_PROFILE` unset for the legacy fixture or use one exact profile from the table below. Use the designated arena map for `mechanized_512`. The menu has a 20-second warmup and 30-second measurement after shell readiness. Battle uses 150 warmup and 450 measured logic advances. Both write QPC phase markers.
 
+Use the x64 Zero Hour product launcher and its generated single-line `RUN` configuration. The launcher runs the adjacent game with the generated defaults followed by your arguments. In offscreen mode it skips interactive patch handling and returns the game exit code. An invalid configuration or launch request exits with code 2. A process creation or wait failure exits with code 3. Check the child identity and result as well, since a game can return the same codes. Keep the options to 19 space-separated tokens in printable ASCII and the full argument string, including the generated defaults, to 255 bytes. If you use a controller, give it a timeout and suppress Windows startup feedback when starting the launcher.
+
+The isolated profile receives a `RenderCursor-<pid>.csv` file when the mouse shuts down. Compare `visible_cursor_passes` with `polygon_draws` and `model_draws`. The first counts passes in which the game requests a visible pointer. The other two count draw calls. A stock battle uses the pointer texture when the mapped image is missing. The idle shell can keep the pointer hidden until input arrives. The benchmark leaves it hidden and records the mouse passes without injecting input. These counters cover loading and warmup too. They cannot establish pixel parity with an animated Windows cursor.
+
 Record the game process ID and exit code. While the game runs, use a second PowerShell window to retain its process handle and wait for exit.
 
 ```powershell
