@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """R1 rendered-battle Present analyzer; Python standard library only."""
-import argparse, csv, hashlib, json, math, re, statistics, stat, sys
+import argparse, csv, hashlib, io, json, math, re, statistics, stat, sys
 from datetime import datetime
 from pathlib import Path
 
@@ -130,6 +130,84 @@ def qualification_exclusion(root):
     req(isinstance(reason,str) and bool(reason.strip()),"qualification exclusion marker requires a nonempty reason")
     return marker
 
+# Shared native CSV checks. Offscreen analysis keeps reporting pacing when
+# the integrity receipt is invalid, so receipt errors are returned as data.
+FRAME_INTEGRITY_HEADER = "pid,mode,requested,submitted,failed_begins,terminal,successful".split(",")
+
+def native_require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def unsigned(value, label):
+    native_require(re.fullmatch(r"0|[1-9][0-9]{0,19}", value or ""), f"invalid integer for {label}")
+    number = int(value)
+    native_require(number < 2**64, f"integer out of range for {label}")
+    return number
+
+
+def require_published(path, suffix):
+    native_require(path.suffix == suffix and not path.with_name(path.name + ".pending").exists(),
+                   f"expected published {suffix} evidence without a pending sibling")
+
+
+def csv_rows(path, header, limit):
+    require_published(path, ".csv")
+    with path.open("rb") as raw:
+        native_require(raw.seek(0, 2) > 0, f"empty CSV {path.name}")
+        raw.seek(-1, 2)
+        native_require(raw.read(1) == b"\n", f"unterminated CSV {path.name}")
+        raw.seek(0)
+        rows = csv.reader(io.TextIOWrapper(raw, encoding="utf-8", newline=""), strict=True)
+        native_require(next(rows, None) == header, f"unexpected CSV schema in {path.name}")
+        for index, row in enumerate(rows, 2):
+            native_require(index <= limit + 1, f"too many rows in {path.name}")
+            native_require(len(row) == len(header), f"invalid CSV width on line {index} in {path.name}")
+            yield row
+
+
+def frame_integrity(path, process_id, exported_frames, *, mode="offscreen"):
+    try:
+        rows = list(csv_rows(path, FRAME_INTEGRITY_HEADER, 1))
+        native_require(len(rows) == 1, "frame integrity CSV must contain exactly one receipt row")
+        receipt = {
+            name: value if name == "mode" else unsigned(value, f"frame integrity {name}")
+            for name, value in zip(FRAME_INTEGRITY_HEADER, rows[0])
+        }
+    except (OSError, ValueError, csv.Error) as error:
+        return {"valid": False, "issues": [str(error)], "receipt": None}
+
+    issues = []
+    if receipt["pid"] != process_id or receipt["mode"] != mode:
+        issues.append(f"receipt must identify {mode} game PID {process_id}")
+    if receipt["failed_begins"]:
+        issues.append(f"receipt reports {receipt['failed_begins']} failed frame begins")
+    for name in ("requested", "submitted", "terminal", "successful"):
+        if receipt[name] != exported_frames:
+            issues.append(f"receipt {name} count {receipt[name]} differs from {exported_frames} exported frames")
+    return {"valid": not issues, "issues": issues, "receipt": receipt}
+
+
+def windowed_frame_integrity(profile, pid, counters):
+    files = list(profile.glob("RenderFrameIntegrity-*.csv"))
+    req(not list(profile.glob("RenderFrameIntegrity-*.csv.pending")),
+        "frame integrity receipt is unpublished")
+    if not files:
+        # Named R2 profiles predate integrity reporting. A v1 controller
+        # cannot establish whether the executable had that capability.
+        return {"status": "coverage_unknown"}
+    path = profile / f"RenderFrameIntegrity-{pid}.csv"
+    req(files == [path], "frame integrity requires exactly one receipt for the game PID")
+    metadata = path.lstat()
+    req(stat.S_ISREG(metadata.st_mode) and not (getattr(metadata, "st_file_attributes", 0) & 0x400),
+        "frame integrity receipt must be an ordinary non-reparse file")
+    result = frame_integrity(path, pid, counters["calls"], mode="windowed")
+    req(result["valid"], "frame integrity: " + "; ".join(result["issues"]))
+    req(counters["s_ok"] == counters["calls"],
+        "frame integrity receipt contradicts non-S_OK Present results")
+    return {"status": "verified", "receipt": result["receipt"]}
+
+
 def native_render_failure_evidence(root, receipt):
     enabled=receipt.get("failure_trace_enabled")
     req(enabled is None or type(enabled) is bool,"native render failure trace enabled flag must be boolean")
@@ -214,7 +292,7 @@ def rendered_battle_camera(staged):
         staged.get("camera_lock")=="none","fixed combat camera identity invalid")
     return camera
 
-def sparse_sample(r, frame):
+def sparse_sample(r, frame, total=None):
     sample={"frame":frame}
     for k in ("alive0","alive1","attacking"):
         value=num(r.get(k),"sample."+k)
@@ -224,7 +302,28 @@ def sparse_sample(r, frame):
         sample[k]=finite_num(r.get(k),"sample."+k)
     req(r.get("camera")=="combat","sample.camera must be combat")
     sample["camera"]="combat"
+    if total is not None:
+        req(max(sample["alive0"], sample["alive1"]) <= total // 2 and
+            sample["attacking"] <= sample["alive0"] + sample["alive1"],
+            "battle sample exceeds the staged team or live unit count")
     return sample
+
+def reconcile_measured_samples(begin, end, rows):
+    # Compact reports can omit sample timing. When present, the native
+    # boundary samples and phase markers come from the same sampling calls.
+    keys = ["alive0", "alive1", "attacking"]
+    if any("tick" in row or "elapsed_ms" in row for row in rows):
+        keys.append("tick")
+    for phase, row in ((begin, rows[0]), (end, rows[-1])):
+        for key in keys:
+            req(phase.get(key) == row.get(key), "battle phase sample mismatch: " + key)
+    # Native measured losses use the first measured sample, not initial staging.
+    alive = [int(row["alive0"]) + int(row["alive1"]) for row in rows]
+    attacks = sum(int(row["attacking"]) > 0 for row in rows)
+    losses = sum(count < alive[0] for count in alive)
+    req(end.get("measured_attack_samples") == str(attacks) and
+        end.get("measured_loss_samples") == str(losses),
+        "battle stop marker contradicts measured attack or loss samples")
 
 def rendered_battle_profile(marker):
     expected_keys={"schema","id","roster_contract","phase_contract","units_per_player","total_units"}
@@ -804,10 +903,17 @@ def diagnostic(path, ready):
     state["measured_attack_samples"]=num(ms.get("measured_attack_samples"),"measured attack samples")
     sample_rows=[r for r in rec if r["_line"].startswith("RENDERED_BATTLE_DIAGNOSTIC_SAMPLE ")]
     expected=(fb,fb+150,fb+300,fe); sparse=[]
+    if profile:
+        sample_rows = [strict_marker_fields(row, "R2 sample", "RENDERED_BATTLE_DIAGNOSTIC_SAMPLE ")
+                       for row in sample_rows]
+        frames = tuple(num(row.get("frame"), "sample.frame") for row in sample_rows)
+        req(frames in (expected, (f0,) + expected), "unexpected R2 sample frames or order")
     for frame in expected:
         found=[r for r in sample_rows if num(r.get("frame"),"sample.frame")==frame]
         req(len(found)==1,"missing/duplicate measured state sample at frame "+str(frame))
-        sparse.append(sparse_sample(found[0],frame))
+        sparse.append(sparse_sample(found[0],frame,expected_units if profile else None))
+    if profile:
+        reconcile_measured_samples(mb, ms, sample_rows[-4:])
     state["sparse_samples"]=sparse
     return {"seed":num(begin["seed"],"seed"),"map":start.get("map"),"map_crc":pre["map_crc"].upper(),"map_size":num(pre["map_size"],"map size"),"camera":cam,"roster":sig,"state":state,"profile_contract":({k:profile[k] for k in ("schema","profile_id","roster_contract","phase_contract","units_per_player","total_units","template_counts","unit_type_sequence")} if profile else None),"layout_contract":layout_contract,"render_admission_metrics":render_admission_metrics,"phase":{"qpc_frequency":freq,"begin":qb,"stop":qe,"seconds":(qe-qb)/freq,"warmup_frames":150,"measured_frames":450}}
 
@@ -1036,6 +1142,8 @@ def analyze(directory, edge_ms=500.0, long_ms=500.0, multipage_proof=None):
     req(not list((root/"present").glob("present-frame-timing-*.csv.pending")),"run contains an unpublished Present .pending file")
     req(len(ds)==len(ps)==1,"need exactly one diagnostic and one published Present CSV")
     fixture=diagnostic(ds[0],ready); fps,reasons=present(ps[0],fixture["phase"],ready,edge_ms,long_ms)
+    if fixture["profile_contract"] is not None:
+        identity["frame_integrity"] = windowed_frame_integrity(profile, ready["game"]["pid"], fps["counters"])
     present_index=fps.pop("_present_index")
     quality={"status":"not_measured","reason":"effective quality is not established by this telemetry mode"}
     if ready["telemetry"]=="presentGpu":

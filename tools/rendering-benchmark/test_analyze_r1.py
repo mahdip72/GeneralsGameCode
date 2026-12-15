@@ -10,6 +10,7 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import analyze_r1 as r1
+from test_analyze_offscreen import battle_lines, write_battle, write_integrity
 
 EXPECTED_R2_PROFILE_ROSTERS = {
     "combined_arms_256": {
@@ -255,7 +256,7 @@ class VisualCaptureTests(unittest.TestCase):
                  f"RENDERED_BATTLE_BENCHMARK_PLANNER_SUMMARY profile_id={profile_id} roster_contract={roster_contract}",
                  f"RENDERED_BATTLE_BENCHMARK_PHASE phase=warmup_begin frame=1 tick=10 qpc=1000 qpc_frequency=1000 warmup_frames=150 measure_frames=450 logic_target_hz=30 render_pacing=uncapped resolution=1920x1080 windowed=1 fps_source=present_trace profile_id={profile_id} phase_contract={phase_contract}",
                  f"RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_begin frame=151 tick=5010 qpc=6000 qpc_frequency=1000 alive0={alive} alive1={alive} attacking={total} profile_id={profile_id} phase_contract={phase_contract}",
-                 f"RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_stop frame=601 tick=20010 qpc=21000 qpc_frequency=1000 complete=1 warmup_frames=150 requested_measure_frames=450 actual_measure_frames=450 measured_attack_samples=450 measured_loss_samples=0 alive0={alive} alive1={alive} attacking={total} fps_source=present_trace profile_id={profile_id} phase_contract={phase_contract}"]
+                 f"RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_stop frame=601 tick=20010 qpc=21000 qpc_frequency=1000 complete=1 warmup_frames=150 requested_measure_frames=450 actual_measure_frames=450 measured_attack_samples=4 measured_loss_samples=0 alive0={alive} alive1={alive} attacking={total} fps_source=present_trace profile_id={profile_id} phase_contract={phase_contract}"]
         if profile_id == "mechanized_512":
             lines[0] = lines[0].replace("map=Fortress_Avalanche", "map=R2_Mechanized_Arena")
             lines[2] = lines[2].replace(
@@ -1203,6 +1204,98 @@ class VisualCaptureTests(unittest.TestCase):
         self.assertIn("visual-only capture", result["rejections"][0]["reasons"][0])
         for field in ("baseline", "candidate", "mean_fps_delta", "mean_fps_delta_percent"):
             self.assertNotIn(field, result)
+
+
+class NamedWindowedDirectoryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix=".r1-windowed-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.profile = self.root / "profile"
+        self.profile.mkdir()
+        present = self.root / "present"
+        present.mkdir()
+        self.diagnostic = self.profile / "RenderedBattleDiagnostic-77-00000001-260446B9-00000001.txt"
+        self.integrity = self.profile / "RenderFrameIntegrity-77.csv"
+        self.ready = {
+            "game": {"pid": 77, "parent_pid": 2, "started_utc": "2026-01-01T00:00:00Z",
+                     "executable": "generalszh.exe", "sha256": "a" * 64},
+            "snapshot_identity": "b" * 64,
+            "arguments": ["-runRenderedBattleBenchmark", "637808953"],
+            "test_options": str(self.profile / "Options.ini"),
+            "telemetry": "minimalPresent",
+        }
+        self.identity = {"shadow_experiment": None, "shadow_diagnostics_path": None}
+        self.lines = battle_lines("combined_arms_256")
+        self.lines[0] = self.lines[0].rstrip("\n") + (
+            " executable_sha256_observed=" + "a" * 64 +
+            " source_sha256_supplied=" + "b" * 64 + "\n")
+        write_battle(self.diagnostic, self.lines)
+
+        # Receipt totals are for all calls, including warmup and after stop.
+        self.ends = [20500] + list(range(21000, 51000, 250)) + [51000, 51250]
+        self.csv = present / "present-frame-timing-77-2-50.csv"
+        make_csv(self.csv, self.ends)
+        observations = [
+            {"qpc_begin": qpc, "qpc_end": qpc + 10, "game_pid": 77, "window_pid": 77,
+             "foreground_pid": 77, "visible": True, "iconic": False, "foreground": True,
+             "status": "observed", "read_error": None}
+            for qpc in range(21000, 51000, 1000)
+        ]
+        window = {"schema": "ggc.passive-window-observations.v1", "normal_exit": True,
+                  "status": "sampled", "game": self.ready["game"], "qpc_frequency": 1000,
+                  "sample_count": len(observations), "observations": observations}
+        (self.root / "window-observations.json").write_text(json.dumps(window), encoding="utf-8")
+
+    def analyze(self):
+        with patch.object(r1, "controller", return_value=(self.ready, dict(self.identity))):
+            return r1.analyze(self.root)
+
+    def test_windowed_integrity_counts_all_calls_and_preserves_older_captures(self):
+        older = self.analyze()
+        self.assertTrue(older["qualified"])
+        self.assertEqual(older["identity"]["frame_integrity"]["status"], "coverage_unknown")
+        write_integrity(self.integrity, len(self.ends), pid=77, mode="windowed")
+        result = self.analyze()
+        self.assertTrue(result["qualified"], result["qualification_failures"])
+        self.assertEqual(result["identity"]["frame_integrity"]["status"], "verified")
+        self.assertEqual(result["present"]["completions"], 120)
+        make_csv(self.csv, self.ends, positive=(1,))  # Before measurement.
+        with self.assertRaisesRegex(r1.Reject, "frame integrity"):
+            self.analyze()
+
+    def test_windowed_integrity_rejects_invalid_or_conflicting_evidence(self):
+        for changes in ({"pid": 78}, {"mode": "offscreen"}, {"failed_begins": 1},
+                        {"submitted": 122}, {"terminal": 122}, {"successful": 122},
+                        {"requested": 120, "submitted": 120, "terminal": 120, "successful": 120}):
+            with self.subTest(changes=changes):
+                values = {"pid": 77, "mode": "windowed", **changes}
+                write_integrity(self.integrity, len(self.ends), **values)
+                with self.assertRaisesRegex(r1.Reject, "frame integrity"):
+                    self.analyze()
+        self.integrity.write_text("truncated", encoding="utf-8")
+        with self.assertRaisesRegex(r1.Reject, "frame integrity"):
+            self.analyze()
+        self.integrity.rename(self.profile / "RenderFrameIntegrity-78.csv")
+        with self.assertRaisesRegex(r1.Reject, "frame integrity"):
+            self.analyze()
+
+    def test_named_measurement_must_reconcile_samples(self):
+        for marker, old, new, error in (
+            ("phase=measurement_begin ", "alive0=128", "alive0=127", "battle phase sample"),
+            ("phase=measurement_begin ", "tick=5001", "tick=5002", "battle phase sample"),
+            ("SAMPLE frame=601 ", "attacking=10", "attacking=9", "battle phase sample"),
+            ("SAMPLE frame=301 ", "alive0=125", "alive0=129", "staged team"),
+            ("SAMPLE frame=451 ", "attacking=10", "attacking=251", "live unit count"),
+            ("phase=measurement_stop ", "measured_attack_samples=4", "measured_attack_samples=3", "battle stop marker"),
+            ("phase=measurement_stop ", "measured_loss_samples=3", "measured_loss_samples=2", "battle stop marker"),
+        ):
+            with self.subTest(marker=marker, old=old):
+                lines = [line.replace(old, new, 1) if marker in line else line for line in self.lines]
+                self.assertNotEqual(lines, self.lines)
+                write_battle(self.diagnostic, lines)
+                with self.assertRaisesRegex(r1.Reject, error):
+                    self.analyze()
 
 
 class ComparisonTests(unittest.TestCase):

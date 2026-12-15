@@ -135,6 +135,10 @@ Named R2 profiles have a bounded 180-second fixture wall budget so slower machin
 
 For named R2 windowed runs, the Present analyzer checks the same elapsed times as the offscreen battle analyzer. The performance counter and 32-bit millisecond ticks must agree within 100 ms for warmup, measurement and the full run. Both clocks must show at least 4.9, 14.9 and 19.9 seconds respectively. The full tick interval must stay below 180 seconds, including when the tick counter wraps. Legacy windowed reports keep their existing checks.
 
+Named R2 runs also reconcile the four measured samples with the phase boundaries, including sample ticks when recorded. Team and attack counts must fit the staged roster. The stop marker must count attacking samples and samples below the initial measured live count.
+
+For named R2 runs, preserve the native `RenderFrameIntegrity-<PID>.csv` in the profile. When present, the analyzer requires one matching windowed receipt, no failed frame begins and successful completion of every Present call across the entire export, including frames outside measurement. The report records `identity.frame_integrity.status` as `verified` on success. Older named builds predate this receipt. The v1 controller cannot distinguish them from a newer capture with a removed file, so an absent receipt yields `coverage_unknown` and cannot establish frame integrity.
+
 Template indices are fixed per faction: `0=tank`, `1=vehicle`, `2=infantry-A`, `3=infantry-B`. Slots retain the America, China, GLA, America sequence repeated; slots 0–3 are team 0 and slots 4–7 are team 1. Per-slot `templates=` markers name all four faction-specific templates and their exact counts, including zeroes. `unit_type_sequence=` records the ordered type index for each created unit, so order is part of the frozen roster identity.
 
 | Profile ID | Total units | Per-slot counts `0,1,2,3` | Ordered unit-type sequence per slot | Roster contract |

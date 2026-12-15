@@ -4,7 +4,6 @@
 import argparse
 import csv
 import importlib.util
-import io
 import json
 from pathlib import Path
 import re
@@ -38,7 +37,6 @@ WORKLOAD_MARKERS = (
     "DIAGNOSTIC_ROSTER",
 )
 GAP_LIMIT_MS = 500
-FRAME_INTEGRITY_HEADER = "pid,mode,requested,submitted,failed_begins,terminal,successful".split(",")
 
 
 # Resolve the sibling even when this script is loaded by path from another directory.
@@ -46,42 +44,17 @@ _spec = importlib.util.spec_from_file_location("analyze_r1", Path(__file__).reso
 r1 = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(r1)
 
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
-
-
-def unsigned(value, label):
-    require(re.fullmatch(r"0|[1-9][0-9]{0,19}", value or ""), f"invalid integer for {label}")
-    number = int(value)
-    require(number < 2**64, f"integer out of range for {label}")
-    return number
+require = r1.native_require
+unsigned = r1.unsigned
+require_published = r1.require_published
+csv_rows = r1.csv_rows
+FRAME_INTEGRITY_HEADER = r1.FRAME_INTEGRITY_HEADER
+frame_integrity = r1.frame_integrity
 
 
 def require_fields(row, expected, label):
     for name, value in expected.items():
         require(row.get(name) == str(value), f"{label} requires {name}={value}")
-
-
-def require_published(path, suffix):
-    require(path.suffix == suffix and not path.with_name(path.name + ".pending").exists(),
-            f"expected published {suffix} evidence without a pending sibling")
-
-
-def csv_rows(path, header, limit):
-    require_published(path, ".csv")
-    with path.open("rb") as raw:
-        require(raw.seek(0, 2) > 0, f"empty CSV {path.name}")
-        raw.seek(-1, 2)
-        require(raw.read(1) == b"\n", f"unterminated CSV {path.name}")
-        raw.seek(0)
-        rows = csv.reader(io.TextIOWrapper(raw, encoding="utf-8", newline=""), strict=True)
-        require(next(rows, None) == header, f"unexpected CSV schema in {path.name}")
-        for index, row in enumerate(rows, 2):
-            require(index <= limit + 1, f"too many rows in {path.name}")
-            require(len(row) == len(header), f"invalid CSV width on line {index} in {path.name}")
-            yield row
 
 
 def capture(path):
@@ -226,21 +199,12 @@ def battle_samples(markers, total):
         # The sampler reads GetTickCount again after staging. DWORD ticks may wrap.
         require_fields(row, {"tick": (start + elapsed) & 0xffffffff}, "battle sample")
         previous_elapsed = elapsed
-        sample = r1.sparse_sample(row, frame)
+        sample = r1.sparse_sample(row, frame, total)
         live = sample["alive0"] + sample["alive1"]
-        require(max(sample["alive0"], sample["alive1"]) <= total // 2 and sample["attacking"] <= live,
-                "battle sample exceeds the staged team or live unit count")
         alive.append(live)
         attacks.append(sample["attacking"] > 0)
 
-    for phase, (_, row) in ((begin, samples[1]), (end, samples[-1])):
-        require_fields(phase, {key: row[key] for key in ("tick", "alive0", "alive1", "attacking")},
-                       "battle phase sample")
-    # The native measurement counts losses relative to the first measured sample.
-    require_fields(end, {
-        "measured_attack_samples": sum(attacks[1:]),
-        "measured_loss_samples": sum(count < alive[1] for count in alive[1:]),
-    }, "battle stop marker")
+    r1.reconcile_measured_samples(begin, end, [row for _, row in samples[1:]])
     require_fields(markers["DIAGNOSTIC_COMPLETE"][0][1], {
         "attack_samples": sum(attacks), "loss_samples": sum(count < total for count in alive),
     }, "battle completion record")
@@ -419,28 +383,6 @@ def read_phase(path):
         return battle_phase(path, unsigned(battle[1], "battle process ID"))
     except r1.Reject as error:
         raise ValueError(str(error)) from error
-
-
-def frame_integrity(path, process_id, exported_frames):
-    try:
-        rows = list(csv_rows(path, FRAME_INTEGRITY_HEADER, 1))
-        require(len(rows) == 1, "frame integrity CSV must contain exactly one receipt row")
-        receipt = {
-            name: value if name == "mode" else unsigned(value, f"frame integrity {name}")
-            for name, value in zip(FRAME_INTEGRITY_HEADER, rows[0])
-        }
-    except (OSError, ValueError, csv.Error) as error:
-        return {"valid": False, "issues": [str(error)], "receipt": None}
-
-    issues = []
-    if receipt["pid"] != process_id or receipt["mode"] != "offscreen":
-        issues.append(f"receipt must identify offscreen game PID {process_id}")
-    if receipt["failed_begins"]:
-        issues.append(f"receipt reports {receipt['failed_begins']} failed frame begins")
-    for name in ("requested", "submitted", "terminal", "successful"):
-        if receipt[name] != exported_frames:
-            issues.append(f"receipt {name} count {receipt[name]} differs from {exported_frames} exported frames")
-    return {"valid": not issues, "issues": issues, "receipt": receipt}
 
 
 def summarize(name, ticks, phase, issues):
