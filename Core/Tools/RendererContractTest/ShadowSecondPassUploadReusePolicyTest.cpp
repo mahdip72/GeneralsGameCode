@@ -221,6 +221,24 @@ struct TestShadowVolumeSubmitter
 	}
 };
 
+static void CheckRetiredShadowBatch(TestShadowVolumeSubmitter &batch)
+{
+	const unsigned int sequence = batch.sequence;
+	const rts::render::ShadowStreamPageState vertex = batch.vertexPage;
+	const rts::render::ShadowStreamPageState index = batch.indexPage;
+	const size_t events = batch.events.size();
+	const size_t draws = batch.draws.size();
+	// Later grouped and singleton flushes belong to the same cancelled pass.
+	rts::render::SubmitShadowVolumeUploadBatch(batch.volumes, 3,
+		TestShadowVolumeSubmitter::VertexCapacity, TestShadowVolumeSubmitter::IndexCapacity, batch);
+	rts::render::SubmitShadowVolumeUploadBatch(batch.volumes, 1,
+		TestShadowVolumeSubmitter::VertexCapacity, TestShadowVolumeSubmitter::IndexCapacity, batch);
+	Check(!batch.IsCurrent() && batch.sequence == sequence && batch.events.size() == events &&
+		batch.draws.size() == draws && SameShadowPageStateFields(vertex, batch.vertexPage) &&
+		SameShadowPageStateFields(index, batch.indexPage),
+		"a retired batch cannot reserve, draw or change either reacquired page");
+}
+
 static void CheckShadowVolumeUploadBatch()
 {
 	const TestShadowVolume volumes[] = {{2, 3}, {2, 3}, {2, 6}, {2, 3}, {2, 3}};
@@ -258,8 +276,7 @@ static void CheckShadowVolumeUploadBatch()
 	interrupted.recoverAt = 'D';
 	rts::render::SubmitShadowVolumeUploadBatch(volumes, 5,
 		TestShadowVolumeSubmitter::VertexCapacity, TestShadowVolumeSubmitter::IndexCapacity, interrupted);
-	rts::render::SubmitShadowVolumeUploadBatch(volumes, 3,
-		TestShadowVolumeSubmitter::VertexCapacity, TestShadowVolumeSubmitter::IndexCapacity, interrupted);
+	CheckRetiredShadowBatch(interrupted);
 	Check(interrupted.MatchesEvents("UD") && interrupted.draws.size() == 1 &&
 		interrupted.vertexPage.cursor == 0 && interrupted.indexPage.cursor == 0,
 		"cleanup during a grouped draw retires the rest of the group and later batches in that pass");
@@ -276,6 +293,7 @@ static void CheckShadowVolumeUploadBatch()
 	retiredUpload.recoverAt = 'U';
 	rts::render::SubmitShadowVolumeUploadBatch(volumes, 3,
 		TestShadowVolumeSubmitter::VertexCapacity, TestShadowVolumeSubmitter::IndexCapacity, retiredUpload);
+	CheckRetiredShadowBatch(retiredUpload);
 	Check(retiredUpload.MatchesEvents("U"),
 		"retired uploads cannot invalidate or retry against replacement pages");
 
@@ -284,6 +302,7 @@ static void CheckShadowVolumeUploadBatch()
 	retiredRetry.recoverAt = 'S';
 	rts::render::SubmitShadowVolumeUploadBatch(volumes, 3,
 		TestShadowVolumeSubmitter::VertexCapacity, TestShadowVolumeSubmitter::IndexCapacity, retiredRetry);
+	CheckRetiredShadowBatch(retiredRetry);
 	Check(retiredRetry.MatchesEvents("URS"),
 		"cleanup during a singleton retry stops the remaining retries");
 }

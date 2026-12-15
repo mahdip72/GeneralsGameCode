@@ -3855,6 +3855,18 @@ int TestCompactShadowVolumeCommand(HWND window)
 			owner.Renderer().LastThreadedSubmissionSequence() == sequence,
 			"shadow draw seals the removed frame and completes both resource callbacks"))
 			return false;
+
+		// The title may still traverse the second stencil pass. Even with
+		// surviving bindings, recovery cannot resume or present this frame.
+		GameRenderCommand visibleEnd = {};
+		visibleEnd.type = GAME_RENDER_COMMAND_END_RENDER;
+		visibleEnd.value0 = 1;
+		if (Check(prepare() && owner.ExecuteGameRenderCommand(draw) == RENDER_RESULT_INVALID_ARGUMENT &&
+			owner.ExecuteGameRenderCommand(visibleEnd) == RENDER_RESULT_INVALID_ARGUMENT &&
+			!owner.Renderer().IsFrameOpen() && owner.Renderer().CurrentThreadedFrameSequence() == 0 &&
+			owner.Renderer().LastThreadedSubmissionSequence() == sequence,
+			"later shadow draws and visible end cannot submit a second packet for the removed frame"))
+			return false;
 		if (Check(owner.BeginGameDisplayIteration() == RENDER_RESULT_DEVICE_REMOVED &&
 			owner.BeginGameDisplayIteration() == RENDER_RESULT_OK &&
 			recoveryHook.releaseCalls == 1 && recoveryHook.reacquireCalls == 1,
