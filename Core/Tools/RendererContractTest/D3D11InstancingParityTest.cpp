@@ -616,6 +616,71 @@ int ViewTransitionCases(Fixture &referenceDevice, Fixture &actualDevice) {
     }
     return result;
 }
+// Replay each prefix so a later draw cannot conceal a missed blend or mask change.
+int BlendPrefix(Fixture &f, const unsigned int *masks, unsigned int count,
+    bool forceFullBind, std::vector<unsigned char> &pixels) {
+    const unsigned int sprite=(1U<<16)|(1U<<10)|(1U<<4)|RENDER_COMPARE_LESS_EQUAL;
+    LegacyLogicalState state;
+    LegacyPipelineState alpha;
+    if (Check(DecodeLegacyShaderBits(sprite|(1U<<14)|(1U<<5),&state.pipeline) &&
+        DecodeLegacyShaderBits(sprite|(2U<<14)|(5U<<5),&alpha),"decode additive and alpha sprites")) return 1;
+    const LegacyPipelineState additive=state.pipeline;
+    // Retain t1 as in the measured case. The fixed-function combiner at stage 1 is disabled.
+    const unsigned int textureMask=3;
+    state.texturePresenceMask=textureMask;
+    // The fixture texture is opaque. Modulate it to give both source and
+    // destination visible weight and leave headroom for additive draws.
+    state.pipeline.textureFactor=0x80404040U;
+    state.pipeline.textureStages[0].colorArgument2=RENDER_TEXTURE_ARG_TEXTURE_FACTOR;
+    state.pipeline.textureStages[0].alphaArgument2=RENDER_TEXTURE_ARG_TEXTURE_FACTOR;
+    int result=f.Begin(state,textureMask); if (result) return result;
+    for (unsigned int i=0;i<count && !result;++i) {
+        const LegacyPipelineState &preset=(i&1U) ? alpha : additive;
+        state.pipeline.shaderBits=preset.shaderBits;
+        state.pipeline.blend=preset.blend;
+        state.pipeline.blend.colorWriteMask=masks[i];
+        // The reference changes both the depth bits and the decoded comparison
+        // on every transition. Both tests pass z=.35 against clear depth 1,
+        // and neither sprite writes depth.
+        if (forceFullBind) {
+            state.pipeline.depthStencil.depthFunction=(i&1U) ? RENDER_COMPARE_ALWAYS : RENDER_COMPARE_LESS_EQUAL;
+            state.pipeline.shaderBits=(preset.shaderBits&~7U)|state.pipeline.depthStencil.depthFunction;
+        }
+        result|=Check(f.SetState(state,f.layout,textureMask)==RENDER_RESULT_OK &&
+            f.Draw(3,0,0)==RENDER_RESULT_OK,"textured blend transition draw");
+    }
+    result|=f.Finish();
+    if (result) return result;
+    RenderFormat format=RENDER_FORMAT_UNKNOWN;
+    return Check(f.device->captureBackBuffer(pixels.data(),pixels.size(),96*4,&format)==RENDER_RESULT_OK &&
+        format==RENDER_FORMAT_B8G8R8A8_UNORM,"blend transition hardware capture");
+}
+int BlendTransitionCases(Fixture &reference, Fixture &actual) {
+    const unsigned int masks[]={15,15,15,0,0,15,15,1,15};
+    const unsigned int steps=sizeof(masks)/sizeof(masks[0]);
+    reference.Select32(false); actual.Select32(false);
+    std::vector<unsigned char> previous(96*96*4), expected(previous.size()), observed(previous.size());
+    if (BlendPrefix(reference,masks,0,true,previous)) return 1;
+    for (unsigned int i=0;i<steps;++i) {
+        if (BlendPrefix(reference,masks,i+1,true,expected) ||
+            BlendPrefix(actual,masks,i+1,false,observed)) return 1;
+        unsigned int changedRGB=0;
+        for (size_t p=0;p<expected.size();p+=4) {
+            if (previous[p+2]!=expected[p+2]) changedRGB|=1;
+            if (previous[p+1]!=expected[p+1]) changedRGB|=2;
+            if (previous[p]!=expected[p]) changedRGB|=4;
+        }
+        if (Check(changedRGB==(masks[i]&7U) && (masks[i]!=0 || previous==expected),
+                "each enabled RGB channel contributes and zero writes preserve every byte") ||
+            Check(expected==observed,"blend transition matches forced full bind on every pixel")) {
+            fprintf(stderr,"Blend transition failed on %s draw %u with mask %u\n",actual.RouteName(),i+1,masks[i]);
+            return 1;
+        }
+        previous.swap(expected);
+    }
+    printf("BLEND_TRANSITION_GPU route=%s prefixes=%u full_pixel_parity=1\n",actual.RouteName(),steps);
+    return 0;
+}
 int RouteImages(Fixture &referenceDevice) {
     int result=0;
     for (unsigned int route=1;route<=3 && !result;++route) {
@@ -638,6 +703,7 @@ int RouteImages(Fixture &referenceDevice) {
             }
         }
         if (!result) result|=ViewTransitionCases(referenceDevice,actualDevice);
+        if (!result) result|=BlendTransitionCases(referenceDevice,actualDevice);
         result|=actualDevice.CloseRoute();
     }
     return result;

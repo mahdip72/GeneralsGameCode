@@ -179,6 +179,16 @@ struct RecordingContext
 	void PSSetConstantBuffers1(UINT, UINT, ID3D11Buffer **buffer,
 		const UINT *first, const UINT *count)
 	{ ++psBinds1; psBuffer = *buffer; psFirst = *first; psCount = *count; }
+	void OMSetBlendState(ID3D11BlendState *state, const float *factors, UINT mask)
+	{
+		++blendBinds;
+		lastBlend = state;
+		blendParametersValid = factors && factors[0] == 1.0f && factors[1] == 1.0f &&
+			factors[2] == 1.0f && factors[3] == 1.0f && mask == 0xffffffffU;
+	}
+	unsigned int blendBinds = 0;
+	ID3D11BlendState *lastBlend = 0;
+	bool blendParametersValid = false;
 	bool failMap, nullMap;
 	unsigned int maps, unmaps, vsBinds, psBinds, vsBinds1, psBinds1;
 	ID3D11Buffer *lastBuffer;
@@ -1244,6 +1254,163 @@ int TestOrdinaryLogicalSnapshot()
 	return result;
 }
 
+#include "D3D11BlendTranslation.inc"
+#include "D3D11BlendStageCount.inc"
+
+// Exercise the actual setter through the blend-only return. The recording
+// resolver supplies opaque state identities and can fail after a constant pack.
+// Hitting the omitted depth/rasterizer/sampler path increments fullBinds.
+class BlendFixture : public Fixture
+{
+public:
+	bool failResolve = false;
+	unsigned int resolutions = 0, fullBinds = 0;
+	D3D11_BLEND_DESC m_boundBlendDescriptor = {};
+	ID3D11BlendState *m_boundBlendState = 0;
+
+	HRESULT findOrCreateBlendState(const D3D11_BLEND_DESC &desc, ID3D11BlendState **out)
+	{
+		++resolutions;
+		if (failResolve) return E_FAIL;
+		*out = reinterpret_cast<ID3D11BlendState *>(static_cast<size_t>(desc.RenderTarget[0].SrcBlend));
+		return S_OK;
+	}
+#include "D3D11BlendEligibility.inc"
+#include "D3D11DomainSetterPrefix.inc"
+#include "D3D11BlendDispatch.inc"
+		++fullBinds;
+		m_boundBlendDescriptor = blendDescriptor;
+		m_boundBlendState = blendState;
+		m_pipelineBound = m_pipelineStateValid = true;
+		m_transformConstantsChanged = false;
+		cacheLegacyState(state, vertexFormat, texturePresenceMask, vertexLayoutFlags, inputLayout);
+		return RENDER_RESULT_OK;
+	}
+
+	RenderResult apply(const LegacyLogicalState &state, unsigned int mask = 3)
+	{
+		return setLegacyState(state, RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1, mask);
+	}
+};
+
+void SelectSpriteBlend(LegacyLogicalState &state, bool alpha)
+{
+	// Keep a second texture bound even though its combiner is disabled.
+	state.texturePresenceMask = 3;
+	const unsigned int sprite = (1U << 16) | (1U << 10) | (1U << 4) | RENDER_COMPARE_LESS_EQUAL;
+	state.pipeline.shaderBits = sprite | (alpha ? (2U << 14) | (5U << 5) : (1U << 14) | (1U << 5));
+	state.pipeline.depthStencil.depthWrite = false;
+	state.pipeline.rasterizer.cullMode = RENDER_CULL_NONE;
+	state.pipeline.textureStages[0].colorOperation = RENDER_TEXTURE_OP_MODULATE;
+	state.pipeline.textureStages[1].colorOperation = RENDER_TEXTURE_OP_DISABLE;
+	LegacyBlendState &blend = state.pipeline.blend;
+	blend.blendEnable = true;
+	blend.sourceColor = blend.sourceAlpha = alpha ? RENDER_BLEND_SOURCE_ALPHA : RENDER_BLEND_ONE;
+	blend.destinationColor = blend.destinationAlpha = alpha ?
+		RENDER_BLEND_INVERSE_SOURCE_ALPHA : RENDER_BLEND_ONE;
+}
+
+int TestBlendTransition()
+{
+	RestoreControls restore;
+	const unsigned int base = (restore.saved & ~0xe07fU) | 0x1f80U;
+	_mm_setcsr(base);
+	BlendFixture f;
+	LegacyLogicalState state;
+	SelectSpriteBlend(state, false);
+	f.m_frameOpen = true;
+	int result = Check(f.apply(state) == RENDER_RESULT_OK && f.fullBinds == 1 &&
+		f.context.maps == 1 && f.resolutions == 1, "ordinary additive publication");
+	D3D11_BLEND_DESC additive;
+	memcpy(&additive, &f.m_boundBlendDescriptor, sizeof(additive));
+	ID3D11BlendState *const original = f.m_boundBlendState;
+	SelectSpriteBlend(state, true);
+	f.failResolve = true;
+	result |= Check(f.apply(state) == RENDER_RESULT_FAILED && !f.context.blendBinds &&
+		f.m_boundBlendState == original && !memcmp(&f.m_boundBlendDescriptor, &additive, sizeof(additive)) &&
+		f.m_cachedLegacyState.pipeline.blend.sourceColor == RENDER_BLEND_ONE,
+		"failed blend resolution leaves the published blend intact");
+	f.failResolve = false;
+	_mm_setcsr(base | 0x3fU);
+	const D3D11_RENDER_TARGET_BLEND_DESC &target = f.m_boundBlendDescriptor.RenderTarget[0];
+	result |= Check(f.apply(state) == RENDER_RESULT_OK && f.fullBinds == 1 &&
+		f.resolutions == 3 && f.context.blendBinds == 1 && f.context.blendParametersValid &&
+		f.context.lastBlend == f.m_boundBlendState && f.m_boundBlendState != original &&
+		target.SrcBlend == D3D11_BLEND_SRC_ALPHA && target.SrcBlendAlpha == D3D11_BLEND_SRC_ALPHA &&
+		target.DestBlend == D3D11_BLEND_INV_SRC_ALPHA && target.DestBlendAlpha == D3D11_BLEND_INV_SRC_ALPHA &&
+		!memcmp(&f.m_cachedLegacyState, &state, sizeof(state)),
+		"retry takes the actual blend shortcut and publishes matching physical and logical state");
+	result |= Check(f.apply(state) == RENDER_RESULT_OK && f.resolutions == 3 &&
+		f.context.blendBinds == 1, "identical alpha state hits the original whole-state cache");
+	SelectSpriteBlend(state, false);
+	result |= Check(f.apply(state) == RENDER_RESULT_OK && f.fullBinds == 1 &&
+		f.context.blendBinds == 2 && f.context.maps == 1 && f.context.lastBlend == original &&
+		!memcmp(&f.m_boundBlendDescriptor, &additive, sizeof(additive)) &&
+		!memcmp(&f.m_cachedLegacyState, &state, sizeof(state)),
+		"reverse transition restores the additive descriptor without another full bind");
+
+	// The first failed full bind uploads different constants. On retry packed
+	// equality clears the dirty flag, but no new pipeline was published.
+	SelectSpriteBlend(state, true);
+	f.failResolve = true;
+	state.constants.projection.values[0] = 2.0f;
+	result |= Check(f.apply(state) == RENDER_RESULT_FAILED && f.context.maps == 2 &&
+		f.apply(state) == RENDER_RESULT_FAILED && f.context.maps == 2 &&
+		!f.m_transformConstantsChanged, "repeat failure after a physical-only constant update");
+	state.constants.projection.values[0] = 1.0f;
+	f.failResolve = false;
+	result |= Check(f.apply(state) == RENDER_RESULT_OK && f.fullBinds == 2 &&
+		f.context.maps == 3 && f.context.blendBinds == 2,
+		"stale logical match forces the original constants back onto the device");
+	SelectSpriteBlend(state, false);
+	result |= Check(f.apply(state) == RENDER_RESULT_OK && f.fullBinds == 2 &&
+		f.context.blendBinds == 3, "successful recovery rearms the shortcut");
+	return result;
+}
+
+int TestBlendBoundaries()
+{
+	RestoreControls restore;
+	const unsigned int base = (restore.saved & ~0xe07fU) | 0x1f80U;
+	int result = 0;
+	for (unsigned int key = 0; key < 15; ++key)
+	{
+		_mm_setcsr(base);
+		BlendFixture f;
+		LegacyLogicalState state;
+		f.m_frameOpen = true;
+		SelectSpriteBlend(state, false);
+		result |= Check(f.apply(state) == RENDER_RESULT_OK, "publish additive boundary baseline");
+		SelectSpriteBlend(state, true);
+		unsigned int mask = 3;
+		switch (key)
+		{
+		case 0: state.pipeline.blend.colorWriteMask = 0; break;
+		case 1: state.pipeline.blend.colorWriteMask = 7; break;
+		case 2: state.pipeline.shaderBits ^= 1U; break;
+		case 3: state.pipeline.textureStages[1].colorOperation = RENDER_TEXTURE_OP_MODULATE; break;
+		case 4: state.pipeline.textureStages[0].sampler.mipLodBias = 1.0f; break;
+		case 5: state.constants.world.values[12] = 4.0f; break;
+		case 6: state.texturePresenceMask = 1; break;
+		case 7: mask = 1; break;
+		case 8: f.m_boundCubeTextureMask = 2; break;
+		case 9: f.m_boundSignedTextureMask = 2; break;
+		case 10: ++f.m_vertexLayoutFlagsOverride; break;
+		case 11: f.m_transformConstantsChanged = true; break;
+		case 12: f.m_transformConstantsOrdinaryRestorePending = true; break;
+		case 13: _mm_setcsr(base | 0x2000U); break;
+		case 14: f.invalidateContextBindings(); break;
+		}
+		if (Check(f.apply(state, mask) == RENDER_RESULT_OK && f.fullBinds == 2 &&
+			!f.context.blendBinds, "modified blend input must take the full path"))
+		{
+			fprintf(stderr, "blend boundary case %u\n", key);
+			result = 1;
+		}
+	}
+	return result;
+}
+
 int TestOffscreenBegin()
 {
 	Fixture f;
@@ -1269,7 +1436,7 @@ int TestOffscreenBegin()
 int main()
 {
 	SetEnvironmentVariableA("RTS_FRAME_TIMING_DIR", NULL);
-	int result = TestOrdinaryLogicalSnapshot() | TestOffscreenBegin() | TestKeysAndBytes() | TestFloatingPointDomain() |
+	int result = TestBlendTransition() | TestBlendBoundaries() | TestOrdinaryLogicalSnapshot() | TestOffscreenBegin() | TestKeysAndBytes() | TestFloatingPointDomain() |
 		TestPublicationAndReset() | TestWorldViewIsolation() | TestArenaPublicationAndReset() | TestInstancedConstantDomain() | TestOrdinaryStateRestoreRetry() | TestOriginalWorldAdmissionMemo() | TestCanonicalReuse() | TestViewBoundaryRoute() | TestLocalInstancedWorldAdmission();
 	if (!result) printf("D3D11 normal matrix cache contracts passed.\n");
 	return result;

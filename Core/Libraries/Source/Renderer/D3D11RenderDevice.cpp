@@ -2606,6 +2606,58 @@ public:
 		return RENDER_RESULT_OK;
 	}
 
+	// The legacy additive and alpha sprite presets can alternate within the
+	// depth-sorted stream. Preserve every draw and all SRV validation. Skip
+	// non-blend setup only when the published constants and pipeline match.
+	bool canReuseOrdinaryBlendInputs(const LegacyLogicalState &state,
+		LegacyVertexFormat vertexFormat, unsigned int texturePresenceMask,
+		unsigned int vertexLayoutFlags, ID3D11InputLayout *inputLayout,
+		bool instancedConstants)
+	{
+		if (instancedConstants || !state.pipeline.blend.blendEnable ||
+			state.pipeline.pixelProgram != RENDER_LEGACY_PIXEL_FIXED_FUNCTION ||
+			state.pipeline.vertexProgram != RENDER_LEGACY_VERTEX_FIXED_FUNCTION ||
+			!(texturePresenceMask & 1U) || CountActiveFixedFunctionStages(state.pipeline) != 1)
+			return false;
+		if (!m_pipelineStateValid || !m_pipelineBound || !m_cachedLegacyStateValid ||
+			!m_transformConstantsValid || m_transformConstantsChanged ||
+			m_transformConstantsForInstancing || m_transformConstantsOrdinaryRestorePending)
+			return false;
+		if (m_cachedLegacyVertexFormat != vertexFormat ||
+			m_cachedLegacyTexturePresenceMask != texturePresenceMask ||
+			m_cachedLegacyCubeTextureMask != m_boundCubeTextureMask ||
+			m_cachedLegacySignedTextureMask != m_boundSignedTextureMask ||
+			m_cachedLegacyVertexLayoutFlags != vertexLayoutFlags ||
+			m_cachedLegacyInputLayout != inputLayout)
+			return false;
+		const LegacyPipelineState &previous = m_cachedLegacyState.pipeline;
+		const unsigned int shaderDelta = previous.shaderBits ^ state.pipeline.shaderBits;
+		// ShaderClass destination blend bits 5..7 and source bits 14..15.
+		// The write mask also determines whether the pixel shader is bound.
+		if (!shaderDelta || (shaderDelta & ~0xc0e0U) || !previous.blend.blendEnable ||
+			previous.blend.colorWriteMask != state.pipeline.blend.colorWriteMask)
+			return false;
+		if ((m_blendPublicationControls & 0x1f80U) != 0x1f80U ||
+			(detail::ReadNormalMatrixCacheControls() & ~0x3fU) != m_blendPublicationControls)
+			return false;
+		static_assert(offsetof(LegacyLogicalState, pipeline) == 0 &&
+			offsetof(LegacyPipelineState, shaderBits) == 0, "legacy state prefix");
+		const size_t header = sizeof(previous.shaderBits);
+		const size_t blend = offsetof(LegacyPipelineState, blend);
+		const size_t afterBlend = blend + sizeof(previous.blend);
+		const unsigned char *oldBytes = reinterpret_cast<const unsigned char *>(&m_cachedLegacyState);
+		const unsigned char *newBytes = reinterpret_cast<const unsigned char *>(&state);
+		if (memcmp(oldBytes + header, newBytes + header, blend - header) != 0)
+			return false;
+		if (memcmp(oldBytes + afterBlend, newBytes + afterBlend,
+			sizeof(previous) - afterBlend) != 0)
+			return false;
+		if (memcmp(oldBytes + sizeof(previous), newBytes + sizeof(previous),
+			sizeof(state) - sizeof(previous)) != 0)
+			return false;
+		return true;
+	}
+
 	struct InstancedWorldAdmission
 	{
 		InstancedWorldAdmission(const RenderMatrix4 &source, unsigned int validatedControls) :
@@ -2740,11 +2792,14 @@ public:
 		{
 			return RENDER_RESULT_UNSUPPORTED;
 		}
-		const HRESULT transformResult = updateTransformConstants(state,
-			vertexLayoutFlags, texturePresenceMask, m_boundCubeTextureMask, instancedConstants, admission);
-		if (FAILED(transformResult))
+		const bool blendOnly = canReuseOrdinaryBlendInputs(state, vertexFormat,
+			texturePresenceMask, vertexLayoutFlags, inputLayout, instancedConstants);
+		if (!blendOnly)
 		{
-			return TranslateResult(transformResult);
+			const HRESULT transformResult = updateTransformConstants(state,
+				vertexLayoutFlags, texturePresenceMask, m_boundCubeTextureMask, instancedConstants, admission);
+			if (FAILED(transformResult))
+				return TranslateResult(transformResult);
 		}
 
 		D3D11_BLEND_DESC blendDescriptor;
@@ -2767,6 +2822,23 @@ public:
 		if (FAILED(result))
 		{
 			return TranslateResult(result);
+		}
+
+		if (blendOnly)
+		{
+			// The existing resolver protects bound objects and reports allocation
+			// failure before this point. Keep no second, unpinned cache entry.
+			if (m_boundBlendState != blendState ||
+				memcmp(&m_boundBlendDescriptor, &blendDescriptor, sizeof(blendDescriptor)) != 0)
+			{
+				const float blendFactor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+				m_context->OMSetBlendState(blendState, blendFactor, 0xffffffffU);
+			}
+			m_boundBlendDescriptor = blendDescriptor;
+			m_boundBlendState = blendState;
+			m_cachedLegacyState.pipeline.shaderBits = state.pipeline.shaderBits;
+			memcpy(&m_cachedLegacyState.pipeline.blend, &state.pipeline.blend, sizeof(state.pipeline.blend));
+			return RENDER_RESULT_OK;
 		}
 
 		D3D11_DEPTH_STENCIL_DESC depthDescriptor;
@@ -4422,7 +4494,13 @@ private:
 		m_cachedLegacyVertexLayoutFlags = vertexLayoutFlags;
 		m_cachedLegacyInputLayout = inputLayout;
 		m_cachedLegacyStateValid = true;
+		m_blendPublicationControls = m_transformConstantsForInstancing ? 0 : m_ordinaryPackControls;
 	}
+
+	// Only a successful full bind publishes an ordinary pack for blend reuse.
+	// Zero fails the masked-exception guard, including on non-MSVC-x64 builds.
+	unsigned int m_ordinaryPackControls = 0;
+	unsigned int m_blendPublicationControls = 0;
 
 	void invalidatePipelineBindings()
 	{
@@ -5085,6 +5163,9 @@ private:
 		unsigned int vertexLayoutFlags, unsigned int texturePresenceMask,
 		unsigned int cubeTextureMask, bool instancedConstants = false, const InstancedWorldAdmission *admission = 0)
 	{
+		// A later descriptor lookup can fail even after constants were uploaded.
+		// Partial refreshes and failed retries must not authorize blend reuse.
+		m_blendPublicationControls = 0;
 		bool originalWorldAdmitted = false;
 #if defined(_MSC_VER) && defined(_M_X64)
 		// A stack-local proof is consumed only for the same immutable owner-call argument.
@@ -5159,6 +5240,7 @@ private:
 		// calculation for every vertex.
 #if defined(_MSC_VER) && defined(_M_X64)
 		normalControls = detail::ReadNormalMatrixCacheControls();
+		m_ordinaryPackControls = normalControls & ~0x3fU;
 		m_worldNormalCache.stage(world,
 			shaderConstants.worldNormalMatrix, pendingWorldNormal, normalControls);
 		m_worldViewNormalCache.stage(worldViewMatrix,

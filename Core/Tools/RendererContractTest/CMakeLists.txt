@@ -266,6 +266,14 @@ if(WIN32 AND NOT IS_VS6_BUILD)
             "\tRenderResult refreshTransformConstantsForDraw(" "\n\tvoid cacheLegacyState(")
         d3d11_sampler_fragment(D3D11DomainSetterPrefix
             "\tvirtual RenderResult setLegacyState(" "\n\t\tif (state.pipeline.ambientMaterialSource >")
+        d3d11_sampler_fragment(D3D11BlendTranslation
+            "D3D11_BLEND TranslateBlend(RenderBlendFactor" "\nD3D11_STENCIL_OP TranslateStencilOperation(")
+        d3d11_sampler_fragment(D3D11BlendStageCount
+            "unsigned int CountActiveFixedFunctionStages(" "\nbool CanDisableLegacyPixelShader(")
+        d3d11_sampler_fragment(D3D11BlendEligibility
+            "\tbool canReuseOrdinaryBlendInputs(" "\n\tstruct InstancedWorldAdmission")
+        d3d11_sampler_fragment(D3D11BlendDispatch
+            "\t\tif (state.pipeline.ambientMaterialSource >" "\n\t\tD3D11_DEPTH_STENCIL_DESC depthDescriptor;")
         d3d11_sampler_fragment(D3D11DomainCacheState
             "\tvoid cacheLegacyState(" "\n\tvoid invalidatePipelineBindings()")
         d3d11_sampler_fragment(D3D11OriginalWorldAdmission
