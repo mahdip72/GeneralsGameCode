@@ -608,6 +608,17 @@ static void TestMenuProfileBoundary(const char *parent)
 		"malformed profile fails before GlobalData with a quoted executable and mixed-case flag");
 	SetEnvironmentVariableA(profileVariable, NULL);
 
+#if RTS_ZEROHOUR
+	const char *battleCommand = "game -runRenderedBattleBenchmark 1729";
+	const char *battleProfileVariable = "RTS_RENDERED_BATTLE_PROFILE";
+	Check(SetEnvironmentVariableA(battleProfileVariable, "mechanized_512") != 0, "set named battle profile");
+	CheckRejectedBeforeGlobalData(battleCommand, "named foreground battle missing root fails before GlobalData");
+	Check(SetEnvironmentVariableA(profileVariable, "relative-profile") != 0, "set malformed battle root");
+	CheckRejectedBeforeGlobalData(battleCommand, "named foreground battle malformed root fails before GlobalData");
+	Check(SetEnvironmentVariableA(profileVariable, NULL) != 0, "clear malformed battle root");
+	Check(SetEnvironmentVariableA(battleProfileVariable, NULL) != 0, "clear named battle profile");
+#endif
+
 	// Only create fresh children of the CTest binary directory. Never follow
 	// or remove an alias inherited from a previous test.
 	if (strlen(parent) + 64 >= MAX_PATH ||
@@ -630,6 +641,19 @@ static void TestMenuProfileBoundary(const char *parent)
 	{
 		Check(SetEnvironmentVariableA(profileVariable, leaf.c_str()) != 0, "set isolated menu profile");
 #if RTS_ZEROHOUR
+		Check(SetEnvironmentVariableA(battleProfileVariable, "unknown_profile") != 0, "set invalid battle profile name");
+		CheckRejectedBeforeGlobalData(battleCommand, "invalid foreground battle profile name fails before GlobalData");
+		Check(SetEnvironmentVariableA(battleProfileVariable, "mechanized_512") != 0, "set valid battle profile name");
+		Reset(battleCommand);
+		TheWritableGlobalData = NULL;
+		Check(RunFullCommandLine(&exitCode) && TheGlobalData &&
+			rts::rendered_battle::ProcessTestOptions().benchmarkRequested &&
+			rts::rendered_battle::ProcessTestOptions().benchmarkProfile ==
+				rts::rendered_battle::BENCHMARK_PROFILE_MECHANIZED_512,
+			"valid named foreground battle passes both parser passes");
+		delete TheWritableGlobalData;
+		TheWritableGlobalData = &s_globalData;
+		Check(SetEnvironmentVariableA(battleProfileVariable, NULL) != 0, "clear battle profile name");
 		Reset(menuCommand);
 		Check(RunPass(TRUE, &exitCode), "isolated menu startup succeeds");
 		Check(SetEnvironmentVariableA(profileVariable, NULL) != 0, "remove menu profile after startup");
@@ -715,6 +739,12 @@ static void TestMenuProfileBoundary(const char *parent)
 					"the redirected leaf alone passes historical profile validation");
 				CheckRejectedBeforeGlobalData(menuCommand,
 					"junction ancestor fails before GlobalData despite a valid leaf");
+#if RTS_ZEROHOUR
+				Check(SetEnvironmentVariableA(battleProfileVariable, "mechanized_512") != 0, "set junction battle profile");
+				CheckRejectedBeforeGlobalData(battleCommand,
+					"named foreground battle junction ancestor fails before GlobalData");
+				Check(SetEnvironmentVariableA(battleProfileVariable, NULL) != 0, "clear junction battle profile");
+#endif
 			}
 			Check(RemoveDirectoryA(alias.c_str()) != 0, "remove menu fixture alias");
 		}

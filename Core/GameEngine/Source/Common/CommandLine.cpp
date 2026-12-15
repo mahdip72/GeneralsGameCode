@@ -2199,6 +2199,38 @@ static void prepareCommandLine(std::string &cmdLine, std::vector<char*> &argv)
 		fflush(stdout);
 		exit(2);
 	}
+
+#if RTS_ZEROHOUR && defined(_WIN64)
+	// A named foreground battle needs an isolated profile before GlobalData
+	// can fall back to Documents. Its normal CLI does not require display flags.
+	if (!TheGlobalData && !offscreen)
+	{
+		for (int i = 1; i < argc; ++i)
+		{
+			if (_stricmp(argv[i], "-runRenderedBattleBenchmark") != 0) continue;
+			rts::rendered_battle::BenchmarkProfile profile;
+			const char *profileError = NULL;
+			if (!rts::rendered_battle::ReadBenchmarkProfileEnvironment(&profile))
+				profileError = "invalid_rendered_battle_profile";
+			else if (rts::rendered_battle::IsExplicitBenchmarkProfile(profile))
+			{
+				char root[MAX_PATH];
+				if (rts::validation::ReadProcessLocalProfileRoot(root, sizeof(root)) !=
+					rts::validation::PROCESS_LOCAL_PROFILE_ROOT_VALID)
+					profileError = "test_requires_valid_process_local_profile";
+				else if (!rts::rendered_battle::IsNonReparseDirectoryTree(root))
+					profileError = "test_profile_reparse_ancestor";
+			}
+			if (profileError)
+			{
+				printf("RENDERED_BATTLE_TEST_OPTIONS_FAIL reason=%s\n", profileError);
+				fflush(stdout);
+				exit(2);
+			}
+			break;
+		}
+	}
+#endif
 }
 
 static void parseCommandLine(const CommandLineParam* params, int numParams, std::vector<char*> &argv)
