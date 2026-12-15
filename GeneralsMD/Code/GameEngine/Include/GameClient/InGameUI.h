@@ -600,6 +600,7 @@ private:
 	void drawRenderFps(Int &x, Int &y);
 	void drawSystemTime(Int &x, Int &y);
 	void drawGameTime();
+	void clearGameTimeFrameStrings();
 	void drawPlayerInfoList();
 
 public:
@@ -814,6 +815,9 @@ protected:
 	// Game Time
 	DisplayString *										m_gameTimeString;
 	DisplayString *										m_gameTimeFrameString;
+	enum { GAME_TIME_FRAME_COUNT = 30 };
+	DisplayString *m_gameTimeFrameStrings[GAME_TIME_FRAME_COUNT];
+	Bool m_gameTimeFrameHardWrap;
 	AsciiString											m_gameTimeFont;
 	Int													m_gameTimePointSize;
 	Bool												m_gameTimeBold;

@@ -62,11 +62,12 @@ public:
 //~Bucket();
 
 	Bucket				*m_nextInSocket;
+	Bucket				*m_nextByKey;
 	NameKeyType		m_key;
 	AsciiString		m_nameString;
 };
 
-inline Bucket::Bucket() : m_nextInSocket(nullptr), m_key(NAMEKEY_INVALID) { }
+inline Bucket::Bucket() : m_nextInSocket(nullptr), m_nextByKey(nullptr), m_key(NAMEKEY_INVALID) { }
 inline Bucket::~Bucket() { }
 
 //-------------------------------------------------------------------------------------------------
@@ -97,10 +98,7 @@ public:
 	NameKeyType nameToKey(const char* name);
 	NameKeyType nameToLowercaseKey(const char *name);
 
-	// given a key, return the name. this is almost never needed,
-	// except for a few rare cases like object serialization. also
-	// note that it's not particularly fast; it does a dumb linear
-	// search for the key.
+	/// Return the stored name, or an empty string for an unknown key.
 	AsciiString keyToName(NameKeyType key);
 
 	// Get a string out of the INI. Store it into a NameKeyType
@@ -120,7 +118,10 @@ private:
 		// socketcount should be prime, and not "close" to a power of 2, for best results.
 		// if this one isn't large enough, try this website:
 		// http://www.utm.edu/research/primes/lists/small/1000.txt
-		SOCKET_COUNT = 6473
+		SOCKET_COUNT = 6473,
+
+		// Sequential IDs spread evenly across these non-owning reverse chains.
+		KEY_CHAIN_COUNT = 4096
 	};
 
 	NameKeyType createNameKey(UnsignedInt hash, const AsciiString& name);
@@ -128,6 +129,7 @@ private:
 	void freeSockets();
 
 	Bucket*				m_sockets[SOCKET_COUNT];			///< Catalog of all Buckets already generated
+	Bucket*				m_keyHeads[KEY_CHAIN_COUNT];
 	UnsignedInt		m_nextID;											///< Next available ID
 
 };

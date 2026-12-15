@@ -1162,6 +1162,9 @@ InGameUI::InGameUI()
 
 	m_gameTimeString = nullptr;
 	m_gameTimeFrameString = nullptr;
+	for (i = 0; i < GAME_TIME_FRAME_COUNT; ++i)
+		m_gameTimeFrameStrings[i] = nullptr;
+	m_gameTimeFrameHardWrap = FALSE;
 	m_gameTimeFont = "Tahoma";
 	m_gameTimePointSize = TheGlobalData->m_gameTimeFontSize;
 	m_gameTimeBold = TRUE;
@@ -2381,6 +2384,7 @@ void InGameUI::freeMessageResources()
 
 void InGameUI::freeCustomUiResources()
 {
+	clearGameTimeFrameStrings();
 	TheDisplayStringManager->freeDisplayString(m_networkLatencyString);
 	m_networkLatencyString = nullptr;
 	TheDisplayStringManager->freeDisplayString(m_renderFpsString);
@@ -6084,8 +6088,20 @@ void InGameUI::refreshSystemTimeResources()
 	m_systemTimeString->setFont(systemTimeFont);
 }
 
+void InGameUI::clearGameTimeFrameStrings()
+{
+	for (Int i = 0; i < GAME_TIME_FRAME_COUNT; ++i)
+	{
+		TheDisplayStringManager->freeDisplayString(m_gameTimeFrameStrings[i]);
+		m_gameTimeFrameStrings[i] = nullptr;
+	}
+}
+
 void InGameUI::refreshGameTimeResources()
 {
+	// Cached sentences are tied to the font and language settings at creation.
+	clearGameTimeFrameStrings();
+	m_gameTimeFrameHardWrap = TheGlobalLanguageData && TheGlobalLanguageData->m_useHardWrap == TRUE;
 	if (!m_gameTimeString)
 	{
 		m_gameTimeString = TheDisplayStringManager->newDisplayString();
@@ -6287,16 +6303,40 @@ void InGameUI::drawGameTime()
     gameTimeString.format(L"%2.2d:%2.2d:%2.2d", hours, minutes, seconds);
     m_gameTimeString->setText(gameTimeString);
 
-	UnicodeString gameTimeFrameString;
-    gameTimeFrameString.format(L".%2.2d", frame);
-    m_gameTimeFrameString->setText(gameTimeFrameString);
+	const Bool hardWrap = TheGlobalLanguageData && TheGlobalLanguageData->m_useHardWrap == TRUE;
+	if (!TheGlobalLanguageData || hardWrap != m_gameTimeFrameHardWrap)
+	{
+		clearGameTimeFrameStrings();
+		m_gameTimeFrameHardWrap = hardWrap;
+	}
+
+	DisplayString *frameString = m_gameTimeFrameString;
+	if (frame >= 0 && frame < GAME_TIME_FRAME_COUNT && TheGlobalLanguageData && frameString->getFont())
+	{
+		if (!m_gameTimeFrameStrings[frame])
+		{
+			m_gameTimeFrameStrings[frame] = TheDisplayStringManager->newDisplayString();
+			m_gameTimeFrameStrings[frame]->setFont(frameString->getFont());
+			UnicodeString gameTimeFrameString;
+			gameTimeFrameString.format(L".%2.2d", frame);
+			m_gameTimeFrameStrings[frame]->setText(gameTimeFrameString);
+		}
+		frameString = m_gameTimeFrameStrings[frame];
+	}
+	else
+	{
+		// Preserve formatting for negative remainders or unavailable font/language data.
+		UnicodeString gameTimeFrameString;
+		gameTimeFrameString.format(L".%2.2d", frame);
+		frameString->setText(gameTimeFrameString);
+	}
 
 	// TheSuperHackers @info this implicitly offsets the game timer from the right instead of left of the screen
-	int horizontalTimerOffset = TheDisplay->getWidth() - (Int)m_gameTimePosition.x - m_gameTimeString->getWidth() - m_gameTimeFrameString->getWidth();
-	int horizontalFrameOffset = TheDisplay->getWidth() - (Int)m_gameTimePosition.x - m_gameTimeFrameString->getWidth();
+	int horizontalTimerOffset = TheDisplay->getWidth() - (Int)m_gameTimePosition.x - m_gameTimeString->getWidth() - frameString->getWidth();
+	int horizontalFrameOffset = TheDisplay->getWidth() - (Int)m_gameTimePosition.x - frameString->getWidth();
 
 	m_gameTimeString->draw(horizontalTimerOffset, m_gameTimePosition.y, m_gameTimeColor, m_gameTimeDropColor);
-	m_gameTimeFrameString->draw(horizontalFrameOffset, m_gameTimePosition.y, GameMakeColor(180,180,180,255), m_gameTimeDropColor);
+	frameString->draw(horizontalFrameOffset, m_gameTimePosition.y, GameMakeColor(180,180,180,255), m_gameTimeDropColor);
 }
 
 void InGameUI::drawPlayerInfoList()
