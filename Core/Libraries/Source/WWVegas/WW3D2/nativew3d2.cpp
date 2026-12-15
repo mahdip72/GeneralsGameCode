@@ -2340,7 +2340,9 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 			// Revalidate both handles after completion service, including any
 			// intervening device recovery. The shared draw validates byte ranges.
 			NativeW3DBufferBinding index, vertex;
+#if !defined(_WIN64)
 			RenderVertexLayout layout;
+#endif
 			if (command.input == 0 ||
 				command.inputBytes != sizeof(RenderMatrix4) ||
 				command.signedValue0 < 0 || command.signedValue0 > USHRT_MAX ||
@@ -2352,8 +2354,21 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 				index.authorityFailure || index.stride != sizeof(unsigned short) ||
 				!m_resources.QueryBufferBinding(resource0, vertex) ||
 				(vertex.binding & RENDER_BUFFER_VERTEX) == 0U ||
-				vertex.authorityFailure || vertex.stride != 3U * sizeof(float) ||
-				!DecodeLegacyFvfVertexLayout(GAME_VERTEX_XYZ, vertex.stride, &layout))
+				vertex.authorityFailure || vertex.stride != 3U * sizeof(float))
+				goto invalid_command;
+#if defined(_WIN64)
+			// Only the CPU declaration is invariant. Check both live resources,
+			// authority and the exact stride on every command before using it.
+			static const RenderVertexLayout layout = []() {
+				RenderVertexLayout decoded;
+				if (!DecodeLegacyFvfVertexLayout(GAME_VERTEX_XYZ, 3U * sizeof(float), &decoded))
+					return RenderVertexLayout();
+				return decoded;
+			}();
+			if (layout.stride != vertex.stride)
+#else
+			if (!DecodeLegacyFvfVertexLayout(GAME_VERTEX_XYZ, vertex.stride, &layout))
+#endif
 				goto invalid_command;
 			const RenderMatrix4 &world = *static_cast<const RenderMatrix4 *>(command.input);
 			for (unsigned int i = 0; i < 16; ++i)

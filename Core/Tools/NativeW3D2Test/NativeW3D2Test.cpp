@@ -4,6 +4,7 @@
 #include "nativew3dbufferowner.h"
 #include "nativew3dtextureowner.h"
 #include "Renderer/LegacyRenderState.h"
+#include "Renderer/LegacyFvfLayout.h"
 #include "Renderer/RigidInstancingPolicy.h"
 #include "Renderer/NativeW3DRenderState.h"
 #include "Renderer/ThreadedRenderDevice.h"
@@ -132,6 +133,22 @@ public:
 	static bool HasShadowBindings(const NativeW3D2 *owner, GpuHandle vb,
 		GpuHandle ib, int baseVertex)
 	{
+		// Check every field, including defaults in inactive slots. Object
+		// padding is not part of the declaration contract.
+		RenderVertexLayout expected;
+		const RenderVertexLayout &actual = owner->m_gameVertexLayout;
+		if (!DecodeLegacyFvfVertexLayout(GAME_VERTEX_XYZ, 12U, &expected) ||
+			actual.stride != expected.stride || actual.elementCount != expected.elementCount ||
+			actual.preTransformed != expected.preTransformed)
+			return false;
+		for (unsigned int i = 0; i < RenderVertexLayout::MAX_ELEMENT_COUNT; ++i)
+		{
+			const RenderVertexElement &a = actual.elements[i];
+			const RenderVertexElement &b = expected.elements[i];
+			if (a.semantic != b.semantic || a.semanticIndex != b.semanticIndex ||
+				a.format != b.format || a.byteOffset != b.byteOffset)
+				return false;
+		}
 		return owner->m_gameVertexBound && owner->m_gameIndexBound &&
 			owner->m_gameVertexBuffer == vb && owner->m_gameIndexBuffer == ib &&
 			owner->m_gameVertexStride == 12U && owner->m_gameVertexOffset == 0U &&
