@@ -17,7 +17,13 @@
 #include <vector>
 #include <string>
 #include <limits>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
 
+void NativeSortingRendererTestResetGeometryHits();
+unsigned int NativeSortingRendererTestGeometryHits();
+unsigned long long NativeSortingRendererTestGeometryBytes();
 bool NativeSortingRendererTestRetireAllComplete();
 bool NativeSortingRendererTestRetireMixedPending();
 unsigned int NativeSortingRendererTestLastFlushScratchAllocationCount();
@@ -25,6 +31,7 @@ void NativeSortingRendererTestUseFormerPreparationReference(bool enabled);
 unsigned int NativeSortingRendererTestLastParallelBatches();
 unsigned int NativeSortingRendererTestLastFlushPreparedGrowthCount();
 unsigned long long NativeSortingRendererTestLastFlushWorkspaceCapacityBytes();
+unsigned long long NativeSortingRendererTestLastRetryOrderBytes();
 unsigned long long NativeSortingRendererTestLastOffsetInitializations();
 unsigned long long NativeSortingRendererTestLastOffsetResets();
 void NativeSortingRendererTestPrimeWorkspaceTrimOnNextFlush();
@@ -399,6 +406,42 @@ void QueueMixedSizeScratchReuseFixture(NativeSortingRenderer &renderer)
 		}
 		QueueOne(renderer, shaderBits[node], vertices, indices, 0);
 	}
+}
+
+void TestImmutableDrawStateLifetime()
+{
+	class StateSink : public RecordingSink
+	{
+	public:
+		RenderResult SubmitNativeSortedBatch(const NativeSortedDraw *draws,
+			unsigned int count, const void *vertices, size_t vertexBytes, const void *indices,
+			size_t indexBytes, unsigned int *accepted) override
+		{
+			CHECK(count == 6);
+			if (draws && count == 6)
+			{
+				// One captured source is interleaved with two others after sort.
+				// The three recurring runs share state but retain different ranges.
+				CHECK(&draws[1].state == &draws[3].state &&
+					&draws[1].state == &draws[5].state &&
+					&draws[2].state == &draws[4].state &&
+					&draws[0].state != &draws[1].state &&
+					&draws[1].state != &draws[2].state);
+				CHECK(draws[1].packet.startIndex != draws[3].packet.startIndex &&
+					draws[1].packet.indexCount != draws[5].packet.indexCount);
+			}
+			return RecordingSink::SubmitNativeSortedBatch(draws, count, vertices,
+				vertexBytes, indices, indexBytes, accepted);
+		}
+	};
+	NativeSortingRenderer renderer;
+	StateSink sink;
+	for (unsigned int round = 0; round < 2; ++round)
+	{
+		QueueMixedSizeScratchReuseFixture(renderer);
+		CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+	}
+	CHECK(sink.calls == 2);
 }
 
 void CheckMixedSizeScratchReuseStream(
@@ -787,6 +830,58 @@ void TestFailureAfterFirstChunkRetainsOnlyPendingGeometry()
 	CHECK(renderer.Empty());
 }
 
+#if defined(_M_X64) || defined(__x86_64__)
+void TestRetryKeepsOriginalOrderAcrossFloatingPointChanges()
+{
+	struct RestoreControl
+	{
+		unsigned original = _mm_getcsr();
+		~RestoreControl() { _mm_setcsr(original); }
+	} control;
+
+	struct FailingSink : RecordingSink
+	{
+		RenderResult SubmitNativeSortedBatch(const NativeSortedDraw *, unsigned int,
+			const void *, size_t, const void *, size_t, unsigned int *) override
+		{
+			throw std::bad_alloc();
+		}
+	} outOfMemory;
+
+	// A has a normal z sum whose division by three produces a subnormal.
+	// With flush-to-zero it ties B, so insertion order places A first.
+	std::vector<TestVertex> a(3), b(3);
+	a[0].z = std::numeric_limits<float>::min();
+	const std::vector<unsigned short> indices = {0, 1, 2};
+	NativeSortingRenderer retry, fresh;
+	for (NativeSortingRenderer *renderer : {&retry, &fresh})
+	{
+		QueueOne(*renderer, 101, a, indices, 0);
+		QueueOne(*renderer, 202, b, indices, 0);
+	}
+	RecordingSink sink, reference;
+	sink.failCall = 1;
+	sink.acceptedOnFailure = 1;
+	_mm_setcsr(control.original | 0x1f80u | 0x8000u);
+	CHECK(retry.Flush(sink) == RENDER_RESULT_FAILED && !retry.Empty());
+	CHECK(sink.batches.size() == 1 && sink.batches[0].acceptedDrawCount == 1 &&
+		sink.batches[0].states.size() == 2 && sink.batches[0].states[0] == 101);
+
+	// Under gradual underflow a fresh sort puts B first. Retrying must
+	// still submit B exactly once, even after another failed attempt.
+	_mm_setcsr((control.original | 0x1f80u) & ~0x8040u);
+	CHECK(fresh.Flush(reference) == RENDER_RESULT_OK);
+	CHECK(reference.batches.size() == 1 && reference.batches[0].states.size() == 2 &&
+		reference.batches[0].states[0] == 202);
+	CHECK(retry.Flush(outOfMemory) == RENDER_RESULT_OUT_OF_MEMORY && !retry.Empty());
+	CHECK(NativeSortingRendererTestLastRetryOrderBytes() > 0);
+	CHECK(retry.Flush(sink) == RENDER_RESULT_OK && retry.Empty());
+	CHECK(sink.batches.size() == 2 && sink.batches[1].acceptedDrawCount == 1 &&
+		sink.batches[1].states.size() == 1 && sink.batches[1].states[0] == 202);
+	CHECK(NativeSortingRendererTestLastRetryOrderBytes() == 0);
+}
+#endif
+
 void TestPartialDrawFailureRetryMatchesOneShotOutput()
 {
 	const unsigned short indices[] = {0, 1, 2};
@@ -876,15 +971,19 @@ void TestFlushLocalScratchReuseMixedSizesAndRetry()
 	const unsigned long long retainedAfterFailure =
 		NativeSortingRendererTestLastFlushWorkspaceCapacityBytes();
 	CHECK(retainedAfterFailure <= 24ULL * 1024ULL * 1024ULL);
+	const unsigned long long pendingOrder = NativeSortingRendererTestLastRetryOrderBytes();
+	CHECK(pendingOrder > 0);
 	CHECK(NativeSortingRendererTestLastFlushScratchAllocationCount() == 1);
 	CHECK(NativeSortingRendererTestLastFlushPreparedGrowthCount() == 1);
 
 	retrySink.failCall = 0;
 	CHECK(retryRenderer.Flush(retrySink) == RENDER_RESULT_OK);
 	CHECK(retryRenderer.Empty());
+	// Sorted storage returns to the warmed workspace without a second kernel run.
 	CHECK(NativeSortingRendererTestLastFlushWorkspaceCapacityBytes() ==
-		retainedAfterFailure);
-	CHECK(NativeSortingRendererTestLastFlushScratchAllocationCount() == 1);
+		retainedAfterFailure + pendingOrder);
+	CHECK(NativeSortingRendererTestLastRetryOrderBytes() == 0);
+	CHECK(NativeSortingRendererTestLastFlushScratchAllocationCount() == 0);
 	CHECK(NativeSortingRendererTestLastFlushPreparedGrowthCount() == 0);
 	std::vector<CapturedDraw> retriedDraws;
 	CHECK(CaptureAcceptedDrawStream(retrySink, retriedDraws));
@@ -1462,6 +1561,13 @@ void TestAdjacentSameStateSourcesCoalesceWithoutChangingTriangles()
 		LegacyLogicalState *state = new (&stateStorage) LegacyLogicalState();
 		state->pipeline.shaderBits = commonState.pipeline.shaderBits;
 		PoisonLegacyLightStatePadding(state, poison);
+		const size_t begin = offsetof(LegacyTextureStageState, projectedCoordinates) + sizeof(bool);
+		const size_t end = offsetof(LegacyTextureStageState, textureTransformCount);
+		if (begin < end)
+		{
+			unsigned char *bytes = reinterpret_cast<unsigned char *>(&state->pipeline.textureStages[0]);
+			memset(bytes + begin, poison, end - begin);
+		}
 		if (source == 0)
 			memcpy(firstStateBytes, state, sizeof(*state));
 		else if (source == 1)
@@ -1535,6 +1641,10 @@ void TestAdjacentSameStateCoalescingKeyBoundaries()
 	negativeZeroState.constants.world.values[1] = -0.0f;
 	CheckKeyDifferenceKeepsSeparateDraws(positiveZeroState, packet,
 		negativeZeroState, packet);
+
+	LegacyLogicalState lastSamplerChange = state;
+	lastSamplerChange.pipeline.textureStages[LEGACY_TEXTURE_STAGE_COUNT - 1].sampler.borderColor.w = -0.0f;
+	CheckKeyDifferenceKeepsSeparateDraws(state, packet, lastSamplerChange, packet);
 
 	LegacyLogicalState stateTextureMaskChange = state;
 	stateTextureMaskChange.texturePresenceMask = 1;
@@ -2386,13 +2496,16 @@ void TestDrawReserveHintRetainsCoalescedCapacityAndExactRetryBytes()
 {
 	const unsigned long long budget = 24ULL * 1024ULL * 1024ULL;
 	const unsigned int maximumChunkTriangles = 65535U / 3U;
-	const unsigned long long threshold = budget / sizeof(NativeSortedDraw) + 1;
+	// The former upper-bound reserve budgets one packet and one complete
+	// state for every triangle. Both vectors count toward the live budget.
+	const size_t bytesPerDraw = sizeof(NativeSortedDraw) + sizeof(LegacyLogicalState);
+	const unsigned long long threshold = budget / bytesPerDraw + 1;
 	CHECK(threshold + 1 <= maximumChunkTriangles);
 	if (threshold + 1 > maximumChunkTriangles)
 		return;
 	const unsigned int triangleCount = static_cast<unsigned int>(threshold);
 	CHECK(static_cast<unsigned long long>(triangleCount + 1) *
-		sizeof(NativeSortedDraw) > budget);
+		bytesPerDraw > budget);
 
 	NativeSortingRenderer formerRenderer, hintRenderer;
 	RecordingSink formerSink, hintSink;
@@ -2414,7 +2527,7 @@ void TestDrawReserveHintRetainsCoalescedCapacityAndExactRetryBytes()
 	CHECK(hintRenderer.Empty());
 	const unsigned long long warmDrawBytes = NativeSortingRendererTestLastPostTrimDrawBytes();
 	const unsigned long long warmWorkspaceBytes = NativeSortingRendererTestLastFlushWorkspaceCapacityBytes();
-	CHECK(warmDrawBytes >= 2 * sizeof(NativeSortedDraw));
+	CHECK(warmDrawBytes >= 2 * bytesPerDraw);
 	CHECK(NativeSortingRendererTestLastPreTrimDrawBytes() == warmDrawBytes);
 	CHECK(NativeSortingRendererTestLastPreTrimCapacityBytes() ==
 		NativeSortingRendererTestLastIndependentPreTrimCapacityBytes());
@@ -2469,14 +2582,287 @@ void TestDrawReserveHintRetainsCoalescedCapacityAndExactRetryBytes()
 	CHECK(SameAcceptedDrawStream(expected, actual));
 }
 
+
+void MakePoolFixture(std::vector<TestVertex> &vertices,
+	std::vector<unsigned short> &indices, unsigned int count, float depth,
+	unsigned int color)
+{
+	vertices.resize(count);
+	indices.resize(count);
+	for (unsigned int i = 0; i < count; ++i)
+	{
+		vertices[i].x = static_cast<float>(i);
+		vertices[i].y = static_cast<float>(color & 255U);
+		vertices[i].z = depth;
+		vertices[i].color = color + i;
+		indices[i] = static_cast<unsigned short>(i);
+	}
+}
+
+void CheckSinglePoolBatch(const RecordingSink &sink, unsigned int state,
+	const std::vector<TestVertex> &vertices,
+	const std::vector<unsigned short> &indices)
+{
+	CHECK(sink.batches.size() == 1);
+	if (sink.batches.size() != 1) return;
+	const CapturedBatch &batch = sink.batches[0];
+	CHECK(batch.states.size() == 1 && batch.states[0] == state);
+	CHECK(batch.indices == indices);
+	CHECK(batch.vertices.size() == vertices.size() * sizeof(TestVertex));
+	if (batch.vertices.size() == vertices.size() * sizeof(TestVertex))
+		CHECK(memcmp(batch.vertices.data(), vertices.data(), batch.vertices.size()) == 0);
+}
+
+void TestGeometryPoolReuseAndClear()
+{
+	std::vector<TestVertex> large, small;
+	std::vector<unsigned short> largeIndices, smallIndices;
+	MakePoolFixture(large, largeIndices, 12, 1.0f, 0x11220000U);
+	MakePoolFixture(small, smallIndices, 3, 2.0f, 0x33440000U);
+	const std::vector<TestVertex> expected = small;
+	NativeSortingRenderer renderer;
+	RecordingSink first, reused;
+	QueueOne(renderer, 1, large, largeIndices, 0);
+	CHECK(renderer.Flush(first) == RENDER_RESULT_OK && renderer.Empty());
+	CHECK(NativeSortingRendererTestGeometryBytes() >=
+		large.size() * sizeof(TestVertex) + largeIndices.size() * sizeof(unsigned short));
+	NativeSortingRendererTestResetGeometryHits();
+	QueueOne(renderer, 2, small, smallIndices, 0);
+	CHECK(NativeSortingRendererTestGeometryHits() == 2);
+	// Reused buffers must contain only the new snapshot, despite both a
+	// smaller upload and mutation of the caller's source after Queue.
+	memset(small.data(), 0, small.size() * sizeof(TestVertex));
+	CHECK(renderer.Flush(reused) == RENDER_RESULT_OK && renderer.Empty());
+	CheckSinglePoolBatch(reused, 2, expected, smallIndices);
+
+	NativeSortingRenderer cleared;
+	RecordingSink afterClear;
+	QueueOne(cleared, 3, large, largeIndices, 0);
+	cleared.Clear();
+	CHECK(cleared.Empty());
+	CHECK(NativeSortingRendererTestGeometryBytes() > 0);
+	NativeSortingRendererTestResetGeometryHits();
+	QueueOne(cleared, 4, expected, smallIndices, 0);
+	CHECK(NativeSortingRendererTestGeometryHits() == 2);
+	CHECK(cleared.Flush(afterClear) == RENDER_RESULT_OK && cleared.Empty());
+	CheckSinglePoolBatch(afterClear, 4, expected, smallIndices);
+}
+
+void TestGeometryPoolPartialFailureAndRetry()
+{
+	std::vector<TestVertex> first, pending, tail;
+	std::vector<unsigned short> firstIndices, pendingIndices, tailIndices;
+	MakePoolFixture(first, firstIndices, 3, 1.0f, 0x11000000U);
+	MakePoolFixture(pending, pendingIndices, 6, 2.0f, 0x22000000U);
+	MakePoolFixture(tail, tailIndices, 6, 3.0f, 0x33000000U);
+	NativeSortingRenderer reference;
+	RecordingSink expectedSink;
+	QueueOne(reference, 11, first, firstIndices, 0);
+	QueueOne(reference, 22, pending, pendingIndices, 0);
+	QueueOne(reference, 33, tail, tailIndices, 0);
+	CHECK(reference.Flush(expectedSink) == RENDER_RESULT_OK);
+
+	NativeSortingRenderer renderer;
+	RecordingSink actualSink;
+	QueueOne(renderer, 11, first, firstIndices, 0);
+	QueueOne(renderer, 22, pending, pendingIndices, 0);
+	actualSink.failCall = 1;
+	actualSink.acceptedOnFailure = 1;
+	CHECK(renderer.Flush(actualSink) == RENDER_RESULT_FAILED && !renderer.Empty());
+	CHECK(NativeSortingRendererTestGeometryBytes() == 0);
+	CHECK(actualSink.batches.size() == 1 && actualSink.batches[0].acceptedDrawCount == 1);
+	NativeSortingRendererTestResetGeometryHits();
+	QueueOne(renderer, 33, tail, tailIndices, 0);
+	// The unacknowledged source is the only one large enough for this Queue.
+	CHECK(NativeSortingRendererTestGeometryHits() == 0);
+	memset(pending.data(), 0, pending.size() * sizeof(TestVertex));
+	actualSink.failCall = 0;
+	CHECK(renderer.Flush(actualSink) == RENDER_RESULT_OK && renderer.Empty());
+	std::vector<CapturedDraw> expected, actual;
+	CHECK(CaptureAcceptedTriangleStream(expectedSink, expected));
+	CHECK(CaptureAcceptedTriangleStream(actualSink, actual));
+	CHECK(expected.size() == 5 && SameAcceptedDrawStream(expected, actual));
+	NativeSortingRendererTestResetGeometryHits();
+	QueueOne(renderer, 44, tail, tailIndices, 0);
+	CHECK(NativeSortingRendererTestGeometryHits() == 2);
+	renderer.Clear();
+}
+
+void TestGeometryPoolOversizeAndBudget()
+{
+	const unsigned long long limit = 4ULL * 1024ULL * 1024ULL;
+	const std::vector<unsigned short> triangle = {0, 1, 2};
+	std::vector<TestVertex> small(3), bigVertices(4097); // 65552 bytes
+	std::vector<unsigned short> bigIndices(32769); // 65538 bytes, whole triangles
+	for (size_t i = 0; i < bigIndices.size(); ++i)
+		bigIndices[i] = static_cast<unsigned short>(i % 3);
+	{
+		NativeSortingRenderer renderer;
+		QueueOne(renderer, 1, bigVertices, triangle, 0);
+		renderer.Clear();
+		CHECK(NativeSortingRendererTestGeometryBytes() <= 64ULL * 1024ULL);
+		NativeSortingRendererTestResetGeometryHits();
+		QueueOne(renderer, 2, bigVertices, triangle, 0);
+		CHECK(NativeSortingRendererTestGeometryHits() == 1); // only the IB
+		renderer.Clear();
+	}
+	{
+		NativeSortingRenderer renderer;
+		QueueOne(renderer, 1, small, bigIndices, 0);
+		renderer.Clear();
+		CHECK(NativeSortingRendererTestGeometryBytes() <= 64ULL * 1024ULL);
+		NativeSortingRendererTestResetGeometryHits();
+		QueueOne(renderer, 2, small, bigIndices, 0);
+		CHECK(NativeSortingRendererTestGeometryHits() == 1); // only the VB
+		renderer.Clear();
+	}
+	{
+		// More than 4 MiB of eligible, simultaneously live geometry. Clear
+		// retires it all at once, exercising the aggregate cache ceiling.
+		const unsigned int count = 160;
+		std::vector<TestVertex> medium(2048);
+		CHECK(static_cast<unsigned long long>(count) * medium.size() *
+			sizeof(TestVertex) > limit);
+		NativeSortingRenderer renderer;
+		for (unsigned int i = 0; i < count; ++i)
+			QueueOne(renderer, i, medium, triangle, 0);
+		renderer.Clear();
+		CHECK(renderer.Empty());
+		CHECK(NativeSortingRendererTestGeometryBytes() > 0);
+		CHECK(NativeSortingRendererTestGeometryBytes() <= limit);
+		NativeSortingRendererTestResetGeometryHits();
+		QueueOne(renderer, 999, medium, triangle, 0);
+		CHECK(NativeSortingRendererTestGeometryHits() > 0);
+		renderer.Clear();
+		CHECK(NativeSortingRendererTestGeometryBytes() <= limit);
+	}
+}
+
+class ReentrantGeometryPoolSink : public RecordingSink
+{
+public:
+	explicit ReentrantGeometryPoolSink(NativeSortingRenderer &renderer, bool clearBeforeQueue = false)
+		: owner(renderer), queued(false), clearFirst(clearBeforeQueue) {}
+	RenderResult SubmitNativeSortedPassBatch(const NativeSortedPass &pass,
+		const NativeSortedDraw *draws, unsigned int drawCount,
+		const void *vertices, size_t vertexBytes, const void *indices,
+		size_t indexBytes, unsigned int *accepted) override
+	{
+		if (!queued)
+		{
+			queued = true;
+			CHECK(drawCount == 1 && draws != 0 && vertices != 0 && indices != 0);
+			if (drawCount != 1 || draws == 0 || vertices == 0 || indices == 0)
+				return RENDER_RESULT_INVALID_ARGUMENT;
+			const NativeSortedPass savedPass = pass;
+			const unsigned int savedState = draws[0].state.pipeline.shaderBits;
+			const NativeDrawPacket savedPacket = draws[0].packet;
+			const unsigned char *vb = static_cast<const unsigned char *>(vertices);
+			const unsigned char *ib = static_cast<const unsigned char *>(indices);
+			const std::vector<unsigned char> savedVertices(vb, vb + vertexBytes);
+			const std::vector<unsigned char> savedIndices(ib, ib + indexBytes);
+			// Exercise both vector growth and Clear while the sink still holds
+			// the current draw, geometry, and pass references.
+			if (clearFirst) owner.Clear();
+			const unsigned int count = clearFirst ? 1U : 128U;
+			for (unsigned int i = 0; i < count; ++i)
+			{
+				NativeSortedPass next = savedPass;
+				next.identity = 10000 + i;
+				next.viewport.x = static_cast<int>(i);
+				QueueCapturedPassTriangle(owner, next, 50000 + i, 10.0f);
+			}
+			CHECK(pass.captured == savedPass.captured && pass.identity == savedPass.identity);
+			CHECK(pass.target.color.resource == savedPass.target.color.resource);
+			CHECK(pass.viewport.x == savedPass.viewport.x && pass.viewport.width == savedPass.viewport.width);
+			CHECK(draws[0].state.pipeline.shaderBits == savedState);
+			CHECK(draws[0].packet.vertexCount == savedPacket.vertexCount &&
+				draws[0].packet.indexCount == savedPacket.indexCount &&
+				draws[0].packet.vertexOffset == savedPacket.vertexOffset &&
+				draws[0].packet.startIndex == savedPacket.startIndex);
+			CHECK(memcmp(vertices, savedVertices.data(), vertexBytes) == 0);
+			CHECK(memcmp(indices, savedIndices.data(), indexBytes) == 0);
+		}
+		passIds.push_back(pass.identity);
+		return RecordingSink::SubmitNativeSortedBatch(draws, drawCount, vertices,
+			vertexBytes, indices, indexBytes, accepted);
+	}
+	NativeSortingRenderer &owner;
+	bool queued;
+	bool clearFirst;
+	std::vector<NativeW3DSubmissionSequence> passIds;
+};
+
+void TestGeometryPoolReentrantQueue()
+{
+	NativeSortingRenderer renderer;
+	NativeSortedPass pass;
+	pass.captured = true;
+	pass.identity = 77;
+	pass.target.useBackBufferColor = false;
+	pass.target.hasColor = true;
+	pass.target.color.resource = GpuHandle(17, 3);
+	pass.viewport = RenderViewport(9, 5, 256, 256, .125f, .875f);
+	QueueCapturedPassTriangle(renderer, pass, 42, 1.0f);
+	ReentrantGeometryPoolSink sink(renderer);
+	for (unsigned int attempt = 0; attempt < 3 && !renderer.Empty(); ++attempt)
+		CHECK(renderer.Flush(sink) == RENDER_RESULT_OK);
+	CHECK(renderer.Empty() && sink.queued);
+	CHECK(sink.batches.size() == 129 && sink.passIds.size() == 129);
+	for (size_t i = 0; i < sink.batches.size() && i < sink.passIds.size(); ++i)
+	{
+		const CapturedBatch &batch = sink.batches[i];
+		CHECK(batch.states.size() == 1 && batch.acceptedDrawCount == 1);
+		if (batch.states.size() == 1)
+			CHECK(batch.states[0] == (i == 0 ? 42 : 50000 + i - 1));
+		CHECK(sink.passIds[i] == (i == 0 ? 77 : 10000 + i - 1));
+	}
+}
+
+void TestGeometryPoolReentrantClear()
+{
+	NativeSortingRenderer renderer;
+	NativeSortedPass pass;
+	pass.captured = true;
+	pass.identity = 77;
+	pass.target.useBackBufferColor = false;
+	pass.target.hasColor = true;
+	pass.target.color.resource = GpuHandle(17, 3);
+	pass.viewport = RenderViewport(9, 5, 256, 256, .125f, .875f);
+	QueueCapturedPassTriangle(renderer, pass, 42, 1.0f);
+	ReentrantGeometryPoolSink sink(renderer, true);
+	CHECK(renderer.Flush(sink) == RENDER_RESULT_OK);
+	CHECK(sink.queued && !renderer.Empty());
+	CHECK(sink.batches.size() == 1 && sink.passIds.size() == 1);
+	if (sink.batches.size() == 1 && sink.passIds.size() == 1)
+	{
+		CHECK(sink.passIds[0] == 77);
+		CHECK(sink.batches[0].states.size() == 1 && sink.batches[0].states[0] == 42);
+	}
+	CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+	CHECK(sink.batches.size() == 2 && sink.passIds.size() == 2);
+	if (sink.batches.size() == 2 && sink.passIds.size() == 2)
+	{
+		CHECK(sink.passIds[1] == 10000);
+		CHECK(sink.batches[1].states.size() == 1 && sink.batches[1].states[0] == 50000);
+	}
+}
+
+
 int main()
 {
 	// Keep this focused test within the project validation budget even when the
 	// host exposes more logical processors.
 	rts::JobSystem::setStartupWorkerCount(6);
+	TestGeometryPoolReuseAndClear();
+	TestGeometryPoolPartialFailureAndRetry();
+	TestGeometryPoolOversizeAndBudget();
+	TestGeometryPoolReentrantQueue();
+	TestGeometryPoolReentrantClear();
 	TestSortedFirstOrigin();
 	TestNonfiniteDepthSnapshot();
 	TestDepthSnapshotMissingBounds();
+	TestImmutableDrawStateLifetime();
 	TestDrawReserveHintRetainsCoalescedCapacityAndExactRetryBytes();
 	TestBoundedPreparationBatchesMatchFormerPreparationStream();
 	TestNodeOrderingAndFlushBoundary();
@@ -2486,6 +2872,9 @@ int main()
 	TestSameSubmissionTrianglesBeforeIncompatibleSubmission();
 	TestFailureAfterFirstChunkRetainsOnlyPendingGeometry();
 	TestPartialDrawFailureRetryMatchesOneShotOutput();
+#if defined(_M_X64) || defined(__x86_64__)
+	TestRetryKeepsOriginalOrderAcrossFloatingPointChanges();
+#endif
 	TestFlushLocalScratchReuseMixedSizesAndRetry();
 	TestFlushWorkspaceReusePreservesRepeatedBatchBytes();
 	TestActualWorkspaceTrimPreservesNormalAndPartialRetryBytes();

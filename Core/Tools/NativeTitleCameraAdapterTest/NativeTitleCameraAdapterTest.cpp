@@ -180,6 +180,9 @@ public:
 					*static_cast<const rts::render::RenderMatrix4 *>(command.input);
 		}
 		++commandCount;
+		if (rejectTextureFilters && command.type ==
+			rts::render::GAME_RENDER_COMMAND_SET_TEXTURE_FILTERS)
+			return rts::render::RENDER_RESULT_FAILED;
 		if (command.type == rts::render::GAME_RENDER_COMMAND_GET_TRANSFORM &&
 			command.output != 0 && command.outputBytes == sizeof(transformReply))
 			*static_cast<rts::render::RenderMatrix4 *>(command.output) = transformReply;
@@ -207,6 +210,7 @@ public:
 	unsigned int snapshots;
 	unsigned int anisotropyCount = 0;
 	bool anisotropyValid = true;
+	bool rejectTextureFilters = false;
 	unsigned int viewportCount;
 	unsigned int commandCount;
 	unsigned int failures;
@@ -460,6 +464,34 @@ int TestNativeTextureApplyBoundary(CameraOutputSink *sink)
 		sink->lastFailure == rts::render::RENDER_RESULT_INVALID_ARGUMENT &&
 		sink->commandCount == 0,
 		"native texture binding preserves legitimate acquisition failures after Apply");
+	return result;
+}
+
+int TestTextureFilterSubmission(CameraOutputSink *sink)
+{
+	using namespace rts::render;
+	TextureFilterClass filter;
+	sink->ResetObservations();
+	filter.Apply(2);
+	int result = Check(sink->commandCount == 5 && sink->failures == 0 &&
+		sink->commandTypes[0] == GAME_RENDER_COMMAND_SET_TEXTURE_STAGE_STATE,
+		"standalone filtering retains the individual setters");
+	NativeGameRenderOwnerScope scope;
+	sink->ResetObservations();
+	result |= Check(!TrySetGameTextureFilters(2, ~0U, 0, 0, true, false) &&
+		sink->commandCount == 0, "malformed filters request fallback before dispatch");
+	filter.Apply(2);
+	result |= Check(sink->commandCount == 1 && sink->failures == 0 &&
+		sink->commandTypes[0] == GAME_RENDER_COMMAND_SET_TEXTURE_FILTERS &&
+		sink->commandSlots[0] == 2, "pinned filtering emits one command at its original stage");
+	sink->ResetObservations();
+	sink->rejectTextureFilters = true;
+	filter.Apply(2);
+	sink->rejectTextureFilters = false;
+	result |= Check(sink->commandCount == 1 && sink->failures == 1 &&
+		sink->lastFailure == RENDER_RESULT_FAILED,
+		"an owner rejection is reported without replaying the individual setters");
+	sink->ResetObservations();
 	return result;
 }
 
@@ -1645,6 +1677,7 @@ int main()
 		result |= TestCameraClipConstruction(&sink);
 		result |= TestMaterialMapperSubmission(&sink);
 		result |= TestNativeTextureApplyBoundary(&sink);
+		result |= TestTextureFilterSubmission(&sink);
 		result |= TestTransformConvention(&sink);
 		result |= TestShaderCacheAndDisabledAnisotropy(&sink);
 		{

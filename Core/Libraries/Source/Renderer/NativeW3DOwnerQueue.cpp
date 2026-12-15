@@ -15,6 +15,12 @@ namespace render
 {
 namespace
 {
+#ifdef _WIN64
+using OwnerQueryState = unsigned long long;
+constexpr OwnerQueryState OwnerQueryAccepting = 1ULL << 32;
+constexpr OwnerQueryState OwnerQueryBound = 1ULL << 33;
+#endif
+
 #ifdef _WIN32
 typedef unsigned long QueueThreadId;
 
@@ -348,6 +354,10 @@ RenderResult NativeW3DOwnerQueue::BindOwner()
 	{
 		m_impl->owner = currentThread;
 		m_impl->ownerBound = true;
+#ifdef _WIN64
+		m_ownerQueryState.store(OwnerQueryBound | OwnerQueryAccepting |
+			currentThread, std::memory_order_release);
+#endif
 		return RENDER_RESULT_OK;
 	}
 	return SameQueueThread(m_impl->owner, currentThread) ?
@@ -434,6 +444,10 @@ RenderResult NativeW3DOwnerQueue::Close()
 		return RENDER_RESULT_INVALID_ARGUMENT;
 	}
 	m_impl->accepting = false;
+#ifdef _WIN64
+	m_ownerQueryState.store(OwnerQueryBound | currentThread,
+		std::memory_order_release);
+#endif
 	return RENDER_RESULT_OK;
 }
 
@@ -572,6 +586,12 @@ RenderResult NativeW3DOwnerQueue::Drain(unsigned int maxCommands,
 
 bool NativeW3DOwnerQueue::IsOwnerThread() const
 {
+#ifdef _WIN64
+	const QueueThreadId currentThread = CurrentQueueThreadId();
+	const OwnerQueryState state =
+		m_ownerQueryState.load(std::memory_order_acquire);
+	return (state & ~OwnerQueryAccepting) == (OwnerQueryBound | currentThread);
+#else
 	if (m_impl == 0 || !m_impl->lock.IsInitialized())
 	{
 		return false;
@@ -579,10 +599,17 @@ bool NativeW3DOwnerQueue::IsOwnerThread() const
 	const QueueThreadId currentThread = CurrentQueueThreadId();
 	ScopedQueueLock lock(m_impl->lock);
 	return m_impl->ownerBound && SameQueueThread(m_impl->owner, currentThread);
+#endif
 }
 
 bool NativeW3DOwnerQueue::IsOwnerAccepting() const
 {
+#ifdef _WIN64
+	const QueueThreadId currentThread = CurrentQueueThreadId();
+	const OwnerQueryState state =
+		m_ownerQueryState.load(std::memory_order_acquire);
+	return state == (OwnerQueryBound | OwnerQueryAccepting | currentThread);
+#else
 	if (m_impl == 0 || !m_impl->lock.IsInitialized())
 	{
 		return false;
@@ -591,6 +618,7 @@ bool NativeW3DOwnerQueue::IsOwnerAccepting() const
 	ScopedQueueLock lock(m_impl->lock);
 	return m_impl->ownerBound && SameQueueThread(m_impl->owner, currentThread) &&
 		m_impl->accepting;
+#endif
 }
 
 bool NativeW3DOwnerQueue::IsBound() const

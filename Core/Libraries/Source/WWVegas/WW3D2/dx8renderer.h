@@ -130,7 +130,10 @@ public:
 		WWASSERT(pass >= 0 && pass < MAX_PASSES);
 		WWASSERT(category != nullptr);
 		WWASSERT(texture_category_list[pass].Contains(category));
-		visible_texture_category_list[pass].Add(category);
+		TextureCategoryList &visibleCategories = visible_texture_category_list[pass];
+		// Repeated tasks for the most recently queued category need no list insertion.
+		if (visibleCategories.Peek_Head() != category)
+			visibleCategories.Add(category);
 		AnythingToRender = true;
 	}
 

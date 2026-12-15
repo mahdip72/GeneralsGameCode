@@ -29,6 +29,13 @@ public:
 	{
 		return state->Device() == 0 && state->Context() == 0;
 	}
+	static bool HasState(const NativeW3DRenderState *state, unsigned int generation,
+		unsigned int backendEpoch, unsigned int bufferEpoch, bool attached)
+	{
+		return state->Generation() == generation && state->BackendEpoch() == backendEpoch &&
+			state->BufferEpoch() == bufferEpoch && (state->Device() != 0) == attached &&
+			(state->Context() != 0) == attached;
+	}
 	static bool IsOperational(const NativeW3DRenderState *state)
 	{
 		return state->IsOperational();
@@ -101,12 +108,22 @@ struct WrongOwnerRequest
 	rts::render::RenderResult enqueueResult;
 	unsigned int drained;
 	bool operational;
+	bool isolated;
 };
 
 DWORD WINAPI DrainFromWrongOwner(void *parameter)
 {
 	WrongOwnerRequest *request = static_cast<WrongOwnerRequest *>(parameter);
 	request->drained = 0;
+	// A foreign producer can own an independent queue. Its affinity must
+	// never grant access to this state or its generations.
+	rts::render::NativeW3DOwnerQueue localQueue(1);
+	request->isolated = localQueue.BindOwner() == rts::render::RENDER_RESULT_OK &&
+		localQueue.IsOwnerAccepting() && !request->state->IsOwnerThread() &&
+		rts::render::NativeW3DRecoveryTestAccess::HasState(request->state, 0, 0, 0, false) &&
+		localQueue.Close() == rts::render::RENDER_RESULT_OK &&
+		localQueue.IsOwnerThread() && !localQueue.IsOwnerAccepting() &&
+		!request->state->IsOwnerThread();
 	request->operational =
 		rts::render::NativeW3DRecoveryTestAccess::IsOperational(request->state);
 	request->drainResult = request->state->DrainCleanup(0, &request->drained);
@@ -155,6 +172,7 @@ int main()
 	wrongOwner.drainResult = rts::render::RENDER_RESULT_OK;
 	wrongOwner.drained = 0;
 	wrongOwner.operational = true;
+	wrongOwner.isolated = false;
 	wrongOwner.producerToken = producerToken;
 	wrongOwner.enqueueResult = rts::render::RENDER_RESULT_FAILED;
 	HANDLE thread = CreateThread(0, 0, DrainFromWrongOwner, &wrongOwner, 0, 0);
@@ -163,6 +181,9 @@ int main()
 	{
 		WaitForSingleObject(thread, INFINITE);
 		CloseHandle(thread);
+		result |= Check(wrongOwner.isolated &&
+			rts::render::NativeW3DRecoveryTestAccess::HasState(state, 1, 2, 2, true),
+			"foreign owner sees no backend or epochs and cannot disturb the original owner");
 		result |= Check(wrongOwner.drainResult == rts::render::RENDER_RESULT_INVALID_ARGUMENT &&
 			wrongOwner.drained == 0 && !wrongOwner.operational,
 			"only the state owner may drain backend cleanup");
@@ -184,7 +205,8 @@ int main()
 	result |= Check(state->BeginShutdown() == rts::render::RENDER_RESULT_OK &&
 		!state->IsAcceptingCleanup() &&
 		!rts::render::NativeW3DRecoveryTestAccess::IsOperational(state) &&
-		!rts::render::NativeW3DRecoveryTestAccess::IsBackendDetached(state),
+		!rts::render::NativeW3DRecoveryTestAccess::IsBackendDetached(state) &&
+		rts::render::NativeW3DRecoveryTestAccess::HasState(state, 1, 2, 2, true),
 		"shutdown closes cleanup admission before backend destruction");
 	result |= Check(state->DrainCleanup(0, &drained) == rts::render::RENDER_RESULT_OK &&
 		drained == 2 && stats.commandCount == 1 && stats.releaseCount == 1 &&
@@ -206,7 +228,8 @@ int main()
 	result |= Check(rts::render::NativeW3DRecoveryTestAccess::DetachSentinelBackend(state) ==
 		rts::render::RENDER_RESULT_OK &&
 		rts::render::NativeW3DRecoveryTestAccess::IsBackendDetached(state) &&
-		!rts::render::NativeW3DRecoveryTestAccess::IsOperational(state),
+		!rts::render::NativeW3DRecoveryTestAccess::IsOperational(state) &&
+		rts::render::NativeW3DRecoveryTestAccess::HasState(state, 2, 3, 3, false),
 		"closed state detaches its backend after accepted cleanup has drained");
 	state->Release();
 

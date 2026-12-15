@@ -236,11 +236,6 @@ RenderResult NativeW3DRenderState::DrainCleanup(unsigned int maxCommands,
 	return result;
 }
 
-bool NativeW3DRenderState::IsOwnerThread() const
-{
-	return m_cleanup.IsOwnerThread();
-}
-
 bool NativeW3DRenderState::IsAcceptingCleanup() const
 {
 	return m_cleanup.IsAccepting();
@@ -265,37 +260,6 @@ void NativeW3DRenderState::MarkBackendTerminal()
 bool NativeW3DRenderState::IsBackendTerminal() const
 {
 	return ReadAtomic(&m_backendTerminal) != 0;
-}
-
-bool NativeW3DRenderState::IsOperational() const
-{
-	return m_cleanup.IsOwnerAccepting() && m_device != 0 &&
-		m_context != 0;
-}
-
-unsigned int NativeW3DRenderState::Generation() const
-{
-	return IsOwnerThread() ? m_generation : 0;
-}
-
-unsigned int NativeW3DRenderState::BackendEpoch() const
-{
-	return IsOwnerThread() ? m_backendEpoch : 0;
-}
-
-unsigned int NativeW3DRenderState::BufferEpoch() const
-{
-	return IsOwnerThread() ? m_bufferEpoch : 0;
-}
-
-IRenderDevice *NativeW3DRenderState::Device() const
-{
-	return IsOwnerThread() ? m_device : 0;
-}
-
-IRenderContext *NativeW3DRenderState::Context() const
-{
-	return IsOwnerThread() ? m_context : 0;
 }
 }
 }

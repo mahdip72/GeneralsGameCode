@@ -513,6 +513,49 @@ int RunDynamicBufferPoolWrapContract(FakeRenderDevice &device)
 	const unsigned short maxCount = static_cast<unsigned short>(65535U);
 
 	DynamicVBAccessClass::_Deinit();
+	result |= Check(!DynamicVBAccessClass::Can_Append_Sorted_Vertices(4),
+		"the first sorted emitter must establish the buffer");
+	{
+		DynamicVBAccessClass seed(BUFFER_TYPE_DYNAMIC_SORTING,
+			dynamic_fvf_type, 4096);
+		result |= Check(seed.Is_Valid() &&
+			!DynamicVBAccessClass::Can_Append_Sorted_Vertices(4),
+			"no merge while a sorted reservation is active");
+	}
+	result |= Check(DynamicVBAccessClass::Can_Append_Sorted_Vertices(904) &&
+		!DynamicVBAccessClass::Can_Append_Sorted_Vertices(908) &&
+		!DynamicVBAccessClass::Can_Append_Sorted_Vertices(0),
+		"exact fit can merge, growth retains the emitter boundary");
+	{
+		DynamicVBAccessClass grow(BUFFER_TYPE_DYNAMIC_SORTING, dynamic_fvf_type, 908);
+		result |= Check(grow.Is_Valid() && grow.Get_Vertex_Buffer_Offset() == 0,
+			"a separate allocation restarts the offset on growth");
+	}
+	DynamicVBAccessClass::_Reset(false);
+	{
+		DynamicVBAccessClass fill(BUFFER_TYPE_DYNAMIC_SORTING, dynamic_fvf_type,
+			static_cast<unsigned short>(maxCount - 4));
+		result |= Check(fill.Is_Valid(), "fill sorted pool to the last four vertices");
+	}
+	{
+		DynamicVBAccessClass rejected(BUFFER_TYPE_DYNAMIC_SORTING, dynamic_fvf_type, 8);
+		result |= Check(!rejected.Is_Valid(), "independent overflow rejects the large emitter");
+	}
+	{
+		DynamicVBAccessClass last(BUFFER_TYPE_DYNAMIC_SORTING, dynamic_fvf_type, 4);
+		result |= Check(last.Is_Valid(), "a later smaller emitter still fits after overflow");
+	}
+	DynamicVBAccessClass::_Reset(false);
+	{
+		DynamicVBAccessClass fill(BUFFER_TYPE_DYNAMIC_SORTING, dynamic_fvf_type,
+			static_cast<unsigned short>(maxCount - 4));
+		result |= Check(fill.Is_Valid(), "refill existing pool without growth");
+	}
+	result |= Check(DynamicVBAccessClass::Can_Append_Sorted_Vertices(4) &&
+		!DynamicVBAccessClass::Can_Append_Sorted_Vertices(8) &&
+		!DynamicVBAccessClass::Can_Append_Sorted_Vertices(~0U),
+		"a merged overflow must preserve the first fitting emitter");
+	DynamicVBAccessClass::_Deinit();
 	{
 		DynamicVBAccessClass seed(BUFFER_TYPE_DYNAMIC_DX8,
 			dynamic_fvf_type, 1);

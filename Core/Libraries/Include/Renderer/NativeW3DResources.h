@@ -74,6 +74,17 @@ enum NativeW3DContentAuthority
 	NATIVE_W3D_CONTENT_GPU_RENDER_TARGET
 };
 
+// Binding metadata says nothing about the initialized byte range. The draw
+// must still acquire its exact range from the current attachment.
+struct NativeW3DBufferBinding
+{
+	NativeW3DBufferBinding() : binding(0), stride(0), authorityFailure(false) {}
+
+	unsigned int binding;
+	unsigned int stride;
+	bool authorityFailure;
+};
+
 struct NativeW3DBufferDescription
 {
 	NativeW3DBufferDescription();
@@ -270,6 +281,9 @@ public:
 	bool RetireTexture(NativeW3DTextureHandle handle);
 	bool IsOwnerThread() const;
 	bool IsValid(GpuHandle handle) const;
+	// A live slot may have failed content. Report this separately so the
+	// buffer owner can latch it without changing command binding semantics.
+	bool QueryBufferBinding(GpuHandle handle, NativeW3DBufferBinding &binding) const;
 	// A resource handle can remain structurally live after an asynchronous
 	// upload failure.  This predicate distinguishes that failed authority from
 	// an intentionally range-authoritative dynamic buffer.

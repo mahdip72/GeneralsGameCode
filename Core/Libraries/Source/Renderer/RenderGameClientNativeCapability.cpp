@@ -112,6 +112,11 @@ void SetGameRenderClientNativeOwner(IGameRenderClientNativeOwner *owner)
 }
 
 NativeGameRenderOwnerScope::NativeGameRenderOwnerScope() :
+	NativeGameRenderOwnerScope(WaitForOwner)
+{
+}
+
+NativeGameRenderOwnerScope::NativeGameRenderOwnerScope(PinMode mode) :
 	m_owner(0), m_locked(false)
 {
 	// One recursive gate level belongs to all live same-thread command pins,
@@ -120,7 +125,12 @@ NativeGameRenderOwnerScope::NativeGameRenderOwnerScope() :
 	if (g_native_owner_pin_depth == (std::numeric_limits<unsigned int>::max)())
 		throw std::overflow_error("native render owner pin depth overflow");
 	if (g_native_owner_pin_depth == 0)
-		g_native_owner_mutex.lock();
+	{
+		if (mode == WaitForOwner)
+			g_native_owner_mutex.lock();
+		else if (!g_native_owner_mutex.try_lock())
+			return;
+	}
 	m_owner = g_native_owner_atomic.load(std::memory_order_acquire);
 	++g_native_owner_pin_depth;
 	m_locked = true;
@@ -194,7 +204,7 @@ bool IsNativeGameRendererActive()
 {
 	NativeGameRenderOwnerScope scope;
 	IGameRenderClientNativeOwner *owner = scope.Get();
-	return owner != 0 && owner->IsInitialized() && owner->IsOperational();
+	return owner != 0 && owner->IsReadyForRendering();
 }
 
 bool IsGameRendererInitialized()
@@ -255,7 +265,7 @@ bool IsGameTextureFormatSupported(WW3DFormat format)
 	}
 	NativeGameRenderOwnerScope scope;
 	IGameRenderClientNativeOwner *owner = scope.Get();
-	return owner != 0 && owner->IsInitialized() && owner->IsOperational() &&
+	return owner != 0 && owner->IsReadyForRendering() &&
 		owner->IsGameTextureFormatSupported(nativeFormat);
 }
 
@@ -263,7 +273,7 @@ RenderResult SetGameFogState(const LegacyFogConstants &fog)
 {
 	NativeGameRenderOwnerScope scope;
 	IGameRenderClientNativeOwner *owner = scope.Get();
-	if (owner == 0 || !owner->IsInitialized() || !owner->IsOperational())
+	if (owner == 0 || !owner->IsReadyForRendering())
 		return RENDER_RESULT_INVALID_ARGUMENT;
 	const RenderResult result = owner->SetGameFogState(fog);
 	if (result != RENDER_RESULT_OK)
@@ -276,7 +286,7 @@ RenderResult SetGameLightState(unsigned int index,
 {
 	NativeGameRenderOwnerScope scope;
 	IGameRenderClientNativeOwner *owner = scope.Get();
-	if (owner == 0 || !owner->IsInitialized() || !owner->IsOperational())
+	if (owner == 0 || !owner->IsReadyForRendering())
 		return RENDER_RESULT_INVALID_ARGUMENT;
 	const RenderResult result = owner->SetGameLightState(index, light);
 	if (result != RENDER_RESULT_OK)
@@ -308,7 +318,7 @@ RenderResult GetGameBackBufferInfo(RenderBackBufferInfo *info)
 	IGameRenderClientNativeOwner *owner = scope.Get();
 	if (info == 0)
 		return RENDER_RESULT_INVALID_ARGUMENT;
-	if (owner == 0 || !owner->IsInitialized() || !owner->IsOperational())
+	if (owner == 0 || !owner->IsReadyForRendering())
 		return RENDER_RESULT_INVALID_ARGUMENT;
 	return owner->GetGameBackBufferInfo(info);
 }
@@ -319,7 +329,7 @@ RenderResult GetGameRenderTargetInfo(RenderBackBufferInfo *info)
 	IGameRenderClientNativeOwner *owner = scope.Get();
 	if (info == 0)
 		return RENDER_RESULT_INVALID_ARGUMENT;
-	if (owner == 0 || !owner->IsInitialized() || !owner->IsOperational())
+	if (owner == 0 || !owner->IsReadyForRendering())
 		return RENDER_RESULT_INVALID_ARGUMENT;
 	return owner->GetGameRenderTargetInfo(info);
 }
@@ -410,7 +420,7 @@ RenderResult GetGameTextureFilterCapabilities(
 	IGameRenderClientNativeOwner *owner = scope.Get();
 	if (capabilities == 0)
 		return RENDER_RESULT_INVALID_ARGUMENT;
-	if (owner == 0 || !owner->IsInitialized() || !owner->IsOperational())
+	if (owner == 0 || !owner->IsReadyForRendering())
 		return RENDER_RESULT_INVALID_ARGUMENT;
 	return owner->GetTextureFilterCapabilities(capabilities);
 }
@@ -419,7 +429,7 @@ unsigned int GetGameMaxTexturesPerPass()
 {
 	NativeGameRenderOwnerScope scope;
 	IGameRenderClientNativeOwner *owner = scope.Get();
-	if (owner == 0 || !owner->IsInitialized() || !owner->IsOperational())
+	if (owner == 0 || !owner->IsReadyForRendering())
 		return 0;
 	const unsigned int reported = owner->GetMaxTexturesPerPass();
 	return reported > LEGACY_TEXTURE_STAGE_COUNT ?

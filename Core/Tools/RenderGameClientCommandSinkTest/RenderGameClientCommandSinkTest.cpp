@@ -96,8 +96,12 @@ int TestNativeRenderTargetCapability()
 		"uninitialized native owner does not claim a texture target");
 #endif
 
-	owner.initialized = true;
 	owner.operational = true;
+	owner.target = rts::render::GAME_RENDER_TARGET_TEXTURE;
+	result |= Check(!owner.IsReadyForRendering() &&
+		!rts::render::IsGameRenderingToTextureForOwner(&owner) && owner.targetQueries == 0,
+		"an operational but uninitialized compatibility owner cannot admit commands");
+	owner.initialized = true;
 	owner.target = rts::render::GAME_RENDER_TARGET_BACK_BUFFER;
 #if defined(_WIN64)
 	result |= Check(rts::render::IsNativeD3D11PublicationActive() &&

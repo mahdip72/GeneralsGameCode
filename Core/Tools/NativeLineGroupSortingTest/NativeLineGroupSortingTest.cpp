@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <climits>
+#include <cfloat>
 #include <vector>
 #include <algorithm>
 

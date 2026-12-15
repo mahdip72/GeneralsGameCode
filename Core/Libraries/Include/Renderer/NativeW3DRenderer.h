@@ -15,6 +15,7 @@ class NativeW3DResources;
 class NativeW3DRenderState;
 class NativeW3DRecoveryTestAccess;
 class NativeLine3DRenderContext;
+class ThreadedSortedDrawBatch;
 struct ThreadedRenderFrameCompletion;
 struct ThreadedRenderMetrics;
 // Native facade inputs are intentionally logical and handle-based.  Game code
@@ -308,8 +309,8 @@ private:
 	bool m_borrowedMode;
 
 	bool IsOwnerThread() const;
-	// A pinned aggregate may borrow this producer-owned device only for its
-	// nonblocking completion poll. End the borrow before lifecycle or callbacks.
+	// A pinned aggregate may borrow this producer-owned device to poll
+	// completions or publish pending commands. End the borrow before lifecycle or callbacks.
 	IRenderDevice *BorrowThreadedCompletionDevice() const;
 	bool HasRecoverableOwnedDevice() const;
 	void RecordFrameFailure(RenderResult result);
@@ -319,7 +320,8 @@ private:
 		const LegacyLogicalState &state, const NativeDrawPacket &packet,
 		bool requireFacadeFrame,
 		NativeW3DTextureBindingCache *textureBindingCache,
-		NativeW3DSortedBatchBindingCache *sortedBatchBindingCache);
+		NativeW3DSortedBatchBindingCache *sortedBatchBindingCache,
+		ThreadedSortedDrawBatch *sortedDraws = 0);
 	RenderResult SubmitInstancedInternal(const NativeW3DResources &resources,
 		const LegacyLogicalState &state, const NativeDrawPacket &packet,
 		const RenderMatrix4 *worlds, unsigned int instanceCount,

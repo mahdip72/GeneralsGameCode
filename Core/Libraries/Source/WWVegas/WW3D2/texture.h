@@ -395,6 +395,9 @@ public:
 	void Get_Level_Description( SurfaceClass::SurfaceDescription & desc, unsigned int level = 0 );
 
 	TextureFilterClass& Get_Filter() { return Filter; }
+#if defined(_WIN64)
+	void Bind_Repeated_Billboard();
+#endif
 
 	WW3DFormat Get_Texture_Format() const { return TextureFormat; }
 

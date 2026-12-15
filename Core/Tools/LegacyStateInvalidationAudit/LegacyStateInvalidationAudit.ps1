@@ -273,7 +273,12 @@ function Test-PointParticleVertexContract {
     param([Parameter(Mandatory = $true)][string]$PointGroupImplementationText)
 
     $text = Remove-CppComments $PointGroupImplementationText
-    $render = Get-FunctionBody $text 'void PointGroupClass::Render(RenderInfoClass &rinfo)'
+    # The native signature has a conditional run argument. Accept only that
+    # form and the legacy signature, never an arbitrary overload or declaration.
+    $signatures = [regex]::Matches($text,
+        'void PointGroupClass::Render\(RenderInfoClass &rinfo(?:\s*#if defined\(_WIN64\)\s*, SortedBillboardRun \*run\s*#endif\s*)?\)(?=\s*\{)')
+    if ($signatures.Count -ne 1) { return $false }
+    $render = Get-FunctionBody $text $signatures[0].Value
     $packVertices = Get-FunctionBody $text `
         'void PointGroupClass::Pack_Vertex_Chunk(unsigned char *vertices,'
     $packBillboards = Get-FunctionBody $text `
@@ -465,6 +470,20 @@ void PointGroupClass::RenderVolumeParticle(RenderInfoClass &rinfo, unsigned int 
     }
 }
 '@
+    $nativePointGroup = $validPointGroup.Replace('RenderInfoClass &rinfo)', @'
+RenderInfoClass &rinfo
+#if defined(_WIN64)
+    , SortedBillboardRun *run
+#endif
+    )
+'@
+    )
+    if ($nativePointGroup -eq $validPointGroup -or
+        -not (Test-PointParticleVertexContract $nativePointGroup) -or
+        (Test-PointParticleVertexContract $nativePointGroup.Replace('SortedBillboardRun', 'OtherRun')) -or
+        (Test-PointParticleVertexContract $nativePointGroup.Replace('Pack_Vertex_Chunk(vb);', ''))) {
+        throw 'Conditional particle render signature or packing validation failed.'
+    }
     $validPublication = @'
 void Publish_Render_Texture_Stage(unsigned int stage,
     TextureBaseClass *texture)

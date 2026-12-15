@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cstddef>
 #include <condition_variable>
 #include <cstring>
 #include <cstdio>
@@ -256,31 +257,54 @@ struct InitializedRange
 	size_t begin, end;
 };
 
-void RecordInitializedRange(std::vector<InitializedRange> &ranges,
-	size_t offset, size_t bytes, bool discard)
+struct InitializedRangeUpdate
 {
-	if (discard) ranges.clear();
-	InitializedRange combined(offset, offset + bytes);
-	std::vector<InitializedRange> merged;
-	merged.reserve(ranges.size() + 1);
-	bool inserted = false;
-	for (size_t index = 0; index < ranges.size(); ++index)
+	size_t first, last;
+	InitializedRange range;
+};
+
+InitializedRangeUpdate PrepareInitializedRangeUpdate(
+	std::vector<InitializedRange> &ranges, size_t offset, size_t bytes, bool discard)
+{
+	InitializedRangeUpdate update = { 0, ranges.size(),
+		InitializedRange(offset, offset + bytes) };
+	if (!discard)
 	{
-		const InitializedRange &existing = ranges[index];
-		if (existing.end < combined.begin) merged.push_back(existing);
-		else if (combined.end < existing.begin)
+		// Contiguous streaming uploads usually extend the last initialized range.
+		if (!ranges.empty() && ranges.back().begin <= offset && offset <= ranges.back().end)
 		{
-			if (!inserted) { merged.push_back(combined); inserted = true; }
-			merged.push_back(existing);
+			update.first = ranges.size() - 1;
+			update.range.begin = ranges.back().begin;
+			update.range.end = (std::max)(update.range.end, ranges.back().end);
+			return update;
 		}
-		else
+		while (update.first < ranges.size() && ranges[update.first].end < offset)
+			++update.first;
+		update.last = update.first;
+		while (update.last < ranges.size() && ranges[update.last].begin <= update.range.end)
 		{
-			combined.begin = (std::min)(combined.begin, existing.begin);
-			combined.end = (std::max)(combined.end, existing.end);
+			const InitializedRange &existing = ranges[update.last++];
+			update.range.begin = (std::min)(update.range.begin, existing.begin);
+			update.range.end = (std::max)(update.range.end, existing.end);
 		}
 	}
-	if (!inserted) merged.push_back(combined);
-	ranges.swap(merged);
+	// Reserve before issuing the backend upload. Merging or replacing a range
+	// never needs more space, and a failed upload leaves no partial update.
+	if (update.first == update.last && ranges.size() == ranges.capacity())
+		ranges.reserve(ranges.size() + 1);
+	return update;
+}
+
+void ApplyInitializedRangeUpdate(std::vector<InitializedRange> &ranges,
+	const InitializedRangeUpdate &update)
+{
+	if (update.first == update.last)
+	{
+		ranges.insert(ranges.begin() + update.first, update.range);
+		return;
+	}
+	ranges[update.first] = update.range;
+	ranges.erase(ranges.begin() + update.first + 1, ranges.begin() + update.last);
 }
 
 bool IsInitializedRange(const std::vector<InitializedRange> &ranges,
@@ -320,6 +344,20 @@ struct Reply
 	std::vector<unsigned char> pixels;
 };
 
+// Both value records start with a complete state. Only this prefix is shared.
+// The layout, bindings, draw arguments and any instancing data always travel
+// with their own command, including alignment padding after the state.
+static_assert(std::is_standard_layout<ThreadedIndexedDraw>::value &&
+	std::is_standard_layout<ThreadedIndexedInstancedDraw>::value &&
+	offsetof(ThreadedIndexedDraw, state) == 0 &&
+	offsetof(ThreadedIndexedInstancedDraw, shared) == 0, "Draw state must be the prefix");
+const size_t NoDrawState = (std::numeric_limits<size_t>::max)();
+const size_t DrawWorldOffset = offsetof(LegacyLogicalState, constants) +
+	offsetof(LegacyFixedFunctionConstants, world);
+const size_t DrawWorldEnd = DrawWorldOffset + sizeof(RenderMatrix4);
+static_assert(std::is_same<decltype(LegacyFixedFunctionConstants::world), RenderMatrix4>::value &&
+	DrawWorldEnd <= sizeof(LegacyLogicalState), "Expected an inline draw transform");
+
 struct Packet
 {
 	Packet() : traceId(0) { reset(); }
@@ -328,6 +366,33 @@ struct Packet
 		commands.clear(); bytes.clear(); sequence = 0; closeFrame = false;
 		finalFrame = false; present = false; failure = RENDER_RESULT_OK;
 		control = CONTROL_NONE; reply.reset();
+		recentDrawState[0] = recentDrawState[1] = NoDrawState;
+	}
+	// Producer only. Offsets survive vector growth and are cleared on recycling.
+	// Two entries cover alternating sorted runs without hashing every draw.
+	size_t recentDrawState[2];
+	size_t findDrawState(const LegacyLogicalState &state, bool allowWorld, bool &writeWorld) const
+	{
+		const unsigned char *source = reinterpret_cast<const unsigned char *>(&state);
+		for (size_t offset : recentDrawState)
+		{
+			if (offset == NoDrawState) break;
+			const unsigned char *candidate = bytes.data() + offset;
+			// A moving object often changes only its world matrix. Compare all
+			// remaining bytes, including the pipeline and the trailing mask.
+			// Padding differences only lose an opportunity to share.
+			const bool differentWorld = std::memcmp(candidate + DrawWorldOffset,
+				&state.constants.world, sizeof(RenderMatrix4)) != 0;
+			if (differentWorld && !allowWorld) continue;
+			if (std::memcmp(candidate, source, DrawWorldOffset) == 0 &&
+				std::memcmp(candidate + DrawWorldEnd, source + DrawWorldEnd,
+					sizeof(state) - DrawWorldEnd) == 0)
+			{
+				writeWorld = differentWorld;
+				return offset;
+			}
+		}
+		return NoDrawState;
 	}
 	std::vector<Command> commands;
 	std::vector<unsigned char> bytes;
@@ -364,6 +429,8 @@ struct OwnerResource
 	std::vector<InitializedRange> initializedBytes;
 };
 
+} // namespace
+
 class ThreadedRenderDevice final : public IRenderDevice, public IRenderContext
 {
 public:
@@ -376,7 +443,7 @@ public:
 		m_initialResult(RENDER_RESULT_FAILED), m_infoResult(RENDER_RESULT_FAILED),
 		m_textureFilterCapabilitiesResult(RENDER_RESULT_FAILED),
 		m_current(0), m_queueRead(0), m_queueCount(0), m_pending(0),
-		m_tracePacketId(0),
+		m_tracePacketId(0), m_producerPacketId(0),
 		m_completionRead(0), m_completionCount(0), m_reservedCompletions(0),
 		m_completionReadyCount(0),
 		m_completedSequence(0), m_completedResult(RENDER_RESULT_OK),
@@ -388,10 +455,10 @@ public:
 		m_backend(0), m_context(0), m_ownerFrameOpen(false), m_ownerFrameActive(false), m_ownerDeviceRemoved(false),
 		m_ownerResourceFailure(false), m_outsideResourceFailure(false), m_ownerSequence(0),
 		m_ownerFailureTraceAttempted(false),
+		m_ownerVertexBuffer(), m_ownerIndexBuffer(), m_ownerVertexStride(0),
+		m_ownerVertexOffset(0), m_ownerIndexSize(0), m_ownerIndexOffset(0),
 		m_ownerFrameResult(RENDER_RESULT_OK), m_outsideFailure(RENDER_RESULT_OK),
-		m_drainFailure(RENDER_RESULT_OK), m_ownerVertexBuffer(),
-		m_ownerIndexBuffer(), m_ownerVertexStride(0), m_ownerVertexOffset(0),
-		m_ownerIndexSize(0), m_ownerIndexOffset(0)
+		m_drainFailure(RENDER_RESULT_OK), m_pendingResourceFailure(RENDER_RESULT_OK)
 	{
 		m_trace.setSerial(options.serial);
 		m_handles.reset(new GpuHandleAllocator(options.resourceCapacity));
@@ -419,6 +486,9 @@ public:
 	RenderResult initialize(const RenderDeviceParameters &parameters) override;
 	void shutdown() override;
 	IRenderContext *immediateContext() override { return producer() && m_initialized ? this : 0; }
+	void PublishPendingDraws() override;
+	ThreadedRenderDevice *threadedDevice() override { return this; }
+	const ThreadedRenderDevice *threadedDevice() const override { return this; }
 	RenderResult createBuffer(const BufferDescriptor &, const void *, size_t, GpuHandle *) override;
 	RenderResult createTexture(const TextureDescriptor &, const TextureSubresourceData *,
 		unsigned int, GpuHandle *) override;
@@ -503,7 +573,10 @@ public:
 	RenderResult indexedInstancedDraw(const ThreadedIndexedInstancedDraw &);
 
 private:
-	RenderResult indexedDrawRecord(const ThreadedIndexedDraw &, Operation, const void *, size_t);
+	friend class ThreadedSortedDrawBatch;
+	friend class ThreadedDrawWriter;
+	RenderResult indexedDrawRecord(const ThreadedIndexedDraw &, Operation, const void *, size_t,
+		const LegacyLogicalState &, ThreadedSortedDrawBatch * = 0);
 	bool producer() const { return std::this_thread::get_id() == m_producer && !m_waiting; }
 	bool usable() const { return producer() && m_initialized; }
 	RenderResult fail(RenderResult result, const char *operation,
@@ -550,12 +623,14 @@ private:
 		m_metrics.producerWaitNanoseconds += Nanoseconds(Clock::now() - start);
 	}
 	bool acquire();
+	void takeFreePacket(); // Requires m_mutex and a free packet.
 	bool reservePayload(size_t bytes, size_t commands = 1);
 	size_t copyPayload(const void *data, size_t bytes);
 	RenderResult append(Command command, const void *payload = 0, size_t bytes = 0,
 		bool requireFrame = true);
 	void invalidateProducerTextureCache()
 	{
+		m_cachedEmptyTextureTail = false;
 		for (unsigned int stage = 0; stage < LEGACY_TEXTURE_STAGE_COUNT;
 			++stage)
 			m_cachedTextureKnown[stage] = false;
@@ -565,12 +640,14 @@ private:
 		const TextureSubresourceData *, unsigned int);
 	RenderResult bufferUpdateCommand(GpuHandle, const void *, size_t, size_t,
 		RenderBufferUpdateMode, bool requireFrame);
+	void enqueueCurrentPacket(); // Requires m_mutex and a current packet.
 	RenderResult flush(Control, const std::shared_ptr<Reply> &, bool finalFrame, bool visible);
 	RenderResult sync(Control, const std::shared_ptr<Reply> &);
 	RenderResult lifecycle(Control, unsigned int, unsigned int);
 	void run(RenderDeviceParameters);
 	void execute(Packet &);
-	RenderResult executeCommand(const Packet &, const Command &);
+	RenderResult executeCommand(const Packet &, const Command &,
+		const ThreadedIndexedInstancedDraw *decodedInstances = 0);
 	void traceOwnerFailure(const Packet &, RenderResult, const char *,
 		Operation, const Command *);
 	GpuHandle resolve(GpuHandle handle) const;
@@ -605,7 +682,7 @@ private:
 	std::vector<Packet *> m_free, m_queue;
 	Packet *m_current;
 	size_t m_queueRead, m_queueCount, m_pending;
-	uint64_t m_tracePacketId;
+	uint64_t m_tracePacketId, m_producerPacketId;
 	enum { COMPLETION_CAPACITY = 64 };
 	ThreadedRenderFrameCompletion m_completions[COMPLETION_CAPACITY];
 	size_t m_completionRead, m_completionCount, m_reservedCompletions;
@@ -623,12 +700,17 @@ private:
 	// or operation that can alter owner state makes the corresponding value unknown.
 	GpuHandle m_cachedTextures[LEGACY_TEXTURE_STAGE_COUNT];
 	bool m_cachedTextureKnown[LEGACY_TEXTURE_STAGE_COUNT];
+	// True only after a complete record established default null handles
+	// for every stage above the common two-texture case.
+	static const unsigned int CommonTextureStages = 2;
+	bool m_cachedEmptyTextureTail;
 	RenderPrimitiveTopology m_cachedTopology;
 	bool m_cachedTopologyKnown;
 	bool m_recording, m_ended;
 	uint64_t m_nextSequence, m_sequence, m_lastSequence;
 	RenderResult m_producerFailure;
 	bool m_failureStreakObserved;
+	ThreadedIndexedDraw m_drawScratch; // Producer-only layout and bindings.
 	// Everything below this line belongs exclusively to the render owner.
 	IRenderDevice *m_backend;
 	IRenderContext *m_context;
@@ -640,8 +722,15 @@ private:
 	GpuHandle m_ownerVertexBuffer, m_ownerIndexBuffer;
 	unsigned int m_ownerVertexStride, m_ownerVertexOffset;
 	unsigned int m_ownerIndexSize, m_ownerIndexOffset;
+	// Only the FIFO consumer decodes packet bytes. Two live, aligned
+	// objects retain the packet's two most recently used state prefixes.
+	ThreadedIndexedInstancedDraw m_ownerDraws[2];
+	size_t m_ownerDrawStateOffsets[2];
+	bool m_ownerWorldOverridden[2];
+	unsigned int m_ownerDrawMostRecent;
 	RenderFrameOutcome m_ownerOutcome;
 	RenderResult m_ownerFrameResult, m_outsideFailure, m_drainFailure;
+	RenderResult m_pendingResourceFailure;
 };
 
 RenderResult ThreadedRenderDevice::initialize(const RenderDeviceParameters &parameters)
@@ -671,11 +760,17 @@ bool ThreadedRenderDevice::acquire()
 			m_recording ? m_sequence : 0, 0, static_cast<unsigned int>(m_queueCount),
 			static_cast<unsigned int>(m_free.size()), static_cast<unsigned int>(m_pending));
 	}
+	takeFreePacket();
+	return true;
+}
+
+void ThreadedRenderDevice::takeFreePacket()
+{
 	m_current = m_free.back();
 	m_free.pop_back();
+	++m_producerPacketId; // A recycled packet address does not imply the same bytes.
 	m_current->sequence = m_recording ? m_sequence : 0;
 	if (m_trace.enabled()) m_current->traceId = ++m_tracePacketId;
-	return true;
 }
 
 bool ThreadedRenderDevice::reservePayload(size_t bytes, size_t commands)
@@ -814,6 +909,49 @@ RenderResult ThreadedRenderDevice::endFrame()
 	return m_producerFailure;
 }
 
+void ThreadedRenderDevice::PublishPendingDraws()
+{
+	if (!usable() || m_options.serial || !m_recording || m_ended ||
+		!m_current || m_current->commands.empty())
+		return;
+
+	std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
+	if (!lock.owns_lock() || m_free.empty()) return;
+
+	// Seal the recorded prefix and reserve its replacement under the same
+	// lock so the producer can continue recording without waiting for a slot.
+	m_current->failure = m_producerFailure;
+	enqueueCurrentPacket();
+	takeFreePacket();
+}
+
+void ThreadedRenderDevice::enqueueCurrentPacket()
+{
+	const Packet &packet = *m_current;
+	m_metrics.peakPacketBytes = (std::max)(m_metrics.peakPacketBytes,
+		packet.bytes.size() + packet.commands.size() * sizeof(Command));
+	m_queue[(m_queueRead + m_queueCount) % m_queue.size()] = m_current;
+	++m_queueCount;
+	++m_pending;
+	m_metrics.pendingPackets = static_cast<unsigned int>(m_pending);
+	m_metrics.peakPendingPackets = (std::max)(m_metrics.peakPendingPackets,
+		m_metrics.pendingPackets);
+	if (packet.finalFrame)
+	{
+		++m_metrics.submittedFrames;
+		m_lastSequence = m_sequence;
+		m_recording = false;
+		m_ended = false;
+		m_producerFailure = RENDER_RESULT_OK;
+	}
+	m_current = 0;
+	m_trace.record(StallTrace::Producer, StallTrace::Publish, packet.sequence,
+		m_trace.enabled() ? packet.traceId : 0, static_cast<unsigned int>(m_queueCount),
+		static_cast<unsigned int>(m_free.size()), static_cast<unsigned int>(m_pending),
+		static_cast<unsigned int>(packet.control));
+	m_changed.notify_all();
+}
+
 RenderResult ThreadedRenderDevice::flush(Control control,
 	const std::shared_ptr<Reply> &reply, bool finalFrame, bool visible)
 {
@@ -830,31 +968,12 @@ RenderResult ThreadedRenderDevice::flush(Control control,
 	m_current->failure = m_producerFailure;
 	m_current->sequence = m_recording ? m_sequence : 0;
 	std::unique_lock<std::mutex> lock(m_mutex);
-	const uint64_t tracePacket = m_trace.enabled() ? m_current->traceId : 0;
-	const uint64_t traceSequence = m_current->sequence;
-	m_metrics.peakPacketBytes = (std::max)(m_metrics.peakPacketBytes,
-		m_current->bytes.size() + m_current->commands.size() * sizeof(Command));
-	m_queue[(m_queueRead + m_queueCount) % m_queue.size()] = m_current;
-	++m_queueCount;
-	++m_pending;
-	m_metrics.pendingPackets = static_cast<unsigned int>(m_pending);
-	m_metrics.peakPendingPackets = (std::max)(m_metrics.peakPendingPackets,
-		m_metrics.pendingPackets);
-	if (finalFrame)
-	{
-		++m_metrics.submittedFrames;
-		m_lastSequence = m_sequence;
-		m_recording = false;
-		m_ended = false;
-		m_producerFailure = RENDER_RESULT_OK;
-	}
-	m_current = 0;
-	m_trace.record(StallTrace::Producer, StallTrace::Publish, traceSequence, tracePacket,
-		static_cast<unsigned int>(m_queueCount), static_cast<unsigned int>(m_free.size()),
-		static_cast<unsigned int>(m_pending), static_cast<unsigned int>(control));
-	m_changed.notify_all();
+	const Packet &packet = *m_current;
+	enqueueCurrentPacket();
 	if (reply)
 	{
+		const uint64_t tracePacket = m_trace.enabled() ? packet.traceId : 0;
+		const uint64_t traceSequence = packet.sequence;
 		m_trace.record(StallTrace::Producer, StallTrace::ReplyWaitBegin, traceSequence, tracePacket,
 			static_cast<unsigned int>(m_queueCount), static_cast<unsigned int>(m_free.size()),
 			static_cast<unsigned int>(m_pending), static_cast<unsigned int>(control));
@@ -1452,6 +1571,7 @@ RenderResult ThreadedRenderDevice::setTexture(unsigned int stage, GpuHandle hand
 	{
 		m_cachedTextures[stage] = handle;
 		m_cachedTextureKnown[stage] = true;
+		if (stage >= CommonTextureStages) m_cachedEmptyTextureTail = false;
 	}
 	return result;
 }
@@ -1509,16 +1629,50 @@ RenderResult ThreadedRenderDevice::indexedInstancedDraw(const ThreadedIndexedIns
 		draw.instanceCount > RENDER_RIGID_INSTANCE_MAX || !draw.shared.bindIndexBuffer)
 		return fail(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__);
 	if (!supportsRigidInstancing()) return RENDER_RESULT_UNSUPPORTED;
-	return indexedDrawRecord(draw.shared, OP_INDEXED_INSTANCED_DRAW_RECORD, &draw, sizeof(draw));
+	return indexedDrawRecord(draw.shared, OP_INDEXED_INSTANCED_DRAW_RECORD, &draw, sizeof(draw), draw.shared.state);
 }
 
 RenderResult ThreadedRenderDevice::indexedDraw(const ThreadedIndexedDraw &draw)
 {
-	return indexedDrawRecord(draw, OP_INDEXED_DRAW_RECORD, &draw, sizeof(draw));
+	return indexedDrawRecord(draw, OP_INDEXED_DRAW_RECORD, &draw, sizeof(draw), draw.state);
+}
+
+ThreadedDrawWriter::ThreadedDrawWriter(IRenderDevice *queue)
+	: device(queue->threadedDevice())
+{
+}
+
+ThreadedIndexedDraw *ThreadedDrawWriter::Prepare() const
+{
+	if (!device || !device->usable()) return 0;
+	const Packet *packet = device->m_current;
+	// Reserving a new packet can pump window messages. Require room for
+	// the entire uncompressed record without waiting or growing a vector
+	// before borrowing an ordinary draw's mutable state.
+	if (!packet || packet->commands.size() >= packet->commands.capacity() ||
+		packet->commands.size() >= device->m_options.maxPacketCommands ||
+		sizeof(ThreadedIndexedDraw) > packet->bytes.capacity() - packet->bytes.size() ||
+		sizeof(ThreadedIndexedDraw) > device->m_options.maxPacketBytes - packet->bytes.size())
+		return 0;
+	return &device->m_drawScratch;
+}
+
+RenderResult ThreadedDrawWriter::Submit(const LegacyLogicalState &state) const
+{
+	const ThreadedIndexedDraw &draw = device->m_drawScratch;
+	return device->indexedDrawRecord(draw, OP_INDEXED_DRAW_RECORD, &draw, sizeof(draw), state);
+}
+
+RenderResult ThreadedSortedDrawBatch::Submit(IRenderDevice *queue, const LegacyLogicalState &state)
+{
+	ThreadedRenderDevice *threaded = queue ? queue->threadedDevice() : 0;
+	return threaded ? threaded->indexedDrawRecord(scratch, OP_INDEXED_DRAW_RECORD,
+		&scratch, sizeof(scratch), state, this) : RENDER_RESULT_UNSUPPORTED;
 }
 
 RenderResult ThreadedRenderDevice::indexedDrawRecord(const ThreadedIndexedDraw &draw,
-	Operation operation, const void *payload, size_t payloadBytes)
+	Operation operation, const void *payload, size_t payloadBytes,
+	const LegacyLogicalState &state, ThreadedSortedDrawBatch *batch)
 {
 	if (!usable() || !m_recording || m_ended ||
 		!valid(draw.vertexBuffer, false) || !valid(draw.indexBuffer, false) ||
@@ -1543,8 +1697,19 @@ RenderResult ThreadedRenderDevice::indexedDrawRecord(const ThreadedIndexedDraw &
 		draw.indexCount > (indexBytes - draw.indexOffset) / indexSize - draw.startIndex ||
 		draw.vertexOffset > vertexBytes || draw.vertexStride > vertexBytes - draw.vertexOffset)
 		return fail(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__);
-	Command command(operation);
-	for (unsigned int stage = 0; stage < LEGACY_TEXTURE_STAGE_COUNT; ++stage)
+	// Only skip stages proven to be exact default null handles in both
+	// the admitted record and this draw. A clear mask by itself cannot
+	// establish that, and nullable noncanonical handles must still compare
+	// individually. All valid handles always go through live/alias checks.
+	static_assert(LEGACY_TEXTURE_STAGE_COUNT > CommonTextureStages &&
+		std::is_trivially_copyable<GpuHandle>::value, "Expected a value handle array");
+	static const GpuHandle emptyTail[LEGACY_TEXTURE_STAGE_COUNT - CommonTextureStages] = {};
+	const bool emptyTextureTail = !(draw.texturePresenceMask >> CommonTextureStages) &&
+		std::memcmp(draw.textures + CommonTextureStages, emptyTail, sizeof(emptyTail)) == 0;
+	const unsigned int stages = emptyTextureTail && m_cachedEmptyTextureTail &&
+		m_producerFailure == RENDER_RESULT_OK ? CommonTextureStages : LEGACY_TEXTURE_STAGE_COUNT;
+	unsigned int textureChanges = 0;
+	for (unsigned int stage = 0; stage < stages; ++stage)
 	{
 		const GpuHandle texture = draw.textures[stage];
 		if (!valid(texture, true, true) ||
@@ -1555,22 +1720,100 @@ RenderResult ThreadedRenderDevice::indexedDrawRecord(const ThreadedIndexedDraw &
 			 (m_targets.hasDepth && !m_targets.useBackBufferDepth && m_targets.depth.resource == texture));
 		if (aliasesTarget || m_producerFailure != RENDER_RESULT_OK ||
 			!m_cachedTextureKnown[stage] || m_cachedTextures[stage] != texture)
-			command.integers[0] |= 1U << stage;
+			textureChanges |= 1U << stage;
 	}
-	command.integers[1] = m_producerFailure != RENDER_RESULT_OK ||
+	const bool topologyChanged = m_producerFailure != RENDER_RESULT_OK ||
 		!m_cachedTopologyKnown || m_cachedTopology != draw.topology;
-	const RenderResult result = append(command, payload, payloadBytes);
-	if (result == RENDER_RESULT_OK)
 	{
-		for (unsigned int stage = 0; stage < LEGACY_TEXTURE_STAGE_COUNT; ++stage)
+		rts::frame_timing::Scope enqueueTiming(rts::frame_timing::RendererCommandEnqueue);
+		// A shared prefix must stay in this packet. If even the suffix would
+		// split the packet, reserve a complete, independently usable record.
+		const size_t tailBytes = payloadBytes - sizeof(state);
+		size_t shared = NoDrawState;
+		bool writeWorld = false;
+		if (m_current && m_current->commands.size() < m_options.maxPacketCommands &&
+			tailBytes <= m_options.maxPacketBytes - m_current->bytes.size())
 		{
-			m_cachedTextures[stage] = draw.textures[stage];
-			m_cachedTextureKnown[stage] = true;
+			// Only the synchronous sorted sink supplies immutable source identities.
+			// A split or early publish always changes the producer packet ID.
+			if (batch && batch->device == this && batch->packetId == m_producerPacketId)
+			{
+				for (unsigned int i = 0; i < 2; ++i)
+					if (batch->sources[i] == &state &&
+						(batch->offsets[i] == m_current->recentDrawState[0] ||
+						 batch->offsets[i] == m_current->recentDrawState[1]))
+					{
+						shared = batch->offsets[i];
+						break;
+					}
+			}
+			// Sorted source identities must always name a complete original
+			// state. An override belongs to this command alone, never the MRU.
+			if (shared == NoDrawState)
+			{
+				const bool allowWorld = !batch && sizeof(RenderMatrix4) <=
+					m_options.maxPacketBytes - m_current->bytes.size() - tailBytes;
+				shared = m_current->findDrawState(state, allowWorld, writeWorld);
+			}
 		}
-		m_cachedTopology = draw.topology;
-		m_cachedTopologyKnown = true;
+		const size_t skip = shared == NoDrawState ? 0 : sizeof(state);
+		const size_t worldBytes = writeWorld ? sizeof(RenderMatrix4) : 0;
+		if (!reservePayload(payloadBytes - skip + worldBytes))
+			return fail(RENDER_RESULT_OUT_OF_MEMORY, __FUNCTION__, __LINE__,
+				static_cast<uint64_t>(operation), payloadBytes, m_options.maxPacketBytes,
+				m_current == 0 ? 0U : m_current->bytes.size());
+		// dataOffset points to the state, payloadOffset to this record's bytes.
+		const size_t offset = m_current->bytes.size();
+		if (writeWorld) copyPayload(&state.constants.world, worldBytes);
+		if (!skip && &state != &draw.state)
+		{
+			// The scratch prefix is unused. Copy the referenced state directly
+			// into owned packet storage exactly once on a miss.
+			copyPayload(&state, sizeof(state));
+			copyPayload(static_cast<const unsigned char *>(payload) + sizeof(state), tailBytes);
+		}
+		else
+			copyPayload(static_cast<const unsigned char *>(payload) + skip, payloadBytes - skip);
+		// reservePayload has already acquired space for this command. Build it
+		// directly in its final slot, retaining all ordinary Command defaults.
+		m_current->commands.emplace_back(operation);
+		Command &command = m_current->commands.back();
+		command.integers[0] = textureChanges;
+		command.integers[1] = topologyChanged;
+		command.dataBytes = worldBytes;
+		command.payloadOffset = offset;
+		command.dataOffset = shared == NoDrawState ? offset : shared;
+		if (command.dataOffset != m_current->recentDrawState[0])
+		{
+			m_current->recentDrawState[1] = m_current->recentDrawState[0];
+			m_current->recentDrawState[0] = command.dataOffset;
+		}
+		if (batch)
+		{
+			if (batch->device != this || batch->packetId != m_producerPacketId)
+			{
+				batch->device = this;
+				batch->packetId = m_producerPacketId;
+				batch->sources[0] = batch->sources[1] = 0;
+			}
+			if (batch->sources[0] != &state)
+			{
+				batch->sources[1] = batch->sources[0];
+				batch->offsets[1] = batch->offsets[0];
+			}
+			batch->sources[0] = &state;
+			batch->offsets[0] = command.dataOffset;
+		}
 	}
-	return result;
+	m_cachedEmptyTextureTail = emptyTextureTail;
+	for (unsigned int stage = 0; stage < stages; ++stage)
+	{
+		m_cachedTextures[stage] = draw.textures[stage];
+		m_cachedTextureKnown[stage] = true;
+	}
+	m_cachedTopology = draw.topology;
+	m_cachedTopologyKnown = true;
+	return RENDER_RESULT_OK;
 }
 
 RenderResult ThreadedRenderDevice::captureBackBuffer(void *destination, size_t bytes,
@@ -1687,7 +1930,8 @@ void ThreadedRenderDevice::traceOwnerFailure(const Packet &packet,
 #endif
 }
 
-RenderResult ThreadedRenderDevice::executeCommand(const Packet &packet, const Command &command)
+RenderResult ThreadedRenderDevice::executeCommand(const Packet &packet, const Command &command,
+	const ThreadedIndexedInstancedDraw *decodedInstances)
 {
 	const GpuHandle handle = resolve(command.handle);
 	const unsigned int *u = command.integers;
@@ -1705,18 +1949,46 @@ RenderResult ThreadedRenderDevice::executeCommand(const Packet &packet, const Co
 	case OP_INDEXED_INSTANCED_DRAW_RECORD:
 	{
 		const bool instanced = command.operation == OP_INDEXED_INSTANCED_DRAW_RECORD;
-		const size_t required = instanced ? sizeof(ThreadedIndexedInstancedDraw) : sizeof(ThreadedIndexedDraw);
-		if (command.payloadOffset > packet.bytes.size() || required > packet.bytes.size() - command.payloadOffset)
+		static_assert(std::is_trivially_copyable<ThreadedIndexedInstancedDraw>::value &&
+			std::is_trivially_copyable<ThreadedIndexedDraw>::value, "Draw packets own value snapshots");
+		const size_t recordBytes = instanced ? sizeof(ThreadedIndexedInstancedDraw) : sizeof(ThreadedIndexedDraw);
+		const bool shared = command.dataOffset != command.payloadOffset;
+		const size_t skip = shared ? sizeof(LegacyLogicalState) : 0;
+		const size_t worldBytes = command.dataBytes;
+		if ((worldBytes && (!shared || worldBytes != sizeof(RenderMatrix4))) ||
+			command.payloadOffset > packet.bytes.size() ||
+			recordBytes - skip + worldBytes > packet.bytes.size() - command.payloadOffset ||
+			command.dataOffset > command.payloadOffset || skip > command.payloadOffset - command.dataOffset)
 			return RENDER_RESULT_INVALID_ARGUMENT;
-		ThreadedIndexedDraw draw;
-		if (instanced)
+		// Decode into live, aligned storage. Retain both packet-local state
+		// prefixes so alternating records need not copy the same bytes again.
+		// Intermediate commands may change backend state, so every record still
+		// executes its state setter and all of its other ordered components.
+		unsigned int slot = m_ownerDrawMostRecent;
+		if (m_ownerDrawStateOffsets[slot] != command.dataOffset) slot ^= 1U;
+		ThreadedIndexedInstancedDraw &ownerDraw = m_ownerDraws[slot];
+		if (shared)
 		{
-			const ThreadedIndexedInstancedDraw owned = read<ThreadedIndexedInstancedDraw>(packet, command.payloadOffset);
-			if (owned.instanceCount < 2 || owned.instanceCount > RENDER_RIGID_INSTANCE_MAX || !owned.shared.bindIndexBuffer)
-				return RENDER_RESULT_INVALID_ARGUMENT;
-			draw = owned.shared;
+			const unsigned char *original = packet.bytes.data() + command.dataOffset;
+			if (m_ownerDrawStateOffsets[slot] != command.dataOffset)
+				std::memcpy(&ownerDraw.shared.state, original, skip);
+			else if (!worldBytes && m_ownerWorldOverridden[slot])
+				std::memcpy(&ownerDraw.shared.state.constants.world,
+					original + DrawWorldOffset, sizeof(RenderMatrix4));
+			if (worldBytes)
+				std::memcpy(&ownerDraw.shared.state.constants.world,
+					packet.bytes.data() + command.payloadOffset, worldBytes);
 		}
-		else draw = read<ThreadedIndexedDraw>(packet, command.payloadOffset);
+		m_ownerWorldOverridden[slot] = worldBytes != 0;
+		void *destination = instanced ? static_cast<void *>(&ownerDraw) : static_cast<void *>(&ownerDraw.shared);
+		std::memcpy(static_cast<unsigned char *>(destination) + skip,
+			packet.bytes.data() + command.payloadOffset + worldBytes, recordBytes - skip);
+		m_ownerDrawStateOffsets[slot] = command.dataOffset;
+		m_ownerDrawMostRecent = slot;
+		if (instanced && (ownerDraw.instanceCount < 2 || ownerDraw.instanceCount > RENDER_RIGID_INSTANCE_MAX ||
+			!ownerDraw.shared.bindIndexBuffer))
+			return RENDER_RESULT_INVALID_ARGUMENT;
+		const ThreadedIndexedDraw &draw = ownerDraw.shared;
 		RenderResult result = BackendCall([&] {
 			return draw.useVertexFormat ?
 				m_context->setLegacyState(draw.state, draw.vertexFormat, draw.texturePresenceMask) :
@@ -1732,7 +2004,9 @@ RenderResult ThreadedRenderDevice::executeCommand(const Packet &packet, const Co
 		// and target-write checks. Stop at the first failed component exactly as
 		// the separate command stream does, including resource classification.
 		auto component = [&](const Command &part) {
-			const RenderResult value = BackendCall([&] { return executeCommand(packet, part); });
+			const RenderResult value = BackendCall([&] {
+				return executeCommand(packet, part, instanced ? &ownerDraw : 0);
+			});
 			if (value != RENDER_RESULT_OK && part.handle.isValid()) m_ownerResourceFailure = true;
 			if (value != RENDER_RESULT_OK)
 				traceOwnerFailure(packet, value, OwnerOperationName(part.operation), command.operation, &part);
@@ -1812,8 +2086,7 @@ RenderResult ThreadedRenderDevice::executeCommand(const Packet &packet, const Co
 		if (result == RENDER_RESULT_OK && slot.backend.isValid() &&
 			command.dataBytes == descriptor.byteCount)
 		{
-			RecordInitializedRange(slot.initializedBytes, 0,
-				descriptor.byteCount, false);
+			slot.initializedBytes.emplace_back(0, descriptor.byteCount);
 		}
 		slot.contentValid = result == RENDER_RESULT_OK && slot.backend.isValid() &&
 			IsInitializedRange(slot.initializedBytes, 0, slot.byteCount);
@@ -1877,14 +2150,13 @@ RenderResult ThreadedRenderDevice::executeCommand(const Packet &packet, const Co
 	case OP_UPDATE_BUFFER:
 	{
 		OwnerResource &slot = m_ownerResources[command.handle.index()];
-		std::vector<InitializedRange> nextRanges;
+		const RenderBufferUpdateMode mode = static_cast<RenderBufferUpdateMode>(u[0]);
+		InitializedRangeUpdate update;
 		try
 		{
-			if (static_cast<RenderBufferUpdateMode>(u[0]) != RENDER_BUFFER_UPDATE_DISCARD)
-				nextRanges = slot.initializedBytes;
-			RecordInitializedRange(nextRanges, command.destinationOffset,
-				command.dataBytes,
-				static_cast<RenderBufferUpdateMode>(u[0]) == RENDER_BUFFER_UPDATE_DISCARD);
+			update = PrepareInitializedRangeUpdate(slot.initializedBytes,
+				command.destinationOffset, command.dataBytes,
+				mode == RENDER_BUFFER_UPDATE_DISCARD);
 		}
 		catch (...)
 		{
@@ -1894,10 +2166,10 @@ RenderResult ThreadedRenderDevice::executeCommand(const Packet &packet, const Co
 		}
 		const RenderResult result = m_backend->updateBufferResource(handle,
 			packet.bytes.data() + command.payloadOffset,
-			command.dataBytes, command.destinationOffset, static_cast<RenderBufferUpdateMode>(u[0]));
+			command.dataBytes, command.destinationOffset, mode);
 		if (result == RENDER_RESULT_OK)
 		{
-			slot.initializedBytes.swap(nextRanges);
+			ApplyInitializedRangeUpdate(slot.initializedBytes, update);
 			slot.contentValid = IsInitializedRange(slot.initializedBytes, 0,
 				slot.byteCount);
 			slot.writtenSequence = m_ownerFrameActive ? m_ownerSequence : 0;
@@ -2029,10 +2301,18 @@ RenderResult ThreadedRenderDevice::executeCommand(const Packet &packet, const Co
 		// min/max indices without duplicating a byte shadow.
 		if (command.operation == OP_DRAW_INDEXED_INSTANCED)
 		{
-			if (command.payloadOffset > packet.bytes.size() ||
-				sizeof(ThreadedIndexedInstancedDraw) > packet.bytes.size() - command.payloadOffset)
-				return RENDER_RESULT_INVALID_ARGUMENT;
-			const ThreadedIndexedInstancedDraw owned = read<ThreadedIndexedInstancedDraw>(packet, command.payloadOffset);
+			// Expanded records were bounds-checked and decoded above. Only
+			// standalone calls store a guaranteed contiguous full record here.
+			if (!decodedInstances)
+			{
+				if (command.payloadOffset > packet.bytes.size() ||
+					sizeof(ThreadedIndexedInstancedDraw) > packet.bytes.size() - command.payloadOffset)
+					return RENDER_RESULT_INVALID_ARGUMENT;
+				std::memcpy(&m_ownerDraws[0], packet.bytes.data() + command.payloadOffset, sizeof(m_ownerDraws[0]));
+				m_ownerDrawStateOffsets[0] = m_ownerDrawStateOffsets[1] = NoDrawState;
+				decodedInstances = &m_ownerDraws[0];
+			}
+			const ThreadedIndexedInstancedDraw &owned = *decodedInstances;
 			if (owned.instanceCount < 2 || owned.instanceCount > RENDER_RIGID_INSTANCE_MAX)
 				return RENDER_RESULT_INVALID_ARGUMENT;
 			writeTarget(m_ownerColorTarget, false); writeTarget(m_ownerDepthTarget, false);
@@ -2111,8 +2391,10 @@ void ThreadedRenderDevice::publishMetadata(RenderResult result, bool refreshInfo
 
 void ThreadedRenderDevice::execute(Packet &packet)
 {
+	m_ownerDrawStateOffsets[0] = m_ownerDrawStateOffsets[1] = NoDrawState;
+	m_ownerDrawMostRecent = 0;
 	RenderResult packetResult = packet.failure;
-	RenderResult resourceCommandResult = RENDER_RESULT_OK;
+	RenderResult resourceCommandResult = m_pendingResourceFailure;
 	if (m_ownerFrameActive)
 	{
 		m_ownerFrameResult = FirstFailure(m_ownerFrameResult, packet.failure);
@@ -2169,6 +2451,10 @@ void ThreadedRenderDevice::execute(Packet &packet)
 		m_ownerFrameResult = FirstFailure(m_ownerFrameResult, result);
 		packetResult = FirstFailure(packetResult, result);
 	}
+	// Neither capacity splits nor early handoffs end the batch observed by
+	// a resource fence. Explicit controls and frame submission end it.
+	m_pendingResourceFailure = packet.control == CONTROL_NONE && !packet.finalFrame ?
+		resourceCommandResult : RENDER_RESULT_OK;
 	RenderResult frameResult = m_ownerFrameActive ? m_ownerFrameResult : packetResult;
 	if (packet.control != CONTROL_NONE)
 	{
@@ -2319,9 +2605,8 @@ void ThreadedRenderDevice::execute(Packet &packet)
 			m_drainFailure = RENDER_RESULT_OK;
 			break;
 		case CONTROL_RESOURCE_FENCE:
-			// The caller is publishing one resource mutation. A failed frame
-			// remains in the aggregate drain/completion path, but must not make
-			// a successful upload appear to have failed.
+			// Report this batch's resource commands independently of the
+			// aggregate frame and drain results.
 			result = resourceCommandResult;
 			break;
 		default: break;
@@ -2506,8 +2791,7 @@ void ThreadedRenderDevice::run(RenderDeviceParameters parameters)
 	m_changed.notify_all();
 }
 
-IRenderDevice *MakeD3D11(void *) { return CreateD3D11RenderDevice(); }
-}
+static IRenderDevice *MakeD3D11(void *) { return CreateD3D11RenderDevice(); }
 
 IRenderDevice *CreateThreadedRenderDevice(ThreadedRenderBackendFactory factory,
 	void *context, const ThreadedRenderOptions &options)
@@ -2521,65 +2805,65 @@ IRenderDevice *CreateThreadedRenderDevice(ThreadedRenderBackendFactory factory,
 IRenderDevice *CreateThreadedD3D11RenderDevice(const ThreadedRenderOptions &options)
 { return CreateThreadedRenderDevice(MakeD3D11, 0, options); }
 bool IsThreadedRenderDevice(const IRenderDevice *device)
-{ return dynamic_cast<const ThreadedRenderDevice *>(device) != 0; }
+{ return device && device->threadedDevice() != 0; }
 RenderResult SubmitThreadedIndexedDraw(IRenderDevice *device, const ThreadedIndexedDraw &draw)
 {
-	ThreadedRenderDevice *threaded = dynamic_cast<ThreadedRenderDevice *>(device);
+	ThreadedRenderDevice *threaded = device ? device->threadedDevice() : 0;
 	return threaded ? threaded->indexedDraw(draw) : RENDER_RESULT_UNSUPPORTED;
 }
 RenderResult SubmitThreadedIndexedInstancedDraw(IRenderDevice *device,
 	const ThreadedIndexedInstancedDraw &draw)
 {
-	ThreadedRenderDevice *threaded = dynamic_cast<ThreadedRenderDevice *>(device);
+	ThreadedRenderDevice *threaded = device ? device->threadedDevice() : 0;
 	return threaded ? threaded->indexedInstancedDraw(draw) : RENDER_RESULT_UNSUPPORTED;
 }
 RenderResult SubmitThreadedRenderFrame(IRenderDevice *device, bool presentFrame)
 {
-	ThreadedRenderDevice *threaded = dynamic_cast<ThreadedRenderDevice *>(device);
+	ThreadedRenderDevice *threaded = device ? device->threadedDevice() : 0;
 	return threaded ? threaded->submitFrame(presentFrame) : RENDER_RESULT_UNSUPPORTED;
 }
 uint64_t LastThreadedRenderFrameSequence(const IRenderDevice *device)
 {
-	const ThreadedRenderDevice *threaded = dynamic_cast<const ThreadedRenderDevice *>(device);
+	const ThreadedRenderDevice *threaded = device ? device->threadedDevice() : 0;
 	return threaded ? threaded->lastSequence() : 0;
 }
 uint64_t CurrentThreadedRenderFrameSequence(const IRenderDevice *device)
 {
 	const ThreadedRenderDevice *threaded =
-		dynamic_cast<const ThreadedRenderDevice *>(device);
+		device ? device->threadedDevice() : 0;
 	return threaded ? threaded->currentSequence() : 0;
 }
 bool PollThreadedRenderCompletion(IRenderDevice *device, ThreadedRenderFrameCompletion *completion)
 {
-	ThreadedRenderDevice *threaded = dynamic_cast<ThreadedRenderDevice *>(device);
+	ThreadedRenderDevice *threaded = device ? device->threadedDevice() : 0;
 	return threaded && threaded->poll(completion);
 }
 RenderResult DrainThreadedRenderDevice(IRenderDevice *device)
 {
-	ThreadedRenderDevice *threaded = dynamic_cast<ThreadedRenderDevice *>(device);
+	ThreadedRenderDevice *threaded = device ? device->threadedDevice() : 0;
 	return threaded ? threaded->drain() : RENDER_RESULT_UNSUPPORTED;
 }
 RenderResult FenceThreadedRenderResourceMutation(IRenderDevice *device)
 {
-	ThreadedRenderDevice *threaded = dynamic_cast<ThreadedRenderDevice *>(device);
+	ThreadedRenderDevice *threaded = device ? device->threadedDevice() : 0;
 	return threaded ? threaded->fenceResourceMutation() :
 		RENDER_RESULT_UNSUPPORTED;
 }
 RenderResult RollbackThreadedRenderResource(IRenderDevice *device,
 	GpuHandle handle)
 {
-	ThreadedRenderDevice *threaded = dynamic_cast<ThreadedRenderDevice *>(device);
+	ThreadedRenderDevice *threaded = device ? device->threadedDevice() : 0;
 	return threaded ? threaded->rollbackResource(handle) :
 		RENDER_RESULT_UNSUPPORTED;
 }
 bool GetThreadedRenderMetrics(const IRenderDevice *device, ThreadedRenderMetrics *metrics)
 {
-	const ThreadedRenderDevice *threaded = dynamic_cast<const ThreadedRenderDevice *>(device);
+	const ThreadedRenderDevice *threaded = device ? device->threadedDevice() : 0;
 	return threaded && threaded->metrics(metrics);
 }
 RenderResult CancelThreadedRenderFrame(IRenderDevice *device, RenderResult reason)
 {
-	ThreadedRenderDevice *threaded = dynamic_cast<ThreadedRenderDevice *>(device);
+	ThreadedRenderDevice *threaded = device ? device->threadedDevice() : 0;
 	return threaded ? threaded->cancelFrame(reason) : RENDER_RESULT_UNSUPPORTED;
 }
 }

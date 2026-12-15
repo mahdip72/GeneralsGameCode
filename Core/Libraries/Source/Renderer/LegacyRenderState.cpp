@@ -1,6 +1,7 @@
 #include "Renderer/LegacyRenderState.h"
 
 #include <math.h>
+#include <string.h>
 
 class TextureBaseClass;
 class TextureClass;
@@ -103,7 +104,22 @@ LegacyTextureStageState::LegacyTextureStageState() :
 {
 }
 
+#ifdef _WIN64
+// Construct all eight stages once using the ordinary member initializers.
+// Use a local static since tracked state is itself initialized before main.
+// The delegating constructor copies a complete independent value each time.
+const LegacyPipelineState &LegacyPipelineState::Defaults()
+{
+	static const LegacyPipelineState defaults(InitializeDefaults{});
+	return defaults;
+}
+
+LegacyPipelineState::LegacyPipelineState() : LegacyPipelineState(Defaults()) {}
+
+LegacyPipelineState::LegacyPipelineState(InitializeDefaults) :
+#else
 LegacyPipelineState::LegacyPipelineState() :
+#endif
 	shaderBits(0), pixelProgram(RENDER_LEGACY_PIXEL_FIXED_FUNCTION),
 	vertexProgram(RENDER_LEGACY_VERTEX_FIXED_FUNCTION), blend(),
 	depthStencil(), rasterizer(),
@@ -278,16 +294,12 @@ void setTextureOperation(LegacyTextureStageState *stage,
 	stage->alphaArgument1 = alphaArgument1;
 	stage->alphaArgument2 = alphaArgument2;
 }
-}
 
-bool DecodeLegacyShaderBits(unsigned int shaderBits,
+// Requires a freshly default-initialized pipeline. Tracking callers already
+// construct one, so avoid resetting all eight texture stages a second time.
+bool decodeFreshLegacyShaderBits(unsigned int shaderBits,
 	LegacyPipelineState *state)
 {
-	if (state == 0)
-	{
-		return false;
-	}
-
 	const unsigned int depthCompare = legacyField(shaderBits, 0, 7);
 	const unsigned int depthWrite = legacyField(shaderBits, 3, 1);
 	const unsigned int colorWrite = legacyField(shaderBits, 4, 1);
@@ -305,11 +317,9 @@ bool DecodeLegacyShaderBits(unsigned int shaderBits,
 	if (destinationBlend > 5 || primaryGradient > 5 ||
 		detailColor > 12 || detailAlpha > 3)
 	{
-		*state = LegacyPipelineState();
 		return false;
 	}
 
-	*state = LegacyPipelineState();
 	state->shaderBits = shaderBits;
 	state->depthStencil.depthFunction =
 		static_cast<RenderCompareFunction>(depthCompare);
@@ -464,6 +474,19 @@ bool DecodeLegacyShaderBits(unsigned int shaderBits,
 	}
 	return true;
 }
+}
+
+bool DecodeLegacyShaderBits(unsigned int shaderBits,
+	LegacyPipelineState *state)
+{
+	if (state == 0)
+	{
+		return false;
+	}
+
+	*state = LegacyPipelineState();
+	return decodeFreshLegacyShaderBits(shaderBits, state);
+}
 
 void ResetTrackedLegacyState()
 {
@@ -498,15 +521,10 @@ bool HasLegacyStatePublicationFailure()
 	return g_legacyStatePublicationFailed;
 }
 
-void TrackLegacyShaderBits(unsigned int shaderBits)
+namespace
 {
-	LegacyPipelineState decoded;
-	g_trackedPipelineStateValid = DecodeLegacyShaderBits(shaderBits, &decoded);
-	if (!g_trackedPipelineStateValid)
-	{
-		return;
-	}
-
+void mergeTrackedShaderFields(const LegacyPipelineState &decoded)
+{
 	// ShaderClass owns only this subset of legacy state. Decoding into a fresh
 	// LegacyPipelineState and replacing the whole tracked pipeline erases live
 	// lighting, material sources, texture factor, clipping, stencil, fill and
@@ -537,6 +555,65 @@ void TrackLegacyShaderBits(unsigned int shaderBits)
 		current.alphaReference = decoded.alphaReference;
 	}
 }
+}
+
+void TrackLegacyShaderBits(unsigned int shaderBits)
+{
+	LegacyPipelineState decoded;
+	g_trackedPipelineStateValid = decodeFreshLegacyShaderBits(shaderBits, &decoded);
+	if (g_trackedPipelineStateValid)
+	{
+		mergeTrackedShaderFields(decoded);
+	}
+}
+
+#ifdef _WIN64
+bool TryTrackNativeShaderBits(unsigned int shaderBits, bool frontCounterClockwise)
+{
+	LegacyPipelineState decoded;
+	if (!decodeFreshLegacyShaderBits(shaderBits, &decoded))
+	{
+		return false;
+	}
+
+	mergeTrackedShaderFields(decoded);
+	LegacyPipelineState &current = g_trackedLogicalState.pipeline;
+	// The legacy adapter publishes combiners separately after shader bits.
+	// Native ShaderClass delegates the whole operation here, including the
+	// primary/detail stages that must replace scene-specific shroud effects.
+	// Keep material coordinate generation and texture-owned samplers intact.
+	for (unsigned int stage = 0; stage < 2; ++stage)
+	{
+		LegacyTextureStageState &target = current.textureStages[stage];
+		const LegacyTextureStageState &source = decoded.textureStages[stage];
+		target.colorOperation = source.colorOperation;
+		target.colorArgument1 = source.colorArgument1;
+		target.colorArgument2 = source.colorArgument2;
+		target.colorArgument1Complement = source.colorArgument1Complement;
+		target.colorArgument1AlphaReplicate = source.colorArgument1AlphaReplicate;
+		target.colorArgument2Complement = source.colorArgument2Complement;
+		target.colorArgument2AlphaReplicate = source.colorArgument2AlphaReplicate;
+		target.alphaOperation = source.alphaOperation;
+		target.alphaArgument1 = source.alphaArgument1;
+		target.alphaArgument2 = source.alphaArgument2;
+		target.alphaArgument1Complement = source.alphaArgument1Complement;
+		target.alphaArgument1AlphaReplicate = source.alphaArgument1AlphaReplicate;
+		target.alphaArgument2Complement = source.alphaArgument2Complement;
+		target.alphaArgument2AlphaReplicate = source.alphaArgument2AlphaReplicate;
+	}
+	current.rasterizer.frontCounterClockwise = frontCounterClockwise;
+	g_trackedPipelineStateValid = true;
+	return true;
+}
+
+void TrackNativeFrontFaceIfValid(bool frontCounterClockwise)
+{
+	if (g_trackedPipelineStateValid)
+	{
+		g_trackedLogicalState.pipeline.rasterizer.frontCounterClockwise = frontCounterClockwise;
+	}
+}
+#endif
 
 void TrackLegacyPixelProgram(RenderLegacyPixelProgram program)
 {
@@ -588,6 +665,21 @@ bool GetTrackedLegacyPipelineState(LegacyPipelineState *state)
 	*state = g_trackedLogicalState.pipeline;
 	return true;
 }
+
+#ifdef _WIN64
+bool MatchesTrackedLegacyBillboardState(const LegacyPipelineState &pipeline,
+	const LegacyMaterialState &material)
+{
+	static const float identity[16] = {
+		1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1
+	};
+	const LegacyLogicalState &live = g_trackedLogicalState;
+	return g_trackedPipelineStateValid && !g_legacyStatePublicationFailed &&
+		!memcmp(&live.pipeline, &pipeline, sizeof(pipeline)) &&
+		!memcmp(live.constants.world.values, identity, sizeof(identity)) &&
+		!memcmp(&live.constants.material, &material, sizeof(material));
+}
+#endif
 
 bool GetTrackedLegacyDepthBias(int *depthBias)
 {
@@ -706,6 +798,43 @@ bool TrackLegacyPixelShaderConstants(unsigned int startRegister,
 void TrackLegacyMaterial(const LegacyMaterialState &material)
 {
 	g_trackedLogicalState.constants.material = material;
+}
+
+void TrackValidatedLegacyVertexMaterial(const LegacyVertexMaterialState &material)
+{
+	// An invalid tracker can still contain stale fields from a previous shader.
+	// Seed only the pipeline. Constants and the publication latch survive.
+	if (!g_trackedPipelineStateValid)
+		SeedTrackedLegacyPipelineState();
+	LegacyPipelineState &pipeline = g_trackedLogicalState.pipeline;
+	pipeline.lightingEnable = material.lightingEnable;
+	pipeline.ambientMaterialSource =
+		material.ambientMaterialSource;
+	pipeline.diffuseMaterialSource =
+		material.diffuseMaterialSource;
+	pipeline.emissiveMaterialSource =
+		material.emissiveMaterialSource;
+	for (unsigned int stage = 0;
+		stage < LEGACY_TEXTURE_STAGE_COUNT; ++stage)
+	{
+		if ((material.textureStageResetMask & (1U << stage)) != 0U)
+		{
+			LegacyTextureStageState &stageState =
+				pipeline.textureStages[stage];
+			// A material without a mapper resets coordinate generation only.
+			// Combiners and samplers belong to shader/texture state and must
+			// survive consecutive draws using the same cached ShaderClass.
+			stageState.cameraSpacePosition = false;
+			stageState.cameraSpaceNormal = false;
+			stageState.cameraSpaceReflectionVector = false;
+			stageState.textureTransformEnable = false;
+			stageState.projectedCoordinates = false;
+			stageState.textureTransformCount = 0;
+			stageState.textureCoordinateIndex =
+				material.textureCoordinateIndex[stage];
+		}
+	}
+	TrackLegacyMaterial(material.material);
 }
 
 bool TrackLegacyLight(unsigned int index, const LegacyLightState &light)

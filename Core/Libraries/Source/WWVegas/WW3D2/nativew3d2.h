@@ -50,6 +50,7 @@ public:
 	// state and opaque handles without constructing a second backend.
 	virtual bool IsInitialized() const;
 	virtual bool IsOperational() const;
+	virtual bool IsReadyForRendering() const { return IsOperational(); }
 	// Resource cleanup/reacquire callbacks run on the owner between lifecycle
 	// fences. They may rebuild logical shaders while frame/state admission stays
 	// closed; the capability gate consumes this narrow predicate separately.
@@ -58,6 +59,7 @@ public:
 		const void *geometry, const void *category);
 	virtual void EndGameRigidDrawScope();
 	virtual rts::render::RenderResult FlushGameRigidDraws();
+	virtual void PublishGamePendingDraws();
 	virtual rts::render::RenderResult GetGameRigidDrawMetrics(
 		rts::render::GameRigidDrawMetrics *metrics) const;
 	virtual rts::render::GameRenderTargetKind ActiveRenderTargetKind() const;
@@ -336,7 +338,8 @@ private:
 		const rts::render::LegacyLogicalState &state,
 		const rts::render::NativeDrawPacket &packet,
 		rts::render::NativeW3DTextureBindingCache *textureBindingCache = 0,
-		rts::render::NativeW3DSortedBatchBindingCache *sortedBatchBindingCache = 0);
+		rts::render::NativeW3DSortedBatchBindingCache *sortedBatchBindingCache = 0,
+		rts::render::ThreadedSortedDrawBatch *sortedDraws = 0);
 };
 
 #endif

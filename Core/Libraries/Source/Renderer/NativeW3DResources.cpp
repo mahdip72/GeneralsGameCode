@@ -385,12 +385,51 @@ bool NativeW3DBufferCleanupTicket::IsInUse() const
 	return m_inUse;
 }
 
+namespace
+{
+// Owner-only candidates, in slot order. Retirement, recovery or slot reuse
+// may leave a bit set. The slot's current kind and queue remain authoritative.
+class PendingPublicationSlots
+{
+public:
+	explicit PendingPublicationSlots(unsigned int capacity) :
+		m_words((capacity - 1) / 32 + 1, 0U) {}
+
+	void Mark(size_t slot) { m_words[slot / 32] |= 1U << (slot % 32); }
+	void Clear(size_t slot) { m_words[slot / 32] &= ~(1U << (slot % 32)); }
+
+	size_t Next(size_t start) const
+	{
+		while (start / 32 < m_words.size())
+		{
+			unsigned int bits = m_words[start / 32] >> (start % 32);
+			if (bits != 0)
+			{
+				while ((bits & 1U) == 0)
+				{
+					++start;
+					bits >>= 1;
+				}
+				return start;
+			}
+			start += 32 - start % 32;
+		}
+		return start;
+	}
+
+private:
+	std::vector<unsigned int> m_words;
+};
+}
+
 struct NativeW3DResources::Impl
 {
 	Impl(unsigned int capacity) : references(1), state(0), generation(0),
 		stateGeneration(0),
 		nextAuthorityEpoch(0), lastThreadedCompletionSequence(0),
 		completionFence(0), completionOwner(0), slots(capacity),
+		slotByHandleIndex(capacity, capacity),
+		pendingBuffers(capacity), pendingTextures(capacity),
 		bufferCleanupTicketPool(new (std::nothrow)
 			NativeW3DBufferCleanupTicket[capacity]),
 		bufferCleanupTicketCapacity(capacity), cleanupTickets(0),
@@ -407,6 +446,27 @@ struct NativeW3DResources::Impl
 	ThreadedCompletionFence completionFence;
 	void *completionOwner;
 	std::vector<Slot> slots;
+	std::vector<unsigned int> slotByHandleIndex;
+	PendingPublicationSlots pendingBuffers;
+	PendingPublicationSlots pendingTextures;
+
+	void InstallHandle(Slot &slot, GpuHandle handle)
+	{
+		// Write only at creation. Cleanup need not maintain this hint because
+		// Find checks the full generation-bearing handle in the live slot.
+		if (handle.index() < slotByHandleIndex.size())
+		{
+			unsigned int &hint = slotByHandleIndex[handle.index()];
+			// A backend reporting duplicate live indices needs the original
+			// direct/ordered lookup, including after either slot is recycled.
+			if (hint < slots.size() && slots[hint].handle.index() == handle.index())
+				hint = UINT_MAX;
+			else if (hint != UINT_MAX)
+				hint = static_cast<unsigned int>(&slot - &slots[0]);
+		}
+		slot.handle = handle;
+	}
+
 	// Buffer owners draw tickets from this fixed-size pool.  The pool is sized
 	// with the resource slots, so a live buffer slot always has room for its
 	// owner ticket without a destructor-time allocation.
@@ -920,12 +980,15 @@ RenderResult NativeW3DResources::PublishThreadedCompletion(
 	{
 		return RENDER_RESULT_INVALID_ARGUMENT;
 	}
-	for (size_t slotIndex = 0; slotIndex < m_impl->slots.size(); ++slotIndex)
+	for (size_t slotIndex = m_impl->pendingBuffers.Next(0);
+		slotIndex < m_impl->slots.size();
+		slotIndex = m_impl->pendingBuffers.Next(slotIndex + 1))
 	{
 		Slot &slot = m_impl->slots[slotIndex];
 		if (!slot.handle.isValid() || slot.kind != 1 || slot.retired ||
 			slot.pendingBufferPublications.empty())
 		{
+			m_impl->pendingBuffers.Clear(slotIndex);
 			continue;
 		}
 		size_t completedCount = 0;
@@ -972,6 +1035,7 @@ RenderResult NativeW3DResources::PublishThreadedCompletion(
 			slot.pendingBufferPublications.swap(remainingPublications);
 			if (slot.pendingBufferPublications.empty())
 			{
+				m_impl->pendingBuffers.Clear(slotIndex);
 				slot.submissionInitializedBytes.clear();
 				slot.submissionAuthority = NATIVE_W3D_CONTENT_INVALID;
 				slot.submissionBackendEpoch = 0;
@@ -1011,17 +1075,21 @@ RenderResult NativeW3DResources::PublishThreadedCompletion(
 		slot.pendingBufferPublications.swap(remainingPublications);
 		if (slot.pendingBufferPublications.empty())
 		{
+			m_impl->pendingBuffers.Clear(slotIndex);
 			// The submission view already contains the same final snapshot.
 			slot.submissionAuthority = slot.authority;
 			slot.submissionBackendEpoch = slot.backendEpoch;
 		}
 	}
-	for (size_t textureSlotIndex = 0; textureSlotIndex < m_impl->slots.size(); ++textureSlotIndex)
+	for (size_t textureSlotIndex = m_impl->pendingTextures.Next(0);
+		textureSlotIndex < m_impl->slots.size();
+		textureSlotIndex = m_impl->pendingTextures.Next(textureSlotIndex + 1))
 	{
 		Slot &slot = m_impl->slots[textureSlotIndex];
 		if (!slot.handle.isValid() || slot.kind != 2 || slot.retired ||
 			slot.pendingTexturePublications.empty())
 		{
+			m_impl->pendingTextures.Clear(textureSlotIndex);
 			continue;
 		}
 		size_t completedCount = 0;
@@ -1053,6 +1121,8 @@ RenderResult NativeW3DResources::PublishThreadedCompletion(
 			slot.authority = NATIVE_W3D_CONTENT_INVALID;
 			slot.authorityEpoch = NextAuthorityEpoch();
 			slot.pendingTexturePublications.swap(remainingPublications);
+			if (slot.pendingTexturePublications.empty())
+				m_impl->pendingTextures.Clear(textureSlotIndex);
 			continue;
 		}
 
@@ -1075,6 +1145,8 @@ RenderResult NativeW3DResources::PublishThreadedCompletion(
 		slot.backendEpoch = published.backendEpoch;
 		slot.authorityEpoch = NextAuthorityEpoch();
 		slot.pendingTexturePublications.swap(remainingPublications);
+		if (slot.pendingTexturePublications.empty())
+			m_impl->pendingTextures.Clear(textureSlotIndex);
 	}
 	m_impl->lastThreadedCompletionSequence = submissionSequence;
 	if (resourceFailure)
@@ -1158,7 +1230,7 @@ RenderResult NativeW3DResources::CreateBuffer(
 	{
 		if (RollbackCreatedResource(device, created) != RENDER_RESULT_OK)
 		{
-			slot.handle = created;
+			m_impl->InstallHandle(slot, created);
 			slot.kind = 1;
 			slot.buffer = descriptor;
 			slot.authority = NATIVE_W3D_CONTENT_INVALID;
@@ -1177,7 +1249,7 @@ RenderResult NativeW3DResources::CreateBuffer(
 		}
 		// Rollback itself failed. Retain the unpublished handle so owner
 		// shutdown still has a deterministic cleanup path after recovery.
-		slot.handle = created;
+		m_impl->InstallHandle(slot, created);
 		slot.kind = 1;
 		slot.buffer = descriptor;
 		slot.authority = NATIVE_W3D_CONTENT_INVALID;
@@ -1191,7 +1263,7 @@ RenderResult NativeW3DResources::CreateBuffer(
 		slot.recoveryBytes.swap(recoveryBytes);
 		return completionResult;
 	}
-	slot.handle = created;
+	m_impl->InstallHandle(slot, created);
 	slot.kind = 1;
 	slot.buffer = descriptor;
 	slot.authority = initialData != 0 &&
@@ -1274,7 +1346,7 @@ RenderResult NativeW3DResources::CreateTexture(
 		{
 			return completionResult;
 		}
-		slot.handle = created;
+		m_impl->InstallHandle(slot, created);
 		slot.kind = 2;
 		slot.texture = descriptor;
 		slot.authority = NATIVE_W3D_CONTENT_INVALID;
@@ -1282,7 +1354,7 @@ RenderResult NativeW3DResources::CreateTexture(
 		slot.backendEpoch = m_impl->state->BackendEpoch();
 		return completionResult;
 	}
-	slot.handle = created;
+	m_impl->InstallHandle(slot, created);
 	slot.kind = 2;
 	slot.texture = descriptor;
 	slot.authority = initialData != 0 ? NATIVE_W3D_CONTENT_CPU :
@@ -1615,6 +1687,7 @@ RenderResult NativeW3DResources::UpdateBuffer(GpuHandle handle,
 		slot->submissionAuthority = nextAuthority;
 		slot->submissionBackendEpoch = bufferEpoch;
 		slot->pendingBufferPublications.swap(nextPublications);
+		m_impl->pendingBuffers.Mark(static_cast<size_t>(slot - &m_impl->slots[0]));
 		if (slot->buffer.usage == RENDER_USAGE_DEFAULT)
 		{
 			memcpy(&slot->recoveryBytes[destinationOffset], bytes, byteCount);
@@ -1886,6 +1959,7 @@ RenderResult NativeW3DResources::RefreshTexture(GpuHandle handle,
 	if (asynchronousPublication && accepted == RENDER_RESULT_OK)
 	{
 		slot->pendingTexturePublications.swap(nextPublications);
+		m_impl->pendingTextures.Mark(static_cast<size_t>(slot - &m_impl->slots[0]));
 		return RENDER_RESULT_OK;
 	}
 	const RenderResult result = CompleteMutation(device, accepted);
@@ -2782,17 +2856,32 @@ bool NativeW3DResources::IsValid(GpuHandle handle) const
 		slot != 0 && !slot->retired;
 }
 
-bool NativeW3DResources::HasBufferAuthorityFailure(GpuHandle handle) const
+bool NativeW3DResources::QueryBufferBinding(GpuHandle handle,
+	NativeW3DBufferBinding &binding) const
 {
+	binding = NativeW3DBufferBinding();
 	IRenderDevice *device = m_impl == 0 || m_impl->state == 0 ? 0 :
 		m_impl->state->Device();
+	if (device == 0 || !m_impl->state->IsOperational())
+		return false;
 	const Slot *slot = Find(handle);
-	return m_impl != 0 && m_impl->state != 0 &&
-		m_impl->state->IsOperational() && device != 0 &&
-		device->isOperational() &&
-		m_impl->stateGeneration == m_impl->state->Generation() &&
-		slot != 0 && slot->kind == 1 && !slot->retired &&
-		slot->authorityFailure;
+	if (slot == 0 || slot->kind != 1 || slot->retired ||
+		m_impl->stateGeneration != m_impl->state->Generation() ||
+		!device->isOperational())
+		return false;
+
+	// Owner acquisition and command execution can straddle completion
+	// publication or recovery. Each boundary performs its own live lookup.
+	binding.binding = slot->buffer.binding;
+	binding.stride = slot->buffer.stride;
+	binding.authorityFailure = slot->authorityFailure;
+	return true;
+}
+
+bool NativeW3DResources::HasBufferAuthorityFailure(GpuHandle handle) const
+{
+	NativeW3DBufferBinding binding;
+	return QueryBufferBinding(handle, binding) && binding.authorityFailure;
 }
 
 bool NativeW3DResources::IsValid(NativeW3DTextureHandle handle) const
@@ -2827,45 +2916,21 @@ const NativeW3DResources::Slot *NativeW3DResources::Find(
 	{
 		return 0;
 	}
-	const size_t hintedIndex = handle.index();
-	if (hintedIndex < m_impl->slots.size() &&
-		m_impl->slots[hintedIndex].handle == handle)
+	const size_t handleIndex = handle.index();
+	if (handleIndex < m_impl->slotByHandleIndex.size())
 	{
-		return &m_impl->slots[hintedIndex];
+		const unsigned int hint = m_impl->slotByHandleIndex[handleIndex];
+		if (hint < m_impl->slots.size() && m_impl->slots[hint].handle == handle)
+			return &m_impl->slots[hint];
+		if (m_impl->slots[handleIndex].handle == handle)
+			return &m_impl->slots[handleIndex];
 	}
-#if defined(_WIN64)
-	// Sorted draws repeatedly validate the same scratch buffers and textures.
-	// A thread-local hint avoids a table scan when backend handle indices do not
-	// match resource-table slots. Always verify the full generation-bearing
-	// handle against the current slot before using the hint.
-	struct LookupHint
-	{
-		LookupHint() : owner(0), handle(), slot(0) {}
-		const Impl *owner;
-		GpuHandle handle;
-		size_t slot;
-	};
-	enum { HintCount = 32 };
-	static thread_local LookupHint hints[HintCount];
-	LookupHint &hint = hints[handle.index() % HintCount];
-	if (hint.owner == m_impl && hint.handle == handle &&
-		hint.slot < m_impl->slots.size() &&
-		m_impl->slots[hint.slot].handle == handle)
-	{
-		return &m_impl->slots[hint.slot];
-	}
-#endif
 	rts::frame_timing::Scope lookupScanTiming(
 		rts::frame_timing::RendererResourceLookupScan);
 	for (size_t index = 0; index < m_impl->slots.size(); ++index)
 	{
 		if (m_impl->slots[index].handle == handle)
 		{
-#if defined(_WIN64)
-			hint.owner = m_impl;
-			hint.handle = handle;
-			hint.slot = index;
-#endif
 			return &m_impl->slots[index];
 		}
 	}

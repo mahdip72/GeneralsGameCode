@@ -47,6 +47,7 @@
 #include <new>
 #include <stdio.h>
 #include <string.h>
+#include <type_traits>
 #include <vector>
 
 namespace rts
@@ -766,7 +767,6 @@ public:
 		m_boundRasterizerState(0), m_boundInputLayout(0),
 		m_boundVertexShader(0), m_boundPixelShader(0),
 		m_pipelineHasTextures(false), m_cachedLegacyStateValid(false),
-		m_cachedLegacyPipelineValid(false),
 		m_cachedLegacyVertexFormat(RENDER_VERTEX_POSITION3_COLOR),
 		m_cachedLegacyTexturePresenceMask(0), m_cachedLegacyCubeTextureMask(0),
 		m_cachedLegacySignedTextureMask(0),
@@ -789,8 +789,6 @@ public:
 		memset(&m_boundRasterizerDescriptor, 0,
 			sizeof(m_boundRasterizerDescriptor));
 		memset(m_boundSamplerStates, 0, sizeof(m_boundSamplerStates));
-		memset(m_cachedLegacyState, 0, sizeof(m_cachedLegacyState));
-		memset(m_cachedLegacyPipeline, 0, sizeof(m_cachedLegacyPipeline));
 		memset(m_boundTextures, 0, sizeof(m_boundTextures));
 		memset(&m_lastTransformConstants, 0, sizeof(m_lastTransformConstants));
 #if defined(_MSC_VER) && defined(_M_X64)
@@ -2674,23 +2672,23 @@ public:
 			m_cachedLegacySignedTextureMask == m_boundSignedTextureMask &&
 			m_cachedLegacyVertexLayoutFlags == vertexLayoutFlags &&
 			m_cachedLegacyInputLayout == inputLayout &&
-			m_transformConstantsForInstancing == instancedConstants &&
-			(instancedConstants || !m_transformConstantsOrdinaryRestorePending) &&
-			memcmp(m_cachedLegacyState, &state, sizeof(state)) == 0)
+			memcmp(&m_cachedLegacyState.pipeline, &state.pipeline, sizeof(state.pipeline)) == 0)
 		{
-			return RENDER_RESULT_OK;
-		}
-		if (m_pipelineStateValid && m_pipelineBound &&
-			m_cachedLegacyPipelineValid &&
-			m_cachedLegacyVertexFormat == vertexFormat &&
-			m_cachedLegacyTexturePresenceMask == texturePresenceMask &&
-			m_cachedLegacyCubeTextureMask == m_boundCubeTextureMask &&
-			m_cachedLegacySignedTextureMask == m_boundSignedTextureMask &&
-			m_cachedLegacyVertexLayoutFlags == vertexLayoutFlags &&
-			m_cachedLegacyInputLayout == inputLayout &&
-			memcmp(m_cachedLegacyPipeline, &state.pipeline,
-				sizeof(state.pipeline)) == 0)
-		{
+			// Partition the entire representation, including padding and the trailing
+			// logical texture mask. A matrix-only change need not rewrite the tail.
+			static_assert(offsetof(LegacyLogicalState, pipeline) == 0, "pipeline prefix");
+			const size_t first = sizeof(state.pipeline);
+			const size_t tail = offsetof(LegacyLogicalState, constants) +
+				offsetof(LegacyFixedFunctionConstants, textureTransforms);
+			unsigned char *cached = reinterpret_cast<unsigned char *>(&m_cachedLegacyState);
+			const unsigned char *incoming = reinterpret_cast<const unsigned char *>(&state);
+			const bool sameTail = memcmp(cached + tail, incoming + tail, sizeof(state) - tail) == 0;
+			if (sameTail && m_transformConstantsForInstancing == instancedConstants &&
+				(instancedConstants || !m_transformConstantsOrdinaryRestorePending) &&
+				memcmp(cached + first, incoming + first, tail - first) == 0)
+			{
+				return RENDER_RESULT_OK;
+			}
 			const HRESULT transformResult = updateTransformConstants(state,
 				vertexLayoutFlags, texturePresenceMask, m_boundCubeTextureMask, instancedConstants, admission);
 			if (FAILED(transformResult))
@@ -2698,8 +2696,8 @@ public:
 				return TranslateResult(transformResult);
 			}
 			m_transformConstantsChanged = false;
-			cacheLegacyState(state, vertexFormat, texturePresenceMask,
-				vertexLayoutFlags, inputLayout);
+			// Only the successful publication may advance the logical snapshot.
+			memcpy(cached + first, incoming + first, (sameTail ? tail : sizeof(state)) - first);
 			return RENDER_RESULT_OK;
 		}
 		if (state.pipeline.ambientMaterialSource >
@@ -3064,18 +3062,19 @@ public:
 			offsetof(LegacyFixedFunctionConstants, view);
 		const size_t viewEnd = viewOffset + sizeof(state.constants.view);
 		const unsigned char *stateBytes = reinterpret_cast<const unsigned char *>(&state);
+		const unsigned char *cached = reinterpret_cast<const unsigned char *>(&m_cachedLegacyState);
 		const bool ordinaryViewChange = m_cachedLegacyStateValid &&
 			m_cachedLegacyTexturePresenceMask == texturePresenceMask &&
 			m_cachedLegacyCubeTextureMask == m_boundCubeTextureMask &&
 			m_cachedLegacySignedTextureMask == m_boundSignedTextureMask &&
-			memcmp(m_cachedLegacyState + viewOffset, &state.constants.view, sizeof(state.constants.view)) != 0 &&
+			memcmp(cached + viewOffset, &state.constants.view, sizeof(state.constants.view)) != 0 &&
 			(originalWorldAdmitted ||
 			 (m_cachedLegacyVertexFormat == RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1 &&
 			  m_cachedLegacyInputLayout == m_instancedReuseInputLayout &&
 			  EqualVertexLayouts(m_instancedReuseLayout, vertexLayout) &&
-			  memcmp(m_cachedLegacyState, stateBytes, worldOffset) == 0)) &&
-			memcmp(m_cachedLegacyState + worldEnd, stateBytes + worldEnd, viewOffset - worldEnd) == 0 &&
-			memcmp(m_cachedLegacyState + viewEnd, stateBytes + viewEnd, sizeof(state) - viewEnd) == 0;
+			  memcmp(cached, stateBytes, worldOffset) == 0)) &&
+			memcmp(cached + worldEnd, stateBytes + worldEnd, viewOffset - worldEnd) == 0 &&
+			memcmp(cached + viewEnd, stateBytes + viewEnd, sizeof(state) - viewEnd) == 0;
 		// Both sources name the CURRENT validated controls; neither publishes a proof before success.
 		const unsigned int admittedControls = originalWorldAdmitted ?
 			m_instancedPublicationControls : m_originalWorldAdmissionControls;
@@ -3089,8 +3088,8 @@ public:
 			if (FAILED(transformResult)) return TranslateResult(transformResult);
 			m_transformConstantsChanged = false;
 			// Strict selection proved every other logical byte and all metadata unchanged.
-			memcpy(m_cachedLegacyState + worldOffset, &state.constants.world, sizeof(state.constants.world));
-			memcpy(m_cachedLegacyState + viewOffset, &state.constants.view, sizeof(state.constants.view));
+			memcpy(&m_cachedLegacyState.constants.world, &state.constants.world, sizeof(state.constants.world));
+			memcpy(&m_cachedLegacyState.constants.view, &state.constants.view, sizeof(state.constants.view));
 			result = RENDER_RESULT_OK;
 		}
 		else
@@ -3271,17 +3270,22 @@ public:
 		{
 			return RENDER_RESULT_OK;
 		}
+		// Each known stage occupies at most one of the disjoint 2D/cube
+		// slots. A replacement of the same dimension cannot leave an SRV
+		// in the opposite slot. Unknown bindings still require both writes.
 		ID3D11ShaderResourceView *emptyView = 0;
 		if (isCube)
 		{
-			m_context->PSSetShaderResources(stage, 1, &emptyView);
+			if (!m_textureBindingsValid || !wasCube)
+				m_context->PSSetShaderResources(stage, 1, &emptyView);
 			m_context->PSSetShaderResources(8 + stage, 1, &slot.view);
 			m_boundCubeTextureMask |= 1U << stage;
 		}
 		else
 		{
 			m_context->PSSetShaderResources(stage, 1, &slot.view);
-			m_context->PSSetShaderResources(8 + stage, 1, &emptyView);
+			if (!m_textureBindingsValid || wasCube)
+				m_context->PSSetShaderResources(8 + stage, 1, &emptyView);
 			m_boundCubeTextureMask &= ~(1U << stage);
 		}
 		if (isSigned)
@@ -3544,8 +3548,7 @@ public:
 		if (!supportsRigidInstancing()) return RENDER_RESULT_UNSUPPORTED;
 		if (!m_cachedLegacyStateValid || m_boundTopology != RENDER_PRIMITIVE_TRIANGLE_LIST ||
 			(m_boundVertexStride != 36 && m_boundVertexStride != 32)) return RENDER_RESULT_UNSUPPORTED;
-		LegacyLogicalState state;
-		memcpy(&state, m_cachedLegacyState, sizeof(state));
+		const LegacyLogicalState &state = m_cachedLegacyState;
 		if (state.pipeline.vertexProgram != RENDER_LEGACY_VERTEX_FIXED_FUNCTION ||
 			state.pipeline.pixelProgram != RENDER_LEGACY_PIXEL_FIXED_FUNCTION ||
 			state.pipeline.alphaTestEnable || state.pipeline.blend.blendEnable ||
@@ -4377,11 +4380,7 @@ private:
 		{
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		}
-		// The cached state is deliberately byte storage to avoid imposing an
-		// alignment requirement on the member.  Copy it into a typed value before
-		// handing it back to the constant-packing routine.
-		LegacyLogicalState state;
-		memcpy(&state, m_cachedLegacyState, sizeof(state));
+		const LegacyLogicalState &state = m_cachedLegacyState;
 		const HRESULT result = updateTransformConstants(state,
 			m_cachedLegacyVertexLayoutFlags,
 			m_cachedLegacyTexturePresenceMask, m_boundCubeTextureMask, instancedConstants);
@@ -4402,9 +4401,7 @@ private:
 		LegacyVertexFormat vertexFormat, unsigned int texturePresenceMask,
 		unsigned int vertexLayoutFlags, ID3D11InputLayout *inputLayout)
 	{
-		memcpy(m_cachedLegacyState, &state, sizeof(state));
-		memcpy(m_cachedLegacyPipeline, &state.pipeline,
-			sizeof(state.pipeline));
+		memcpy(&m_cachedLegacyState, &state, sizeof(state));
 		m_cachedLegacyVertexFormat = vertexFormat;
 		m_cachedLegacyTexturePresenceMask = texturePresenceMask;
 		m_cachedLegacyCubeTextureMask = m_boundCubeTextureMask;
@@ -4412,7 +4409,6 @@ private:
 		m_cachedLegacyVertexLayoutFlags = vertexLayoutFlags;
 		m_cachedLegacyInputLayout = inputLayout;
 		m_cachedLegacyStateValid = true;
-		m_cachedLegacyPipelineValid = true;
 	}
 
 	void invalidatePipelineBindings()
@@ -4421,7 +4417,6 @@ private:
 		m_pipelineStateValid = false;
 		m_pipelineBound = false;
 		m_cachedLegacyStateValid = false;
-		m_cachedLegacyPipelineValid = false;
 		m_transformConstantsValid = false;
 		m_transformConstantsForInstancing = false;
 		m_instancedReuseLayoutValid = false;
@@ -5001,7 +4996,7 @@ private:
 		if (!m_instancedReuseLayoutValid || !m_transformConstantsValid ||
 			m_transformConstantsChanged ||
 			m_transformConstantsOrdinaryRestorePending || !m_pipelineStateValid ||
-			!m_pipelineBound || !m_cachedLegacyStateValid || !m_cachedLegacyPipelineValid ||
+			!m_pipelineBound || !m_cachedLegacyStateValid ||
 			m_cachedLegacyVertexFormat != RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1 ||
 			m_cachedLegacyInputLayout != m_instancedReuseInputLayout ||
 			!supportsRigidInstancing() || !EqualVertexLayouts(m_instancedReuseLayout, vertexLayout))
@@ -5013,9 +5008,10 @@ private:
 			offsetof(LegacyFixedFunctionConstants, world);
 		const size_t worldEnd = worldOffset + sizeof(state.constants.world);
 		const unsigned char *bytes = reinterpret_cast<const unsigned char *>(&state);
+		const unsigned char *cached = reinterpret_cast<const unsigned char *>(&m_cachedLegacyState);
 		// This includes every pipeline byte and any padding before the original world.
-		if (memcmp(m_cachedLegacyState, bytes, worldOffset) != 0) return false;
-		const bool sameWorld = memcmp(m_cachedLegacyState + worldOffset,
+		if (memcmp(cached, bytes, worldOffset) != 0) return false;
+		const bool sameWorld = memcmp(cached + worldOffset,
 			&state.constants.world, sizeof(state.constants.world)) == 0;
 		if (!sameWorld && !validateOriginalInstancedWorld(state.constants.world)) return false;
 		// Local proof permits the regular setter to handle changed live constants/masks.
@@ -5024,10 +5020,10 @@ private:
 			m_cachedLegacyTexturePresenceMask != texturePresenceMask ||
 			m_cachedLegacyCubeTextureMask != m_boundCubeTextureMask ||
 			m_cachedLegacySignedTextureMask != m_boundSignedTextureMask ||
-			memcmp(m_cachedLegacyState + worldEnd, bytes + worldEnd, sizeof(state) - worldEnd) != 0)
+			memcmp(cached + worldEnd, bytes + worldEnd, sizeof(state) - worldEnd) != 0)
 			return false;
 		if (!sameWorld)
-			memcpy(m_cachedLegacyState + worldOffset, &state.constants.world, sizeof(state.constants.world));
+			memcpy(&m_cachedLegacyState.constants.world, &state.constants.world, sizeof(state.constants.world));
 		return true;
 #else
 		(void)state; (void)vertexLayout; (void)texturePresenceMask;
@@ -5250,12 +5246,12 @@ private:
 				textureStage.bumpEnvironmentLuminanceOffset;
 			shaderConstants.textureBumpParameters1[stage][2] = 0.0f;
 			shaderConstants.textureBumpParameters1[stage][3] = 0.0f;
-			for (unsigned int component = 0; component < 16; ++component)
-			{
-				shaderConstants.textureTransforms[stage][component] =
-					state.constants.textureTransforms[stage].values[component];
-			}
 		}
+		static_assert(offsetof(RenderMatrix4, values) == 0 &&
+			sizeof(state.constants.textureTransforms) == sizeof(shaderConstants.textureTransforms),
+			"contiguous texture matrices");
+		memcpy(shaderConstants.textureTransforms, state.constants.textureTransforms,
+			sizeof(shaderConstants.textureTransforms));
 		const unsigned int textureFactor = state.pipeline.textureFactor;
 		shaderConstants.textureFactor[0] =
 			static_cast<float>((textureFactor >> 16) & 0xffU) / 255.0f;
@@ -5368,34 +5364,18 @@ private:
 			(static_cast<unsigned int>(state.pipeline.emissiveMaterialSource) << 4);
 		shaderConstants.programParameters[3] =
 			static_cast<unsigned int>(state.pipeline.specularMaterialSource);
-		for (unsigned int constant = 0;
-			constant < LEGACY_VERTEX_CONSTANT_COUNT; ++constant)
-		{
-			const RenderFloat4 &source =
-				state.constants.vertexShaderConstants[constant];
-			shaderConstants.vertexShaderConstants[constant][0] = source.x;
-			shaderConstants.vertexShaderConstants[constant][1] = source.y;
-			shaderConstants.vertexShaderConstants[constant][2] = source.z;
-			shaderConstants.vertexShaderConstants[constant][3] = source.w;
-		}
-		for (unsigned int constant = 0;
-			constant < LEGACY_PIXEL_CONSTANT_COUNT; ++constant)
-		{
-			const RenderFloat4 &source =
-				state.constants.pixelShaderConstants[constant];
-			shaderConstants.pixelShaderConstants[constant][0] = source.x;
-			shaderConstants.pixelShaderConstants[constant][1] = source.y;
-			shaderConstants.pixelShaderConstants[constant][2] = source.z;
-			shaderConstants.pixelShaderConstants[constant][3] = source.w;
-		}
-		for (unsigned int plane = 0; plane < LEGACY_CLIP_PLANE_COUNT; ++plane)
-		{
-			const RenderFloat4 &source = state.constants.clipPlanes[plane];
-			shaderConstants.clipPlanes[plane][0] = source.x;
-			shaderConstants.clipPlanes[plane][1] = source.y;
-			shaderConstants.clipPlanes[plane][2] = source.z;
-			shaderConstants.clipPlanes[plane][3] = source.w;
-		}
+		// Preserve the full float representations, including signed zero and NaN payloads.
+		static_assert(sizeof(RenderFloat4) == 4 * sizeof(float) &&
+			offsetof(RenderFloat4, x) == 0 && offsetof(RenderFloat4, y) == sizeof(float) &&
+			offsetof(RenderFloat4, z) == 2 * sizeof(float) && offsetof(RenderFloat4, w) == 3 * sizeof(float) &&
+			sizeof(state.constants.vertexShaderConstants) == sizeof(shaderConstants.vertexShaderConstants) &&
+			sizeof(state.constants.pixelShaderConstants) == sizeof(shaderConstants.pixelShaderConstants) &&
+			sizeof(state.constants.clipPlanes) == sizeof(shaderConstants.clipPlanes), "packed float4 arrays");
+		memcpy(shaderConstants.vertexShaderConstants, state.constants.vertexShaderConstants,
+			sizeof(shaderConstants.vertexShaderConstants));
+		memcpy(shaderConstants.pixelShaderConstants, state.constants.pixelShaderConstants,
+			sizeof(shaderConstants.pixelShaderConstants));
+		memcpy(shaderConstants.clipPlanes, state.constants.clipPlanes, sizeof(shaderConstants.clipPlanes));
 		shaderConstants.clipPlaneParameters[0] =
 			state.pipeline.clipPlaneEnableMask;
 		shaderConstants.clipPlaneParameters[1] = 0;
@@ -7254,10 +7234,12 @@ private:
 	ID3D11PixelShader *m_boundPixelShader;
 	ID3D11SamplerState *m_boundSamplerStates[LEGACY_TEXTURE_STAGE_COUNT];
 	bool m_pipelineHasTextures;
-	unsigned char m_cachedLegacyState[sizeof(LegacyLogicalState)];
+	// All publications own one complete object representation. Partial updates
+	// may change constants only, so the pipeline shares this validity bit.
+	static_assert(std::is_trivially_copyable<LegacyLogicalState>::value &&
+		std::is_standard_layout<LegacyLogicalState>::value, "legacy snapshot layout");
+	LegacyLogicalState m_cachedLegacyState;
 	bool m_cachedLegacyStateValid;
-	unsigned char m_cachedLegacyPipeline[sizeof(LegacyPipelineState)];
-	bool m_cachedLegacyPipelineValid;
 	LegacyVertexFormat m_cachedLegacyVertexFormat;
 	unsigned int m_cachedLegacyTexturePresenceMask;
 	unsigned int m_cachedLegacyCubeTextureMask;

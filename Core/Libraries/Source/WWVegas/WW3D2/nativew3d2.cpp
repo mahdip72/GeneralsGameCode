@@ -21,6 +21,8 @@ namespace sorted_diag = rts::render::sorted_diagnostics;
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <utility>
+#include <optional>
 
 namespace
 {
@@ -57,7 +59,9 @@ bool RigidCommandMayPrepareLogicalState(rts::render::GameRenderCommandType type)
 	case GAME_RENDER_COMMAND_SET_TEXTURE:
 	case GAME_RENDER_COMMAND_SET_MATERIAL:
 	case GAME_RENDER_COMMAND_SET_LIGHT:
+	case GAME_RENDER_COMMAND_SET_LIGHT_ENVIRONMENT:
 	case GAME_RENDER_COMMAND_SET_TRANSFORM:
+	case GAME_RENDER_COMMAND_SET_TEXTURE_FILTERS:
 	case GAME_RENDER_COMMAND_SET_TEXTURE_STAGE_STATE:
 	case GAME_RENDER_COMMAND_SET_TEXTURE_BUMP_ENVIRONMENT:
 	case GAME_RENDER_COMMAND_SET_VERTEX_BUFFER:
@@ -65,6 +69,7 @@ bool RigidCommandMayPrepareLogicalState(rts::render::GameRenderCommandType type)
 	case GAME_RENDER_COMMAND_SET_INDEX_BUFFER_OFFSET:
 	case GAME_RENDER_COMMAND_APPLY_RENDER_STATE_CHANGES:
 	case GAME_RENDER_COMMAND_SET_AMBIENT_COLOR:
+	case GAME_RENDER_COMMAND_DRAW_SHADOW_VOLUME:
 	case GAME_RENDER_COMMAND_DRAW_TRIANGLES:
 		return true;
 	default:
@@ -1777,40 +1782,7 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 					return RENDER_RESULT_INVALID_ARGUMENT;
 				}
 			}
-			// Material publication changes only the pipeline and material below;
-			// do not copy unrelated transforms, lights and shader constants.
-			LegacyPipelineState pipeline;
-			if (!GetTrackedLegacyPipelineState(&pipeline))
-				pipeline = LegacyPipelineState();
-			pipeline.lightingEnable = material.lightingEnable;
-			pipeline.ambientMaterialSource =
-				material.ambientMaterialSource;
-			pipeline.diffuseMaterialSource =
-				material.diffuseMaterialSource;
-			pipeline.emissiveMaterialSource =
-				material.emissiveMaterialSource;
-			for (unsigned int stage = 0;
-				stage < LEGACY_TEXTURE_STAGE_COUNT; ++stage)
-			{
-				if ((material.textureStageResetMask & (1U << stage)) != 0U)
-				{
-					LegacyTextureStageState &stageState =
-						pipeline.textureStages[stage];
-					// A material without a mapper resets coordinate generation only.
-					// Combiners and samplers belong to shader/texture state and must
-					// survive consecutive draws using the same cached ShaderClass.
-					stageState.cameraSpacePosition = false;
-					stageState.cameraSpaceNormal = false;
-					stageState.cameraSpaceReflectionVector = false;
-					stageState.textureTransformEnable = false;
-					stageState.projectedCoordinates = false;
-					stageState.textureTransformCount = 0;
-					stageState.textureCoordinateIndex =
-						material.textureCoordinateIndex[stage];
-				}
-			}
-			TrackLegacyPipelineState(pipeline);
-			TrackLegacyMaterial(material.material);
+			TrackValidatedLegacyVertexMaterial(material);
 		}
 		return RENDER_RESULT_OK;
 
@@ -1907,6 +1879,36 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 			m_gameCameraProjection = projection;
 			m_gameCameraNear = command.float0;
 			m_gameCameraFar = command.float1;
+		}
+		return RENDER_RESULT_OK;
+
+	case GAME_RENDER_COMMAND_SET_TEXTURE_FILTERS:
+		if (command.value0 >= LEGACY_TEXTURE_STAGE_COUNT ||
+			command.value1 > static_cast<unsigned int>(RENDER_TEXTURE_FILTER_ANISOTROPIC) ||
+			command.value2 > static_cast<unsigned int>(RENDER_TEXTURE_FILTER_ANISOTROPIC) ||
+			command.value3 > static_cast<unsigned int>(RENDER_TEXTURE_FILTER_ANISOTROPIC) ||
+			command.value4 > static_cast<unsigned int>(RENDER_TEXTURE_ADDRESS_BORDER) ||
+			command.value5 > static_cast<unsigned int>(RENDER_TEXTURE_ADDRESS_BORDER))
+			goto invalid_command;
+		{
+			LegacyTextureStageState stage;
+			if (GetTrackedLegacyTextureStageIfValid(command.value0, &stage))
+			{
+				stage.sampler.minification = static_cast<RenderTextureFilter>(command.value1);
+				stage.sampler.magnification = static_cast<RenderTextureFilter>(command.value2);
+				stage.sampler.mipmapping = static_cast<RenderTextureFilter>(command.value3);
+				stage.sampler.addressU = static_cast<RenderTextureAddressMode>(command.value4);
+			}
+			else
+			{
+				// Each individual setter starts from defaults while invalid.
+				// Only the last setter (address V) survives in the raw stage.
+				LegacyPipelineState defaults;
+				stage = defaults.textureStages[command.value0];
+			}
+			stage.sampler.addressV = static_cast<RenderTextureAddressMode>(command.value5);
+			if (!TrackLegacyTextureStage(command.value0, stage))
+				goto invalid_command;
 		}
 		return RENDER_RESULT_OK;
 
@@ -2164,14 +2166,12 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 		{
 			if (command.input != 0 || command.inputBytes != 0U)
 				goto invalid_command;
-			NativeW3DBufferDescription description;
-			if (!m_resources.IsValid(resource0) ||
-				m_resources.DescribeBuffer(resource0, &description) !=
-				RENDER_RESULT_OK || (description.descriptor.binding &
-				RENDER_BUFFER_VERTEX) == 0U)
+			NativeW3DBufferBinding binding;
+			if (!m_resources.QueryBufferBinding(resource0, binding) ||
+				(binding.binding & RENDER_BUFFER_VERTEX) == 0U)
 				goto invalid_command;
 			const unsigned int stride = command.value1 != 0U ? command.value1 :
-				description.descriptor.stride;
+				binding.stride;
 			if (command.value0 == 0U || stride == 0U ||
 				!DecodeLegacyFvfVertexLayout(command.value0, stride,
 					&m_gameVertexLayout))
@@ -2243,15 +2243,13 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 		}
 		if (command.input != 0 || command.inputBytes != 0U)
 			goto invalid_command;
-		if ((command.value0 != RENDER_FORMAT_R16_UINT &&
-			command.value0 != RENDER_FORMAT_R32_UINT) ||
-			!m_resources.IsValid(resource0))
+		if (command.value0 != RENDER_FORMAT_R16_UINT &&
+			command.value0 != RENDER_FORMAT_R32_UINT)
 			goto invalid_command;
 		{
-			NativeW3DBufferDescription description;
-			if (m_resources.DescribeBuffer(resource0, &description) !=
-				RENDER_RESULT_OK || (description.descriptor.binding &
-				RENDER_BUFFER_INDEX) == 0U)
+			NativeW3DBufferBinding binding;
+			if (!m_resources.QueryBufferBinding(resource0, binding) ||
+				(binding.binding & RENDER_BUFFER_INDEX) == 0U)
 				goto invalid_command;
 			const unsigned int alignment = command.value0 == RENDER_FORMAT_R16_UINT ?
 				2U : 4U;
@@ -2314,8 +2312,70 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 		}
 		return RENDER_RESULT_OK;
 
+	case GAME_RENDER_COMMAND_DRAW_SHADOW_VOLUME:
 	case GAME_RENDER_COMMAND_DRAW_TRIANGLES:
 	case GAME_RENDER_COMMAND_DRAW_STRIP:
+		if (command.type == GAME_RENDER_COMMAND_DRAW_SHADOW_VOLUME)
+		{
+			// Revalidate both handles after completion service, including any
+			// intervening device recovery. The shared draw validates byte ranges.
+			NativeW3DBufferBinding index, vertex;
+			RenderVertexLayout layout;
+			if (command.input == 0 ||
+				command.inputBytes != sizeof(RenderMatrix4) ||
+				command.signedValue0 < 0 || command.signedValue0 > USHRT_MAX ||
+				command.value0 > USHRT_MAX || command.value2 != 0 ||
+				command.value1 == 0 || command.value1 > USHRT_MAX ||
+				command.value3 == 0 || command.value3 > USHRT_MAX ||
+				!m_resources.QueryBufferBinding(resource1, index) ||
+				(index.binding & RENDER_BUFFER_INDEX) == 0U ||
+				index.authorityFailure || index.stride != sizeof(unsigned short) ||
+				!m_resources.QueryBufferBinding(resource0, vertex) ||
+				(vertex.binding & RENDER_BUFFER_VERTEX) == 0U ||
+				vertex.authorityFailure || vertex.stride != 3U * sizeof(float) ||
+				!DecodeLegacyFvfVertexLayout(GAME_VERTEX_XYZ, vertex.stride, &layout))
+				goto invalid_command;
+			const RenderMatrix4 &world = *static_cast<const RenderMatrix4 *>(command.input);
+			for (unsigned int i = 0; i < 16; ++i)
+				if (!IsFiniteGameFloat(world.values[i]))
+					goto invalid_command;
+
+			// Publish the same retained bindings as the individual setters.
+			m_gameIndexBuffer = resource1;
+			m_gameIndexFormat = RENDER_FORMAT_R16_UINT;
+			m_gameIndexOffset = 0;
+			m_gameIndexBaseVertex = command.signedValue0;
+			m_gameIndexBound = true;
+			m_gameSortedIndexBytes.clear();
+			m_gameSortedIndexStart = 0;
+			m_gameSortedIndexCount = 0;
+			if (!HasTrackedLegacyPipelineState())
+				SeedTrackedLegacyPipelineState();
+			if (!TrackLegacyTransform(LEGACY_TRANSFORM_WORLD, world.values))
+				goto invalid_command;
+			m_gameVertexBuffer = resource0;
+			m_gameVertexStride = vertex.stride;
+			m_gameVertexOffset = 0;
+			m_gameVertexStream = 0;
+			m_gameVertexFormat = RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1;
+			m_gameVertexLayout = layout;
+			m_gameVertexBound = true;
+			m_gameSortedVertexBytes.clear();
+			m_gameSortedVertexMinimum = 0;
+			m_gameSortedVertexCount = 0;
+			m_gameSortedVertexSourceOffset = 0;
+
+			// Preserve SetGameVertexShader's rigid barrier at this exact point.
+			const RenderResult barrier = FlushNativeGameRigidDraws(*this);
+			if (barrier != RENDER_RESULT_OK)
+				return barrier;
+			if (!IsOperational() || !m_resources.IsOwnerThread())
+			{
+				RecordGameFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__);
+				return RENDER_RESULT_INVALID_ARGUMENT;
+			}
+			TrackLegacyVertexProgram(RENDER_LEGACY_VERTEX_FIXED_FUNCTION);
+		}
 		if (!m_gameVertexBound || !m_gameIndexBound ||
 			command.value3 == 0U)
 		{
@@ -2330,7 +2390,7 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 		}
 		{
 			unsigned int indexCount = 0U;
-			if (command.type == GAME_RENDER_COMMAND_DRAW_TRIANGLES)
+			if (command.type != GAME_RENDER_COMMAND_DRAW_STRIP)
 			{
 				size_t indexCountSize = 0;
 				if (!CheckedGameSizeMultiply(static_cast<size_t>(command.value1),
@@ -2363,7 +2423,7 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 			packet.indexFormat = m_gameIndexFormat;
 			packet.vertexFormat = m_gameVertexFormat;
 			packet.vertexLayout = m_gameVertexLayout;
-			packet.topology = command.type == GAME_RENDER_COMMAND_DRAW_TRIANGLES ?
+			packet.topology = command.type != GAME_RENDER_COMMAND_DRAW_STRIP ?
 				RENDER_PRIMITIVE_TRIANGLE_LIST : RENDER_PRIMITIVE_TRIANGLE_STRIP;
 			packet.texturePresenceMask = state.texturePresenceMask;
 			packet.vertexCount = command.value3;
@@ -2500,9 +2560,7 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 				}
 				packet.startIndex = 0;
 				packet.minimumVertexIndex = 0;
-				NativeSortedDraw draw;
-				draw.state = state;
-				draw.packet = packet;
+				const NativeSortedDraw draw(state, packet);
 				unsigned int submittedDraws = 0;
 				const RenderResult result = SubmitNativeSortedBatch(&draw, 1,
 					m_gameSortedVertexBytes.data() + vertexByteOffset,
@@ -2530,7 +2588,7 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 			sizeof(GameSortedIndexedTrianglesUPData) || command.value0 == 0U ||
 			command.value0 > UINT_MAX / 3U || command.value1 == 0U ||
 			command.value1 > 65535U || command.value2 == 0U ||
-			command.value3 == 0U)
+			command.value3 == 0U || command.value4 > 1U)
 			goto invalid_command;
 		{
 			GameSortedIndexedTrianglesUPData data;
@@ -2561,9 +2619,24 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 					goto invalid_command;
 			}
 			bool stateValid = false;
-			const LegacyLogicalState state = CaptureTrackedLegacyLogicalState(stateValid);
+			LegacyLogicalState state = CaptureTrackedLegacyLogicalState(stateValid);
 			if (!stateValid)
 				goto invalid_command;
+			if (command.value4 == 1U)
+			{
+				// Owner completion processing can invalidate a prepared draw.
+				// Never combine vertices packed with one view and another camera.
+				const RenderMatrix4 identity;
+				if (HasLegacyStatePublicationFailure() ||
+					memcmp(state.constants.world.values, identity.values, sizeof(identity.values)) ||
+					memcmp(state.constants.view.values, data.billboardView.values,
+						sizeof(data.billboardView.values)))
+					goto invalid_command;
+				for (unsigned int i = 0; i < 16; ++i)
+					if (!IsFiniteGameFloat(data.billboardView.values[i]))
+						goto invalid_command;
+				state.constants.view = identity;
+			}
 			NativeDrawPacket packet;
 			packet.vertexStride = command.value2;
 			packet.vertexFormat = RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1;
@@ -2879,13 +2952,28 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 			return result;
 		}
 
+	case GAME_RENDER_COMMAND_SET_LIGHT_ENVIRONMENT:
 	case GAME_RENDER_COMMAND_SET_AMBIENT_COLOR:
+		if (command.type == GAME_RENDER_COMMAND_SET_LIGHT_ENVIRONMENT &&
+			(command.input == 0 || command.inputBytes !=
+				sizeof(LegacyLightState) * LEGACY_LIGHT_COUNT))
+			goto invalid_command;
 		if (!IsFiniteGameFloat(command.float0) ||
 			!IsFiniteGameFloat(command.float1) || !IsFiniteGameFloat(command.float2) ||
 			!IsFiniteGameFloat(command.float3))
 			goto invalid_command;
 		TrackLegacyGlobalAmbient(RenderFloat4(command.float0, command.float1,
 			command.float2, command.float3));
+		if (command.type == GAME_RENDER_COMMAND_SET_LIGHT_ENVIRONMENT)
+		{
+			// One value snapshot under the command's owner and readiness gate.
+			// The fixed array guarantees every index is in range. No callbacks
+			// or backend access occur between ambient and light publication.
+			const LegacyLightState *lights =
+				static_cast<const LegacyLightState *>(command.input);
+			for (unsigned int index = 0; index < LEGACY_LIGHT_COUNT; ++index)
+				(void)TrackLegacyLight(index, lights[index]);
+		}
 		return RENDER_RESULT_OK;
 
 	case GAME_RENDER_COMMAND_END_RENDER:
@@ -3234,49 +3322,12 @@ rts::render::RenderResult NativeW3D2::ApplyGameShaderBits(
 		RecordGameFailure(rts::render::RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__);
 		return rts::render::RENDER_RESULT_INVALID_ARGUMENT;
 	}
-	rts::render::LegacyPipelineState decoded;
-	if (!rts::render::DecodeLegacyShaderBits(shaderBits, &decoded))
+	// D3D11 front-face winding is the inverse of the title's cull inversion.
+	if (!rts::render::TryTrackNativeShaderBits(shaderBits, !m_gameShaderCullInverted))
 	{
 		RecordGameFailure(rts::render::RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__);
 		return rts::render::RENDER_RESULT_INVALID_ARGUMENT;
 	}
-	// TrackLegacyShaderBits deliberately merges only the shader-owned subset,
-	// retaining material/stencil/fill/depth-bias state published by callers.
-	rts::render::TrackLegacyShaderBits(shaderBits);
-	rts::render::LegacyPipelineState current;
-	if (!rts::render::GetTrackedLegacyPipelineState(&current))
-	{
-		RecordGameFailure(rts::render::RENDER_RESULT_FAILED, __FUNCTION__, __LINE__);
-		return rts::render::RENDER_RESULT_FAILED;
-	}
-	// The legacy adapter publishes combiners separately after shader bits.
-	// Native ShaderClass delegates the whole operation here, including the
-	// primary/detail stages that must replace scene-specific shroud effects.
-	// Keep material coordinate generation and texture-owned samplers intact.
-	for (unsigned int stage = 0; stage < 2; ++stage)
-	{
-		rts::render::LegacyTextureStageState &target = current.textureStages[stage];
-		const rts::render::LegacyTextureStageState &source = decoded.textureStages[stage];
-		target.colorOperation = source.colorOperation;
-		target.colorArgument1 = source.colorArgument1;
-		target.colorArgument2 = source.colorArgument2;
-		target.colorArgument1Complement = source.colorArgument1Complement;
-		target.colorArgument1AlphaReplicate = source.colorArgument1AlphaReplicate;
-		target.colorArgument2Complement = source.colorArgument2Complement;
-		target.colorArgument2AlphaReplicate = source.colorArgument2AlphaReplicate;
-		target.alphaOperation = source.alphaOperation;
-		target.alphaArgument1 = source.alphaArgument1;
-		target.alphaArgument2 = source.alphaArgument2;
-		target.alphaArgument1Complement = source.alphaArgument1Complement;
-		target.alphaArgument1AlphaReplicate = source.alphaArgument1AlphaReplicate;
-		target.alphaArgument2Complement = source.alphaArgument2Complement;
-		target.alphaArgument2AlphaReplicate = source.alphaArgument2AlphaReplicate;
-	}
-	// D3D11's front-face convention is the inverse of ShaderClass's legacy
-	// culling-inversion bit.  The title adapter publishes that bit before this
-	// call; Core remains independent of title headers.
-	current.rasterizer.frontCounterClockwise = !m_gameShaderCullInverted;
-	rts::render::TrackLegacyPipelineState(current);
 	return rts::render::RENDER_RESULT_OK;
 }
 
@@ -3794,7 +3845,8 @@ rts::render::RenderResult NativeW3D2::SubmitGamePacket(
 	const rts::render::LegacyLogicalState &state,
 	const rts::render::NativeDrawPacket &packet,
 	rts::render::NativeW3DTextureBindingCache *textureBindingCache,
-	rts::render::NativeW3DSortedBatchBindingCache *sortedBatchBindingCache)
+	rts::render::NativeW3DSortedBatchBindingCache *sortedBatchBindingCache,
+	rts::render::ThreadedSortedDrawBatch *sortedDraws)
 {
 	// Logical state and target selection may be prepared between frames, but a
 	// draw is only valid inside the frame that owns the backend command stream.
@@ -3809,7 +3861,7 @@ rts::render::RenderResult NativeW3D2::SubmitGamePacket(
 	const rts::render::RenderResult result =
 		textureBindingCache != 0 || sortedBatchBindingCache != 0 ?
 		m_renderer.SubmitInternal(m_resources, state, packet, true,
-			textureBindingCache, sortedBatchBindingCache) :
+			textureBindingCache, sortedBatchBindingCache, sortedDraws) :
 		m_renderer.Submit(m_resources, state, packet);
 	return result;
 }
@@ -3879,7 +3931,7 @@ rts::render::RenderResult NativeW3D2::QueueGameSortedTriangles(
 		result = m_resources.RetainTexture(pass.target.depth.resource, &pass.depth);
 	if (result == RENDER_RESULT_OK)
 		result = m_nativeSortingRenderer.Queue(state, packet, vertexData, vertexBytes,
-			indexData, indexBytes, sphere, &pass, awaitMatchingBegin);
+			indexData, indexBytes, sphere, std::move(pass), awaitMatchingBegin);
 	if (result != rts::render::RENDER_RESULT_OK)
 		RecordGameFailure(result, __FUNCTION__, __LINE__);
 	return result;
@@ -4044,6 +4096,11 @@ rts::render::RenderResult NativeW3D2::SubmitNativeSortedBatch(
 
 	rts::render::NativeW3DTextureBindingCache textureBindingCache;
 	rts::render::NativeW3DSortedBatchBindingCache sortedBatchBindingCache;
+	std::optional<rts::render::ThreadedSortedDrawBatch> sortedDraws;
+	if (drawCount > 1) sortedDraws.emplace();
+	const unsigned int sortedPublishDrawInterval = 64U;
+	rts::render::IRenderDevice *threadedDevice = drawCount >= sortedPublishDrawInterval ?
+		m_renderer.BorrowThreadedCompletionDevice() : 0;
 	for (unsigned int drawIndex = 0; drawIndex < drawCount; ++drawIndex)
 	{
 		rts::render::NativeDrawPacket packet = draws[drawIndex].packet;
@@ -4054,10 +4111,15 @@ rts::render::RenderResult NativeW3D2::SubmitNativeSortedBatch(
 		packet.minimumVertexIndex = 0;
 		packet.baseVertex = 0;
 		result = SubmitGamePacket(draws[drawIndex].state, packet,
-			&textureBindingCache, &sortedBatchBindingCache);
+			&textureBindingCache, &sortedBatchBindingCache, sortedDraws ? &*sortedDraws : 0);
 		if (result != rts::render::RENDER_RESULT_OK)
 			break;
 		++*submittedDrawCount;
+		// Admit work in the original order while the render owner executes
+		// the preceding commands. The next iteration keeps using the same
+		// buffer snapshots and binding caches.
+		if (threadedDevice != 0 && *submittedDrawCount % sortedPublishDrawInterval == 0U)
+			threadedDevice->PublishPendingDraws();
 	}
 
 	if (result != rts::render::RENDER_RESULT_OK)
@@ -4745,12 +4807,7 @@ rts::render::RenderResult NativeW3D2::SetGameShaderCullInverted(bool inverted)
 		return rts::render::RENDER_RESULT_INVALID_ARGUMENT;
 	}
 	m_gameShaderCullInverted = inverted;
-	rts::render::LegacyPipelineState state;
-	if (rts::render::GetTrackedLegacyPipelineState(&state))
-	{
-		state.rasterizer.frontCounterClockwise = !inverted;
-		rts::render::TrackLegacyPipelineState(state);
-	}
+	rts::render::TrackNativeFrontFaceIfValid(!inverted);
 	return rts::render::RENDER_RESULT_OK;
 }
 

@@ -207,7 +207,7 @@ public:
 		m_frameOpen(false), m_textureBindingsValid(true), m_pipelineStateValid(false),
 		m_pipelineBound(false), m_vertexBufferBound(false), m_indexBufferBound(false),
 		m_topologyBound(false), m_cachedLegacyStateValid(false),
-		m_cachedLegacyPipelineValid(false), m_renderTargetsBound(false), m_viewportBound(false)
+		m_renderTargetsBound(false), m_viewportBound(false)
 	{
 		memset(&m_lastTransformConstants, 0, sizeof(m_lastTransformConstants));
 		for (unsigned int i = 0; i < TRANSFORM_CONSTANT_BUFFER_COUNT; ++i)
@@ -274,8 +274,7 @@ public:
 	unsigned int m_boundCubeTextureMask = 0, m_cachedLegacyCubeTextureMask = 0;
 	unsigned int m_cachedLegacySignedTextureMask = 0, m_cachedLegacyTexturePresenceMask = 0;
 	unsigned int m_cachedLegacyVertexLayoutFlags = 3;
-	unsigned char m_cachedLegacyState[sizeof(LegacyLogicalState)] = {};
-	unsigned char m_cachedLegacyPipeline[sizeof(LegacyPipelineState)] = {};
+	LegacyLogicalState m_cachedLegacyState;
 	LegacyVertexFormat m_cachedLegacyVertexFormat = RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1;
 	bool m_hasInputLayoutOverride = true, m_hasVertexLayoutFlagsOverride = true;
 	unsigned int m_vertexLayoutFlagsOverride = 3;
@@ -287,7 +286,7 @@ public:
 	bool m_rigidSupport = true;
 	bool m_frameOpen, m_textureBindingsValid, m_pipelineStateValid, m_pipelineBound;
 	bool m_vertexBufferBound, m_indexBufferBound, m_topologyBound;
-	bool m_cachedLegacyStateValid, m_cachedLegacyPipelineValid, m_renderTargetsBound, m_viewportBound;
+	bool m_cachedLegacyStateValid, m_renderTargetsBound, m_viewportBound;
 	GpuHandle m_boundTextures[LEGACY_TEXTURE_STAGE_COUNT];
 	QuietTiming m_gpuTiming, m_presentTiming;
 	bool m_offscreenBenchmark = false, m_offscreenFramePending = false;
@@ -617,7 +616,7 @@ int TestInstancedConstantDomain()
             "all bytes outside the five overridden matrices remain original");
         result|=Check(f.updateTransformConstants(state,3,0,0,true)==S_OK,"seed instanced domain");
         maps=f.context.maps;
-        memcpy(f.m_cachedLegacyState,&state,sizeof(state));f.m_cachedLegacyStateValid=true;
+        memcpy(&f.m_cachedLegacyState,&state,sizeof(state));f.m_cachedLegacyStateValid=true;
         f.m_cachedLegacyVertexLayoutFlags=3;f.m_transformConstantsChanged=false;
         result|=Check(f.refreshTransformConstantsForDraw()==RENDER_RESULT_OK &&
             f.context.maps==maps+1 && !f.m_transformConstantsForInstancing &&
@@ -659,7 +658,7 @@ int TestInstancedConstantDomain()
         result|=Check(!f.m_transformConstantsValid && !f.m_transformConstantsForInstancing,
             "context invalidation revokes physical domain");
         f.updateTransformConstants(state,3,0,1,true);
-        memcpy(f.m_cachedLegacyState,&state,sizeof(state));f.m_cachedLegacyStateValid=true;
+        memcpy(&f.m_cachedLegacyState,&state,sizeof(state));f.m_cachedLegacyStateValid=true;
         _mm_setcsr((_mm_getcsr() & ~0x3fU) & ~0x80U);
         result|=Check(f.refreshTransformConstantsForDraw(true)==RENDER_RESULT_OK &&
             !f.m_transformConstantsForInstancing,
@@ -682,8 +681,7 @@ int TestOrdinaryStateRestoreRetry()
         LegacyLogicalState state;state.constants.world.values[0]=2;
         state.constants.world.values[12]=7;
         f.m_frameOpen=true;f.m_pipelineStateValid=true;f.m_pipelineBound=true;
-        f.m_cachedLegacyPipelineValid=true;
-        memcpy(f.m_cachedLegacyPipeline,&state.pipeline,sizeof(state.pipeline));
+        f.cacheLegacyState(state,RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1,0,f.m_vertexLayoutFlagsOverride,f.m_inputLayoutOverride);
         result|=Check(f.setLegacyStateInternal(state,RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1,0,true)==RENDER_RESULT_OK &&
             f.m_cachedLegacyStateValid && f.m_transformConstantsForInstancing,
             "production instanced setter prefix eagerly publishes canonical b0 and original logical S");
@@ -705,7 +703,7 @@ int TestOrdinaryStateRestoreRetry()
             f.context.maps==++maps && f.m_transformConstantsValid &&
             !f.m_transformConstantsOrdinaryRestorePending && !f.m_transformConstantsForInstancing &&
             memcmp(f.m_lastTransformConstants.world,state.constants.world.values,sizeof(state.constants.world.values))==0 &&
-            memcmp(f.m_cachedLegacyState,&state,sizeof(state))==0,
+            memcmp(&f.m_cachedLegacyState,&state,sizeof(state))==0,
             "successful eager ordinary retry publishes original world and clears restoration latch");
         result|=Check(f.setLegacyState(state,RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1,0)==RENDER_RESULT_OK &&
             f.context.maps==maps,"restored equal-state shortcut avoids redundant Map");
@@ -862,7 +860,7 @@ int TestLocalInstancedWorldAdmission()
         }
         _mm_setcsr(masked);
         result|=Check(f.updateTransformConstants(state,3,0,0,true)==S_OK && f.validations==++validated,"restore canonical with no local proof");
-        memcpy(f.m_cachedLegacyState,&state,sizeof(state));f.m_cachedLegacyStateValid=true;
+        memcpy(&f.m_cachedLegacyState,&state,sizeof(state));f.m_cachedLegacyStateValid=true;
         f.m_cachedLegacyVertexLayoutFlags=3;f.m_cachedLegacyTexturePresenceMask=0;f.m_transformConstantsChanged=true;
         result|=Check(f.refreshTransformConstantsForDraw(true)==RENDER_RESULT_OK && f.validations==++validated,
             "actual draw refresh passes no proof and invokes the full original validator");
@@ -929,7 +927,6 @@ void ConfigureViewRouteFixture(ViewRouteFixture &f, const LegacyLogicalState &st
     const LegacyVertexLayout &layout)
 {
     f.m_frameOpen=true;f.m_pipelineStateValid=true;f.m_pipelineBound=true;
-    f.m_cachedLegacyPipelineValid=true;f.m_cachedLegacyStateValid=false;
     f.m_cachedLegacyVertexFormat=RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1;
     f.m_cachedLegacyTexturePresenceMask=0;f.m_boundCubeTextureMask=f.m_boundSignedTextureMask=0;
     f.m_cachedLegacyCubeTextureMask=f.m_cachedLegacySignedTextureMask=0;
@@ -938,7 +935,7 @@ void ConfigureViewRouteFixture(ViewRouteFixture &f, const LegacyLogicalState &st
     f.m_hasInputLayoutOverride=true;
     f.m_inputLayoutOverride=f.m_cachedLegacyInputLayout=
         reinterpret_cast<ID3D11InputLayout *>(static_cast<size_t>(0x1001));
-    memcpy(f.m_cachedLegacyPipeline,&state.pipeline,sizeof(state.pipeline));
+    f.cacheLegacyState(state,RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1,0,f.m_vertexLayoutFlagsOverride,f.m_inputLayoutOverride);
 }
 int TestViewBoundaryRoute()
 {
@@ -950,7 +947,7 @@ int TestViewBoundaryRoute()
         result|=Check(f.setLegacyStateForInstancedDraw(state,layout,0)==RENDER_RESULT_OK &&
             f.m_transformConstantsForInstancing && f.m_instancedReuseLayoutValid,"actual hook seeds canonical before View boundary");
         unsigned int maps=f.context.maps,ordinary=f.ordinaryCalls;
-        unsigned char acceptedPipeline[sizeof(state.pipeline)];memcpy(acceptedPipeline,f.m_cachedLegacyPipeline,sizeof(acceptedPipeline));
+        unsigned char acceptedPipeline[sizeof(state.pipeline)];memcpy(acceptedPipeline,&f.m_cachedLegacyState.pipeline,sizeof(acceptedPipeline));
         const unsigned int acceptedFlags=f.m_cachedLegacyVertexLayoutFlags;
         ID3D11InputLayout *const acceptedLayout=f.m_cachedLegacyInputLayout;
         state.constants.world.values[12]=3; // Both permitted matrix regions differ on the fast ordinary call.
@@ -961,8 +958,8 @@ int TestViewBoundaryRoute()
             memcmp(f.m_lastTransformConstants.world,state.constants.world.values,sizeof(state.constants.world.values))==0 &&
             memcmp(f.m_lastTransformConstants.view,state.constants.view.values,sizeof(state.constants.view.values))==0,
             "actual current-certified View directly publishes ordinary b0 without repeated setter checks");
-        result|=Check(memcmp(f.m_cachedLegacyState,&state,sizeof(state))==0 &&
-            memcmp(f.m_cachedLegacyPipeline,acceptedPipeline,sizeof(acceptedPipeline))==0 &&
+        result|=Check(memcmp(&f.m_cachedLegacyState,&state,sizeof(state))==0 &&
+            memcmp(&f.m_cachedLegacyState.pipeline,acceptedPipeline,sizeof(acceptedPipeline))==0 &&
             f.m_cachedLegacyVertexLayoutFlags==acceptedFlags && f.m_cachedLegacyInputLayout==acceptedLayout &&
             f.m_cachedLegacyTexturePresenceMask==0 && f.m_cachedLegacyCubeTextureMask==0 && f.m_cachedLegacySignedTextureMask==0,
             "fast ordinary success commits exact logical World/View only with proven metadata unchanged");
@@ -979,11 +976,11 @@ int TestViewBoundaryRoute()
         result|=Check(f.setLegacyStateForInstancedDraw(state,layout,0)==RENDER_RESULT_OK &&
             f.context.maps==maps && f.m_transformConstantsForInstancing,"later World reuses canonical even with Map failure armed");
         f.context.failMap=false;state.constants.view.values[0]=.4f;maps=f.context.maps;
-        unsigned char beforeFailure[sizeof(state)];memcpy(beforeFailure,f.m_cachedLegacyState,sizeof(beforeFailure));
+        unsigned char beforeFailure[sizeof(state)];memcpy(beforeFailure,&f.m_cachedLegacyState,sizeof(beforeFailure));
         f.context.failMap=true;
         result|=Check(f.setLegacyStateForInstancedDraw(state,layout,0)==RENDER_RESULT_FAILED &&
             f.context.maps==maps+1 && !f.m_instancedReuseLayoutValid && !f.m_transformConstantsValid &&
-            f.m_transformConstantsOrdinaryRestorePending && memcmp(beforeFailure,f.m_cachedLegacyState,sizeof(beforeFailure))==0,
+            f.m_transformConstantsOrdinaryRestorePending && memcmp(beforeFailure,&f.m_cachedLegacyState,sizeof(beforeFailure))==0,
             "failed fast ordinary View leaves logical cache unchanged and preserves eager ordinary retry");
         f.context.failMap=false;ordinary=f.ordinaryCalls;
         result|=Check(f.setLegacyStateForInstancedDraw(state,layout,0)==RENDER_RESULT_OK &&
@@ -1063,8 +1060,7 @@ int TestCanonicalReuse()
         ReuseAdmissionFixture f(arena!=0);LegacyLogicalState state;LegacyVertexLayout layout=Fixture::rigidVertexLayout();
         state.constants.world.values[0]=2;
         f.m_frameOpen=true;f.m_pipelineStateValid=true;f.m_pipelineBound=true;
-        f.m_cachedLegacyPipelineValid=true;
-        memcpy(f.m_cachedLegacyPipeline,&state.pipeline,sizeof(state.pipeline));
+        f.cacheLegacyState(state,RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1,0,f.m_vertexLayoutFlagsOverride,f.m_inputLayoutOverride);
         result|=Check(f.setLegacyStateInternal(state,RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1,0,true)==RENDER_RESULT_OK,
             "seed successful canonical physical publication");
         memcpy(&f.m_instancedReuseLayout,&layout,sizeof(layout));
@@ -1074,7 +1070,7 @@ int TestCanonicalReuse()
         state.constants.world.values[12]=4;
         result|=Check(f.tryReuseInstancedConstants(state,layout,0) && f.validations==1 &&
             f.context.maps==maps && memcmp(&published,&f.m_lastTransformConstants,sizeof(published))==0 &&
-            memcmp(f.m_cachedLegacyState,&state,sizeof(state))==0,
+            memcmp(&f.m_cachedLegacyState,&state,sizeof(state))==0,
             "admitted world-only hit advances logical snapshot with no b0 work");
         const unsigned int validated=f.validations;
         result|=Check(f.tryReuseInstancedConstants(state,layout,0) && f.validations==validated,
@@ -1152,8 +1148,8 @@ int TestCanonicalReuse()
         result|=Check(f.beginFrame()==RENDER_RESULT_OK && !f.m_transformConstantsOrdinaryRestorePending &&
             !f.m_transformConstantsValid && !f.m_instancedReuseLayoutValid,
             "next frame drops failed old physical publication and its restore latch together");
-        f.context.failMap=false;f.m_pipelineStateValid=true;f.m_pipelineBound=true;f.m_cachedLegacyPipelineValid=true;
-        memcpy(f.m_cachedLegacyPipeline,&state.pipeline,sizeof(state.pipeline));
+        f.context.failMap=false;f.m_pipelineStateValid=true;f.m_pipelineBound=true;
+        f.cacheLegacyState(state,RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1,0,f.m_vertexLayoutFlagsOverride,f.m_inputLayoutOverride);
         result|=Check(f.setLegacyStateInternal(state,RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1,0,true)==RENDER_RESULT_OK,
             "next frame canonical publication succeeds after old ordinary failure");
         memcpy(&f.m_instancedReuseLayout,&layout,sizeof(layout));f.m_instancedReuseInputLayout=f.m_cachedLegacyInputLayout;
@@ -1169,6 +1165,83 @@ int TestCanonicalReuse()
             "full invalidation revokes reuse key");
     }
     return result;
+}
+
+int TestOrdinaryLogicalSnapshot()
+{
+	RestoreControls restore;
+	_mm_setcsr((restore.saved & ~0xe07fU) | 0x1f80U);
+	int result = 0;
+	const LegacyVertexFormat format = RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1;
+	for (unsigned int arena = 0; arena < 2; ++arena)
+	{
+		Fixture f(arena != 0);
+		LegacyLogicalState state;
+		f.m_frameOpen = f.m_pipelineStateValid = f.m_pipelineBound = true;
+		f.cacheLegacyState(state, format, 0, f.m_vertexLayoutFlagsOverride, f.m_inputLayoutOverride);
+		state.constants.world.values[12] = 3.0f;
+		state.constants.view.values[0] = 0.5f;
+		state.constants.projection.values[5] = 2.0f;
+		result |= Check(f.setLegacyState(state, format, 0) == RENDER_RESULT_OK &&
+			f.context.maps == 1 && memcmp(&f.m_cachedLegacyState, &state, sizeof(state)) == 0 &&
+			f.m_lastTransformConstants.worldViewProjection[5] == 2.0f,
+			"matrix-only change publishes world, view and projection");
+		unsigned char previous[sizeof(state)];
+		memcpy(previous, &f.m_cachedLegacyState, sizeof(previous));
+		state.constants.textureTransforms[0].values[0] = FloatBits(0x80000000U);
+		state.constants.textureTransforms[LEGACY_TEXTURE_STAGE_COUNT - 1].values[15] = 7.0f;
+		state.constants.vertexShaderConstants[LEGACY_VERTEX_CONSTANT_COUNT - 1].z = FloatBits(0x7fc01234U);
+		state.constants.pixelShaderConstants[LEGACY_PIXEL_CONSTANT_COUNT - 1].w = -4.0f;
+		state.constants.clipPlanes[LEGACY_CLIP_PLANE_COUNT - 1].x = 9.0f;
+		f.context.failMap = true;
+		result |= Check(f.setLegacyState(state, format, 0) == RENDER_RESULT_FAILED &&
+			memcmp(previous, &f.m_cachedLegacyState, sizeof(previous)) == 0,
+			"failed constants-only change keeps previous logical snapshot");
+		f.context.failMap = false;
+		const LegacyTransformConstants &packed = f.m_lastTransformConstants;
+		result |= Check(f.setLegacyState(state, format, 0) == RENDER_RESULT_OK && f.context.maps == 3 &&
+			memcmp(&state, &f.m_cachedLegacyState, sizeof(state)) == 0 &&
+			memcmp(packed.textureTransforms, state.constants.textureTransforms, sizeof(packed.textureTransforms)) == 0 &&
+			memcmp(packed.vertexShaderConstants, state.constants.vertexShaderConstants, sizeof(packed.vertexShaderConstants)) == 0 &&
+			memcmp(packed.pixelShaderConstants, state.constants.pixelShaderConstants, sizeof(packed.pixelShaderConstants)) == 0 &&
+			memcmp(packed.clipPlanes, state.constants.clipPlanes, sizeof(packed.clipPlanes)) == 0,
+			"successful retry retains all matrix and register bytes");
+		state.texturePresenceMask = 0x80000000U;
+		result |= Check(f.setLegacyState(state, format, 0) == RENDER_RESULT_OK && f.context.maps == 3 &&
+			memcmp(&state, &f.m_cachedLegacyState, sizeof(state)) == 0,
+			"trailing logical mask advances even on packed equality");
+		f.invalidateContextBindings();
+		result |= Check(!f.m_cachedLegacyStateValid && f.setLegacyState(state, format, 0) == RENDER_RESULT_UNSUPPORTED,
+			"context reset rejects a stale logical snapshot");
+	}
+	// The omitted general-path rebuild returns UNSUPPORTED in this fixture.
+	for (unsigned int key = 0; key < 10; ++key)
+	{
+		Fixture f;
+		LegacyLogicalState state;
+		f.m_frameOpen = f.m_pipelineStateValid = f.m_pipelineBound = true;
+		f.cacheLegacyState(state, format, 0, f.m_vertexLayoutFlagsOverride, f.m_inputLayoutOverride);
+		switch (key)
+		{
+		case 0: f.m_pipelineStateValid = false; break;
+		case 1: f.m_pipelineBound = false; break;
+		case 2: f.m_cachedLegacyStateValid = false; break;
+		case 3: f.m_cachedLegacyVertexFormat = RENDER_VERTEX_POSITION3_COLOR; break;
+		case 4: f.m_cachedLegacyTexturePresenceMask = 1; break;
+		case 5: f.m_boundCubeTextureMask = 1; break;
+		case 6: f.m_boundSignedTextureMask = 1; break;
+		case 7: ++f.m_vertexLayoutFlagsOverride; break;
+		case 8: f.m_inputLayoutOverride = reinterpret_cast<ID3D11InputLayout *>(size_t(1)); break;
+		case 9: state.pipeline.specularMaterialSource = RENDER_MATERIAL_SOURCE_MATERIAL; break;
+		}
+		result |= Check(f.setLegacyState(state, format, 0) == RENDER_RESULT_UNSUPPORTED,
+			"every pipeline and metadata key gates the whole-state shortcut");
+		state.constants.world.values[12] = 11.0f;
+		result |= Check(f.setLegacyState(state, format, 0) == RENDER_RESULT_UNSUPPORTED &&
+			!f.context.maps && f.m_cachedLegacyState.constants.world.values[12] == 0.0f,
+			"every pipeline and metadata key gates the matrix update");
+	}
+	return result;
 }
 
 int TestOffscreenBegin()
@@ -1196,7 +1269,7 @@ int TestOffscreenBegin()
 int main()
 {
 	SetEnvironmentVariableA("RTS_FRAME_TIMING_DIR", NULL);
-	int result = TestOffscreenBegin() | TestKeysAndBytes() | TestFloatingPointDomain() |
+	int result = TestOrdinaryLogicalSnapshot() | TestOffscreenBegin() | TestKeysAndBytes() | TestFloatingPointDomain() |
 		TestPublicationAndReset() | TestWorldViewIsolation() | TestArenaPublicationAndReset() | TestInstancedConstantDomain() | TestOrdinaryStateRestoreRetry() | TestOriginalWorldAdmissionMemo() | TestCanonicalReuse() | TestViewBoundaryRoute() | TestLocalInstancedWorldAdmission();
 	if (!result) printf("D3D11 normal matrix cache contracts passed.\n");
 	return result;

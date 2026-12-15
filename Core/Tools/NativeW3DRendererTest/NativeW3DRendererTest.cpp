@@ -155,6 +155,35 @@ NativeDrawPacket RigidTestPacket()
 	return p;
 }
 
+#if defined(_WIN32)
+struct ForeignDrawProbe
+{
+	NativeW3DRenderer *renderer;
+	const NativeW3DResources *resources;
+	const LegacyLogicalState *state;
+	const NativeDrawPacket *packet;
+	const RenderMatrix4 *worlds;
+	bool rejected;
+};
+
+DWORD WINAPI ProbeForeignDraws(void *parameter)
+{
+	ForeignDrawProbe &probe = *static_cast<ForeignDrawProbe *>(parameter);
+	RenderBackBufferInfo info;
+	RenderTextureFilterCapabilities filters;
+	probe.rejected = !probe.renderer->SupportsRigidInstancing() &&
+		probe.renderer->GetBackBufferInfo(&info) == RENDER_RESULT_INVALID_ARGUMENT &&
+		probe.renderer->GetTextureFilterCapabilities(&filters) == RENDER_RESULT_INVALID_ARGUMENT &&
+		probe.renderer->SetViewportExternal(RenderViewport(0, 0, 8, 8, 0, 1)) ==
+			RENDER_RESULT_INVALID_ARGUMENT &&
+		probe.renderer->SubmitExternal(*probe.resources, *probe.state, *probe.packet) ==
+			RENDER_RESULT_INVALID_ARGUMENT &&
+		probe.renderer->SubmitInstancedExternal(*probe.resources, *probe.state, *probe.packet,
+			probe.worlds, 2) == RENDER_RESULT_INVALID_ARGUMENT;
+	return 0;
+}
+#endif
+
 int TestInstancingAdmission()
 {
 	int result = 0;
@@ -183,6 +212,19 @@ int TestInstancingAdmission()
 	RenderMatrix4 worlds[RENDER_RIGID_INSTANCE_MAX];
 	worlds[1].values[12] = 2;
 	const unsigned int before = device.context.commands;
+#if defined(_WIN32)
+	ForeignDrawProbe probe = { &renderer, &resources, &state, &packet, worlds, false };
+	HANDLE worker = CreateThread(0, 0, ProbeForeignDraws, &probe, 0, 0);
+	result |= Check(worker != 0, "foreign draw probe starts");
+	if (worker != 0)
+	{
+		WaitForSingleObject(worker, INFINITE);
+		CloseHandle(worker);
+		result |= Check(probe.rejected && device.context.commands == before &&
+			renderer.SupportsRigidInstancing(),
+			"foreign calls fail before backend access and owner capability remains available");
+	}
+#endif
 	result |= Check(!device.IRenderDevice::supportsRigidInstancing() &&
 		device.context.IRenderContext::drawIndexedInstanced(3, 0, 0, worlds, 2) == RENDER_RESULT_UNSUPPORTED &&
 		device.context.commands == before, "default optional seam accepts no commands");

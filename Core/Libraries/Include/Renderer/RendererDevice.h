@@ -2,6 +2,7 @@
 #define RTS_RENDERER_RENDERERDEVICE_H
 
 #include <stddef.h>
+#include <limits.h>
 #include "Renderer/LegacyRenderState.h"
 
 namespace rts
@@ -24,15 +25,19 @@ RenderBackend RequestedRenderBackend();
 class GpuHandle
 {
 public:
-	GpuHandle();
-	GpuHandle(unsigned int index, unsigned int generation);
+	GpuHandle() : m_index(UINT_MAX), m_generation(0) {}
+	GpuHandle(unsigned int index, unsigned int generation) :
+		m_index(index), m_generation(generation) {}
 
-	bool isValid() const;
-	unsigned int index() const;
-	unsigned int generation() const;
+	bool isValid() const { return m_index != UINT_MAX && m_generation != 0; }
+	unsigned int index() const { return m_index; }
+	unsigned int generation() const { return m_generation; }
 
-	bool operator==(const GpuHandle &other) const;
-	bool operator!=(const GpuHandle &other) const;
+	bool operator==(const GpuHandle &other) const
+	{
+		return m_index == other.m_index && m_generation == other.m_generation;
+	}
+	bool operator!=(const GpuHandle &other) const { return !(*this == other); }
 
 private:
 	unsigned int m_index;
@@ -630,6 +635,8 @@ public:
 	virtual RenderResult endFrame() = 0;
 };
 
+class ThreadedRenderDevice;
+
 class IRenderDevice
 {
 public:
@@ -641,6 +648,14 @@ public:
 	virtual RenderResult initialize(const RenderDeviceParameters &parameters) = 0;
 	virtual void shutdown() = 0;
 	virtual IRenderContext *immediateContext() = 0;
+	// Offer recorded commands to the render owner in FIFO order without waiting
+	// for packet capacity or owner completion. Frame boundaries and error
+	// reporting are handled by the existing submission and synchronization calls.
+	virtual void PublishPendingDraws() {}
+	// Type-safe access for frequent completion polls and packet submissions.
+	// The final wrapper is defined only in its implementation file.
+	virtual ThreadedRenderDevice *threadedDevice() { return 0; }
+	virtual const ThreadedRenderDevice *threadedDevice() const { return 0; }
 	// Raw handles may outlive a device and be passed to a rebound resource host.
 	// Implementations must never reissue an (index, generation) pair in this
 	// process, including after slot reuse or across device instances. Use

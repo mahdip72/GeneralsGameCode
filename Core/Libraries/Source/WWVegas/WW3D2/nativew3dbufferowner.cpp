@@ -473,23 +473,30 @@ RenderResult NativeW3DBufferOwner::AcquireVertexRange(unsigned int stride,
 RenderResult NativeW3DBufferOwner::AcquireVertexBinding(
 	GpuHandle *validated) const
 {
+	return AcquireBinding(RENDER_BUFFER_VERTEX, validated);
+}
+
+RenderResult NativeW3DBufferOwner::AcquireBinding(unsigned int requiredBinding,
+	GpuHandle *validated) const
+{
 	NativeGameRenderOwnerScope ownerScope;
 	if (validated == 0)
-	{
 		return RENDER_RESULT_INVALID_ARGUMENT;
-	}
 	*validated = GpuHandle();
 	NativeW3DResources *resources = ActiveResources();
-	ObserveAuthorityFailure(resources);
-	if (resources == 0 || m_locked || m_failedMutation ||
-		!m_handle.isValid() || !resources->IsValid(m_handle))
-	{
+	NativeW3DBufferBinding binding;
+	if (resources == 0 || m_failedMutation || !m_handle.isValid() ||
+		!resources->QueryBufferBinding(m_handle, binding))
 		return RENDER_RESULT_FAILED;
-	}
-	if (m_descriptor.binding != RENDER_BUFFER_VERTEX)
-	{
+
+	// Latch a failed asynchronous mutation even during a lock. A successful
+	// partial DISCARD has no whole-buffer authority and is still bindable.
+	if (binding.authorityFailure)
+		m_failedMutation = true;
+	if (m_locked || m_failedMutation)
+		return RENDER_RESULT_FAILED;
+	if (m_descriptor.binding != requiredBinding)
 		return RENDER_RESULT_INVALID_ARGUMENT;
-	}
 	*validated = m_handle;
 	return RENDER_RESULT_OK;
 }
@@ -525,25 +532,7 @@ RenderResult NativeW3DBufferOwner::AcquireIndexRange(RenderFormat format,
 RenderResult NativeW3DBufferOwner::AcquireIndexBinding(
 	GpuHandle *validated) const
 {
-	NativeGameRenderOwnerScope ownerScope;
-	if (validated == 0)
-	{
-		return RENDER_RESULT_INVALID_ARGUMENT;
-	}
-	*validated = GpuHandle();
-	NativeW3DResources *resources = ActiveResources();
-	ObserveAuthorityFailure(resources);
-	if (resources == 0 || m_locked || m_failedMutation ||
-		!m_handle.isValid() || !resources->IsValid(m_handle))
-	{
-		return RENDER_RESULT_FAILED;
-	}
-	if (m_descriptor.binding != RENDER_BUFFER_INDEX)
-	{
-		return RENDER_RESULT_INVALID_ARGUMENT;
-	}
-	*validated = m_handle;
-	return RENDER_RESULT_OK;
+	return AcquireBinding(RENDER_BUFFER_INDEX, validated);
 }
 
 bool NativeW3DBufferOwner::IsLocked() const

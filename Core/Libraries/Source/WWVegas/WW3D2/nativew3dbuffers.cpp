@@ -861,6 +861,15 @@ void DynamicVBAccessClass::Allocate_DX8_Dynamic_Buffer()
 	VertexBufferOffset = g_dynamicVertexBufferOffset;
 }
 
+bool DynamicVBAccessClass::Can_Append_Sorted_Vertices(unsigned int count)
+{
+	return rts::render::IsNativeW3DBufferOwnerThread() && count != 0 &&
+		!g_dynamicSortingVertexArrayInUse && g_dynamicSortingVertexArray != nullptr &&
+		g_dynamicSortingVertexArrayOffset <= g_dynamicSortingVertexArraySize &&
+		count <= static_cast<unsigned int>(g_dynamicSortingVertexArraySize -
+			g_dynamicSortingVertexArrayOffset);
+}
+
 void DynamicVBAccessClass::Allocate_Sorting_Dynamic_Buffer()
 {
 	WWMEMLOG(MEM_RENDERER);

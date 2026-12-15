@@ -2198,6 +2198,9 @@ AGAIN:
 				// draw all views of the world
 				drawViews();
 
+				// Publish completed world draws while the UI is prepared.
+				rts::render::PublishGamePendingDraws();
+
 				// draw the user interface
 				TheInGameUI->DRAW();
 

@@ -53,8 +53,10 @@ struct WrongOwnerDrain
 {
 	rts::render::NativeW3DOwnerQueue *queue;
 	rts::render::RenderResult bindResult;
+	rts::render::RenderResult closeResult;
 	rts::render::RenderResult result;
 	unsigned int drained;
+	bool ownerThread;
 	bool ownerAccepting;
 };
 
@@ -62,6 +64,8 @@ DWORD WINAPI DrainFromWrongOwner(void *parameter)
 {
 	WrongOwnerDrain *test = static_cast<WrongOwnerDrain *>(parameter);
 	test->bindResult = test->queue->BindOwner();
+	test->closeResult = test->queue->Close();
+	test->ownerThread = test->queue->IsOwnerThread();
 	test->ownerAccepting = test->queue->IsOwnerAccepting();
 	test->drained = 0;
 	test->result = test->queue->Drain(0, &test->drained);
@@ -72,6 +76,11 @@ DWORD WINAPI DrainFromWrongOwner(void *parameter)
 int main()
 {
 	int result = 0;
+	rts::render::NativeW3DOwnerQueue unavailableQueue(0);
+	result |= Check(unavailableQueue.BindOwner() ==
+		rts::render::RENDER_RESULT_OUT_OF_MEMORY &&
+		!unavailableQueue.IsOwnerThread() && !unavailableQueue.IsOwnerAccepting(),
+		"failed owner bind leaves affinity and admission unset");
 	rts::render::NativeW3DOwnerQueue queue(2);
 	TokenStats stats;
 	rts::render::NativeW3DOwnerToken *token =
@@ -119,8 +128,10 @@ int main()
 	WrongOwnerDrain wrongOwner;
 	wrongOwner.queue = &queue;
 	wrongOwner.bindResult = rts::render::RENDER_RESULT_OK;
+	wrongOwner.closeResult = rts::render::RENDER_RESULT_OK;
 	wrongOwner.result = rts::render::RENDER_RESULT_OK;
 	wrongOwner.drained = 0;
+	wrongOwner.ownerThread = true;
 	wrongOwner.ownerAccepting = true;
 	HANDLE thread = CreateThread(0, 0, DrainFromWrongOwner, &wrongOwner, 0, 0);
 	result |= Check(thread != 0,
@@ -137,8 +148,11 @@ int main()
 			"wrong owner cannot drain the queue");
 		result |= Check(wrongOwner.drained == 0,
 			"wrong-owner rejection leaves commands pending");
-		result |= Check(!wrongOwner.ownerAccepting,
-			"foreign thread cannot acquire owner admission with pending cleanup");
+		result |= Check(!wrongOwner.ownerThread && !wrongOwner.ownerAccepting,
+			"foreign thread has neither affinity nor admission with pending cleanup");
+		result |= Check(wrongOwner.closeResult ==
+			rts::render::RENDER_RESULT_INVALID_ARGUMENT && queue.IsOwnerAccepting(),
+			"wrong-owner close preserves the true owner's admission");
 	}
 
 	unsigned int drained = 0;
@@ -167,6 +181,9 @@ int main()
 	result |= Check(queue.Close() == rts::render::RENDER_RESULT_OK &&
 		queue.IsOwnerThread() && !queue.IsOwnerAccepting() && queue.Size() == 1,
 		"close preserves cleanup ownership and pending work while rejecting admission");
+	result |= Check(queue.BindOwner() == rts::render::RENDER_RESULT_OK &&
+		queue.IsOwnerThread() && !queue.IsOwnerAccepting(),
+		"idempotent binding preserves the closed admission state");
 	result |= Check(queue.Enqueue(Increment, token) ==
 		rts::render::RENDER_RESULT_INVALID_ARGUMENT,
 		"closed queue rejects new work without discarding accepted cleanup");

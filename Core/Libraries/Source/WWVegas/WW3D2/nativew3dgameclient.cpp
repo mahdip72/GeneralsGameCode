@@ -175,7 +175,7 @@ bool IsFiniteColor(const RenderFloat4 &color)
 
 bool IsReady(IGameRenderClientNativeOwner *owner)
 {
-	return owner != 0 && owner->IsInitialized() && owner->IsOperational();
+	return owner != 0 && owner->IsReadyForRendering();
 }
 
 RenderResult Fail(IGameRenderClientNativeOwner *owner, RenderResult result)
@@ -464,10 +464,27 @@ RenderResult ResizeWindowClient(HWND window, int width, int height)
 
 } // anonymous namespace
 
+void NativeW3D2::PublishGamePendingDraws()
+{
+	rts::render::IRenderDevice *device = m_renderer.BorrowThreadedCompletionDevice();
+	if (device != 0)
+		device->PublishPendingDraws();
+}
+
 namespace rts
 {
 namespace render
 {
+
+#if defined(RTS_RENDERER_HAS_D3D11)
+void PublishGamePendingDraws()
+{
+	NativeGameRenderOwnerScope scope(NativeGameRenderOwnerScope::TryOwner);
+	IGameRenderClientNativeOwner *owner = scope.Get();
+	if (owner != 0)
+		owner->PublishGamePendingDraws();
+}
+#endif
 
 void ClearGameRendererStateForDestroyedOwner(
 	IGameRenderClientNativeOwner *owner)
@@ -514,7 +531,7 @@ unsigned int GetGameMSAAMode()
 {
 	NativeGameRenderOwnerScope scope;
 	IGameRenderClientNativeOwner *owner = scope.Get();
-	if (owner == 0 || !owner->IsInitialized() || !owner->IsOperational())
+	if (owner == 0 || !owner->IsReadyForRendering())
 	{
 		return g_native_multisample_mode.load(std::memory_order_acquire);
 	}

@@ -61,6 +61,7 @@ private:
 	RenderResult RecreateForDiscard();
 	RenderResult LockImpl(size_t destinationOffset, size_t byteCount,
 		RenderBufferUpdateMode mode, void **data, bool fullOverwrite);
+	RenderResult AcquireBinding(unsigned int requiredBinding, GpuHandle *validated) const;
 	NativeW3DResources *ActiveResources() const;
 	void ObserveAuthorityFailure(NativeW3DResources *resources) const;
 	void FinishLock();

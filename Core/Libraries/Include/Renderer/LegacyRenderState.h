@@ -310,6 +310,13 @@ struct LegacyPipelineState
 {
 	LegacyPipelineState();
 
+#ifdef _WIN64
+private:
+	struct InitializeDefaults {};
+	explicit LegacyPipelineState(InitializeDefaults);
+	static const LegacyPipelineState &Defaults();
+public:
+#endif
 	unsigned int shaderBits;
 	RenderLegacyPixelProgram pixelProgram;
 	RenderLegacyVertexProgram vertexProgram;
@@ -465,6 +472,12 @@ void ResetLegacyStatePublicationFailure();
 void MarkLegacyStatePublicationFailure();
 bool HasLegacyStatePublicationFailure();
 void TrackLegacyShaderBits(unsigned int shaderBits);
+#ifdef _WIN64
+// Publish shader fields, stage 0/1 combiners and winding in one owner call.
+// A rejected encoding leaves both the stored state and its validity unchanged.
+bool TryTrackNativeShaderBits(unsigned int shaderBits, bool frontCounterClockwise);
+void TrackNativeFrontFaceIfValid(bool frontCounterClockwise);
+#endif
 void TrackLegacyPixelProgram(RenderLegacyPixelProgram program);
 void TrackLegacyVertexProgram(RenderLegacyVertexProgram program);
 void TrackLegacyCullState(bool enabled, bool frontCounterClockwise);
@@ -472,6 +485,11 @@ void TrackLegacyPipelineState(const LegacyPipelineState &state);
 // Query validity without copying or seeding the tracked pipeline.
 bool HasTrackedLegacyPipelineState();
 bool GetTrackedLegacyPipelineState(LegacyPipelineState *state);
+#ifdef _WIN64
+// Read-only owner-side comparison, without capturing unrelated light and shader arrays.
+bool MatchesTrackedLegacyBillboardState(const LegacyPipelineState &pipeline,
+	const LegacyMaterialState &material);
+#endif
 // Read only the tracked rasterizer depth bias without copying pipeline state.
 // A false result leaves the caller's output unchanged.
 bool GetTrackedLegacyDepthBias(int *depthBias);
@@ -483,6 +501,8 @@ bool TrackLegacyVertexShaderConstants(unsigned int startRegister,
 bool TrackLegacyPixelShaderConstants(unsigned int startRegister,
 	const float *values, unsigned int registerCount);
 void TrackLegacyMaterial(const LegacyMaterialState &material);
+// The native owner has validated the complete payload before publication.
+void TrackValidatedLegacyVertexMaterial(const LegacyVertexMaterialState &material);
 bool TrackLegacyLight(unsigned int index, const LegacyLightState &light);
 bool TrackLegacyTextureStage(unsigned int index,
 	const LegacyTextureStageState &textureStage);

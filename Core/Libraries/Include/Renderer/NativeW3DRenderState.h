@@ -36,7 +36,7 @@ public:
 		NativeW3DOwnerFallbackEntry *entry);
 	RenderResult DrainCleanup(unsigned int maxCommands, unsigned int *drained);
 
-	bool IsOwnerThread() const;
+	bool IsOwnerThread() const { return m_cleanup.IsOwnerThread(); }
 	bool IsAcceptingCleanup() const;
 	unsigned int PendingCleanup() const;
 	unsigned int BoundResourceTables() const;
@@ -61,12 +61,17 @@ private:
 	void UnregisterResourceTable();
 	void MarkBackendTerminal();
 	bool IsBackendTerminal() const;
-	bool IsOperational() const;
-	unsigned int Generation() const;
-	unsigned int BackendEpoch() const;
-	unsigned int BufferEpoch() const;
-	IRenderDevice *Device() const;
-	IRenderContext *Context() const;
+	bool IsOperational() const
+	{
+		return m_cleanup.IsOwnerAccepting() && m_device != 0 && m_context != 0;
+	}
+	unsigned int Generation() const { return IsOwnerThread() ? m_generation : 0; }
+	unsigned int BackendEpoch() const { return IsOwnerThread() ? m_backendEpoch : 0; }
+	unsigned int BufferEpoch() const { return IsOwnerThread() ? m_bufferEpoch : 0; }
+	// Non-null backend pointers prove current owner affinity, even while
+	// draining after Close. They do not imply admission or device readiness.
+	IRenderDevice *Device() const { return IsOwnerThread() ? m_device : 0; }
+	IRenderContext *Context() const { return IsOwnerThread() ? m_context : 0; }
 
 	volatile long m_references;
 	NativeW3DOwnerQueue m_cleanup;

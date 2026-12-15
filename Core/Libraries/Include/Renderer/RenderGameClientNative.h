@@ -146,7 +146,10 @@ enum GameRenderCommandType
 	// Hidden output completion is an explicit fence, never the timing SYNC.
 	// value0=first hidden-pass RenderResult; closes once, fences the exact
 	// newly submitted completion, never presents (unlike ordinary END_RENDER).
-	GAME_RENDER_COMMAND_END_TEXTURE_RENDER_PASS
+	GAME_RENDER_COMMAND_END_TEXTURE_RENDER_PASS,
+	GAME_RENDER_COMMAND_DRAW_SHADOW_VOLUME,
+	GAME_RENDER_COMMAND_SET_LIGHT_ENVIRONMENT,
+	GAME_RENDER_COMMAND_SET_TEXTURE_FILTERS
 };
 
 // Exact synchronous byte views for sorted indexed UP submission. The native
@@ -158,6 +161,7 @@ struct GameSortedIndexedTrianglesUPData
 	size_t vertexBytes;
 	const unsigned short *indices;
 	size_t indexBytes;
+	RenderMatrix4 billboardView;
 };
 
 // Command payload map (all sizes are exact and all pointer data is
@@ -168,6 +172,9 @@ struct GameSortedIndexedTrianglesUPData
 // SET_MATERIAL: input=LegacyVertexMaterialState, inputBytes=sizeof(...).
 // SET_LIGHT: value0=light index, input=LegacyLightState,
 // inputBytes=sizeof(...).
+// SET_LIGHT_ENVIRONMENT: float0..3=ambient RGBA, input is a complete
+// LegacyLightState[LEGACY_LIGHT_COUNT] including disabled slots, inputBytes
+// is the exact array size. The owner copies all values synchronously.
 // SET_TRANSFORM: value0=LegacyTransformSlot, input=RenderMatrix4,
 // inputBytes=sizeof(RenderMatrix4).
 // GET_TRANSFORM: value0=LegacyTransformSlot, output=RenderMatrix4,
@@ -175,6 +182,9 @@ struct GameSortedIndexedTrianglesUPData
 // SET_PROJECTION_WITH_Z_BIAS: input=RenderMatrix4,
 // inputBytes=sizeof(RenderMatrix4), float0=zNear, float1=zFar. The owner
 // applies the no-hardware-bias projection fallback and stores both depths.
+// SET_TEXTURE_FILTERS: value0=stage, value1..3=min/mag/mip filters,
+// value4..5=U/V address modes. Equivalent to those five stage setters in
+// order, including their per-setter defaults when the pipeline is invalid.
 // SET_TEXTURE_STAGE_STATE: value0=stage, value1=GameTextureStageState,
 // value2=semantic value.  SET_TEXTURE_BUMP_ENVIRONMENT uses value0=stage and
 // float0..3=(00,01,10,11).
@@ -196,6 +206,10 @@ struct GameSortedIndexedTrianglesUPData
 // input points to count*4 floats and inputBytes is the exact byte count.
 // DRAW_TRIANGLES: value0=start index, value1=polygon count,
 // value2=min vertex index, value3=vertex count.
+// DRAW_SHADOW_VOLUME: DRAW_TRIANGLES with value2=0, signedValue0=base
+// vertex, resource0=XYZ vertex buffer, resource1=R16 index buffer, both at
+// byte offset zero, input=world RenderMatrix4, inputBytes=sizeof(RenderMatrix4).
+// As with separate setters, a failed draw leaves prepared bindings active.
 // DRAW_STRIP: value0=start index, value1=index count, value2=min vertex index,
 // value3=vertex count.
 // DRAW_SORTED_TRIANGLES: value0=start index, value1=polygon count,
@@ -209,6 +223,9 @@ struct GameSortedIndexedTrianglesUPData
 // count, value2=vertex stride, value3=legacy FVF, input points to the exact
 // GameSortedIndexedTrianglesUPData payload, inputBytes=sizeof(payload). Both
 // byte counts must match the declared counts exactly; R16 indices are local.
+// value4=0 uses the tracked transforms. With value4=1 the producer has already
+// applied billboardView to the vertices. Require the same camera and identity
+// world, then replace only the queued view with identity.
 // The complete logical state/textures and geometry are copied into the shared
 // translucent queue with no sphere (per-triangle depth), not drawn immediately.
 // SET_RENDER_TARGET: input=RenderTargetBinding,
@@ -299,12 +316,16 @@ public:
 		{ return RENDER_RESULT_UNSUPPORTED; }
 	virtual void EndGameRigidDrawScope() {}
 	virtual RenderResult FlushGameRigidDraws() { return RENDER_RESULT_OK; }
+	virtual void PublishGamePendingDraws() {}
 	// Content mutations need the accepted draw prefix, not a resource-only fence.
 	virtual RenderResult FlushGameTextureDraws() { return FlushGameRigidDraws(); }
 	virtual RenderResult GetGameRigidDrawMetrics(GameRigidDrawMetrics *) const
 		{ return RENDER_RESULT_UNSUPPORTED; }
 	virtual bool IsInitialized() const = 0;
 	virtual bool IsOperational() const = 0;
+	// Compatibility owners can expose independent initialization and readiness.
+	// The native owner already validates initialization inside IsOperational.
+	virtual bool IsReadyForRendering() const { return IsInitialized() && IsOperational(); }
 	// Owner-thread resource callbacks may release logical objects while the
 	// backend is unavailable. Creation still validates backend readiness in
 	// the concrete owner; this does not admit frame or draw commands.
@@ -313,6 +334,8 @@ public:
 	// Executes one complete synchronous command.  Commands are never queued
 	// behind this boundary: a non-OK result means the requested operation did
 	// not become visible and the owner must not retain any envelope pointer.
+	// For DRAW_SHADOW_VOLUME the result describes the draw; its successful
+	// preceding setters retain their ordinary independent effects.
 	virtual RenderResult ExecuteGameRenderCommand(
 		const GameRenderCommand &command)
 	{
@@ -556,7 +579,10 @@ bool IsNativeGameRenderOwnerPinnedByCurrentThread();
 class NativeGameRenderOwnerScope
 {
 public:
+	enum PinMode { WaitForOwner, TryOwner };
 	NativeGameRenderOwnerScope();
+	// TryOwner leaves Get() null when a different thread holds the gate.
+	explicit NativeGameRenderOwnerScope(PinMode mode);
 	~NativeGameRenderOwnerScope();
 
 	IGameRenderClientNativeOwner *Get() const;
@@ -605,7 +631,7 @@ private:
 inline bool IsGameRenderingToTextureForOwner(
 	const IGameRenderClientNativeOwner *owner)
 {
-	return owner != 0 && owner->IsInitialized() && owner->IsOperational() &&
+	return owner != 0 && owner->IsReadyForRendering() &&
 		owner->ActiveRenderTargetKind() == GAME_RENDER_TARGET_TEXTURE;
 }
 

@@ -44,26 +44,146 @@ const unsigned int MAX_SORTING_TRIANGLES_PER_KERNEL_CALL = 65535U;
 const unsigned long long MAX_RETAINED_FLUSH_WORKSPACE_BYTES =
 	24ULL * 1024ULL * 1024ULL;
 
-struct SortedSubmission
+struct SortedGeometry
 {
-	SortedSubmission() : state(), packet(), vertices(), indices(), sphere(),
-		hasSphere(false), awaitingBegin(false), insertionOrder(0), submittedTriangles() {}
+	std::vector<unsigned char> vertices;
+	std::vector<unsigned short> indices;
+};
+
+struct SortedSubmission : SortedGeometry
+{
+#if defined(RTS_NATIVE_SORTING_TESTS)
+	SortedSubmission() : state(), packet(), sphere(), hasSphere(false),
+		awaitingBegin(false), insertionOrder(0) {}
+#endif
+	SortedSubmission(const LegacyLogicalState &sourceState,
+		const NativeDrawPacket &sourcePacket, SortedGeometry &&geometry,
+		const NativeSortedPass *borrowedPass) :
+		SortedGeometry(std::move(geometry)), state(sourceState), packet(sourcePacket),
+		sphere(), hasSphere(false), awaitingBegin(false), insertionOrder(0)
+	{
+		// A ticket copy can throw. Finish it inside vector emplacement so
+		// failed admission never leaves a partially captured submission.
+		if (borrowedPass != 0)
+			pass = *borrowedPass;
+	}
 
 	LegacyLogicalState state;
 	NativeDrawPacket packet;
 	NativeSortedPass pass;
-	std::vector<unsigned char> vertices;
-	std::vector<unsigned short> indices;
 	GameBoundingSphere sphere;
 	bool hasSphere;
 	bool awaitingBegin;
 	size_t insertionOrder;
-	std::vector<unsigned char> submittedTriangles;
 };
 
 static_assert(std::is_nothrow_move_constructible<SortedSubmission>::value &&
 	std::is_nothrow_move_assignable<SortedSubmission>::value,
 	"Acknowledged interval erasure must not allocate or add resource references");
+
+#if defined(RTS_NATIVE_SORTING_TESTS)
+unsigned int g_nativeSortingGeometryHits = 0;
+size_t g_nativeSortingGeometryBytes = 0;
+#endif
+
+// Only empty geometry vectors survive retirement. Slots are indexed by
+// queue position, never by a pointer into the movable submission vector.
+class GeometryCache
+{
+	static constexpr size_t MaxSlots = 4096;
+	static constexpr size_t MaxBufferBytes = 64U * 1024U;
+	static constexpr size_t MaxBytes = 4U * 1024U * 1024U;
+	std::vector<SortedGeometry> slots;
+	size_t bytes = 0;
+
+	template <typename T>
+	void Take(std::vector<T> &slot, std::vector<T> &out, size_t needed)
+	{
+		if (needed > slot.capacity() * sizeof(T))
+			return;
+		bytes -= slot.capacity() * sizeof(T);
+		out.swap(slot);
+#if defined(RTS_NATIVE_SORTING_TESTS)
+		++g_nativeSortingGeometryHits;
+#endif
+	}
+
+	template <typename T>
+	void Return(std::vector<T> &slot, std::vector<T> &in) noexcept
+	{
+		// A shifted retry tail may now occupy an already cached position.
+		if (in.capacity() > MaxBufferBytes / sizeof(T) ||
+			in.capacity() <= slot.capacity())
+			return;
+		const size_t growth = (in.capacity() - slot.capacity()) * sizeof(T);
+		if (growth > MaxBytes - bytes)
+			return;
+		in.clear();
+		in.swap(slot);
+		bytes += growth;
+	}
+
+public:
+	void Acquire(size_t index, size_t vertexBytes, size_t indexBytes,
+		SortedGeometry &out)
+	{
+		if (index < MaxSlots && (vertexBytes <= MaxBufferBytes || indexBytes <= MaxBufferBytes))
+		{
+			if (index >= slots.size())
+			{
+				// Optional metadata grows only at admission. Allocation failure
+				// simply leaves this capture on the uncached path.
+				try { slots.resize(index + 1); }
+				catch (const std::bad_alloc &) { return; }
+			}
+			Take(slots[index].vertices, out.vertices, vertexBytes);
+			Take(slots[index].indices, out.indices, indexBytes);
+		}
+#if defined(RTS_NATIVE_SORTING_TESTS)
+		g_nativeSortingGeometryBytes = bytes;
+#endif
+	}
+
+	void Retire(std::vector<SortedSubmission> &submissions, size_t start,
+		size_t count) noexcept
+	{
+		const size_t end = std::min(slots.size(), start + count);
+		for (size_t i = start; i < end; ++i)
+		{
+			Return(slots[i].vertices, submissions[i].vertices);
+			Return(slots[i].indices, submissions[i].indices);
+		}
+#if defined(RTS_NATIVE_SORTING_TESTS)
+		g_nativeSortingGeometryBytes = bytes;
+#endif
+	}
+};
+
+// Queue may grow submissions while the sink is reading this pass. Move
+// the pins onto the stack for the call and reacquire the slot by index on
+// all exits, including exceptions. A reentrant Clear discards the cohort.
+struct ActiveSortedPass
+{
+	ActiveSortedPass(std::vector<SortedSubmission> &queue, size_t first,
+		ActiveSortedPass *&current) : submissions(queue), index(first),
+		active(current), pass(std::move(queue[first].pass))
+	{
+		active = this;
+	}
+	~ActiveSortedPass()
+	{
+		active = nullptr;
+		if (discarded.empty())
+			submissions[index].pass = std::move(pass);
+	}
+	std::vector<SortedSubmission> &submissions;
+	size_t index;
+	ActiveSortedPass *&active;
+	// A cleared batch still needs every source's texture pins until the
+	// sink returns. Construct this vector before moving the first pass.
+	std::vector<SortedSubmission> discarded;
+	NativeSortedPass pass;
+};
 
 struct SortedNode
 {
@@ -79,11 +199,10 @@ struct SortedNode
 
 struct SortedTriangle
 {
-	SortedTriangle() : submissionIndex(0), sourceTriangle(0), i(0), j(0),
+	SortedTriangle() : submissionIndex(0), i(0), j(0),
 		k(0), depth(0.0f) {}
 
 	size_t submissionIndex;
-	unsigned int sourceTriangle;
 	unsigned short i;
 	unsigned short j;
 	unsigned short k;
@@ -92,13 +211,28 @@ struct SortedTriangle
 
 struct DrawRun
 {
-	DrawRun() : lastSubmissionIndex(0), firstTriangle(0), triangleCount(0),
-		chunkIndexed(false) {}
+	DrawRun() : firstSubmissionIndex(0), lastSubmissionIndex(0), firstTriangle(0),
+		triangleCount(0), vertexOffset(0), vertexCount(0), chunkIndexed(false) {}
 
+	size_t firstSubmissionIndex;
 	size_t lastSubmissionIndex;
 	size_t firstTriangle;
 	size_t triangleCount;
+	unsigned int vertexOffset;
+	unsigned int vertexCount;
 	bool chunkIndexed; // This run's indices address the complete packed chunk.
+};
+
+struct PackedSource
+{
+	PackedSource() : vertexOffset(std::numeric_limits<size_t>::max()), vertexBase(0),
+		comparedSubmission(std::numeric_limits<size_t>::max()), sameBindings(false) {}
+
+	size_t vertexOffset;
+	unsigned int vertexBase;
+	size_t comparedSubmission;
+	size_t stateIndex = std::numeric_limits<size_t>::max();
+	bool sameBindings;
 };
 
 struct FlushWorkspace
@@ -113,9 +247,10 @@ struct FlushWorkspace
 	std::vector<SortedTriangle> triangles;
 	std::vector<unsigned char> chunkVertices;
 	std::vector<unsigned short> chunkIndices;
+	std::vector<LegacyLogicalState> drawStates;
 	std::vector<NativeSortedDraw> draws;
 	std::vector<DrawRun> runs;
-	std::vector<size_t> vertexOffsets;
+	std::vector<PackedSource> packedSources;
 	std::vector<size_t> touchedSubmissionIndexes;
 
 	void Clear()
@@ -131,8 +266,9 @@ struct FlushWorkspace
 		chunkVertices.clear();
 		chunkIndices.clear();
 		draws.clear();
+		drawStates.clear();
 		runs.clear();
-		vertexOffsets.clear();
+		packedSources.clear();
 		touchedSubmissionIndexes.clear();
 	}
 
@@ -146,7 +282,8 @@ struct FlushWorkspace
 			VectorCapacityBytes(nodeOrder) + VectorCapacityBytes(triangles) +
 			VectorCapacityBytes(chunkVertices) +
 			VectorCapacityBytes(chunkIndices) + VectorCapacityBytes(draws) +
-			VectorCapacityBytes(runs) + VectorCapacityBytes(vertexOffsets) +
+			VectorCapacityBytes(drawStates) +
+			VectorCapacityBytes(runs) + VectorCapacityBytes(packedSources) +
 			VectorCapacityBytes(touchedSubmissionIndexes);
 	}
 
@@ -155,7 +292,11 @@ struct FlushWorkspace
 		unsigned long long retainedBytes = RetainedCapacityBytes();
 		if (retainedBytes <= MAX_RETAINED_FLUSH_WORKSPACE_BYTES)
 			return;
-		ReleaseCapacity(draws, retainedBytes);
+		// Draw records and their immutable snapshots used to be one array.
+		// Retire both halves together when a transient batch exceeds budget.
+		retainedBytes -= VectorCapacityBytes(draws) + VectorCapacityBytes(drawStates);
+		std::vector<NativeSortedDraw>().swap(draws);
+		std::vector<LegacyLogicalState>().swap(drawStates);
 		ReleaseCapacity(triangles, retainedBytes);
 		ReleaseCapacity(prepared, retainedBytes);
 		ReleaseCapacity(preparationDescriptors, retainedBytes);
@@ -163,7 +304,7 @@ struct FlushWorkspace
 		ReleaseCapacity(chunkVertices, retainedBytes);
 		ReleaseCapacity(chunkIndices, retainedBytes);
 		ReleaseCapacity(runs, retainedBytes);
-		ReleaseCapacity(vertexOffsets, retainedBytes);
+		ReleaseCapacity(packedSources, retainedBytes);
 		ReleaseCapacity(touchedSubmissionIndexes, retainedBytes);
 		ReleaseCapacity(nodes, retainedBytes);
 		ReleaseCapacity(positiveNodes, retainedBytes);
@@ -210,6 +351,7 @@ struct FlushScope
 unsigned int g_nativeSortingLastFlushScratchAllocationCount = 0;
 unsigned int g_nativeSortingLastFlushPreparedGrowthCount = 0;
 unsigned long long g_nativeSortingLastFlushWorkspaceCapacityBytes = 0;
+unsigned long long g_nativeSortingLastRetryOrderBytes = 0;
 unsigned long long g_nativeSortingLastOffsetInitializations = 0;
 unsigned long long g_nativeSortingLastOffsetResets = 0;
 bool g_nativeSortingFormerPreparationReference = false;
@@ -240,8 +382,9 @@ unsigned long long TestWorkspaceCapacityInventory(const FlushWorkspace &workspac
 		static_cast<unsigned long long>(workspace.chunkVertices.capacity()) * sizeof(unsigned char) +
 		static_cast<unsigned long long>(workspace.chunkIndices.capacity()) * sizeof(unsigned short) +
 		static_cast<unsigned long long>(workspace.draws.capacity()) * sizeof(NativeSortedDraw) +
+		static_cast<unsigned long long>(workspace.drawStates.capacity()) * sizeof(LegacyLogicalState) +
 		static_cast<unsigned long long>(workspace.runs.capacity()) * sizeof(DrawRun) +
-		static_cast<unsigned long long>(workspace.vertexOffsets.capacity()) * sizeof(size_t) +
+		static_cast<unsigned long long>(workspace.packedSources.capacity()) * sizeof(PackedSource) +
 		static_cast<unsigned long long>(workspace.touchedSubmissionIndexes.capacity()) * sizeof(size_t);
 }
 
@@ -250,18 +393,29 @@ unsigned long long TestWorkspaceCapacityInventory(const FlushWorkspace &workspac
 class FlushWorkspaceScope
 {
 public:
-	explicit FlushWorkspaceScope(FlushWorkspace &workspace)
-		: workspace(workspace)
+	FlushWorkspaceScope(FlushWorkspace &workspace, std::vector<SortedTriangle> &retryOrder,
+		const size_t &acknowledged)
+		: workspace(workspace), retryOrder(retryOrder), acknowledged(acknowledged)
 	{
 		this->workspace.Clear();
+		if (!retryOrder.empty())
+			workspace.triangles.swap(retryOrder);
 	}
 
 	~FlushWorkspaceScope()
 	{
+		// Only a partially emitted cohort owns a live permutation between calls.
+		// Transfer its allocation before trimming scratch, including on exceptions.
+		// After a full acknowledgement with an error, only retirement is pending.
+		if (acknowledged != 0 && acknowledged < workspace.triangles.size())
+			retryOrder.swap(workspace.triangles);
 #if defined(RTS_NATIVE_SORTING_TESTS)
+		g_nativeSortingLastRetryOrderBytes = static_cast<unsigned long long>(
+			retryOrder.capacity()) * sizeof(SortedTriangle);
 		g_nativeSortingPreTrimCapacityBytes = workspace.RetainedCapacityBytes();
 		g_nativeSortingPreTrimDrawBytes = static_cast<unsigned long long>(
-			workspace.draws.capacity()) * sizeof(NativeSortedDraw);
+			workspace.draws.capacity()) * sizeof(NativeSortedDraw) +
+			static_cast<unsigned long long>(workspace.drawStates.capacity()) * sizeof(LegacyLogicalState);
 		g_nativeSortingIndependentPreTrimCapacityBytes = TestWorkspaceCapacityInventory(workspace);
 		g_nativeSortingPreTrimDescriptorBytes = static_cast<unsigned long long>(
 			workspace.preparationDescriptors.capacity()) * sizeof(rts::SortingTriangleDescriptor);
@@ -274,7 +428,8 @@ public:
 		g_nativeSortingLastFlushWorkspaceCapacityBytes =
 			workspace.RetainedCapacityBytes();
 		g_nativeSortingPostTrimDrawBytes = static_cast<unsigned long long>(
-			workspace.draws.capacity()) * sizeof(NativeSortedDraw);
+			workspace.draws.capacity()) * sizeof(NativeSortedDraw) +
+			static_cast<unsigned long long>(workspace.drawStates.capacity()) * sizeof(LegacyLogicalState);
 		g_nativeSortingPostTrimDescriptorBytes = static_cast<unsigned long long>(
 			workspace.preparationDescriptors.capacity()) * sizeof(rts::SortingTriangleDescriptor);
 		g_nativeSortingPostTrimNodeMapBytes = static_cast<unsigned long long>(
@@ -284,6 +439,8 @@ public:
 
 private:
 	FlushWorkspace &workspace;
+	std::vector<SortedTriangle> &retryOrder;
+	const size_t &acknowledged;
 };
 
 bool IsFiniteFloat(float value)
@@ -376,7 +533,12 @@ bool ValidateSubmission(const NativeDrawPacket &packet,
 }
 
 #if defined(RTS_NATIVE_SORTING_TESTS)
-bool HasPendingTriangles(const SortedSubmission &submission)
+struct FormerRetirementSubmission : SortedSubmission
+{
+	std::vector<unsigned char> submittedTriangles;
+};
+
+bool HasPendingTriangles(const FormerRetirementSubmission &submission)
 {
 	for (size_t index = 0; index < submission.submittedTriangles.size(); ++index)
 	{
@@ -390,17 +552,17 @@ bool HasPendingTriangles(const SortedSubmission &submission)
 // now removes only a whole completed cohort so tie-sort input stays intact.
 struct CompletedSubmissionPredicate
 {
-	bool operator()(const SortedSubmission &submission) const
+	bool operator()(const FormerRetirementSubmission &submission) const
 	{
 		return !HasPendingTriangles(submission);
 	}
 };
 
-void RetireCompletedSubmissions(std::vector<SortedSubmission> &submissions)
+void RetireCompletedSubmissions(std::vector<FormerRetirementSubmission> &submissions)
 {
 	// remove_if preserves the relative order of pending submissions and moves
 	// survivors only once; erasing the tail releases completed submissions.
-	const std::vector<SortedSubmission>::iterator pendingEnd =
+	const std::vector<FormerRetirementSubmission>::iterator pendingEnd =
 		std::remove_if(submissions.begin(), submissions.end(),
 			CompletedSubmissionPredicate());
 	submissions.erase(pendingEnd, submissions.end());
@@ -438,7 +600,6 @@ bool ValidateSourceIndices(const SortedSubmission &submission)
 // Independent oracle: former per-submission preparation from parent
 // 0d0138f82c7d567eca57f86c1625f168e042e211. Do not route this through
 // aggregate batching, its descriptors/node map, or pointer-derived identity.
-template <bool IncludeAcknowledged>
 RenderResult AppendFormerPreparedTriangles(const SortedSubmission &submission,
 	size_t submissionIndex, const float *matrix,
 	rts::SortingTriangleScratchLease &scratch,
@@ -521,14 +682,10 @@ RenderResult AppendFormerPreparedTriangles(const SortedSubmission &submission,
 		for (unsigned int local = 0; local < batchCount; ++local)
 		{
 			const unsigned int sourceTriangle = batchStart + local;
-			if (!IncludeAcknowledged &&
-				submission.submittedTriangles[sourceTriangle])
-				continue;
 			if (!IsFiniteFloat(prepared[local].z))
 				return sorted_diag::NoteFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__, "former-output-depth", submissionIndex, sourceTriangle, batchCount);
 			SortedTriangle triangle;
 			triangle.submissionIndex = submissionIndex;
-			triangle.sourceTriangle = sourceTriangle;
 			triangle.i = static_cast<unsigned short>(prepared[local].tri.i);
 			triangle.j = static_cast<unsigned short>(prepared[local].tri.j);
 			triangle.k = static_cast<unsigned short>(prepared[local].tri.k);
@@ -653,14 +810,14 @@ RenderResult AppendPreparedTriangleBatches(
 			const rts::SortingTriangleDescriptor &descriptor = descriptors[descriptorIndex];
 			const size_t submissionIndex = workspace.nodes[
 				preparationNodes[descriptorIndex]].submissionIndex;
-			const SortedSubmission &submission = submissions[submissionIndex];
-			const unsigned int firstTriangle = static_cast<unsigned int>(
-				(descriptor.indices - submission.indices.data()) / 3);
 			for (unsigned int local = 0; local < descriptor.polygonCount; ++local)
 			{
 				const rts::SortingTriangleOutput &output = prepared[descriptor.outputOffset + local];
 				if (!IsFiniteFloat(output.z))
 				{
+					const SortedSubmission &submission = submissions[submissionIndex];
+					const unsigned int firstTriangle = static_cast<unsigned int>(
+						(descriptor.indices - submission.indices.data()) / 3);
 					// Latch exactly the existing origin first. Disabled/already-latched
 					// traces perform no additional geometry reads or depth arithmetic.
 					sorted_diag::Origin *origin = sorted_diag::ActiveOrigin();
@@ -728,7 +885,6 @@ RenderResult AppendPreparedTriangleBatches(
 				}
 				SortedTriangle triangle;
 				triangle.submissionIndex = submissionIndex;
-				triangle.sourceTriangle = firstTriangle + local;
 				triangle.i = output.tri.i;
 				triangle.j = output.tri.j;
 				triangle.k = output.tri.k;
@@ -778,14 +934,15 @@ void Sort(SortedTriangle *begin, SortedTriangle *end)
 	if (begin[1] > begin[0])
 		std::swap(begin[1], begin[0]);
 
+	const float pivotDepth = begin[0].depth;
 	SortedTriangle *beginGuard = begin + 1;
 	SortedTriangle *endGuard = end - 1;
 	SortedTriangle *left = begin + 1;
 	SortedTriangle *right = end - 1;
 	for (;;)
 	{
-		do ++left; while (left < endGuard && left[0].depth < begin[0].depth);
-		do --right; while (right > beginGuard && right[0].depth > begin[0].depth);
+		do ++left; while (left < endGuard && left[0].depth < pivotDepth);
+		do --right; while (right > beginGuard && right[0].depth > pivotDepth);
 		if (right < left)
 			break;
 		std::swap(left[0], right[0]);
@@ -842,12 +999,7 @@ bool SameRenderFloat4(const RenderFloat4 &left, const RenderFloat4 &right)
 
 bool SameRenderMatrix4(const RenderMatrix4 &left, const RenderMatrix4 &right)
 {
-	for (unsigned int index = 0; index < 16; ++index)
-	{
-		if (!SameFloatBits(left.values[index], right.values[index]))
-			return false;
-	}
-	return true;
+	return memcmp(left.values, right.values, sizeof(left.values)) == 0;
 }
 
 bool SameLegacyBlendState(const LegacyBlendState &left,
@@ -976,6 +1128,12 @@ bool SameLegacyPipelineState(const LegacyPipelineState &left,
 		left.emissiveMaterialSource != right.emissiveMaterialSource ||
 		left.specularMaterialSource != right.specularMaterialSource)
 		return false;
+	// A byte match proves equality, including the exact bits of every float.
+	// A mismatch may be padding, so retain the full field comparison below.
+	static_assert(std::is_trivially_copyable<LegacyTextureStageState>::value,
+		"Texture stages are value snapshots");
+	if (memcmp(left.textureStages, right.textureStages, sizeof(left.textureStages)) == 0)
+		return true;
 	for (unsigned int stage = 0; stage < LEGACY_TEXTURE_STAGE_COUNT; ++stage)
 	{
 		if (!SameLegacyTextureStageState(left.textureStages[stage],
@@ -1034,124 +1192,116 @@ bool SameLegacyFixedFunctionConstants(
 		!SameLegacyFogConstants(left.fog, right.fog) ||
 		!SameRenderFloat4(left.globalAmbient, right.globalAmbient))
 		return false;
-	for (unsigned int stage = 0; stage < LEGACY_TEXTURE_STAGE_COUNT; ++stage)
-	{
-		if (!SameRenderMatrix4(left.textureTransforms[stage],
-			right.textureTransforms[stage]))
-			return false;
-	}
+	// Compare only dense float arrays. Preserve signed zero and NaN payloads
+	// without incorporating structure padding into binding equality.
+	static_assert(sizeof(RenderMatrix4) == 16 * sizeof(float), "Dense matrix required");
+	static_assert(sizeof(RenderFloat4) == 4 * sizeof(float), "Dense float4 required");
+	if (memcmp(left.textureTransforms, right.textureTransforms,
+		sizeof(left.textureTransforms)) != 0)
+		return false;
 	for (unsigned int light = 0; light < LEGACY_LIGHT_COUNT; ++light)
 	{
 		if (!SameLegacyLightState(left.lights[light], right.lights[light]))
 			return false;
 	}
-	for (unsigned int plane = 0; plane < LEGACY_CLIP_PLANE_COUNT; ++plane)
-	{
-		if (!SameRenderFloat4(left.clipPlanes[plane], right.clipPlanes[plane]))
-			return false;
-	}
-	for (unsigned int index = 0; index < LEGACY_VERTEX_CONSTANT_COUNT; ++index)
-	{
-		if (!SameRenderFloat4(left.vertexShaderConstants[index],
-			right.vertexShaderConstants[index]))
-			return false;
-	}
-	for (unsigned int index = 0; index < LEGACY_PIXEL_CONSTANT_COUNT; ++index)
-	{
-		if (!SameRenderFloat4(left.pixelShaderConstants[index],
-			right.pixelShaderConstants[index]))
-			return false;
-	}
-	return true;
+	return memcmp(left.clipPlanes, right.clipPlanes, sizeof(left.clipPlanes)) == 0 &&
+		memcmp(left.vertexShaderConstants, right.vertexShaderConstants,
+			sizeof(left.vertexShaderConstants)) == 0 &&
+		memcmp(left.pixelShaderConstants, right.pixelShaderConstants,
+			sizeof(left.pixelShaderConstants)) == 0;
 }
 
 bool SameLegacyLogicalState(const LegacyLogicalState &left,
 	const LegacyLogicalState &right)
 {
-	return SameLegacyPipelineState(left.pipeline, right.pipeline) &&
-		SameLegacyFixedFunctionConstants(left.constants, right.constants) &&
-		left.texturePresenceMask == right.texturePresenceMask;
+	return left.texturePresenceMask == right.texturePresenceMask &&
+		SameLegacyPipelineState(left.pipeline, right.pipeline) &&
+		SameLegacyFixedFunctionConstants(left.constants, right.constants);
 }
 
-bool SameSortedDrawBindings(const NativeSortedDraw &left,
+bool SameSortedDrawBindings(const SortedSubmission &left,
 	const SortedSubmission &right)
 {
-	// Compare every logical field because raw structure bytes include padding.
-	if (!SameLegacyLogicalState(left.state, right.state) ||
-		!SameChunkGeometry(left.packet, right.packet) ||
-		left.packet.texturePresenceMask != right.packet.texturePresenceMask)
+	if (left.packet.texturePresenceMask != right.packet.texturePresenceMask)
 		return false;
 	for (unsigned int stage = 0; stage < LEGACY_TEXTURE_STAGE_COUNT; ++stage)
 	{
 		if (left.packet.textures[stage] != right.packet.textures[stage])
 			return false;
 	}
-	return true;
+	// Both sources passed SameChunkGeometry against the same chunk packet.
+	return SameLegacyLogicalState(left.state, right.state);
 }
 
-void ExtendDrawRun(std::vector<NativeSortedDraw> &draws,
-	std::vector<DrawRun> &runs, size_t submissionIndex)
+// Queue and Clear may move or retire submissions during a sink callback.
+// Store complete state snapshots in the flush workspace. A source can be
+// split into many runs, each with its own packet but the same immutable state.
+void MaterializeDraws(FlushWorkspace &workspace,
+	const std::vector<SortedSubmission> &submissions, size_t cohortStart)
 {
-	++runs.back().triangleCount;
-	draws.back().packet.indexCount += 3;
-	runs.back().lastSubmissionIndex = submissionIndex;
-}
-
-void StartDrawRun(std::vector<NativeSortedDraw> &draws,
-	std::vector<DrawRun> &runs, const SortedSubmission &submission,
-	size_t submissionIndex, size_t localTriangle, size_t vertexOffset)
-{
-	NativeSortedDraw draw = { submission.state, submission.packet };
-	draw.packet.vertexBuffer = GpuHandle();
-	draw.packet.indexBuffer = GpuHandle();
-	draw.packet.vertexOffset = static_cast<unsigned int>(vertexOffset);
-	draw.packet.indexOffset = 0;
-	draw.packet.startVertex = 0;
-	draw.packet.startIndex = static_cast<unsigned int>(localTriangle * 3);
-	draw.packet.indexCount = 3;
-	draw.packet.minimumVertexIndex = 0;
-	draw.packet.baseVertex = 0;
-	draw.packet.indexed = true;
-
-	DrawRun run;
-	run.lastSubmissionIndex = submissionIndex;
-	run.firstTriangle = localTriangle;
-	run.triangleCount = 1;
-	draws.push_back(draw);
-	runs.push_back(run);
-}
-
-void MarkRunsSubmitted(const std::vector<DrawRun> &runs,
-	const std::vector<SortedTriangle> &triangles, size_t chunkOffset,
-	unsigned int acceptedDrawCount, std::vector<SortedSubmission> &submissions)
-{
-	for (unsigned int drawIndex = 0; drawIndex < acceptedDrawCount;
-		++drawIndex)
+	std::vector<NativeSortedDraw> &draws = workspace.draws;
+	std::vector<LegacyLogicalState> &states = workspace.drawStates;
+	const std::vector<DrawRun> &runs = workspace.runs;
+	draws.reserve(runs.size());
+	// Each run selects one touched source, so neither bound can be exceeded.
+	// Reserve before creating references to keep every address stable.
+	states.reserve(std::min(runs.size(), workspace.touchedSubmissionIndexes.size()));
+	const size_t missing = std::numeric_limits<size_t>::max();
+	size_t recent[2] = { missing, missing };
+	for (const DrawRun &run : runs)
 	{
-		const DrawRun &run = runs[drawIndex];
-		for (size_t local = 0; local < run.triangleCount; ++local)
+		const SortedSubmission &submission = submissions[run.firstSubmissionIndex];
+		size_t &stateIndex = workspace.packedSources[run.firstSubmissionIndex - cohortStart].stateIndex;
+		if (stateIndex == missing)
 		{
-			const size_t triangleIndex = chunkOffset + run.firstTriangle + local;
-			if (triangleIndex >= triangles.size())
-				continue;
-			const SortedTriangle &triangle = triangles[triangleIndex];
-			if (triangle.submissionIndex < submissions.size() &&
-				triangle.sourceTriangle < submissions[
-					triangle.submissionIndex].submittedTriangles.size())
+			// Particle systems frequently alternate between the same two states
+			// with different texture handles. A padding difference is only a miss.
+			for (size_t candidate : recent)
 			{
-				submissions[triangle.submissionIndex].submittedTriangles[
-					triangle.sourceTriangle] = 1;
+				if (candidate == missing)
+					break;
+				const LegacyLogicalState &other = states[candidate];
+				if (submission.state.pipeline.shaderBits == other.pipeline.shaderBits &&
+					!memcmp(&submission.state, &other, sizeof(other)))
+				{
+					stateIndex = candidate;
+					break;
+				}
+			}
+			if (stateIndex == missing)
+			{
+				stateIndex = states.size();
+				states.push_back(submission.state);
+			}
+			if (recent[0] != stateIndex)
+			{
+				recent[1] = recent[0];
+				recent[0] = stateIndex;
 			}
 		}
+		draws.emplace_back(states[stateIndex], submission.packet);
+		NativeDrawPacket &packet = draws.back().packet;
+		packet.vertexBuffer = GpuHandle();
+		packet.indexBuffer = GpuHandle();
+		packet.vertexOffset = run.vertexOffset;
+		packet.vertexCount = run.vertexCount;
+		packet.indexOffset = 0;
+		packet.startVertex = 0;
+		packet.startIndex = static_cast<unsigned int>(run.firstTriangle * 3);
+		packet.indexCount = static_cast<unsigned int>(run.triangleCount * 3);
+		packet.minimumVertexIndex = 0;
+		packet.baseVertex = 0;
+		packet.indexed = true;
 	}
 }
 
 RenderResult SubmitChunk(NativeSortedGeometrySink &sink,
 	const std::vector<NativeSortedDraw> &draws,
 	const std::vector<DrawRun> &runs,
-	const std::vector<SortedTriangle> &triangles, size_t chunkOffset,
-	std::vector<SortedSubmission> &submissions, size_t cohortStart, size_t cohortSize,
+	size_t chunkOffset, const NativeSortedPass &pass,
+	size_t cohortStart, size_t cohortSize,
 	size_t &acknowledgedCohortStart, size_t &acknowledgedCohortSize,
+	size_t &acknowledgedTriangleCount,
 	const std::vector<unsigned char> &vertices,
 	const std::vector<unsigned short> &indices)
 {
@@ -1159,7 +1309,6 @@ RenderResult SubmitChunk(NativeSortedGeometrySink &sink,
 		indices.empty())
 		return sorted_diag::NoteFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__, "chunk-preflight", draws.size(), runs.size(), vertices.size(), indices.size() * sizeof(unsigned short), chunkOffset, cohortSize);
 	unsigned int submittedDrawCount = 0;
-	const NativeSortedPass &pass = submissions[cohortStart].pass;
 	rts::frame_timing::Scope sinkTiming(rts::frame_timing::RendererSortingSink);
 	rts::producer_cpu::Scope cpu_sinkTiming(rts::producer_cpu::SortingSink);
 	const RenderResult result = sink.SubmitNativeSortedPassBatch(pass, draws.data(),
@@ -1170,14 +1319,18 @@ RenderResult SubmitChunk(NativeSortedGeometrySink &sink,
 	cpu_sinkTiming.finish();
 	if (submittedDrawCount > draws.size())
 		return sorted_diag::NoteFailure(RENDER_RESULT_FAILED, __FUNCTION__, __LINE__, "over-acknowledgement", draws.size(), submittedDrawCount, chunkOffset, cohortSize);
-	MarkRunsSubmitted(runs, triangles, chunkOffset, submittedDrawCount,
-		submissions);
-	// Seal on any valid acknowledgement, including a successful earlier chunk
-	// before a later failure. Queue continues appending outside this cohort.
-	if (submittedDrawCount != 0 && acknowledgedCohortSize == 0)
+	// Each run is contiguous, so its endpoint acknowledges every preceding
+	// triangle in this chunk and the already acknowledged prefix of the cohort.
+	if (submittedDrawCount != 0)
 	{
-		acknowledgedCohortStart = cohortStart;
-		acknowledgedCohortSize = cohortSize;
+		const DrawRun &last = runs[submittedDrawCount - 1];
+		acknowledgedTriangleCount = chunkOffset + last.firstTriangle + last.triangleCount;
+		// Seal the original sortable cohort before admitting a retry tail.
+		if (acknowledgedCohortSize == 0)
+		{
+			acknowledgedCohortStart = cohortStart;
+			acknowledgedCohortSize = cohortSize;
+		}
 	}
 	if (result != RENDER_RESULT_OK)
 		return sorted_diag::NoteFailure(result, __FUNCTION__, __LINE__, "sink-return", draws.size(), submittedDrawCount, vertices.size(), indices.size() * sizeof(unsigned short), chunkOffset, cohortSize);
@@ -1219,14 +1372,19 @@ namespace render
 struct NativeSortingRenderer::Impl
 {
 	std::vector<SortedSubmission> submissions;
+	GeometryCache geometryCache;
 	FlushWorkspace workspace;
+	std::vector<SortedTriangle> retryOrder;
 	size_t nextInsertionOrder;
 	size_t acknowledgedCohortStart;
 	size_t acknowledgedCohortSize;
+	size_t acknowledgedTriangleCount;
 	bool flushing;
+	ActiveSortedPass *activePass = nullptr;
 
 	Impl() : submissions(), workspace(), nextInsertionOrder(1),
-		acknowledgedCohortStart(0), acknowledgedCohortSize(0), flushing(false) {}
+		acknowledgedCohortStart(0), acknowledgedCohortSize(0),
+		acknowledgedTriangleCount(0), flushing(false) {}
 };
 
 NativeSortingRenderer::NativeSortingRenderer() : m_impl(new Impl())
@@ -1245,6 +1403,26 @@ RenderResult NativeSortingRenderer::Queue(const LegacyLogicalState &state,
 	const GameBoundingSphere *boundingSphere, const NativeSortedPass *pass,
 	bool awaitMatchingBegin)
 {
+	return QueueInternal(state, packet, vertexData, vertexBytes, indexData, indexBytes,
+		boundingSphere, pass, awaitMatchingBegin, 0);
+}
+
+RenderResult NativeSortingRenderer::Queue(const LegacyLogicalState &state,
+	const NativeDrawPacket &packet, const void *vertexData,
+	size_t vertexBytes, const void *indexData, size_t indexBytes,
+	const GameBoundingSphere *boundingSphere, NativeSortedPass &&pass,
+	bool awaitMatchingBegin)
+{
+	return QueueInternal(state, packet, vertexData, vertexBytes, indexData, indexBytes,
+		boundingSphere, &pass, awaitMatchingBegin, &pass);
+}
+
+RenderResult NativeSortingRenderer::QueueInternal(const LegacyLogicalState &state,
+	const NativeDrawPacket &packet, const void *vertexData,
+	size_t vertexBytes, const void *indexData, size_t indexBytes,
+	const GameBoundingSphere *boundingSphere, const NativeSortedPass *pass,
+	bool awaitMatchingBegin, NativeSortedPass *ownedPass)
+{
 	size_t requiredVertexBytes = 0;
 	size_t requiredIndexBytes = 0;
 	if (m_impl == 0 || (awaitMatchingBegin && (pass == 0 || !pass->captured)) ||
@@ -1255,27 +1433,30 @@ RenderResult NativeSortingRenderer::Queue(const LegacyLogicalState &state,
 
 	try
 	{
-		SortedSubmission submission;
-		submission.state = state;
-		submission.packet = packet;
-		if (pass != 0)
-			submission.pass = *pass;
+		SortedGeometry geometry;
+		m_impl->geometryCache.Acquire(m_impl->submissions.size(),
+			requiredVertexBytes, requiredIndexBytes, geometry);
+		const unsigned char *first = static_cast<const unsigned char *>(vertexData);
+		geometry.vertices.assign(first, first + requiredVertexBytes);
+		// The source index view need not be aligned for unsigned short.
+		geometry.indices.resize(packet.indexCount);
+		memcpy(geometry.indices.data(), indexData, requiredIndexBytes);
+		m_impl->submissions.emplace_back(state, packet, std::move(geometry),
+			ownedPass == 0 ? pass : nullptr);
+		SortedSubmission &submission = m_impl->submissions.back();
 		submission.awaitingBegin = awaitMatchingBegin;
-		submission.vertices.resize(requiredVertexBytes);
-		memcpy(submission.vertices.data(), vertexData, requiredVertexBytes);
-		submission.indices.resize(packet.indexCount);
-		memcpy(submission.indices.data(), indexData, requiredIndexBytes);
 		if (boundingSphere != 0)
 		{
 			submission.sphere = *boundingSphere;
 			// A zero-radius sphere is the legacy unsorted-node representation.
 			submission.hasSphere = boundingSphere->radius > 0.0f;
 		}
-		submission.submittedTriangles.assign(packet.indexCount / 3, 0);
 		submission.insertionOrder = m_impl->nextInsertionOrder++;
 		if (m_impl->nextInsertionOrder == 0)
 			m_impl->nextInsertionOrder = 1;
-		m_impl->submissions.push_back(std::move(submission));
+		// Transfer resource tickets only after all fallible capture allocations.
+		if (ownedPass != 0)
+			submission.pass = std::move(*ownedPass);
 	}
 	catch (const std::bad_alloc &)
 	{
@@ -1321,7 +1502,8 @@ RenderResult NativeSortingRenderer::Flush(NativeSortedGeometrySink &sink,
 	if (m_impl->flushing)
 		return sorted_diag::NoteFailure(RENDER_RESULT_FAILED, __FUNCTION__, __LINE__, "local-failed");
 	FlushScope flushScope(m_impl->flushing);
-	FlushWorkspaceScope workspaceScope(m_impl->workspace);
+	FlushWorkspaceScope workspaceScope(m_impl->workspace, m_impl->retryOrder,
+		m_impl->acknowledgedTriangleCount);
 
 nextCohort:
 	const bool retryingAcknowledgedCohort =
@@ -1360,135 +1542,115 @@ nextCohort:
 			m_impl->workspace.preparationNodes.reserve(rts::SORTING_TRIANGLE_MAX_DESCRIPTORS);
 		}
 #endif
-		// SortingTriangleScratchLease is synchronously fenced by each kernel
-		// call, so one workspace safely serves every sorted node and Flush.
-		rts::SortingTriangleScratchLease scratch;
-		rts::frame_timing::Scope nodeTiming(rts::frame_timing::RendererSortingNodeOrder);
-		std::vector<SortedNode> &nodes = m_impl->workspace.nodes;
-		std::vector<size_t> &positiveNodes = m_impl->workspace.positiveNodes;
-		std::vector<size_t> &unsortedNodes = m_impl->workspace.unsortedNodes;
-		nodes.reserve(cohortSize);
-		for (size_t index = cohortStart; index < cohortStart + cohortSize; ++index)
-		{
-			const SortedSubmission &submission = m_impl->submissions[index];
-#if defined(RTS_NATIVE_SORTING_TESTS)
-			if (g_nativeSortingFormerPreparationReference &&
-				!retryingAcknowledgedCohort && !HasPendingTriangles(submission))
-				continue;
-#endif
-			SortedNode node;
-			node.submissionIndex = index;
-			node.hasSphere = submission.hasSphere;
-			node.insertionOrder = submission.insertionOrder;
-			MultiplySortingMatrices(submission.state.constants.world,
-				submission.state.constants.view, node.worldView);
-			if (!IsFiniteMatrix(node.worldView))
-				return sorted_diag::NoteFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__, "node-world-view", index, cohortStart, cohortSize, m_impl->submissions.size());
-			node.centerDepth = submission.hasSphere ? TransformDepth(
-				node.worldView,
-				submission.sphere.centerX, submission.sphere.centerY,
-				submission.sphere.centerZ) : 0.0f;
-			if (!IsFiniteFloat(node.centerDepth))
-				return sorted_diag::NoteFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__, "node-center-depth", index, cohortStart, cohortSize, m_impl->submissions.size());
-			nodes.push_back(node);
-			if (node.hasSphere)
-				positiveNodes.push_back(nodes.size() - 1);
-			else
-				unsortedNodes.push_back(nodes.size() - 1);
-		}
-
-		// Preserve submission order for equal depths, matching the old insertion
-		// rule while avoiding repeated vector shifts for every sphere node.
-		std::stable_sort(positiveNodes.begin(), positiveNodes.end(),
-			SortedNodeDepthDescending(nodes));
-
-		// Match the legacy splice: all unsorted nodes are inserted before the
-		// first sorted node whose transformed center is at or behind zero.
-		size_t splice = positiveNodes.size();
-		for (size_t index = 0; index < positiveNodes.size(); ++index)
-		{
-			if (nodes[positiveNodes[index]].centerDepth <= 0.0f)
-			{
-				splice = index;
-				break;
-			}
-		}
-		std::vector<size_t> &nodeOrder = m_impl->workspace.nodeOrder;
-		nodeOrder.reserve(nodes.size());
-		nodeOrder.insert(nodeOrder.end(), positiveNodes.begin(),
-			positiveNodes.begin() + splice);
-		nodeOrder.insert(nodeOrder.end(), unsortedNodes.begin(),
-			unsortedNodes.end());
-		nodeOrder.insert(nodeOrder.end(), positiveNodes.begin() + splice,
-			positiveNodes.end());
-
-		nodeTiming.finish();
 		std::vector<SortedTriangle> &triangles = m_impl->workspace.triangles;
-		// Queue initializes all acknowledgements to zero; only an accepted
-		// draw can set them, and it also fixes the acknowledged retry cohort.
-		// Prepare the full cohort in both cases to retain legacy equal-depth ties.
-		RenderResult prepareResult;
-#if defined(RTS_NATIVE_SORTING_TESTS)
-		if (g_nativeSortingFormerPreparationReference)
+		// A prefix count identifies the remaining triangles only in the original
+		// order. Recomputing depth under different FP controls can reorder them.
+		if (!retryingAcknowledgedCohort)
 		{
-			// This reference dispatch is the former per-node loop. It never
-			// enters AppendPreparedTriangleBatches or its new identity mapping.
-			prepareResult = RENDER_RESULT_OK;
-			for (size_t order = 0; order < nodeOrder.size(); ++order)
+			// SortingTriangleScratchLease is synchronously fenced by each kernel
+			// call, so one workspace safely serves every sorted node and Flush.
+			rts::SortingTriangleScratchLease scratch;
+			rts::frame_timing::Scope nodeTiming(rts::frame_timing::RendererSortingNodeOrder);
+			std::vector<SortedNode> &nodes = m_impl->workspace.nodes;
+			std::vector<size_t> &positiveNodes = m_impl->workspace.positiveNodes;
+			std::vector<size_t> &unsortedNodes = m_impl->workspace.unsortedNodes;
+			nodes.reserve(cohortSize);
+			for (size_t index = cohortStart; index < cohortStart + cohortSize; ++index)
 			{
-				const SortedNode &node = nodes[nodeOrder[order]];
-				const size_t submissionIndex = node.submissionIndex;
-				const SortedSubmission &submission = m_impl->submissions[submissionIndex];
-				prepareResult = retryingAcknowledgedCohort ?
-					AppendFormerPreparedTriangles<true>(submission, submissionIndex,
-						node.worldView, scratch, m_impl->workspace.prepared, triangles) :
-					AppendFormerPreparedTriangles<false>(submission, submissionIndex,
-						node.worldView, scratch, m_impl->workspace.prepared, triangles);
-				if (prepareResult != RENDER_RESULT_OK)
-					break;
+				const SortedSubmission &submission = m_impl->submissions[index];
+				SortedNode node;
+				node.submissionIndex = index;
+				node.hasSphere = submission.hasSphere;
+				node.insertionOrder = submission.insertionOrder;
+				MultiplySortingMatrices(submission.state.constants.world,
+					submission.state.constants.view, node.worldView);
+				if (!IsFiniteMatrix(node.worldView))
+					return sorted_diag::NoteFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__, "node-world-view", index, cohortStart, cohortSize, m_impl->submissions.size());
+				node.centerDepth = submission.hasSphere ? TransformDepth(
+					node.worldView,
+					submission.sphere.centerX, submission.sphere.centerY,
+					submission.sphere.centerZ) : 0.0f;
+				if (!IsFiniteFloat(node.centerDepth))
+					return sorted_diag::NoteFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__, "node-center-depth", index, cohortStart, cohortSize, m_impl->submissions.size());
+				nodes.push_back(node);
+				if (node.hasSphere)
+					positiveNodes.push_back(nodes.size() - 1);
+				else
+					unsortedNodes.push_back(nodes.size() - 1);
 			}
-		}
-		else
-#endif
-			prepareResult = AppendPreparedTriangleBatches(
-				m_impl->submissions, m_impl->workspace, scratch);
-#if defined(RTS_NATIVE_SORTING_TESTS)
-		g_nativeSortingLastFlushScratchAllocationCount = scratch.allocationCount();
-#endif
-		if (prepareResult != RENDER_RESULT_OK)
-			return sorted_diag::NoteFailure(prepareResult, __FUNCTION__, __LINE__, "preparation-return");
-		rts::frame_timing::Scope triangleTiming(rts::frame_timing::RendererSortingTriangleSort);
-		if (!triangles.empty())
-			Sort(triangles.data(), triangles.data() + triangles.size());
-		if (retryingAcknowledgedCohort)
-		{
-			// The legacy depth-only quicksort is not stable for ties. Recreate
-			// its exact full-cohort permutation BEFORE removing acknowledgements,
-			// including completed nodes which influenced the original permutation.
-			size_t pendingCount = 0;
-			for (size_t index = 0; index < triangles.size(); ++index)
-			{
-				const SortedTriangle &triangle = triangles[index];
-				if (!m_impl->submissions[triangle.submissionIndex].
-					submittedTriangles[triangle.sourceTriangle])
-					triangles[pendingCount++] = triangle;
-			}
-			triangles.resize(pendingCount);
-		}
 
-		triangleTiming.finish();
+			// Preserve submission order for equal depths, matching the old insertion
+			// rule while avoiding repeated vector shifts for every sphere node.
+			std::stable_sort(positiveNodes.begin(), positiveNodes.end(),
+				SortedNodeDepthDescending(nodes));
+
+			// Match the legacy splice: all unsorted nodes are inserted before the
+			// first sorted node whose transformed center is at or behind zero.
+			size_t splice = positiveNodes.size();
+			for (size_t index = 0; index < positiveNodes.size(); ++index)
+			{
+				if (nodes[positiveNodes[index]].centerDepth <= 0.0f)
+				{
+					splice = index;
+					break;
+				}
+			}
+			std::vector<size_t> &nodeOrder = m_impl->workspace.nodeOrder;
+			nodeOrder.reserve(nodes.size());
+			nodeOrder.insert(nodeOrder.end(), positiveNodes.begin(),
+				positiveNodes.begin() + splice);
+			nodeOrder.insert(nodeOrder.end(), unsortedNodes.begin(),
+				unsortedNodes.end());
+			nodeOrder.insert(nodeOrder.end(), positiveNodes.begin() + splice,
+				positiveNodes.end());
+
+			nodeTiming.finish();
+			RenderResult prepareResult;
+#if defined(RTS_NATIVE_SORTING_TESTS)
+			if (g_nativeSortingFormerPreparationReference)
+			{
+				// This reference dispatch is the former per-node loop. It never
+				// enters AppendPreparedTriangleBatches or its new identity mapping.
+				prepareResult = RENDER_RESULT_OK;
+				for (size_t order = 0; order < nodeOrder.size(); ++order)
+				{
+					const SortedNode &node = nodes[nodeOrder[order]];
+					const size_t submissionIndex = node.submissionIndex;
+					const SortedSubmission &submission = m_impl->submissions[submissionIndex];
+					prepareResult = AppendFormerPreparedTriangles(submission, submissionIndex,
+						node.worldView, scratch, m_impl->workspace.prepared, triangles);
+					if (prepareResult != RENDER_RESULT_OK)
+						break;
+				}
+			}
+			else
+#endif
+				prepareResult = AppendPreparedTriangleBatches(
+					m_impl->submissions, m_impl->workspace, scratch);
+#if defined(RTS_NATIVE_SORTING_TESTS)
+			g_nativeSortingLastFlushScratchAllocationCount = scratch.allocationCount();
+#endif
+			if (prepareResult != RENDER_RESULT_OK)
+				return sorted_diag::NoteFailure(prepareResult, __FUNCTION__, __LINE__, "preparation-return");
+			rts::frame_timing::Scope triangleTiming(rts::frame_timing::RendererSortingTriangleSort);
+			if (!triangles.empty())
+				Sort(triangles.data(), triangles.data() + triangles.size());
+
+			triangleTiming.finish();
+		}
 		rts::frame_timing::Scope packingSetupTiming(rts::frame_timing::RendererSortingGeometryPack);
 		rts::producer_cpu::Scope cpu_packingSetupTiming(rts::producer_cpu::SortingGeometryPack);
-		std::vector<size_t> &vertexOffsets = m_impl->workspace.vertexOffsets;
+		std::vector<PackedSource> &packedSources = m_impl->workspace.packedSources;
 		std::vector<size_t> &touchedSubmissionIndexes =
 			m_impl->workspace.touchedSubmissionIndexes;
-		vertexOffsets.assign(cohortSize, std::numeric_limits<size_t>::max());
+		packedSources.resize(cohortSize);
 	#if defined(RTS_NATIVE_SORTING_TESTS)
 		g_nativeSortingLastOffsetInitializations += cohortSize;
 	#endif
 		packingSetupTiming.finish();
 		cpu_packingSetupTiming.finish();
-		for (size_t chunkOffset = 0; chunkOffset < triangles.size(); )
+		for (size_t chunkOffset = m_impl->acknowledgedTriangleCount;
+			chunkOffset < triangles.size(); )
 		{
 			rts::frame_timing::Scope packingTiming(rts::frame_timing::RendererSortingGeometryPack);
 			rts::producer_cpu::Scope cpu_packingTiming(rts::producer_cpu::SortingGeometryPack);
@@ -1501,13 +1663,15 @@ nextCohort:
 			chunkVertices.clear();
 			chunkIndices.clear();
 			draws.clear();
+			m_impl->workspace.drawStates.clear();
 			// A coalesced draw may span several submissions, so chunk ownership
 			// cannot be recovered from DrawRun alone. Reset each packed source once.
 			for (size_t touched = 0;
 				touched < touchedSubmissionIndexes.size(); ++touched)
 			{
-				vertexOffsets[touchedSubmissionIndexes[touched]] =
-					std::numeric_limits<size_t>::max();
+				PackedSource &previous = packedSources[touchedSubmissionIndexes[touched]];
+				previous.vertexOffset = std::numeric_limits<size_t>::max();
+				previous.stateIndex = std::numeric_limits<size_t>::max();
 			#if defined(RTS_NATIVE_SORTING_TESTS)
 				++g_nativeSortingLastOffsetResets;
 			#endif
@@ -1515,18 +1679,18 @@ nextCohort:
 			touchedSubmissionIndexes.clear();
 			runs.clear();
 			const NativeDrawPacket *chunkPacket = 0;
+			unsigned int chunkVertexCount = 0;
 			const size_t maximumChunkEnd = std::min(triangles.size(),
 				chunkOffset + static_cast<size_t>(
 					MAX_SORTING_TRIANGLES_PER_CHUNK));
 			chunkIndices.reserve((maximumChunkEnd - chunkOffset) * 3);
-			// One source may contribute many triangles to a single draw. Use a
-			// small initial hint; interleaved runs still grow the vector normally.
-			size_t drawReserveHint = std::min(maximumChunkEnd - chunkOffset, cohortSize);
 #if defined(RTS_NATIVE_SORTING_TESTS)
 			if (g_nativeSortingFormerDrawReserveReference)
-				drawReserveHint = maximumChunkEnd - chunkOffset;
+			{
+				draws.reserve(maximumChunkEnd - chunkOffset);
+				m_impl->workspace.drawStates.reserve(maximumChunkEnd - chunkOffset);
+			}
 #endif
-			draws.reserve(drawReserveHint);
 			runs.reserve(maximumChunkEnd - chunkOffset);
 
 			size_t local = 0;
@@ -1534,13 +1698,12 @@ nextCohort:
 			{
 				const SortedTriangle &triangle = triangles[chunkOffset + local];
 				const size_t submissionIndex = triangle.submissionIndex;
-				const SortedSubmission &submission = m_impl->submissions[
-					submissionIndex];
-				if (submissionIndex < cohortStart || submissionIndex - cohortStart >= vertexOffsets.size())
-					return sorted_diag::NoteFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__, "cohort-identity", submissionIndex, cohortStart, vertexOffsets.size(), chunkOffset, local);
+				if (submissionIndex < cohortStart || submissionIndex - cohortStart >= packedSources.size())
+					return sorted_diag::NoteFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__, "cohort-identity", submissionIndex, cohortStart, packedSources.size(), chunkOffset, local);
+				const SortedSubmission &submission = m_impl->submissions[submissionIndex];
 				const size_t relativeIndex = submissionIndex - cohortStart;
-				if (vertexOffsets[relativeIndex] ==
-					std::numeric_limits<size_t>::max())
+				PackedSource &source = packedSources[relativeIndex];
+				if (source.vertexOffset == std::numeric_limits<size_t>::max())
 				{
 					if (chunkPacket != 0 &&
 						!SameChunkGeometry(*chunkPacket, submission.packet))
@@ -1551,26 +1714,23 @@ nextCohort:
 					const size_t stride = submission.packet.vertexStride;
 					if (stride == 0 || chunkVertices.size() % stride != 0)
 						return sorted_diag::NoteFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__, "chunk-stride", stride, chunkVertices.size(), submissionIndex, chunkOffset, local);
-					const size_t currentVertexCount = chunkVertices.size() / stride;
 					if (submission.packet.vertexCount >
-						MAX_SORTING_VERTEX_CAPACITY - currentVertexCount)
+						MAX_SORTING_VERTEX_CAPACITY - chunkVertexCount)
 					{
 						if (local == 0)
-							return sorted_diag::NoteFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__, "first-source-capacity", submission.packet.vertexCount, currentVertexCount, MAX_SORTING_VERTEX_CAPACITY, submissionIndex, chunkOffset);
+							return sorted_diag::NoteFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__, "first-source-capacity", submission.packet.vertexCount, chunkVertexCount, MAX_SORTING_VERTEX_CAPACITY, submissionIndex, chunkOffset);
 						break;
 					}
-					const size_t vertexOffset = chunkVertices.size();
+					source.vertexOffset = chunkVertices.size();
+					source.vertexBase = chunkVertexCount;
 					chunkVertices.insert(chunkVertices.end(),
 						submission.vertices.begin(), submission.vertices.end());
-					vertexOffsets[relativeIndex] = vertexOffset;
+					chunkVertexCount += submission.packet.vertexCount;
 					touchedSubmissionIndexes.push_back(relativeIndex);
 				}
 
-				const size_t vertexOffset = vertexOffsets[relativeIndex];
-				const size_t stride = submission.packet.vertexStride;
-				if (stride == 0 || vertexOffset % stride != 0)
-					return sorted_diag::NoteFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__, "source-offset-stride", stride, vertexOffset, submissionIndex, chunkOffset, local);
-				const size_t vertexBase = vertexOffset / stride;
+				const size_t vertexOffset = source.vertexOffset;
+				const unsigned int vertexBase = source.vertexBase;
 				if (vertexBase + triangle.i > MAX_SORTING_INDEX_COUNT ||
 					vertexBase + triangle.j > MAX_SORTING_INDEX_COUNT ||
 					vertexBase + triangle.k > MAX_SORTING_INDEX_COUNT)
@@ -1578,76 +1738,41 @@ nextCohort:
 				if (vertexOffset > std::numeric_limits<unsigned int>::max())
 					return sorted_diag::NoteFailure(RENDER_RESULT_OUT_OF_MEMORY, __FUNCTION__, __LINE__, "allocation-failed");
 
-				const bool adjacentToPreviousRun = !runs.empty() &&
-					runs.back().firstTriangle + runs.back().triangleCount == local;
-				const bool sameSourceRun = adjacentToPreviousRun &&
+				// Every preceding triangle started or extended the last run.
+				const bool sameSourceRun = !runs.empty() &&
 					runs.back().lastSubmissionIndex == submissionIndex;
-				const bool sameBindingsRun = adjacentToPreviousRun &&
-					runs.back().lastSubmissionIndex != submissionIndex &&
-					SameSortedDrawBindings(draws.back(), submission);
+				bool sameBindingsRun = false;
+				if (!runs.empty() && !sameSourceRun)
+				{
+					// A run keeps the binding state of its first source. Cache the
+					// last reference run tested for this source across interleaved
+					// triangles and chunks.
+					const size_t firstSubmission = runs.back().firstSubmissionIndex;
+					if (source.comparedSubmission != firstSubmission)
+					{
+						source.sameBindings = firstSubmission == submissionIndex ||
+							SameSortedDrawBindings(m_impl->submissions[firstSubmission], submission);
+						source.comparedSubmission = firstSubmission;
+					}
+					sameBindingsRun = source.sameBindings;
+				}
 				if (sameSourceRun || sameBindingsRun)
 				{
 					DrawRun &run = runs.back();
-					NativeSortedDraw &draw = draws.back();
-					if (sameBindingsRun && !sameSourceRun && !run.chunkIndexed)
+					if (sameBindingsRun && !run.chunkIndexed)
 					{
-						// Existing local indices address one source's byte-offset view.
-						// Rebase the whole adjacent run before changing its IA offset to 0.
-						size_t expandedVertexCount = 0;
-						for (size_t previous = 0;
-							previous < run.triangleCount; ++previous)
-						{
-							const size_t previousTriangleIndex = chunkOffset +
-								run.firstTriangle + previous;
-							const SortedTriangle &previousTriangle = triangles[
-								previousTriangleIndex];
-							if (previousTriangle.submissionIndex >=
-								m_impl->submissions.size() ||
-								previousTriangle.submissionIndex < cohortStart ||
-								previousTriangle.submissionIndex - cohortStart >=
-								vertexOffsets.size())
-								return sorted_diag::NoteFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__, "previous-cohort-identity", previousTriangle.submissionIndex, cohortStart, vertexOffsets.size(), chunkOffset, previous);
-							const size_t previousRelativeIndex =
-								previousTriangle.submissionIndex - cohortStart;
-							const size_t previousVertexOffset =
-								vertexOffsets[previousRelativeIndex];
-							if (previousVertexOffset ==
-								std::numeric_limits<size_t>::max() ||
-								previousVertexOffset % stride != 0)
-								return sorted_diag::NoteFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__, "previous-offset-stride", previousVertexOffset, stride, previousRelativeIndex, chunkOffset, previous);
-							const size_t previousVertexBase =
-								previousVertexOffset / stride;
-							const SortedSubmission &previousSubmission =
-								m_impl->submissions[
-									previousTriangle.submissionIndex];
-							const size_t vertexEnd = previousVertexBase +
-								previousSubmission.packet.vertexCount;
-							if (vertexEnd > MAX_SORTING_VERTEX_CAPACITY)
-								return sorted_diag::NoteFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__, "previous-vertex-capacity", vertexEnd, MAX_SORTING_VERTEX_CAPACITY, previousRelativeIndex, chunkOffset, previous);
-							expandedVertexCount = std::max(expandedVertexCount,
-								vertexEnd);
-							const size_t rebased[] = {
-								previousVertexBase + previousTriangle.i,
-								previousVertexBase + previousTriangle.j,
-								previousVertexBase + previousTriangle.k
-							};
-							const size_t indexStart =
-								(run.firstTriangle + previous) * 3;
-							for (unsigned int corner = 0; corner < 3; ++corner)
-							{
-								if (rebased[corner] > MAX_SORTING_INDEX_COUNT ||
-									indexStart + corner >= chunkIndices.size())
-									return sorted_diag::NoteFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__, "rebased-index-bounds", rebased[corner], indexStart + corner, chunkIndices.size(), chunkOffset, previous, corner);
-								chunkIndices[indexStart + corner] =
-									static_cast<unsigned short>(rebased[corner]);
-							}
-						}
-						if (expandedVertexCount >
-							std::numeric_limits<unsigned int>::max())
-							return sorted_diag::NoteFailure(RENDER_RESULT_OUT_OF_MEMORY, __FUNCTION__, __LINE__, "allocation-failed");
-						draw.packet.vertexOffset = 0;
-						draw.packet.vertexCount = static_cast<unsigned int>(
-							expandedVertexCount);
+						// Until the first cross-source merge, every packed index
+						// in this run is relative to the same vertex base.
+						const PackedSource &firstSource =
+							packedSources[run.firstSubmissionIndex - cohortStart];
+						const size_t firstIndex = run.firstTriangle * 3;
+						const size_t endIndex = firstIndex + run.triangleCount * 3;
+						for (size_t index = firstIndex; index < endIndex; ++index)
+							chunkIndices[index] = static_cast<unsigned short>(
+								firstSource.vertexBase + chunkIndices[index]);
+
+						run.vertexOffset = 0;
+						run.vertexCount += firstSource.vertexBase;
 						run.chunkIndexed = true;
 					}
 
@@ -1664,8 +1789,8 @@ nextCohort:
 							vertexBase + triangle.j));
 						chunkIndices.push_back(static_cast<unsigned short>(
 							vertexBase + triangle.k));
-						draw.packet.vertexCount = std::max(
-							draw.packet.vertexCount,
+						run.vertexCount = std::max(
+							run.vertexCount,
 							static_cast<unsigned int>(vertexEnd));
 					}
 					else
@@ -1675,26 +1800,43 @@ nextCohort:
 						chunkIndices.push_back(triangle.j);
 						chunkIndices.push_back(triangle.k);
 					}
-					ExtendDrawRun(draws, runs, submissionIndex);
+					++run.triangleCount;
+					run.lastSubmissionIndex = submissionIndex;
 				}
 				else
 				{
 					chunkIndices.push_back(triangle.i);
 					chunkIndices.push_back(triangle.j);
 					chunkIndices.push_back(triangle.k);
-					StartDrawRun(draws, runs, submission, submissionIndex, local,
-						vertexOffset);
+					runs.emplace_back();
+					DrawRun &run = runs.back();
+					run.firstSubmissionIndex = run.lastSubmissionIndex = submissionIndex;
+					run.firstTriangle = local;
+					run.triangleCount = 1;
+					run.vertexOffset = static_cast<unsigned int>(vertexOffset);
+					run.vertexCount = submission.packet.vertexCount;
 				}
 			}
 
 			if (local == 0)
 				return sorted_diag::NoteFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__, "empty-chunk-progress", chunkOffset, triangles.size(), maximumChunkEnd, chunkVertices.size(), chunkIndices.size());
+			MaterializeDraws(m_impl->workspace, m_impl->submissions, cohortStart);
 			packingTiming.finish();
 			cpu_packingTiming.finish();
-			const RenderResult result = SubmitChunk(sink, draws, runs, triangles,
-				chunkOffset, m_impl->submissions, cohortStart, cohortSize,
+			ActiveSortedPass activePass(m_impl->submissions, cohortStart,
+				m_impl->activePass);
+			const RenderResult result = SubmitChunk(sink, draws, runs, chunkOffset,
+				activePass.pass, cohortStart, cohortSize,
 				m_impl->acknowledgedCohortStart, m_impl->acknowledgedCohortSize,
-				chunkVertices, chunkIndices);
+				m_impl->acknowledgedTriangleCount, chunkVertices, chunkIndices);
+			if (!activePass.discarded.empty())
+			{
+				// Acknowledgements from a discarded batch cannot apply to
+				// submissions queued after the sink called Clear.
+				m_impl->acknowledgedCohortStart = m_impl->acknowledgedCohortSize = 0;
+				m_impl->acknowledgedTriangleCount = 0;
+				return result;
+			}
 			if (result != RENDER_RESULT_OK)
 				return sorted_diag::NoteFailure(result, __FUNCTION__, __LINE__, "chunk-return");
 			chunkOffset += local;
@@ -1712,9 +1854,11 @@ nextCohort:
 	// Reaching this point means every chunk was fully acknowledged. Failures
 	// return above with their unacknowledged triangles retained for retry, so
 	// scanning every acknowledgement byte again here is unnecessary.
+	m_impl->geometryCache.Retire(m_impl->submissions, cohortStart, cohortSize);
 	m_impl->submissions.erase(m_impl->submissions.begin() + cohortStart,
 		m_impl->submissions.begin() + cohortStart + cohortSize);
 	m_impl->acknowledgedCohortStart = m_impl->acknowledgedCohortSize = 0;
+	m_impl->acknowledgedTriangleCount = 0;
 	if (!m_impl->submissions.empty())
 	{
 		// Rare retry-only tail: preserve admission, but never interleave new
@@ -1731,8 +1875,17 @@ void NativeSortingRenderer::Clear()
 {
 	if (m_impl != 0)
 	{
-		m_impl->submissions.clear();
+		// During a sink callback the scope holds the order in workspace.
+		// Resetting the prefix below prevents that discarded order escaping.
+		if (!m_impl->retryOrder.empty())
+			std::vector<SortedTriangle>().swap(m_impl->retryOrder);
+		m_impl->geometryCache.Retire(m_impl->submissions, 0, m_impl->submissions.size());
+		if (m_impl->activePass != nullptr && m_impl->activePass->discarded.empty())
+			m_impl->activePass->discarded.swap(m_impl->submissions);
+		else
+			m_impl->submissions.clear();
 		m_impl->acknowledgedCohortStart = m_impl->acknowledgedCohortSize = 0;
+		m_impl->acknowledgedTriangleCount = 0;
 	}
 }
 
@@ -1745,6 +1898,21 @@ bool NativeSortingRenderer::Empty() const
 }
 
 #if defined(RTS_NATIVE_SORTING_TESTS)
+void NativeSortingRendererTestResetGeometryHits()
+{
+	g_nativeSortingGeometryHits = 0;
+}
+
+unsigned int NativeSortingRendererTestGeometryHits()
+{
+	return g_nativeSortingGeometryHits;
+}
+
+unsigned long long NativeSortingRendererTestGeometryBytes()
+{
+	return g_nativeSortingGeometryBytes;
+}
+
 void NativeSortingRendererTestUseFormerDrawReserveReference(bool enabled)
 {
 	g_nativeSortingFormerDrawReserveReference = enabled;
@@ -1825,6 +1993,11 @@ unsigned int NativeSortingRendererTestLastFlushPreparedGrowthCount()
 	return g_nativeSortingLastFlushPreparedGrowthCount;
 }
 
+unsigned long long NativeSortingRendererTestLastRetryOrderBytes()
+{
+	return g_nativeSortingLastRetryOrderBytes;
+}
+
 unsigned long long NativeSortingRendererTestLastFlushWorkspaceCapacityBytes()
 {
 	return g_nativeSortingLastFlushWorkspaceCapacityBytes;
@@ -1832,7 +2005,7 @@ unsigned long long NativeSortingRendererTestLastFlushWorkspaceCapacityBytes()
 
 bool NativeSortingRendererTestRetireAllComplete()
 {
-	std::vector<SortedSubmission> submissions(3);
+	std::vector<FormerRetirementSubmission> submissions(3);
 	for (size_t index = 0; index < submissions.size(); ++index)
 		submissions[index].submittedTriangles.assign(3, 1);
 	RetireCompletedSubmissions(submissions);
@@ -1841,7 +2014,7 @@ bool NativeSortingRendererTestRetireAllComplete()
 
 bool NativeSortingRendererTestRetireMixedPending()
 {
-	std::vector<SortedSubmission> submissions(5);
+	std::vector<FormerRetirementSubmission> submissions(5);
 	for (size_t index = 0; index < submissions.size(); ++index)
 	{
 		submissions[index].insertionOrder = (index + 1) * 10;

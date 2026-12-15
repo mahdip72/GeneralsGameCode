@@ -65,7 +65,7 @@ using namespace rts::render;
 
 bool IsOperationalOwner(IGameRenderClientNativeOwner *owner)
 {
-	return owner != 0 && owner->IsInitialized() && owner->IsOperational();
+	return owner != 0 && owner->IsReadyForRendering();
 }
 
 // Title-owned resources may be released/recreated during a device/resource
@@ -397,12 +397,18 @@ void SetGameTransform(GameRenderTransformSlot slot, const void *matrix)
 
 void GetGameTransform(GameRenderTransformSlot slot, Matrix4x4 *matrix)
 {
+	(void)GetGameTransformChecked(slot, matrix, nullptr);
+}
+
+bool GetGameTransformChecked(GameRenderTransformSlot slot, Matrix4x4 *matrix,
+	RenderMatrix4 *snapshot)
+{
 	if (matrix == 0)
 	{
 		NativeGameRenderOwnerScope scope;
 		if (scope.Get() != 0)
 			scope.Get()->RecordGameFailure(RENDER_RESULT_INVALID_ARGUMENT);
-		return;
+		return false;
 	}
 	GameRenderCommand command;
 	InitializeCommand(&command, GAME_RENDER_COMMAND_GET_TRANSFORM);
@@ -411,14 +417,16 @@ void GetGameTransform(GameRenderTransformSlot slot, Matrix4x4 *matrix)
 	command.output = &converted;
 	command.outputBytes = sizeof(converted);
 	NativeGameRenderOwnerScope scope;
-	if (SubmitCommand(scope.Get(), command) == RENDER_RESULT_OK)
+	if (SubmitCommand(scope.Get(), command) != RENDER_RESULT_OK)
+		return false;
+	if (snapshot)
+		*snapshot = converted;
+	for (unsigned int row = 0; row < 4; ++row)
 	{
-		for (unsigned int row = 0; row < 4; ++row)
-		{
-			for (unsigned int column = 0; column < 4; ++column)
-				(*matrix)[row][column] = converted.values[column * 4 + row];
-		}
+		for (unsigned int column = 0; column < 4; ++column)
+			(*matrix)[row][column] = converted.values[column * 4 + row];
 	}
+	return true;
 }
 
 void GetGameTransform(GameRenderTransformSlot slot, void *matrix)
@@ -482,6 +490,34 @@ void SetGameTextureBumpEnvironment(unsigned int stage, float matrix00,
 	command.float2 = matrix10;
 	command.float3 = matrix11;
 	(void)DispatchCommand(command);
+}
+
+bool TrySetGameTextureFilters(unsigned int stage, unsigned int minFilter,
+	unsigned int magFilter, unsigned int mipFilter, bool clampU, bool clampV)
+{
+	// Keep standalone Apply calls and malformed tables on the original
+	// independent setters. SetGameTexture already holds the outer pin.
+	if (!IsNativeGameRenderOwnerPinnedByCurrentThread() ||
+		stage >= LEGACY_TEXTURE_STAGE_COUNT ||
+		minFilter > static_cast<unsigned int>(RENDER_TEXTURE_FILTER_ANISOTROPIC) ||
+		magFilter > static_cast<unsigned int>(RENDER_TEXTURE_FILTER_ANISOTROPIC) ||
+		mipFilter > static_cast<unsigned int>(RENDER_TEXTURE_FILTER_ANISOTROPIC))
+		return false;
+	NativeGameRenderOwnerScope scope;
+	IGameRenderClientNativeOwner *owner = scope.Get();
+	if (!IsOperationalOwner(owner))
+		return false;
+
+	GameRenderCommand command;
+	InitializeCommand(&command, GAME_RENDER_COMMAND_SET_TEXTURE_FILTERS);
+	command.value0 = stage;
+	command.value1 = minFilter;
+	command.value2 = magFilter;
+	command.value3 = mipFilter;
+	command.value4 = clampU ? RENDER_TEXTURE_ADDRESS_CLAMP : RENDER_TEXTURE_ADDRESS_WRAP;
+	command.value5 = clampV ? RENDER_TEXTURE_ADDRESS_CLAMP : RENDER_TEXTURE_ADDRESS_WRAP;
+	(void)SubmitCommand(owner, command);
+	return true;
 }
 
 void SetGameTextureStageState(unsigned int stage, GameTextureStageState state,
@@ -821,6 +857,44 @@ unsigned int ConvertGameColorClamp(const Vector4 &color)
 	return PackLegacyARGB(color[0], color[1], color[2], color[3]);
 }
 
+bool TryDrawGameShadowVolume(const IndexBufferClass *indices,
+	const VertexBufferClass *vertices, const Matrix3D &transform,
+	unsigned short baseVertex, unsigned short startIndex,
+	unsigned short polygonCount, unsigned short vertexCount)
+{
+	NativeGameRenderOwnerScope scope;
+	IGameRenderClientNativeOwner *owner = scope.Get();
+	if (!IsOperationalOwner(owner) || indices == 0 || vertices == 0 ||
+		indices->Type() != BUFFER_TYPE_DX8 || vertices->Type() != BUFFER_TYPE_DX8 ||
+		vertices->FVF_Info().Get_FVF() != GAME_VERTEX_XYZ ||
+		vertices->FVF_Info().Get_FVF_Size() != 3U * sizeof(float) ||
+		polygonCount == 0 || vertexCount == 0)
+		return false;
+
+	// Malformed inputs and failed acquisitions retain ordinary setter behavior.
+	RenderMatrix4 world;
+	CopyMatrix(transform, &world);
+	for (unsigned int i = 0; i < 16; ++i)
+		if (!IsFiniteFloat(world.values[i]))
+			return false;
+	// Both DX8 binding helpers write resource0. Save the index handle
+	// before the vertex helper fills the same envelope for stream zero.
+	GameRenderCommand command;
+	InitializeCommand(&command, GAME_RENDER_COMMAND_DRAW_SHADOW_VOLUME);
+	if (!SetStaticIndexBufferCommand(&command, indices, baseVertex))
+		return false;
+	command.resource1 = command.resource0;
+	if (!SetStaticVertexBufferCommand(&command, vertices, 0))
+		return false;
+	command.value0 = startIndex;
+	command.value1 = polygonCount;
+	command.value3 = vertexCount;
+	command.input = &world;
+	command.inputBytes = sizeof(world);
+	(void)SubmitCommand(owner, command);
+	return true;
+}
+
 void DrawGameTriangles(unsigned short startIndex, unsigned short polygonCount,
 	unsigned short minVertexIndex, unsigned short vertexCount)
 {
@@ -943,7 +1017,8 @@ RenderResult DrawGamePrimitiveUP(GamePrimitiveTopology topology,
 RenderResult DrawGameSortedIndexedTrianglesUP(unsigned int triangleCount,
 	const void *vertices, unsigned int vertexCount, unsigned int stride,
 	unsigned int vertexFormat, const unsigned short *indices,
-	size_t vertexBytes, size_t indexBytes)
+	size_t vertexBytes, size_t indexBytes,
+	const RenderMatrix4 *billboardView)
 {
 	if (vertices == 0 || indices == 0 || triangleCount == 0U ||
 		triangleCount > UINT_MAX / 3U || vertexCount == 0U ||
@@ -972,6 +1047,11 @@ RenderResult DrawGameSortedIndexedTrianglesUP(unsigned int triangleCount,
 	command.value1 = vertexCount;
 	command.value2 = stride;
 	command.value3 = vertexFormat;
+	if (billboardView)
+	{
+		command.value4 = 1U;
+		data.billboardView = *billboardView;
+	}
 	command.input = &data;
 	command.inputBytes = sizeof(data);
 	return DispatchCommand(command);

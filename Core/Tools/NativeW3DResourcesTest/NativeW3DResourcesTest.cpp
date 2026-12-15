@@ -236,7 +236,8 @@ class FakeRenderDevice : public IRenderDevice
 {
 public:
 	explicit FakeRenderDevice(bool operational = true,
-		FakeRenderControl *control = 0) : m_handles(16), m_resources(16),
+		FakeRenderControl *control = 0, unsigned int capacity = 16) :
+		m_handles(capacity), m_resources(capacity),
 		m_context(this, control), m_operational(operational), m_failDestroy(false),
 		m_destroyCount(0),
 		m_refreshCount(0), m_control(control) {}
@@ -729,8 +730,32 @@ int TestResourceLookupHints()
 		"backend slot reuse advances the generation without moving table slot");
 	if (reusedCreated)
 	{
-		result |= Check(resources.IsValid(reused),
-			"stale cached generation falls back to the newly published resource");
+		const unsigned int different = 13;
+		NativeW3DBufferDescription description;
+		result |= Check(!resources.IsValid(misaligned) &&
+			resources.DescribeBuffer(misaligned, &description) ==
+				RENDER_RESULT_INVALID_ARGUMENT &&
+			resources.UpdateBuffer(misaligned, &different, sizeof(different), 0,
+				RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_INVALID_ARGUMENT &&
+			!resources.Destroy(misaligned) && resources.IsValid(reused) &&
+			device.BufferEquals(reused, &value, sizeof(value)),
+			"stale generation cannot inspect, mutate or destroy the replacement");
+		GpuHandle gaps[6];
+		for (unsigned int i = 0; i < 6; ++i)
+			result |= Check(device.createBuffer(descriptor, &value,
+				sizeof(value), &gaps[i]) == RENDER_RESULT_OK,
+				"reserve sparse out-of-band backend indices");
+		GpuHandle sparse;
+		result |= Check(resources.CreateBuffer(descriptor, &different,
+			sizeof(different), &sparse) == RENDER_RESULT_OK &&
+			sparse.index() == 8 && resources.IsValid(sparse) &&
+			!resources.IsValid(gaps[5]) && resources.IsValid(reused) &&
+			resources.Destroy(sparse) && !resources.IsValid(sparse) &&
+			device.BufferEquals(reused, &value, sizeof(value)),
+			"backend indices outside the table use exact fallback lookup");
+		for (unsigned int i = 0; i < 6; ++i)
+			result |= Check(device.destroyResource(gaps[i]),
+				"release sparse out-of-band backend indices");
 		result |= Check(resources.Destroy(reused),
 			"reused generation remains destructible");
 	}
@@ -1797,6 +1822,11 @@ int TestThreadedResourceCompletion()
 		resources.DescribeBuffer(buffer, &bufferDescription) == RENDER_RESULT_OK &&
 		bufferDescription.authority == NATIVE_W3D_CONTENT_INVALID,
 		"pre-frame threaded partial upload completes without publishing whole authority");
+	NativeW3DBufferBinding partialBinding;
+	result |= Check(resources.QueryBufferBinding(buffer, partialBinding) &&
+		partialBinding.binding == RENDER_BUFFER_VERTEX &&
+		partialBinding.stride == bufferDescriptor.stride && !partialBinding.authorityFailure,
+		"binding accepts a partial DISCARD without acquiring its unwritten tail");
 	GpuHandle validated = GpuHandle(1, 1);
 	result |= Check(resources.AcquireVertexBufferRange(buffer,
 		sizeof(unsigned int), 0, 0, 2, &validated) == RENDER_RESULT_OK &&
@@ -1905,6 +1935,7 @@ int TestThreadedResourceCompletion()
 		resources.PublishThreadedCompletion(
 			failedBeforePartialCompletion.sequence, true) == RENDER_RESULT_OK &&
 		resources.HasBufferAuthorityFailure(buffer) &&
+		resources.QueryBufferBinding(buffer, partialBinding) && partialBinding.authorityFailure &&
 		resources.DescribeBuffer(buffer, &bufferDescription) == RENDER_RESULT_OK,
 		"failed buffer completion invalidates authority before partial recovery");
 	const unsigned int failedPartialAuthorityEpoch = bufferDescription.authorityEpoch;
@@ -1913,6 +1944,7 @@ int TestThreadedResourceCompletion()
 		resources.DescribeBuffer(buffer, &bufferDescription) == RENDER_RESULT_OK &&
 		bufferDescription.authority == NATIVE_W3D_CONTENT_INVALID &&
 		bufferDescription.authorityEpoch > failedPartialAuthorityEpoch &&
+		resources.QueryBufferBinding(buffer, partialBinding) && !partialBinding.authorityFailure &&
 		!resources.HasBufferAuthorityFailure(buffer),
 		"successful partial recovery advances its epoch without claiming whole authority");
 	validated = GpuHandle();
@@ -2495,9 +2527,12 @@ int TestThreadedAdjacentBufferPublication()
 	options.maxFramesInFlight = 3;
 	options.maxPacketBytes = 1024 * 1024;
 	options.maxPacketCommands = 128;
-	options.resourceCapacity = 2;
+	options.resourceCapacity = 33;
 	IRenderDevice *device = CreateThreadedRenderDevice(
-		CreateThreadedFakeRenderDevice, &control, options);
+		[](void *context) -> IRenderDevice * {
+			return new (std::nothrow) FakeRenderDevice(false,
+				static_cast<FakeRenderControl *>(context), 33);
+		}, &control, options);
 	if (device == 0) return Check(false, "adjacent publication device allocates");
 	RenderDeviceParameters parameters;
 	parameters.backend = RENDER_BACKEND_D3D11;
@@ -2507,7 +2542,7 @@ int TestThreadedAdjacentBufferPublication()
 	result |= Check(device->initialize(parameters) == RENDER_RESULT_OK,
 		"adjacent publication device initializes");
 	NativeW3DResourceHost host(2);
-	NativeW3DResources resources(2);
+	NativeW3DResources resources(33);
 	result |= Check(host.Attach(device, device->immediateContext()) ==
 		RENDER_RESULT_OK && resources.BindHost(&host) == RENDER_RESULT_OK,
 		"adjacent publication fixture binds resource host");
@@ -2520,6 +2555,11 @@ int TestThreadedAdjacentBufferPublication()
 	GpuHandle buffer;
 	result |= Check(resources.CreateBuffer(descriptor, 0, 0, &buffer) ==
 		RENDER_RESULT_OK, "adjacent publication buffer creates");
+	// Exercise both sides of a 32-slot boundary and an untouched gap.
+	GpuHandle extra[32];
+	for (unsigned int i = 0; i < 32; ++i)
+		result |= Check(resources.CreateBuffer(descriptor, 0, 0, &extra[i]) ==
+			RENDER_RESULT_OK, "create sparse publication fixture");
 	IRenderContext *context = device->immediateContext();
 	GpuHandle validated;
 	result |= Check(context->beginFrame() == RENDER_RESULT_OK &&
@@ -2528,7 +2568,9 @@ int TestThreadedAdjacentBufferPublication()
 		resources.UpdateBuffer(buffer, words + 1, 4, 4,
 			RENDER_BUFFER_UPDATE_NO_OVERWRITE) == RENDER_RESULT_OK &&
 		resources.UpdateBuffer(buffer, words + 2, 4, 8,
-			RENDER_BUFFER_UPDATE_NO_OVERWRITE) == RENDER_RESULT_OK,
+			RENDER_BUFFER_UPDATE_NO_OVERWRITE) == RENDER_RESULT_OK &&
+		resources.UpdateBuffer(extra[30], words, 4, 0,
+			RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_OK,
 		"same-sequence adjacent writes extend the accepted submission prefix");
 	result |= Check(resources.UpdateBuffer(buffer, words + 1, 4, 4,
 			RENDER_BUFFER_UPDATE_NO_OVERWRITE) == RENDER_RESULT_OK &&
@@ -2542,6 +2584,8 @@ int TestThreadedAdjacentBufferPublication()
 		context->beginFrame() == RENDER_RESULT_OK &&
 		resources.UpdateBuffer(buffer, words + 3, 4, 12,
 			RENDER_BUFFER_UPDATE_NO_OVERWRITE) == RENDER_RESULT_OK &&
+		resources.UpdateBuffer(extra[31], words, 4, 0,
+			RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_OK &&
 		context->endFrame() == RENDER_RESULT_OK &&
 		SubmitThreadedRenderFrame(device, false) == RENDER_RESULT_OK,
 		"later queued sequence cannot use the same-sequence fast path");
@@ -2553,6 +2597,10 @@ int TestThreadedAdjacentBufferPublication()
 		first.sequence < second.sequence &&
 		resources.PublishThreadedCompletion(first.sequence, false) ==
 			RENDER_RESULT_OK &&
+		resources.AcquireVertexBufferRange(extra[30], 4, 0, 0, 1,
+			&validated) == RENDER_RESULT_OK && validated == extra[30] &&
+		resources.AcquireVertexBufferRange(extra[31], 4, 0, 0, 1,
+			&validated) == RENDER_RESULT_INVALID_ARGUMENT &&
 		resources.AcquireVertexBufferRange(buffer, 4, 0, 0, 3,
 			&validated) == RENDER_RESULT_OK && validated == buffer,
 		"first completion preserves its exact prefix while another frame is pending");
@@ -2562,6 +2610,10 @@ int TestThreadedAdjacentBufferPublication()
 		!validated.isValid() &&
 		resources.PublishThreadedCompletion(second.sequence, false) ==
 			RENDER_RESULT_OK &&
+		resources.AcquireVertexBufferRange(extra[31], 4, 0, 0, 1,
+			&validated) == RENDER_RESULT_OK && validated == extra[31] &&
+		resources.AcquireVertexBufferRange(extra[29], 4, 0, 0, 1,
+			&validated) == RENDER_RESULT_INVALID_ARGUMENT &&
 		resources.AcquireVertexBufferRange(buffer, 4, 0, 0, 4,
 			&validated) == RENDER_RESULT_OK && validated == buffer,
 		"second completion publishes only its own dependent extension");
@@ -3373,6 +3425,13 @@ int TestRetiredBufferPublication()
 		resources.IsValid(liveIndex) && device.LiveCount() == 4 &&
 		device.DestroyCount() == destroysBefore,
 		"backend refusal transfers only the exact retired slots to shutdown cleanup");
+	NativeW3DBufferBinding liveBinding;
+	result |= Check(resources.QueryBufferBinding(liveIndex, liveBinding) &&
+		(liveBinding.binding & RENDER_BUFFER_INDEX) != 0 &&
+		!resources.QueryBufferBinding(retiredIndex, liveBinding) &&
+		liveBinding.stride == 0 && liveBinding.binding == 0 && !liveBinding.authorityFailure &&
+		!resources.QueryBufferBinding(retiredVertex, liveBinding),
+		"retired slots remain describable but cannot be bound");
 	NativeW3DBufferDescription retiredVertexDescription;
 	NativeW3DBufferDescription retiredIndexDescription;
 	result |= Check(resources.DescribeBuffer(retiredVertex,
@@ -3493,6 +3552,14 @@ int TestRawHandlesAcrossFreshBackends()
 		resources.CreateTexture(textureDescriptor, 0, 0,
 			&currentTexture) == RENDER_RESULT_OK,
 		"same resource table publishes handles from a fresh backend");
+	NativeW3DBufferBinding currentBinding;
+	result |= Check(resources.QueryBufferBinding(currentBuffer, currentBinding) &&
+		currentBinding.binding == RENDER_BUFFER_VERTEX &&
+		currentBinding.stride == bufferDescriptor.stride &&
+		!resources.QueryBufferBinding(staleBuffer, currentBinding) &&
+		currentBinding.binding == 0 && currentBinding.stride == 0 &&
+		!resources.QueryBufferBinding(currentTexture, currentBinding),
+		"buffer binding rejects same-index stale generations and live textures");
 	result |= Check(staleBuffer.index() == currentBuffer.index() &&
 		staleTexture.index() == currentTexture.index() &&
 		staleBuffer != currentBuffer && staleTexture != currentTexture &&
