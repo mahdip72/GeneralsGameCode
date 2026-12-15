@@ -608,8 +608,8 @@ NativeW3D2::NativeW3D2() : m_resourceHost(256), m_resources(4096),
 	m_activeRenderTargetKind(rts::render::GAME_RENDER_TARGET_UNKNOWN),
 	m_gameRenderTargetBinding(),
 	m_gameViewport(), m_gameViewportValid(false), m_sortedPassIdentity(1),
-	m_sortedFlushFailed(false), m_sortedReplayActive(false),
-	m_sortedContextRestoreFailed(false),
+	m_sortedFlushFailed(false), m_sortedBlockedByRigidFailure(false),
+	m_sortedReplayActive(false), m_sortedContextRestoreFailed(false),
 	m_debugConsoleDisabled(false), m_gameFailure(), m_deferredFailure(),
 	m_deferredFailureSequence(0), m_recoveredFailureSequence(0),
 	m_asyncResourceFailure(false), m_rebuildingResources(false),
@@ -881,7 +881,8 @@ rts::render::RenderResult NativeW3D2::ReplaceBackendContext(
 		m_nativeSortingRenderer.Clear();
 		m_gameViewportValid = false;
 		m_sortedPassIdentity = 1;
-		m_sortedFlushFailed = m_sortedReplayActive = m_sortedContextRestoreFailed = false;
+		m_sortedFlushFailed = m_sortedBlockedByRigidFailure = false;
+		m_sortedReplayActive = m_sortedContextRestoreFailed = false;
 		m_gameRenderTargetBinding = rts::render::RenderTargetBinding();
 		m_activeRenderTargetKind =
 			rts::render::GAME_RENDER_TARGET_BACK_BUFFER;
@@ -1243,7 +1244,8 @@ rts::render::RenderResult NativeW3D2::RecoverOwnedDevice()
 	m_nativeSortingRenderer.Clear();
 	m_gameViewportValid = false;
 	m_sortedPassIdentity = 1;
-	m_sortedFlushFailed = m_sortedReplayActive = m_sortedContextRestoreFailed = false;
+	m_sortedFlushFailed = m_sortedBlockedByRigidFailure = false;
+	m_sortedReplayActive = m_sortedContextRestoreFailed = false;
 	m_gameResourcesOperational = false;
 	m_activeRenderTargetKind = rts::render::GAME_RENDER_TARGET_UNKNOWN;
 	m_gameRenderTargetBinding = rts::render::RenderTargetBinding();
@@ -1372,7 +1374,8 @@ rts::render::RenderResult NativeW3D2::Shutdown()
 	m_nativeSortingRenderer.Clear();
 	m_gameViewportValid = false;
 	m_sortedPassIdentity = 1;
-	m_sortedFlushFailed = m_sortedReplayActive = m_sortedContextRestoreFailed = false;
+	m_sortedFlushFailed = m_sortedBlockedByRigidFailure = false;
+	m_sortedReplayActive = m_sortedContextRestoreFailed = false;
 	m_gameFailure.reset();
 	m_deferredFailure = rts::render::RenderFrameOutcome();
 	m_deferredFailureSequence = 0;
@@ -1475,6 +1478,10 @@ rts::render::RenderResult NativeW3D2::FinishGameRenderFrame(bool capture,
 	const rts::render::RenderResult rigidBarrier = rts::render::FlushNativeGameRigidDraws(*this);
 	if (rigidBarrier != rts::render::RENDER_RESULT_OK)
 	{
+		// The rigid barrier stopped sorting before its first cohort. Preserve
+		// every active pass across cancellation, including viewport changes.
+		if (m_renderer.IsFrameOpen() && !m_nativeSortingRenderer.Empty())
+			m_sortedBlockedByRigidFailure = true;
 		if (capture && m_gameCaptureQueue.bindOwnerThread())
 			m_gameCaptureQueue.cancelCurrent(rigidBarrier);
 		m_gameCaptureRequest.clear();
@@ -2917,21 +2924,22 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 				RecordGameFailure(result, __FUNCTION__, __LINE__);
 				return result;
 			}
-			// Complete the old failed output BEFORE a new clear can erase its
-			// admitted prefix. Later queued tail work keeps its own clear boundary.
-			if (m_nativeSortingRenderer.Empty())
-				m_sortedFlushFailed = false;
-			if (m_sortedFlushFailed && !m_nativeSortingRenderer.Empty())
+			// Retry an acknowledged cohort before clear. A rigid failure blocked
+			// the entire frame, so drain all active cohorts even on repeated retry.
+			// Both modes skip admissions still awaiting a matching Begin below.
+			if (m_sortedFlushFailed || m_sortedBlockedByRigidFailure)
 			{
 				sorted_diag::Scope sortedFailureScope;
-				const RenderResult retryResult = m_nativeSortingRenderer.Flush(*this, true);
+				const RenderResult retryResult = m_nativeSortingRenderer.Flush(*this,
+					!m_sortedBlockedByRigidFailure);
 				if (retryResult != RENDER_RESULT_OK)
 				{
+					m_sortedFlushFailed = true;
 					RecordGameFailure(retryResult, __FUNCTION__, __LINE__);
 					(void)m_renderer.EndFrame(false);
 					return retryResult;
 				}
-				m_sortedFlushFailed = false;
+				m_sortedFlushFailed = m_sortedBlockedByRigidFailure = false;
 			}
 			// D3D11 beginFrame restores the swap-chain attachments. Reapply the last
 			// validated logical binding before any clear so a pre-frame target request

@@ -91,6 +91,7 @@ struct FakeRenderControl
 	GpuHandle reflectionColor;
 	std::vector<PassDrawObservation> draws;
 	std::vector<PassDrawObservation> clears;
+	size_t drawsBeforeClear = 0;
 };
 
 bool IsSet(volatile long *value)
@@ -125,6 +126,7 @@ public:
 			const long call = InterlockedIncrement(&m_control->clearCalls);
 			if (call == ReadCount(&m_control->failClearOnCall))
 				return RENDER_RESULT_FAILED;
+			m_control->drawsBeforeClear = m_control->draws.size();
 			m_control->clears.push_back(Observation());
 		}
 		return m_frameOpen ? RENDER_RESULT_OK : RENDER_RESULT_INVALID_ARGUMENT;
@@ -1912,9 +1914,75 @@ int TestSortedTextureBarriersCpu()
 	return result;
 }
 
+int TestSortedPassesAfterRigidFailureCpu()
+{
+	int result = 0;
+	enum Finish { Visible, Hidden, Texture };
+	for (Finish finish : { Visible, Hidden, Texture })
+	{
+		ResetTrackedLegacyState();
+		FakeRenderControl control;
+		control.passMode = control.rigidMode = true;
+		FakeRenderDevice device(true, &control);
+		NativeW3D2 product;
+		const RenderViewport first(0, 0, 4, 4, 0, 1), second(1, 1, 3, 3, 0, 1);
+		GpuHandle vertex, index;
+		// A viewport change splits the active work into two sorted cohorts.
+		result |= Check(product.AttachBackend(&device, device.immediateContext()) == RENDER_RESULT_OK &&
+			BeginPassFrame(product, false) == RENDER_RESULT_OK &&
+			product.SetGameViewport(first) == RENDER_RESULT_OK &&
+			QueuePassTriangle(product, 11, 1) == RENDER_RESULT_OK &&
+			QueuePassTriangle(product, 22, 2) == RENDER_RESULT_OK &&
+			product.SetGameViewport(second) == RENDER_RESULT_OK &&
+			QueuePassTriangle(product, 33, 3) == RENDER_RESULT_OK &&
+			QueueBarrierRigidTriangle(product, &vertex, &index) == RENDER_RESULT_OK &&
+			ReadCount(&control.drawCalls) == 0, "mixed frame holds sorted passes and pending rigid draw");
+		InterlockedExchange(&control.failDrawOnCall, 1);
+		if (finish == Visible)
+			result |= Check(product.FlushGameSortedTriangles() == RENDER_RESULT_FAILED,
+				"WW3D sorted flush stops at failed rigid draw");
+		GameRenderCommand end = {};
+		end.type = GAME_RENDER_COMMAND_END_RENDER;
+		end.value0 = finish == Visible;
+		const RenderResult ended = finish == Texture ? EndHiddenPass(product) : product.ExecuteGameRenderCommand(end);
+		result |= Check(ended == RENDER_RESULT_FAILED && !product.Renderer().IsFrameOpen() &&
+			ReadCount(&control.endCalls) == 1 && ReadCount(&control.presentCalls) == 0 &&
+			ReadCount(&control.drawCalls) == 1 && control.draws.empty(),
+			"mixed rigid failure closes once without replay or presentation");
+		result |= Check(QueuePassTriangle(product, 44, 4) == RENDER_RESULT_OK,
+			"closed frame admits a new sorted tail");
+		if (finish == Texture)
+		{
+			// A second failure after a partial acknowledgement must keep both old passes.
+			InterlockedExchange(&control.failDrawOnCall, 3);
+			result |= Check(BeginPassFrame(product, true) == RENDER_RESULT_FAILED &&
+				!product.Renderer().IsFrameOpen() && control.draws.size() == 1 && control.clears.empty(),
+				"partial pre-clear retry seals without clearing or activating the tail");
+		}
+		InterlockedExchange(&control.failDrawOnCall, 0);
+		result |= Check(BeginPassFrame(product, true) == RENDER_RESULT_OK &&
+			control.clears.size() == 1 && control.drawsBeforeClear == 3 && control.draws.size() == 3 &&
+			IsPassDraw(control.draws[0], 11, GpuHandle(), first) &&
+			IsPassDraw(control.draws[1], 22, GpuHandle(), first) &&
+			IsPassDraw(control.draws[2], 33, GpuHandle(), second),
+			"all active sorted passes blocked by rigid failure must finish once before the next clear");
+		result |= Check(EndHiddenPass(product) == RENDER_RESULT_OK && control.draws.size() == 4 &&
+			IsPassDraw(control.draws[3], 44, GpuHandle(), second) && ReadCount(&control.presentCalls) == 0,
+			"only the matching closed-frame tail draws after clear");
+		result |= Check(product.Resources().Destroy(vertex) && product.Resources().Destroy(index) &&
+			product.Shutdown() == RENDER_RESULT_OK && device.LiveCount() == 0,
+			"mixed failure releases rigid and sorted resources");
+		if (result != 0) break;
+	}
+	ResetTrackedLegacyState();
+	return result;
+}
+
 int TestSortedPassOwnershipCpu()
 {
-	int result = TestDeferredNativePassAdmissionsCpu();
+	int result = TestSortedPassesAfterRigidFailureCpu();
+	if (result != 0) return result;
+	result = TestDeferredNativePassAdmissionsCpu();
 	if (result != 0) return result;
 	for (unsigned int mode = 0; mode < 3; ++mode)
 	{
