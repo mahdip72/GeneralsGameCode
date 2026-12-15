@@ -102,6 +102,13 @@ RenderResult FirstFailure(RenderResult first, RenderResult next)
 	return first == RENDER_RESULT_OK ? next : first;
 }
 
+bool HasValidInstancedRecordShape(const ThreadedIndexedInstancedDraw &draw)
+{
+	// Instanced records always carry a declaration and their own index binding.
+	return draw.instanceCount >= 2 && draw.instanceCount <= RENDER_RIGID_INSTANCE_MAX &&
+		draw.shared.bindIndexBuffer && !draw.shared.useVertexFormat;
+}
+
 bool IsKnownPrimitiveTopology(RenderPrimitiveTopology topology)
 {
 	switch (topology)
@@ -1625,8 +1632,7 @@ RenderResult ThreadedRenderDevice::drawIndexedInstanced(unsigned int count,
 
 RenderResult ThreadedRenderDevice::indexedInstancedDraw(const ThreadedIndexedInstancedDraw &draw)
 {
-	if (!usable() || !m_recording || m_ended || draw.instanceCount < 2 ||
-		draw.instanceCount > RENDER_RIGID_INSTANCE_MAX || !draw.shared.bindIndexBuffer)
+	if (!usable() || !m_recording || m_ended || !HasValidInstancedRecordShape(draw))
 		return fail(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__);
 	if (!supportsRigidInstancing()) return RENDER_RESULT_UNSUPPORTED;
 	return indexedDrawRecord(draw.shared, OP_INDEXED_INSTANCED_DRAW_RECORD, &draw, sizeof(draw), draw.shared.state);
@@ -1985,15 +1991,15 @@ RenderResult ThreadedRenderDevice::executeCommand(const Packet &packet, const Co
 			packet.bytes.data() + command.payloadOffset + worldBytes, recordBytes - skip);
 		m_ownerDrawStateOffsets[slot] = command.dataOffset;
 		m_ownerDrawMostRecent = slot;
-		if (instanced && (ownerDraw.instanceCount < 2 || ownerDraw.instanceCount > RENDER_RIGID_INSTANCE_MAX ||
-			!ownerDraw.shared.bindIndexBuffer))
+		if (instanced && !HasValidInstancedRecordShape(ownerDraw))
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		const ThreadedIndexedDraw &draw = ownerDraw.shared;
 		RenderResult result = BackendCall([&] {
+			if (instanced)
+				return m_context->setLegacyStateForInstancedDraw(draw.state, draw.layout, draw.texturePresenceMask);
 			return draw.useVertexFormat ?
 				m_context->setLegacyState(draw.state, draw.vertexFormat, draw.texturePresenceMask) :
-				(instanced ? m_context->setLegacyStateForInstancedDraw(draw.state, draw.layout, draw.texturePresenceMask) :
-				 m_context->setLegacyStateForLayout(draw.state, draw.layout, draw.texturePresenceMask));
+				m_context->setLegacyStateForLayout(draw.state, draw.layout, draw.texturePresenceMask);
 		});
 		if (result != RENDER_RESULT_OK)
 		{

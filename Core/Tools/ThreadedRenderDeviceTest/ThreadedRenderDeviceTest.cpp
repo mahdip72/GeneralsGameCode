@@ -1477,7 +1477,7 @@ void OwnedInstancedDrawAdmissionAndFailure()
 	CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
 	CHECK(SubmitThreadedIndexedInstancedDraw(0, draw) == RENDER_RESULT_UNSUPPORTED);
 	auto context = device->immediateContext();
-	for (unsigned int bad = 0; bad < 7; ++bad)
+	for (unsigned int bad = 0; bad < 8; ++bad)
 	{
 		auto invalid = draw;
 		if (bad == 0) invalid.instanceCount = 0;
@@ -1487,11 +1487,15 @@ void OwnedInstancedDrawAdmissionAndFailure()
 		if (bad == 4) invalid.shared.bindIndexBuffer = false;
 		if (bad == 5) invalid.shared.layout.stride = 20;
 		if (bad == 6) invalid.shared.texturePresenceMask = 1;
+		// The untextured 16-byte position/color shortcut is ordinary-only.
+		if (bad == 7) invalid.shared.useVertexFormat = true;
 		CHECK(context->beginFrame() == RENDER_RESULT_OK);
 		CHECK(SubmitThreadedIndexedInstancedDraw(device.get(), invalid) == RENDER_RESULT_INVALID_ARGUMENT);
 		CHECK(CancelThreadedRenderFrame(device.get(), RENDER_RESULT_INVALID_ARGUMENT) == RENDER_RESULT_OK);
 		CHECK(!Complete(device.get(), RENDER_RESULT_INVALID_ARGUMENT).presented);
 	}
+	CHECK(std::count(f.events.begin(), f.events.end(), STATE) == 0 && f.submittedLayouts.empty());
+	CHECK(f.instancedExecutions.empty() && f.indexedExecutions.empty());
 	CHECK(context->beginFrame() == RENDER_RESULT_OK);
 	RenderResult other = RENDER_RESULT_OK;
 	std::thread wrongProducer([&] { other = SubmitThreadedIndexedInstancedDraw(device.get(), draw); });
@@ -1500,7 +1504,9 @@ void OwnedInstancedDrawAdmissionAndFailure()
 	CHECK(SubmitThreadedIndexedInstancedDraw(device.get(), draw) == RENDER_RESULT_OK);
 	CHECK(context->endFrame() == RENDER_RESULT_OK);
 	CHECK(SubmitThreadedRenderFrame(device.get(), false) == RENDER_RESULT_OK);
-	CHECK(!Complete(device.get()).presented && f.instancedWorlds.back().size() == RENDER_RIGID_INSTANCE_MAX);
+	CHECK(!Complete(device.get()).presented);
+	CHECK(f.submittedLayoutInstanced.size() == 1 && f.submittedLayoutInstanced.front());
+	CHECK(f.instancedWorlds.size() == 1 && f.instancedWorlds.front().size() == RENDER_RIGID_INSTANCE_MAX);
 	// Failure of an accepted instanced call suppresses subsequent draws; there
 	// is no ordinary replay, even when the backend reports unsupported.
 	f.events.clear(); f.returnedFailureEvent = DRAW_INDEXED_INSTANCED;
