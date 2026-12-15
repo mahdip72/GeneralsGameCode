@@ -32,6 +32,7 @@
 #if defined(_WIN64)
 #include <stdio.h>
 #include "Lib/ValidationProfileRoot.h"
+#include "Renderer/OffscreenBenchmark.h"
 #endif
 
 #include "Common/GameMemory.h"
@@ -72,19 +73,43 @@ static HAnimClass			*cursorAnims[Mouse::NUM_MOUSE_CURSORS];		///< W3D animations
 struct OffscreenCursorAsset
 {
 	TextureClass *texture;
+	TextureClass *mappedTexture;
 	Image *image;
 	Bool unavailable;
 };
 static OffscreenCursorAsset offscreenAssets[Mouse::NUM_MOUSE_CURSORS];
 
+static bool readyCursorTexture(TextureClass *texture)
+{
+	if (!texture) return false;
+	if (!texture->Is_Initialized()) texture->Init();
+	return Mouse::validOffscreenCursorTexture(texture->Is_Initialized(), texture->Is_Missing_Texture(),
+		texture->Get_Width(), texture->Get_Height());
+}
+
 static const Image *offscreenCursorImage(Mouse::MouseCursor cursor, const CursorInfo &info)
 {
-	if (cursor == Mouse::NONE || info.numFrames != 1 || info.numDirections != 1 ||
-		info.textureName.isEmpty())
-		return nullptr;
-
 	OffscreenCursorAsset &asset = offscreenAssets[cursor];
-	if (asset.unavailable)
+	const Image *mapped = cursorImages[cursor];
+	if (mapped)
+	{
+		// A MappedImage describes a rectangle, not proof that its atlas loaded.
+		if (mapped->getImageWidth() <= 0 || mapped->getImageHeight() <= 0)
+			return nullptr;
+		if (mapped->getStatus() & IMAGE_STATUS_RAW_TEXTURE)
+			return readyCursorTexture((TextureClass *)mapped->getRawTextureData()) ? mapped : nullptr;
+		if (!asset.mappedTexture)
+		{
+			WW3DAssetManager *manager = WW3DAssetManager::Get_Instance();
+			if (!manager || mapped->getFilename().isEmpty()) return nullptr;
+			// Match W3DDisplay::drawImage and retain the reference until freePolygonAssets.
+			asset.mappedTexture = manager->Get_Texture(mapped->getFilename().str(), MIP_LEVELS_1);
+		}
+		return readyCursorTexture(asset.mappedTexture) ? mapped : nullptr;
+	}
+
+	if (asset.unavailable || !Mouse::supportsOffscreenCursorTexture(
+		info.numFrames, info.numDirections, !info.textureName.isEmpty()))
 		return nullptr;
 
 	if (!asset.texture)
@@ -113,15 +138,10 @@ static const Image *offscreenCursorImage(Mouse::MouseCursor cursor, const Cursor
 		name.format("%s.tga", info.textureName.str());
 		asset.texture = manager->Get_Texture(name.str(), MIP_LEVELS_1,
 			WW3D_FORMAT_UNKNOWN, true, TextureBaseClass::TEX_REGULAR, false);
-		if (!asset.texture)
-			return nullptr;
 	}
 
 	TextureClass *texture = asset.texture;
-	if (!texture->Is_Initialized())
-		texture->Init();
-	if (!texture->Is_Initialized() || texture->Is_Missing_Texture() ||
-		texture->Get_Width() <= 0 || texture->Get_Height() <= 0)
+	if (!readyCursorTexture(texture))
 		return nullptr;
 
 	if (!asset.image)
@@ -172,9 +192,6 @@ void MouseThreadClass::Thread_Function()
 
 W3DMouse::W3DMouse() : m_offscreen(FALSE)
 {
-#if defined(_WIN64)
-	m_cursorPasses = m_visibleCursorPasses = m_polygonDraws = m_modelDraws = 0;
-#endif
 	// zero our event list
 	for (Int i=0; i<NUM_MOUSE_CURSORS; i++)
 	{
@@ -216,7 +233,8 @@ void W3DMouse::reportOffscreenCursorDraws() const
 	if (file)
 	{
 		fprintf(file, "pid,w3d_mouse_passes,visible_cursor_passes,polygon_draws,model_draws\n"
-			"%lu,%lu,%lu,%lu,%lu\n", pid, m_cursorPasses, m_visibleCursorPasses, m_polygonDraws, m_modelDraws);
+			"%lu,%lu,%lu,%lu,%lu\n", pid, m_cursorPasses.passes, m_cursorPasses.visible,
+			m_cursorPasses.polygons, m_cursorPasses.models);
 		fclose(file);
 	}
 }
@@ -257,6 +275,9 @@ void W3DMouse::initPolygonAssets()
 	if (isThread)
 		return;
 
+	if (m_offscreen && !TheMappedImageCollection)
+		return;
+
 	//Check if texture assets already loaded
 	if (m_currentRedrawMode == RM_POLYGON && cursorImages[1] == nullptr)
 	{
@@ -283,6 +304,7 @@ void W3DMouse::freePolygonAssets()
 				deleteInstance(asset.image);
 			asset.image = nullptr;
 			REF_PTR_RELEASE(asset.texture);
+			REF_PTR_RELEASE(asset.mappedTexture);
 			asset.unavailable = FALSE;
 		}
 #endif
@@ -409,6 +431,10 @@ void W3DMouse::initW3DAssets()
 	//don't allow the mouse thread to initialize
 	//wait for main app to do initialization.
 	if (isThread)
+		return;
+
+	// A missing NORMAL model must not reload all models and allocate a camera every pass.
+	if (m_offscreen && (m_camera || !W3DDisplay::m_assetManager))
 		return;
 
 	//Check if model assets already loaded
@@ -615,7 +641,7 @@ void W3DMouse::setCursor( MouseCursor cursor )
 			if (!cursorModels[1])
 				initW3DAssets();
 
-			if (cursorModels[1])
+			if (m_offscreen ? (m_camera && W3DDisplay::m_3DInterfaceScene) : cursorModels[1] != nullptr)
 			{
 				if (cursorModels[m_currentW3DCursor])
 				{
@@ -656,8 +682,9 @@ void W3DMouse::draw()
 	//make sure the correct cursor image is selected
 	setCursor(m_currentCursor);
 #if defined(_WIN64)
-	const Bool drawCursor = !m_offscreen || wantsOffscreenCursor(m_visible, m_currentCursor);
-	if (m_offscreen && drawCursor) ++m_visibleCursorPasses;
+	const Bool requested = m_offscreen && wantsOffscreenCursor(m_visible, m_currentCursor);
+	const bool canDraw = requested && TheDisplay && WW3D::Is_Initted() && WW3D::Is_Rendering();
+	OffscreenCursorPasses::Draw cursorDraw = OffscreenCursorPasses::NoDraw;
 #endif
 
 	if (m_currentRedrawMode == RM_DX8 &&
@@ -698,19 +725,20 @@ void W3DMouse::draw()
 	}
 	else if (m_currentRedrawMode == RM_POLYGON)
 	{
-		const Image *image=cursorImages[m_currentPolygonCursor];
+		const Image *image;
 #if defined(_WIN64)
-		if (!drawCursor)
-			image = nullptr;
-		else if (m_offscreen && !image)
-			image = offscreenCursorImage(m_currentPolygonCursor, m_cursorInfo[m_currentPolygonCursor]);
+		if (m_offscreen)
+			image = canDraw && m_currentPolygonCursor == m_currentCursor
+				? offscreenCursorImage(m_currentCursor, m_cursorInfo[m_currentCursor]) : nullptr;
+		else
 #endif
+			image = cursorImages[m_currentPolygonCursor];
 		if (image)
 		{
 			TheDisplay->drawImage(image,m_currMouse.pos.x-m_currentHotSpot.x,m_currMouse.pos.y-m_currentHotSpot.y,
 				m_currMouse.pos.x+image->getImageWidth()-m_currentHotSpot.x, m_currMouse.pos.y+image->getImageHeight()-m_currentHotSpot.y);
 #if defined(_WIN64)
-			if (m_offscreen) ++m_polygonDraws;
+			if (m_offscreen) cursorDraw = OffscreenCursorPasses::Polygon;
 #endif
 		}
 	}
@@ -719,7 +747,11 @@ void W3DMouse::draw()
 	}
 	else if (m_currentRedrawMode == RM_W3D)
 	{
-		if ( W3DDisplay::m_3DInterfaceScene && m_camera && m_visible)
+		if (W3DDisplay::m_3DInterfaceScene && m_camera && m_visible
+#if defined(_WIN64)
+			&& (!m_offscreen || (canDraw && m_currentW3DCursor == m_currentCursor))
+#endif
+			)
 		{
 			if (cursorModels[m_currentW3DCursor])
 			{
@@ -765,9 +797,15 @@ void W3DMouse::draw()
 				}
 				cursorModels[m_currentW3DCursor]->Set_Transform(tm);
 
-				WW3D::Render( W3DDisplay::m_3DInterfaceScene, m_camera );
+				const WW3DErrorType result = WW3D::Render(W3DDisplay::m_3DInterfaceScene, m_camera);
 #if defined(_WIN64)
-				if (m_offscreen) ++m_modelDraws;
+				// A successful scene render can still skip a detached or culled cursor.
+				if (m_offscreen && result == WW3D_ERROR_OK &&
+					cursorModels[m_currentW3DCursor]->Peek_Scene() == W3DDisplay::m_3DInterfaceScene &&
+					cursorModels[m_currentW3DCursor]->Is_Really_Visible())
+					cursorDraw = OffscreenCursorPasses::Model;
+#else
+				(void)result;
 #endif
 			}
 		}
@@ -784,7 +822,12 @@ void W3DMouse::draw()
 		drawTooltip();
 
 #if defined(_WIN64)
-	if (m_offscreen) ++m_cursorPasses;
+	if (m_offscreen && m_cursorPasses.record(requested, cursorDraw))
+	{
+		rts::render::MarkOffscreenBenchmarkFailed();
+		fprintf(stderr, "GGC_OFFSCREEN_BENCHMARK_FAIL reason=cursor_draw cursor=%d mode=%d pass=%lu\n",
+			(int)m_currentCursor, (int)m_currentRedrawMode, m_cursorPasses.passes);
+	}
 #endif
 	m_drawing = FALSE;
 }

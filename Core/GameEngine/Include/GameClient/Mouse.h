@@ -280,6 +280,43 @@ public:
 		return visible && cursor >= FIRST_CURSOR && cursor < NUM_MOUSE_CURSORS;
 	}
 
+#if defined(_WIN64)
+	struct OffscreenCursorPasses
+	{
+		enum Draw { NoDraw, Polygon, Model };
+		unsigned long passes, visible, polygons, models;
+		bool missed;
+
+		OffscreenCursorPasses() : passes(0), visible(0), polygons(0), models(0), missed(false) {}
+
+		// Report only the first miss. Keep counting through shutdown.
+		bool record(bool requested, Draw draw)
+		{
+			++passes;
+			if (!requested) return false;
+			++visible;
+			if (draw == Polygon) ++polygons;
+			else if (draw == Model) ++models;
+			else if (!missed)
+			{
+				missed = true;
+				return true;
+			}
+			return false;
+		}
+	};
+
+	static bool supportsOffscreenCursorTexture(Int frames, Int directions, bool named)
+	{
+		return frames == 1 && directions == 1 && named;
+	}
+
+	static bool validOffscreenCursorTexture(bool initialized, bool missing, Int width, Int height)
+	{
+		return initialized && !missing && width > 0 && height > 0;
+	}
+#endif
+
 	CursorInfo m_cursorInfo[NUM_MOUSE_CURSORS];
 
 public:
