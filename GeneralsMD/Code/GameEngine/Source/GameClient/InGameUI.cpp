@@ -6444,21 +6444,25 @@ void InGameUI::drawGameTime()
 	}
 
 	DisplayString *frameString = m_gameTimeFrameString;
-	if (frame >= 0 && frame < GAME_TIME_FRAME_COUNT && TheGlobalLanguageData && frameString->getFont())
+	const Bool cacheFrame = frame >= 0 && frame < GAME_TIME_FRAME_COUNT &&
+		TheGlobalLanguageData && frameString->getFont();
+	if (cacheFrame && m_gameTimeFrameStrings[frame])
 	{
-		if (!m_gameTimeFrameStrings[frame])
-		{
-			m_gameTimeFrameStrings[frame] = TheDisplayStringManager->newDisplayString();
-			m_gameTimeFrameStrings[frame]->setFont(frameString->getFont());
-			UnicodeString gameTimeFrameString;
-			gameTimeFrameString.format(L".%2.2d", frame);
-			m_gameTimeFrameStrings[frame]->setText(gameTimeFrameString);
-		}
 		frameString = m_gameTimeFrameStrings[frame];
 	}
 	else
 	{
-		// Preserve formatting for negative remainders or unavailable font/language data.
+		// Use the original string on allocation failure and retry this slot next time.
+		if (cacheFrame)
+		{
+			DisplayString *cached = TheDisplayStringManager->newDisplayString();
+			if (cached)
+			{
+				cached->setFont(frameString->getFont());
+				m_gameTimeFrameStrings[frame] = cached;
+				frameString = cached;
+			}
+		}
 		UnicodeString gameTimeFrameString;
 		gameTimeFrameString.format(L".%2.2d", frame);
 		frameString->setText(gameTimeFrameString);
