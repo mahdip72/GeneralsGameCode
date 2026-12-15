@@ -183,7 +183,12 @@ def battle_workload(markers, warmup_index, profile_id, staged, complete):
     crc = pre.get("map_crc", "").upper()
     size = unsigned(pre.get("map_size"), "map_size")
     require(re.fullmatch(r"[0-9A-F]{8}", crc) and size > 0, "invalid battle map identity")
-    require_fields(staged, {"seed": seed, "map_size": size}, "battle staged marker")
+    camera = r1.rendered_battle_camera(staged)
+    reveal = r1.ME512_LAYOUT_EXPECTED["reveal_radius"] if profile_id == "mechanized_512" else 700
+    require_fields(staged, {
+        "seed": seed, "map_size": size, "local_reveal_radius": reveal,
+        "frame_cap": 600, "wall_cap_ms": 180000 if profile else 45000,
+    }, "battle staged marker")
     require(staged.get("map_crc", "").upper() == crc, "battle staged map CRC differs from preflight")
     require_fields(complete, {"seed": seed}, "battle completion record")
     r1.rendered_battle_layout(records, profile, pre)
@@ -197,7 +202,48 @@ def battle_workload(markers, warmup_index, profile_id, staged, complete):
             require(not {"profile_id", "roster_contract", "phase_contract", "unit_type_sequence"} & row.keys(),
                     "named workload identity appears in a legacy battle")
     return {"seed": seed, "map": start["map"], "map_crc": crc, "map_size": size,
-            "total_units": profile["total_units"] if profile else 512}
+            "camera": camera, "total_units": profile["total_units"] if profile else 512}
+
+
+def battle_samples(markers, total):
+    (_, warmup), (begin_index, begin), (end_index, end) = markers["BENCHMARK_PHASE"]
+    staged_index, staged = markers["DIAGNOSTIC_STAGED"][0]
+    samples = markers["DIAGNOSTIC_SAMPLE"]
+    # One staging sample precedes the four measured samples, including both boundaries.
+    require(len(samples) == 5 and staged_index < samples[0][0] < begin_index < samples[1][0]
+            and samples[-1][0] < end_index, "battle samples are missing, duplicated or out of order")
+    start = unsigned(warmup.get("tick"), "warmup tick")
+    require(start <= 0xffffffff, "battle warmup tick exceeds DWORD range")
+    require_fields(staged, {"tick": start}, "battle staged marker")
+    previous_elapsed = -1
+    alive, attacks = [], []
+    for offset, (_, row) in enumerate(samples):
+        frame = int(warmup["frame"]) + offset * 150
+        require_fields(row, {"frame": frame}, "battle sample")
+        elapsed = unsigned(row.get("elapsed_ms"), "sample elapsed_ms")
+        require(previous_elapsed <= elapsed < int(staged["wall_cap_ms"]),
+                "battle elapsed time regressed or reached the wall cap")
+        # The sampler reads GetTickCount again after staging. DWORD ticks may wrap.
+        require_fields(row, {"tick": (start + elapsed) & 0xffffffff}, "battle sample")
+        previous_elapsed = elapsed
+        sample = r1.sparse_sample(row, frame)
+        live = sample["alive0"] + sample["alive1"]
+        require(max(sample["alive0"], sample["alive1"]) <= total // 2 and sample["attacking"] <= live,
+                "battle sample exceeds the staged team or live unit count")
+        alive.append(live)
+        attacks.append(sample["attacking"] > 0)
+
+    for phase, (_, row) in ((begin, samples[1]), (end, samples[-1])):
+        require_fields(phase, {key: row[key] for key in ("tick", "alive0", "alive1", "attacking")},
+                       "battle phase sample")
+    # The native measurement counts losses relative to the first measured sample.
+    require_fields(end, {
+        "measured_attack_samples": sum(attacks[1:]),
+        "measured_loss_samples": sum(count < alive[1] for count in alive[1:]),
+    }, "battle stop marker")
+    require_fields(markers["DIAGNOSTIC_COMPLETE"][0][1], {
+        "attack_samples": sum(attacks), "loss_samples": sum(count < total for count in alive),
+    }, "battle completion record")
 
 
 def battle_phase(path, process_id):
@@ -245,12 +291,14 @@ def battle_phase(path, process_id):
     warmup_frame, begin_frame, end_frame = (unsigned(row.get("frame"), "battle phase frame") for row in phases)
     require(begin_frame - warmup_frame == 150 and end_frame - begin_frame == 450,
             "battle phase markers must cover 150 warmup and 450 measured logic advances")
+    # Native benchmark markers carry this literal even when timing comes from offscreen queries.
     require_fields(warmup, {
+        "fps_source": "present_trace",
         "warmup_frames": 150, "measure_frames": 450, "logic_target_hz": 30,
         "render_pacing": "uncapped", "resolution": "1920x1080", "windowed": 1,
     }, "battle warmup marker")
     require_fields(end, {
-        "complete": 1, "warmup_frames": 150,
+        "complete": 1, "warmup_frames": 150, "fps_source": "present_trace",
         "requested_measure_frames": 450, "actual_measure_frames": 450,
     }, "battle stop marker")
     require(unsigned(end.get("measured_attack_samples"), "measured_attack_samples") > 0,
@@ -260,14 +308,7 @@ def battle_phase(path, process_id):
     require(len(staged) == 1 and warmup_index < staged[0][0] < begin_index,
             "battle report has no staged marker between warmup and measurement")
     require_fields(staged[0][1], {"frame": warmup_frame}, "battle staged marker")
-    terminal_sample = [
-        (index, row) for index, row in markers["DIAGNOSTIC_SAMPLE"]
-        if row.get("frame") == str(end_frame)
-    ]
-    require(len(terminal_sample) == 1 and begin_index < terminal_sample[0][0] < end_index,
-            "battle report has no fresh terminal sample")
     terminal_tick = unsigned(end.get("tick"), "battle terminal tick")
-    require_fields(terminal_sample[0][1], {"camera": "combat", "tick": terminal_tick}, "battle terminal sample")
 
     stop = markers["DIAGNOSTIC_STOP"]
     complete = markers["DIAGNOSTIC_COMPLETE"]
@@ -275,18 +316,12 @@ def battle_phase(path, process_id):
             "battle stop and completion records are missing or out of order")
     require_fields(stop[0][1], {
         "reason": "frame_cap", "frame": end_frame, "tick": terminal_tick,
+        "alive0": unsigned(end.get("alive0"), "alive0"), "alive1": unsigned(end.get("alive1"), "alive1"),
     }, "battle stop record")
     require_fields(complete[0][1], {
         "reason": "frame_cap", "end_frame": end_frame, "engine_exit_code": 0,
         "diagnostic_exit_code": 0, "terminal_sample": "fresh_cap_sample",
     }, "battle completion record")
-
-    # The sampler and both stop markers describe the same terminal state.
-    alive = {key: unsigned(end.get(key), key) for key in ("alive0", "alive1")}
-    require_fields(stop[0][1], alive, "battle stop record")
-    require_fields(terminal_sample[0][1], {
-        **alive, "attacking": unsigned(end.get("attacking"), "attacking"),
-    }, "battle terminal sample")
 
     profile = warmup.get("profile_id")
     contract = r1.R2_PHASE_CONTRACT if profile else None
@@ -298,7 +333,7 @@ def battle_phase(path, process_id):
     total = workload["total_units"]
     require_fields(staged[0][1], {"created": total}, "battle staged marker")
     require_fields(complete[0][1], {"created": total}, "battle completion record")
-    require(sum(alive.values()) <= total, "terminal unit count exceeds the staged roster")
+    battle_samples(markers, total)
     return phase_result("battle", process_id, phases, "qpc", profile_id=profile,
                         workload=workload, measured_logic_frames=450)
 

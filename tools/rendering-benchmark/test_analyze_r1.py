@@ -311,6 +311,14 @@ class VisualCaptureTests(unittest.TestCase):
             target.mkdir()
             (target / name).write_bytes(b"deliberately invalid: must not be read")
 
+    def test_staged_camera_requires_finite_xyz_and_default_settings(self):
+        for old, new in (("(1,2,3)", "(1,2)"), ("(1,2,3)", "(1,nan,3)"), ("zoom=1", "zoom=2")):
+            with self.subTest(change=new):
+                self.lines[2] = self.legacy_lines[2].replace(old, new)
+                self.write()
+                with self.assertRaisesRegex(r1.Reject, "combat camera"):
+                    r1.diagnostic(self.path, self.ready)
+
     def test_default_completed_fixture_remains_numerically_eligible(self):
         self.write()
         fixture = r1.diagnostic(self.path, self.ready)

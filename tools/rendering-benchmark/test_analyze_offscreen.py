@@ -74,15 +74,25 @@ def write_integrity(path, count, **overrides):
         writer.writerow(row)
 
 
+def battle_sample(frame, elapsed, alive, attacking=10):
+    return (f"RENDERED_BATTLE_DIAGNOSTIC_SAMPLE frame={frame} tick={elapsed + 1} elapsed_ms={elapsed} "
+            f"alive0={alive} alive1={alive} health0=10.000 health1=10.000 "
+            f"position_sum0=20.000 position_sum1=20.000 attacking={attacking} camera=combat\n")
+
+
 def battle_phases(profile=None):
     lines = [
-        "RENDERED_BATTLE_BENCHMARK_PHASE phase=warmup_begin frame=1 tick=1 qpc=1000 qpc_frequency=1000 warmup_frames=150 measure_frames=450 logic_target_hz=30 render_pacing=uncapped resolution=1920x1080 windowed=1 fps_source=present_trace\n",
-        "RENDERED_BATTLE_DIAGNOSTIC_STAGED seed=637808953 frame=1 tick=1 created=512 camera=(0.0,0.0,0.0) yaw=default pitch=default zoom=1 scripted_camera=stopped camera_lock=none local_reveal_radius=700 frame_cap=601 wall_cap_ms=120000 map_crc=12345678 map_size=1000\n",
-        "RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_begin frame=151 tick=2 qpc=21000 qpc_frequency=1000 alive0=256 alive1=256 attacking=10\n",
-        "RENDERED_BATTLE_DIAGNOSTIC_SAMPLE frame=601 tick=3 elapsed_ms=30000 alive0=250 alive1=250 health0=10.000 health1=10.000 position_sum0=20.000 position_sum1=20.000 attacking=10 camera=combat\n",
-        "RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_stop frame=601 tick=3 qpc=51000 qpc_frequency=1000 complete=1 warmup_frames=150 requested_measure_frames=450 actual_measure_frames=450 measured_attack_samples=1 measured_loss_samples=0 alive0=250 alive1=250 attacking=10 fps_source=present_trace\n",
-        "RENDERED_BATTLE_DIAGNOSTIC_STOP reason=frame_cap frame=601 tick=3 alive0=250 alive1=250\n",
-        "RENDERED_BATTLE_DIAGNOSTIC_COMPLETE seed=637808953 reason=frame_cap created=512 end_frame=601 attack_samples=1 loss_samples=0 executable_sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa engine_exit_code=0 diagnostic_exit_code=0 terminal_sample=fresh_cap_sample acceptance=not_ai_or_replay heavy_conflict=requires_sample_review\n",
+        "RENDERED_BATTLE_BENCHMARK_PHASE phase=warmup_begin frame=1 tick=1 qpc=16000 qpc_frequency=1000 warmup_frames=150 measure_frames=450 logic_target_hz=30 render_pacing=uncapped resolution=1920x1080 windowed=1 fps_source=present_trace\n",
+        "RENDERED_BATTLE_DIAGNOSTIC_STAGED seed=637808953 frame=1 tick=1 created=512 camera=(0.0,0.0,0.0) yaw=default pitch=default zoom=1 scripted_camera=stopped camera_lock=none local_reveal_radius=700 frame_cap=600 wall_cap_ms=45000 map_crc=12345678 map_size=1000\n",
+        battle_sample(1, 0, 256, attacking=0),
+        "RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_begin frame=151 tick=5001 qpc=21000 qpc_frequency=1000 alive0=256 alive1=256 attacking=10\n",
+        battle_sample(151, 5000, 256),
+        battle_sample(301, 15000, 250),
+        battle_sample(451, 25000, 250),
+        battle_sample(601, 35000, 250),
+        "RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_stop frame=601 tick=35001 qpc=51000 qpc_frequency=1000 complete=1 warmup_frames=150 requested_measure_frames=450 actual_measure_frames=450 measured_attack_samples=4 measured_loss_samples=3 alive0=250 alive1=250 attacking=10 fps_source=present_trace\n",
+        "RENDERED_BATTLE_DIAGNOSTIC_STOP reason=frame_cap frame=601 tick=35001 alive0=250 alive1=250\n",
+        "RENDERED_BATTLE_DIAGNOSTIC_COMPLETE seed=637808953 reason=frame_cap created=512 end_frame=601 attack_samples=4 loss_samples=3 executable_sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa engine_exit_code=0 diagnostic_exit_code=0 terminal_sample=fresh_cap_sample acceptance=not_ai_or_replay heavy_conflict=requires_sample_review\n",
     ]
     if profile:
         contract = "ggc.r2.rendered-battle.phase.normal30hz-150-450-1080p.v1"
@@ -93,11 +103,14 @@ def battle_phases(profile=None):
                      f"roster_contract={roster} phase_contract={contract} "
                      f"units_per_player={units} total_units={units * 8}\n")
         for index, line in enumerate(lines):
+            line = line.replace("wall_cap_ms=45000", "wall_cap_ms=180000")
+            if profile == "mechanized_512":
+                line = line.replace("local_reveal_radius=700", "local_reveal_radius=850")
             if units == 32:
                 line = line.replace("created=512", "created=256")
                 for side in ("alive0", "alive1"):
                     line = line.replace(side + "=256", side + "=128").replace(side + "=250", side + "=125")
-                lines[index] = line
+            lines[index] = line
             if line.startswith("RENDERED_BATTLE_BENCHMARK_PHASE "):
                 lines[index] = line.rstrip("\n") + f" profile_id={profile} phase_contract={contract}\n"
     if profile == "mechanized_512":
@@ -389,18 +402,18 @@ class OffscreenAnalyzerTests(unittest.TestCase):
                      "no_attacks", "stop_reason", "engine_exit", "terminal_sample", "records", "bytes"):
             with self.subTest(case=case):
                 lines = battle_phases()
-                if case == "missing_begin": del lines[2]
-                elif case == "duplicate_begin": lines.insert(3, lines[2])
-                elif case == "out_of_order": lines[2], lines[4] = lines[4], lines[2]
-                elif case == "bad_clock": lines[4] = lines[4].replace("qpc=51000", "qpc=21000")
-                elif case == "different_frequency": lines[2] = lines[2].replace("qpc_frequency=1000", "qpc_frequency=999")
-                elif case == "wrong_begin_frame": lines[2] = lines[2].replace("frame=151", "frame=152")
-                elif case == "wrong_stop_frame": lines[4] = lines[4].replace("frame=601", "frame=600")
-                elif case == "incomplete": lines[4] = lines[4].replace("complete=1", "complete=0")
-                elif case == "no_attacks": lines[4] = lines[4].replace("measured_attack_samples=1", "measured_attack_samples=0")
-                elif case == "stop_reason": lines[5] = lines[5].replace("reason=frame_cap", "reason=wall_cap")
-                elif case == "engine_exit": lines[6] = lines[6].replace("engine_exit_code=0", "engine_exit_code=1")
-                elif case == "terminal_sample": lines[6] = lines[6].replace("terminal_sample=fresh_cap_sample", "terminal_sample=unavailable_teardown_last_sparse")
+                if case == "missing_begin": del lines[3]
+                elif case == "duplicate_begin": lines.insert(4, lines[3])
+                elif case == "out_of_order": lines[3], lines[8] = lines[8], lines[3]
+                elif case == "bad_clock": lines[8] = lines[8].replace("qpc=51000", "qpc=21000")
+                elif case == "different_frequency": lines[3] = lines[3].replace("qpc_frequency=1000", "qpc_frequency=999")
+                elif case == "wrong_begin_frame": lines[3] = lines[3].replace("frame=151", "frame=152")
+                elif case == "wrong_stop_frame": lines[8] = lines[8].replace("frame=601", "frame=600")
+                elif case == "incomplete": lines[8] = lines[8].replace("complete=1", "complete=0")
+                elif case == "no_attacks": lines[8] = lines[8].replace("measured_attack_samples=4", "measured_attack_samples=0")
+                elif case == "stop_reason": lines[9] = lines[9].replace("reason=frame_cap", "reason=wall_cap")
+                elif case == "engine_exit": lines[10] = lines[10].replace("engine_exit_code=0", "engine_exit_code=1")
+                elif case == "terminal_sample": lines[10] = lines[10].replace("terminal_sample=fresh_cap_sample", "terminal_sample=unavailable_teardown_last_sparse")
                 write_battle(self.battle, battle_lines(phases=lines), record_delta=int(case == "records"), byte_delta=int(case == "bytes"))
                 with self.assertRaises(ValueError):
                     self.analyze()
@@ -412,11 +425,15 @@ class OffscreenAnalyzerTests(unittest.TestCase):
                      (0, "render_pacing=uncapped", "render_pacing=capped"),
                      (0, "resolution=1920x1080", "resolution=1280x720"),
                      (0, "windowed=1", "windowed=0"),
-                     (4, "requested_measure_frames=450", "requested_measure_frames=449"),
-                     (4, "actual_measure_frames=450", "actual_measure_frames=449"))
+                     (0, "fps_source=present_trace", "fps_source=offscreen"),
+                     (8, "fps_source=present_trace", "fps_source=other"),
+                     (8, "warmup_frames=150", "warmup_frames=149"),
+                     (8, "requested_measure_frames=450", "requested_measure_frames=449"),
+                     (8, "actual_measure_frames=450", "actual_measure_frames=449"))
         for index, old, new in mutations:
             with self.subTest(field=old):
                 lines = battle_phases()
+                self.assertIn(old, lines[index])
                 lines[index] = lines[index].replace(old, new)
                 write_battle(self.battle, battle_lines(phases=lines))
                 with self.assertRaises(ValueError):
@@ -481,24 +498,95 @@ class OffscreenAnalyzerTests(unittest.TestCase):
                 lines = battle_phases()
                 if case == "missing_staged": del lines[1]
                 elif case == "duplicate_staged": lines.insert(2, lines[1])
-                elif case == "staged_after_begin": lines[1], lines[2] = lines[2], lines[1]
+                elif case == "staged_after_begin": lines[1], lines[3] = lines[3], lines[1]
                 elif case == "staged_frame": lines[1] = lines[1].replace("frame=1 ", "frame=2 ")
-                elif case == "missing_sample": del lines[3]
-                elif case == "duplicate_sample": lines.insert(4, lines[3])
-                elif case == "sample_frame": lines[3] = lines[3].replace("frame=601", "frame=600")
-                elif case == "sample_tick": lines[3] = lines[3].replace("tick=3", "tick=4")
-                elif case == "sample_camera": lines[3] = lines[3].replace("camera=combat", "camera=other")
-                elif case == "stop_tick": lines[5] = lines[5].replace("tick=3", "tick=4")
-                elif case == "stop_complete_order": lines[5], lines[6] = lines[6], lines[5]
+                elif case == "missing_sample": del lines[7]
+                elif case == "duplicate_sample": lines.insert(8, lines[7])
+                elif case == "sample_frame": lines[7] = lines[7].replace("frame=601", "frame=600")
+                elif case == "sample_tick": lines[7] = lines[7].replace("tick=35001", "tick=35002")
+                elif case == "sample_camera": lines[7] = lines[7].replace("camera=combat", "camera=other")
+                elif case == "stop_tick": lines[9] = lines[9].replace("tick=35001", "tick=35002")
+                elif case == "stop_complete_order": lines[9], lines[10] = lines[10], lines[9]
                 else: lines.append("RENDERED_BATTLE_DIAGNOSTIC_SAMPLE frame=700 tick=4 camera=combat\n")
                 write_battle(self.battle, battle_lines(phases=lines))
                 with self.assertRaises(ValueError):
                     self.analyze()
 
+    def test_staged_combat_camera_is_part_of_the_workload(self):
+        camera = "camera=(0.0,0.0,0.0)"
+        for old, new in (
+            (camera, ""), (camera, "camera=combat"), (camera, "camera=(1,2,nan)"),
+            ("yaw=default", "yaw=90"), ("pitch=default", "pitch=45"), ("zoom=1", "zoom=2"),
+            ("scripted_camera=stopped", "scripted_camera=running"), ("camera_lock=none", "camera_lock=1"),
+            ("local_reveal_radius=700", "local_reveal_radius=850"),
+            ("frame_cap=600", "frame_cap=601"), ("wall_cap_ms=45000", "wall_cap_ms=180000"),
+        ):
+            with self.subTest(change=new):
+                lines = battle_lines()
+                self.assertIn(old, "".join(lines))
+                write_battle(self.battle, [line.replace(old, new) for line in lines])
+                with self.assertRaises(ValueError):
+                    self.analyze()
+        lines = [line.replace(camera, "camera=(2883.5,460.0,20.0)") for line in battle_lines()]
+        write_battle(self.battle, lines)
+        self.assertEqual(self.analyze()["phase"]["workload"]["camera"], "(2883.5,460.0,20.0)")
+
+    def test_each_sparse_sample_is_required_once_and_in_order(self):
+        for frame in (1, 151, 301, 451, 601):
+            for mutation in ("missing", "duplicate", "out_of_order", "wrong_camera"):
+                with self.subTest(frame=frame, mutation=mutation):
+                    lines = battle_lines("mechanized_512")
+                    prefix = f"RENDERED_BATTLE_DIAGNOSTIC_SAMPLE frame={frame} "
+                    index = next(i for i, line in enumerate(lines) if line.startswith(prefix))
+                    if mutation == "missing":
+                        del lines[index]
+                    elif mutation == "duplicate":
+                        lines.insert(index, lines[index])
+                    elif mutation == "out_of_order":
+                        lines[index - 1], lines[index] = lines[index], lines[index - 1]
+                    else:
+                        lines[index] = lines[index].replace("camera=combat", "camera=other")
+                    write_battle(self.battle, lines)
+                    with self.assertRaises(ValueError):
+                        self.analyze()
+
+    def test_sparse_sample_state_clocks_and_counters_must_reconcile(self):
+        for index, old, new in (
+            (1, "tick=1 ", "tick=2 "), (3, "tick=5001", "tick=5002"),
+            (3, "alive1=256", "alive1=255"), (4, "attacking=10", "attacking=9"),
+            (5, "frame=301", "frame=302"), (5, "tick=15001", "tick=15002"),
+            (5, "elapsed_ms=15000", "elapsed_ms=15001"), (5, "health0=10.000", "health0=nan"),
+            (5, "position_sum1=20.000", "position_sum1=inf"), (5, "alive0=250", "alive0=-1"),
+            (5, "alive0=250", "alive0=257"), (6, "attacking=10", "attacking=501"),
+            (8, "measured_attack_samples=4", "measured_attack_samples=3"),
+            (8, "measured_loss_samples=3", "measured_loss_samples=4"),
+            (10, "attack_samples=4", "attack_samples=5"), (10, "loss_samples=3", "loss_samples=4"),
+        ):
+            with self.subTest(index=index, old=old):
+                lines = battle_phases()
+                self.assertIn(old, lines[index])
+                lines[index] = lines[index].replace(old, new)
+                write_battle(self.battle, battle_lines(phases=lines))
+                with self.assertRaises(ValueError):
+                    self.analyze()
+
+    def test_battle_sample_ticks_can_wrap_after_staging(self):
+        lines = battle_phases()
+        for index in (0, 1, 2):
+            lines[index] = lines[index].replace("tick=1 ", "tick=4294967295 ")
+        lines[2] = lines[2].replace("tick=4294967295 elapsed_ms=0", "tick=0 elapsed_ms=1")
+        for index in range(3, 10):
+            for tick in (5001, 15001, 25001, 35001):
+                lines[index] = lines[index].replace(f"tick={tick} ", f"tick={tick - 2} ")
+        write_battle(self.battle, battle_lines(phases=lines))
+        self.assertTrue(self.analyze()["valid"])
+
     def test_battle_frames_are_relative_to_the_staged_frame(self):
         lines = battle_phases()
         for index, line in enumerate(lines):
             lines[index] = (line.replace("frame=601 ", "frame=701 ")
+                                .replace("frame=451 ", "frame=551 ")
+                                .replace("frame=301 ", "frame=401 ")
                                 .replace("frame=151 ", "frame=251 ")
                                 .replace("frame=1 ", "frame=101 "))
         write_battle(self.battle, battle_lines(phases=lines))
@@ -593,8 +681,8 @@ class OffscreenAnalyzerTests(unittest.TestCase):
         for index, old, new in (
             (0, "roster.mechanized-256", "roster.combined-arms-256"),
             (0, "units_per_player=32", "units_per_player=64"), (0, "total_units=256", "total_units=512"),
-            (2, "created=256", "created=512"), (7, "created=256", "created=512"),
-            (4, "attacking=10", "attacking=0"), (6, "alive1=125", "alive1=124"),
+            (2, "created=256", "created=512"), (11, "created=256", "created=512"),
+            (8, "attacking=10", "attacking=0"), (10, "alive1=125", "alive1=124"),
         ):
             with self.subTest(index=index, field=old):
                 lines = battle_phases("mechanized_256")
@@ -628,8 +716,8 @@ class OffscreenAnalyzerTests(unittest.TestCase):
                 elif case == "unknown_profile": lines = [line.replace("combined_arms_256", "other_256") for line in lines]
                 elif case == "marker_contract": lines[0] = lines[0].replace("normal30hz", "wrong30hz")
                 elif case == "phase_contract": lines[1] = lines[1].replace("normal30hz", "wrong30hz")
-                elif case == "missing_phase_identity": lines[3] = lines[3].replace(" profile_id=combined_arms_256", "")
-                elif case == "mixed_phase_identity": lines[3] = lines[3].replace("profile_id=combined_arms_256", "profile_id=mechanized_256")
+                elif case == "missing_phase_identity": lines[4] = lines[4].replace(" profile_id=combined_arms_256", "")
+                elif case == "mixed_phase_identity": lines[4] = lines[4].replace("profile_id=combined_arms_256", "profile_id=mechanized_256")
                 else:
                     lines = battle_phases()
                     lines[0] = lines[0].rstrip("\n") + " profile_id=combined_arms_256\n"

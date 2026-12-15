@@ -194,6 +194,18 @@ def one(records, prefix):
     a=[r for r in records if r["_line"].startswith(prefix)]
     req(len(a)==1, "expected one diagnostic marker: " + prefix); return a[0]
 
+def rendered_battle_camera(staged):
+    # The placement search selects the center, so retain its coordinates for comparison.
+    camera=staged.get("camera","")
+    req(re.fullmatch(r"\(-?[0-9]+(?:\.[0-9]+)?(?:,-?[0-9]+(?:\.[0-9]+)?){2}\)",camera),
+        "fixed combat camera requires an XYZ position")
+    for coordinate in camera[1:-1].split(","):
+        finite_num(coordinate,"combat camera coordinate")
+    req(staged.get("yaw")=="default" and staged.get("pitch")=="default" and
+        staged.get("zoom")=="1" and staged.get("scripted_camera")=="stopped" and
+        staged.get("camera_lock")=="none","fixed combat camera identity invalid")
+    return camera
+
 def sparse_sample(r, frame):
     sample={"frame":frame}
     for k in ("alive0","alive1","attacking"):
@@ -716,7 +728,7 @@ def diagnostic(path, ready):
         qw=num(warm.get("qpc"),"R2 warmup QPC")
         req(qw>0 and qw<qb,"R2 warmup QPC must be positive and precede measurement begin")
     req(fb-f0==150 and fe-fb==450 and num(staged.get("frame"),"staged frame")==f0,"frame markers do not delimit exact 150+450 workload")
-    cam=staged.get("camera"); req(cam and staged.get("yaw")=="default" and staged.get("pitch")=="default" and staged.get("zoom")=="1" and staged.get("scripted_camera")=="stopped" and staged.get("camera_lock")=="none","fixed combat camera identity invalid")
+    cam=rendered_battle_camera(staged)
     state={k:num(mb.get(k),"begin."+k) for k in ("alive0","alive1","attacking")}
     state["stop"]={k:num(ms.get(k),"stop."+k) for k in ("alive0","alive1","attacking")}
     state["measured_attack_samples"]=num(ms.get("measured_attack_samples"),"measured attack samples")
