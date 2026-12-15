@@ -1263,6 +1263,7 @@ int TestOrdinaryLogicalSnapshot()
 class BlendFixture : public Fixture
 {
 public:
+	explicit BlendFixture(bool arena = false) : Fixture(arena) {}
 	bool failResolve = false;
 	unsigned int resolutions = 0, fullBinds = 0;
 	D3D11_BLEND_DESC m_boundBlendDescriptor = {};
@@ -1327,7 +1328,8 @@ int TestBlendTransition()
 	SelectSpriteBlend(state, true);
 	f.failResolve = true;
 	result |= Check(f.apply(state) == RENDER_RESULT_FAILED && !f.context.blendBinds &&
-		f.m_boundBlendState == original && !memcmp(&f.m_boundBlendDescriptor, &additive, sizeof(additive)) &&
+		!f.m_transformConstantsChanged && f.m_boundBlendState == original &&
+		!memcmp(&f.m_boundBlendDescriptor, &additive, sizeof(additive)) &&
 		f.m_cachedLegacyState.pipeline.blend.sourceColor == RENDER_BLEND_ONE,
 		"failed blend resolution leaves the published blend intact");
 	f.failResolve = false;
@@ -1350,13 +1352,13 @@ int TestBlendTransition()
 		"reverse transition restores the additive descriptor without another full bind");
 
 	// The first failed full bind uploads different constants. On retry packed
-	// equality clears the dirty flag, but no new pipeline was published.
+	// equality must not clear dirtiness while the descriptor still fails.
 	SelectSpriteBlend(state, true);
 	f.failResolve = true;
 	state.constants.projection.values[0] = 2.0f;
 	result |= Check(f.apply(state) == RENDER_RESULT_FAILED && f.context.maps == 2 &&
 		f.apply(state) == RENDER_RESULT_FAILED && f.context.maps == 2 &&
-		!f.m_transformConstantsChanged, "repeat failure after a physical-only constant update");
+		f.m_transformConstantsChanged, "repeat failure after a physical-only constant update");
 	state.constants.projection.values[0] = 1.0f;
 	f.failResolve = false;
 	result |= Check(f.apply(state) == RENDER_RESULT_OK && f.fullBinds == 2 &&
@@ -1365,6 +1367,61 @@ int TestBlendTransition()
 	SelectSpriteBlend(state, false);
 	result |= Check(f.apply(state) == RENDER_RESULT_OK && f.fullBinds == 2 &&
 		f.context.blendBinds == 3, "successful recovery rearms the shortcut");
+	return result;
+}
+
+int TestFailedPipelineDrawRecovery()
+{
+	RestoreControls restore;
+	_mm_setcsr((restore.saved & ~0xe07fU) | 0x1f80U);
+	int result = 0;
+	for (unsigned int arena = 0; arena < 2; ++arena)
+	for (unsigned int failures = 1; failures <= 2; ++failures)
+	for (unsigned int route = 0; route < 3; ++route)
+	{
+		BlendFixture f(arena != 0);
+		f.m_frameOpen = true;
+		LegacyLogicalState a, b;
+		SelectSpriteBlend(a, false);
+		SelectSpriteBlend(b, true);
+		b.constants.projection.values[0] = 2.0f;
+		result |= Check(f.apply(a) == RENDER_RESULT_OK, "publish original sprite");
+		const LegacyTransformConstants original = f.m_lastTransformConstants;
+		f.failResolve = true;
+		for (unsigned int i = 0; i < failures; ++i)
+			result |= Check(f.apply(b) == RENDER_RESULT_FAILED && f.context.maps == 2 &&
+				f.m_lastTransformConstants.worldViewProjection[0] == 2.0f &&
+				!memcmp(&f.m_cachedLegacyState, &a, sizeof(a)),
+				"descriptor failure leaves B physically packed and A logically active");
+		f.failResolve = false;
+		if (route == 2)
+		{
+			result |= Check(f.apply(b) == RENDER_RESULT_OK && f.fullBinds == 2 &&
+				f.refreshTransformConstantsForDraw() == RENDER_RESULT_OK && f.context.maps == 2 &&
+				!memcmp(&f.m_cachedLegacyState, &b, sizeof(b)) &&
+				f.m_lastTransformConstants.worldViewProjection[0] == 2.0f,
+				"successful retry of B reuses its existing upload");
+			continue;
+		}
+		// Route zero draws directly. Route one repeats the exact old setter.
+		f.context.failMap = true;
+		if (route == 1)
+			result |= Check(f.apply(a) == RENDER_RESULT_OK && f.context.maps == 2 &&
+				f.resolutions == 1 + failures, "exact A keeps its deferred refresh");
+		result |= Check(f.refreshTransformConstantsForDraw() == RENDER_RESULT_FAILED &&
+			f.context.maps == 3 && f.m_transformConstantsChanged &&
+			!memcmp(&f.m_cachedLegacyState, &a, sizeof(a)),
+			"failed recovery must stop draw and retain the last logical snapshot");
+		f.context.failMap = false;
+		result |= Check(f.refreshTransformConstantsForDraw() == RENDER_RESULT_OK &&
+			f.context.maps == 4 && !f.m_transformConstantsChanged &&
+			!memcmp(&f.m_lastTransformConstants, &original, sizeof(original)) &&
+			f.refreshTransformConstantsForDraw() == RENDER_RESULT_OK && f.context.maps == 4,
+			"draw retry restores A once and keeps the clean fast path");
+		if (arena) result |= CheckArenaSlice(f, a, 2);
+		else result |= Check(!memcmp(f.context.bytes, &original, sizeof(original)) &&
+			f.context.vsBinds == 3 && f.context.psBinds == 3, "both stages receive A again");
+	}
 	return result;
 }
 
@@ -1436,7 +1493,8 @@ int TestOffscreenBegin()
 int main()
 {
 	SetEnvironmentVariableA("RTS_FRAME_TIMING_DIR", NULL);
-	int result = TestBlendTransition() | TestBlendBoundaries() | TestOrdinaryLogicalSnapshot() | TestOffscreenBegin() | TestKeysAndBytes() | TestFloatingPointDomain() |
+	int result = TestBlendTransition() | TestBlendBoundaries() | TestFailedPipelineDrawRecovery() |
+		TestOrdinaryLogicalSnapshot() | TestOffscreenBegin() | TestKeysAndBytes() | TestFloatingPointDomain() |
 		TestPublicationAndReset() | TestWorldViewIsolation() | TestArenaPublicationAndReset() | TestInstancedConstantDomain() | TestOrdinaryStateRestoreRetry() | TestOriginalWorldAdmissionMemo() | TestCanonicalReuse() | TestViewBoundaryRoute() | TestLocalInstancedWorldAdmission();
 	if (!result) printf("D3D11 normal matrix cache contracts passed.\n");
 	return result;

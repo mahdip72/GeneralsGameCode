@@ -2821,6 +2821,9 @@ public:
 		HRESULT result = findOrCreateBlendState(blendDescriptor, &blendState);
 		if (FAILED(result))
 		{
+			// A failed full bind leaves the previous logical snapshot live.
+			// Even a byte-identical retry can describe an unpublished pack.
+			if (!blendOnly) m_transformConstantsChanged = true;
 			return TranslateResult(result);
 		}
 
@@ -2866,6 +2869,7 @@ public:
 		result = findOrCreateDepthState(depthDescriptor, &depthState);
 		if (FAILED(result))
 		{
+			m_transformConstantsChanged = true;
 			return TranslateResult(result);
 		}
 
@@ -2903,6 +2907,7 @@ public:
 		result = findOrCreateRasterizerState(rasterizerDescriptor, &rasterizerState);
 		if (FAILED(result))
 		{
+			m_transformConstantsChanged = true;
 			return TranslateResult(result);
 		}
 		ID3D11SamplerState *samplerStates[LEGACY_TEXTURE_STAGE_COUNT] = { 0 };
@@ -2953,6 +2958,7 @@ public:
 					&samplerStates[stage], samplerStates, stage);
 				if (FAILED(result))
 				{
+					m_transformConstantsChanged = true;
 					return TranslateResult(result);
 				}
 			}
