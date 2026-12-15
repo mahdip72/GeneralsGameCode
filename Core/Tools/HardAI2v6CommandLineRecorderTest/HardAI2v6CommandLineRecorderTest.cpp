@@ -28,7 +28,9 @@
 #include <string>
 #include <vector>
 
+#include "Lib/AnimatedMenuBenchmarkOptions.h"
 #include "Lib/RenderedBattleBenchmarkOptions.h"
+#include "Renderer/OffscreenBenchmark.h"
 
 // The real benchmark header includes Windows.h; keep the fixture's Bool constants.
 #undef TRUE
@@ -141,6 +143,9 @@ namespace rts
 {
 namespace render
 {
+using ::rts::render::IsOffscreenBenchmarkCaptureRequested;
+using ::rts::render::IsOffscreenBenchmarkFlagSet;
+using ::rts::render::IsOffscreenBenchmarkRequested;
 Bool GameRenderer_IsWindowed = TRUE;
 }
 
@@ -164,6 +169,8 @@ static Bool ParseCommandLine(Int, const char *const *, Bool, Request *request,
 }
 
 namespace ai_fixture = ::rts::ai_fixture;
+namespace animated_menu = ::rts::animated_menu;
+namespace validation = ::rts::validation;
 namespace rendered_battle = ::rts::rendered_battle;
 
 class JobSystem
@@ -279,6 +286,7 @@ static void Reset(const char *command)
 	s_skirmishAILegacySaveTestSeenAtStartup = FALSE;
 	s_legacySaveRequested = FALSE;
 #endif
+	rts::animated_menu::ProcessOptions() = rts::animated_menu::Options();
 	s_scenario = Scenario();
 	s_scenario.command = command == 0 ? "game" : command;
 	s_globalData = GlobalData();
@@ -548,6 +556,52 @@ static void TestRenderedBattleBenchmarkActualDispatch()
 			}
 }
 
+static void TestBenchmarkStartupGuards()
+{
+	Int exitCode = 0;
+	const char *menu = "game -win -nologo -runAnimatedMenuBenchmark";
+#if RTS_ZEROHOUR
+	Reset(menu);
+	Check(RunFullCommandLine(&exitCode) && rts::animated_menu::ProcessOptions().requested,
+		"Zero Hour accepts the menu benchmark through both parser passes");
+	Check(!s_globalData.m_headless && s_globalData.m_useFpsLimit &&
+		!s_globalData.m_commandLineData.hasRenderedBattleDiagnosticRequest(),
+		"menu benchmark keeps normal pacing preferences and does not arm a battle");
+#endif
+	for (int pass = 0; pass < 2; ++pass)
+	{
+#if !RTS_ZEROHOUR
+		Reset(menu);
+		Check(!RunPass(pass == 0, &exitCode) && exitCode == 2 &&
+			!rts::animated_menu::ProcessOptions().requested && s_globalData.m_playIntro,
+			"Generals rejects the unsupported menu before startup effects");
+#endif
+		Reset("game -nologo -runAnimatedMenuBenchmark -headless");
+		Check(!RunPass(pass == 0, &exitCode) && exitCode == 2 &&
+			!s_globalData.m_headless && s_globalData.m_playIntro,
+			"conflicting menu request fails before startup effects");
+	}
+
+	Check(SetEnvironmentVariableA("GGC_BENCHMARK_OFFSCREEN", "1") != 0,
+		"enable the process-local offscreen parser guard");
+	for (int pass = 0; pass < 2; ++pass)
+	{
+		Reset("game -nologo -runSkirmishAITestHardAI2v6 1733");
+		Check(!RunPass(pass == 0, &exitCode) && exitCode == 2 &&
+			!s_globalData.m_headless && s_globalData.m_playIntro && !s_scenario.multiInstanceCalls,
+			"offscreen mode rejects the AI fixture before dispatch");
+		Reset("game -win -nologo -runRenderedBattleBenchmark 1729");
+		Check(!RunPass(pass == 0, &exitCode) && exitCode == 2 && s_globalData.m_playIntro,
+			"offscreen battle requires explicit D3D11 and dimensions before dispatch");
+#if RTS_ZEROHOUR
+		Check(!s_globalData.m_commandLineData.hasRenderedBattleDiagnosticRequest(),
+			"invalid offscreen request leaves the battle disarmed");
+#endif
+	}
+	Check(SetEnvironmentVariableA("GGC_BENCHMARK_OFFSCREEN", NULL) != 0,
+		"clear the process-local offscreen parser guard");
+}
+
 static void TestZeroHourLegacySaveReplayGuards()
 {
 #if RTS_ZEROHOUR
@@ -769,6 +823,10 @@ int main()
 	// Exercise ordinary parser behavior even when the parent process opts into
 	// rendered-battle test modes. These removals affect only this test process.
 	const char *testOptIns[] = {
+		"GGC_BENCHMARK_OFFSCREEN",
+		"GGC_BENCHMARK_OFFSCREEN_CAPTURE",
+		"GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC",
+		"GGC_BENCHMARK_OFFSCREEN_CAPTURE_FRAME",
 		"RTS_RENDERED_BATTLE_BACKGROUND_STARTUP",
 		"RTS_RENDERED_BATTLE_VISUAL_CAPTURE",
 		"RTS_RENDER_VISUAL_CAPTURE_SAMPLES"
@@ -791,6 +849,7 @@ int main()
 	TestExistingModesRemainInert();
 	TestRenderedBattleActualDispatch();
 	TestRenderedBattleBenchmarkActualDispatch();
+	TestBenchmarkStartupGuards();
 	TestZeroHourLegacySaveReplayGuards();
 	TestRecorderLocalIndexRoundTrip();
 	TestMalformedLocalIndexRemainsRejected();

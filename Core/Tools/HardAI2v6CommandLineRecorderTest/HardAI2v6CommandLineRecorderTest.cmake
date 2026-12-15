@@ -183,7 +183,8 @@ function(_hard_ai_2v6_add_title_test target title test_name)
 	# Do not replace them with dependency stubs in the supported title lane.
 	if(title STREQUAL "GeneralsMD")
 		list(APPEND _connected_callbacks
-			parseRunRenderedBattleDiagnosticForStartup parseRunRenderedBattleDiagnostic)
+			parseRunRenderedBattleDiagnosticForStartup parseRunRenderedBattleDiagnostic
+			parseRunAnimatedMenuBenchmark)
 		# RTS_ZEROHOUR also activates parseReplay's legacy-save rejection. Keep
 		# its exact startup marker and rejection helper ahead of that callback.
 		_hard_ai_2v6_extract_until(_command
@@ -234,6 +235,7 @@ function(_hard_ai_2v6_add_title_test target title test_name)
 
 	foreach(_marker IN ITEMS
 			"char *nextParam(char *newSource, const char *seps)"
+			"static const char *validateOffscreenBenchmarkArguments(int argc, char *const *argv)"
 			"static void parseCommandLine(const CommandLineParam* params, int numParams)"
 			"void createGlobalData()"
 			"void CommandLine::parseCommandLineForStartup()"
