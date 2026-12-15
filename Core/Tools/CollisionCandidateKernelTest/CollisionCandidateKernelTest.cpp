@@ -9,6 +9,8 @@
 #include "Lib/KernelPerformanceReference.h"
 #include "../TestSupport/NativeKernelSourceConsumerTest.h"
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #endif
 #include "../TestSupport/LocalCapacityTestLane.h"
@@ -1531,6 +1533,57 @@ void testActualNativeCollisionSourceConsumer()
 #endif
 
 #if !defined(_MSC_VER) || _MSC_VER >= 1300
+#if defined(_WIN64)
+// Local functional coverage only. The owner may legally drain the entire
+// queue. Hold early ranges inside their physical execution scopes until the
+// required workers overlap. External qualification keeps its ungated wave.
+struct CollisionWaveRendezvous
+{
+	explicit CollisionWaveRendezvous(unsigned minimumWorkers)
+		: required(minimumWorkers), owner(std::this_thread::get_id()),
+		  deadline(std::chrono::steady_clock::now() + std::chrono::seconds(5)) {}
+
+	const unsigned required;
+	const std::thread::id owner;
+	const std::chrono::steady_clock::time_point deadline;
+	std::mutex mutex;
+	std::condition_variable ready;
+	unsigned arrivals = 0;
+	bool timedOut = false;
+	bool cancelled = false;
+
+	bool released() const { return arrivals == required || timedOut || cancelled; }
+
+	static bool checkpoint(void *opaque, unsigned,
+		rts::CollisionCandidateTestCheckpoint site, unsigned workUnits, bool actualCancellation)
+	{
+		if (!actualCancellation &&
+			(site != rts::COLLISION_CANDIDATE_TEST_CHECKPOINT_BLOCK || workUnits != 0))
+			return actualCancellation;
+
+		auto &wave = *static_cast<CollisionWaveRendezvous *>(opaque);
+		std::unique_lock<std::mutex> lock(wave.mutex);
+		if (wave.released())
+			return actualCancellation;
+		if (actualCancellation)
+			wave.cancelled = true;
+		else if (std::chrono::steady_clock::now() >= wave.deadline)
+			wave.timedOut = true;
+		else
+		{
+			// Owner help also runs in worker context. Never count it. Each
+			// waiting worker is still in its first range and cannot arrive twice.
+			if (std::this_thread::get_id() != wave.owner)
+				++wave.arrivals;
+			if (!wave.ready.wait_until(lock, wave.deadline, [&wave] { return wave.released(); }))
+				wave.timedOut = true;
+		}
+		wave.ready.notify_all();
+		return actualCancellation;
+	}
+};
+#endif
+
 void testActualWorkerMatrixParity(bool localCapacity)
 {
 	enum { OCCUPANT_COUNT = 65536, UNIQUE_COUNT = 24000, CELL_COUNT = 16 };
@@ -1600,9 +1653,21 @@ void testActualWorkerMatrixParity(bool localCapacity)
 		setSentinel(parallelOutput, OCCUPANT_COUNT);
 		jobs.resetMetrics();
 		rts::CollisionCandidateMetrics metrics;
+		rts::CollisionCandidateOptions partitionOptions = options;
+#if defined(_WIN64)
+		CollisionWaveRendezvous wave(localCapacity && workerCount > 1 ?
+			(workerCount >= 4 ? 2u : 1u) : 0u);
+		rts::CollisionCandidateTestHooks hooks;
+		if (wave.required != 0)
+		{
+			hooks.context = &wave;
+			hooks.checkpoint = CollisionWaveRendezvous::checkpoint;
+			partitionOptions.testHooks = &hooks;
+		}
+#endif
 		result = rts::PreparePartitionCollisionCandidates(owner, cells,
 			CELL_COUNT, occupants, OCCUPANT_COUNT, parallelOutput,
-			OCCUPANT_COUNT, parallelScratch, OCCUPANT_COUNT, options,
+			OCCUPANT_COUNT, parallelScratch, OCCUPANT_COUNT, partitionOptions,
 			&parallelCount, &metrics);
 		if (workerCount == 1)
 		{
@@ -1612,6 +1677,22 @@ void testActualWorkerMatrixParity(bool localCapacity)
 		}
 		else
 		{
+#if defined(_WIN64)
+			printf("Collision partition wave requested=%u effective=%u actual=%u "
+				"result=%u submitted=%u completed=%u physical=%u owner=%u "
+				"distinct=%u mask=0x%llx maskComplete=%u peak=%u "
+				"gateRequired=%u arrivals=%u timedOut=%u cancelled=%u\n",
+				requestedWorkerCount, workerCount, jobs.workerCount(),
+				static_cast<unsigned>(result), metrics.submittedJobs, metrics.completedJobs,
+				metrics.physicalWorkerJobs, metrics.ownerHelpedJobs, metrics.distinctPhysicalWorkers,
+				static_cast<unsigned long long>(metrics.physicalWorkerMask),
+				static_cast<unsigned>(metrics.physicalWorkerMaskComplete),
+				metrics.peakConcurrentPhysicalWorkers, wave.required, wave.arrivals,
+				static_cast<unsigned>(wave.timedOut), static_cast<unsigned>(wave.cancelled));
+			if (wave.required != 0)
+				expect(!wave.timedOut && !wave.cancelled && wave.arrivals == wave.required,
+					"local collision wave reaches its worker rendezvous before the deadline");
+#endif
 			const unsigned expectedRanges = rts::JobSystem::chooseRangeCount(
 				OCCUPANT_COUNT, options.minimumGrain, workerCount);
 			const unsigned expectedMaximumRange =
