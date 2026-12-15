@@ -9,7 +9,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <limits>
+#include <memory>
+#include <thread>
 #include <new>
 #include <vector>
 #include <windows.h>
@@ -414,6 +417,8 @@ public:
 		return RENDER_RESULT_OK;
 	}
 
+	GpuHandle lastDestroyed;
+	long drawsAtDestroy = 0;
 	bool destroyResource(GpuHandle handle) override
 	{
 		if (m_failDestroy)
@@ -426,6 +431,8 @@ public:
 			return false;
 		}
 		*resource = FakeResource();
+		lastDestroyed = handle;
+		drawsAtDestroy = m_control ? ReadCount(&m_control->drawCalls) : 0;
 		++m_destroyCount;
 		return true;
 	}
@@ -1228,7 +1235,9 @@ RenderResult QueueBarrierRigidTriangle(NativeW3D2 &product, GpuHandle *vertex,
 	BufferDescriptor descriptor;
 	descriptor.byteCount = sizeof(vertices); descriptor.stride = 32;
 	descriptor.binding = RENDER_BUFFER_VERTEX; descriptor.usage = RENDER_USAGE_IMMUTABLE;
-	RenderResult result = product.Resources().CreateBuffer(descriptor, vertices, sizeof(vertices), vertex);
+	// The retirement fixture can supply a facade-owned vertex buffer.
+	RenderResult result = vertex->isValid() ? RENDER_RESULT_OK :
+		product.Resources().CreateBuffer(descriptor, vertices, sizeof(vertices), vertex);
 	if (result != RENDER_RESULT_OK) return result;
 	descriptor.byteCount = sizeof(indices); descriptor.stride = sizeof(unsigned short);
 	descriptor.binding = RENDER_BUFFER_INDEX;
@@ -1262,6 +1271,188 @@ RenderResult QueueBarrierRigidTriangle(NativeW3D2 &product, GpuHandle *vertex,
 	if (result == RENDER_RESULT_OK &&
 		(product.GetGameRigidDrawMetrics(&metrics) != RENDER_RESULT_OK || metrics.capturedDraws != 1))
 		return RENDER_RESULT_FAILED;
+	return result;
+}
+
+// Never join a blocked destructor until the pin has been released. The old
+// gate inversion now produces a bounded failure instead of hanging the suite.
+template<class Cleanup>
+bool CompleteWhileOwnerPinned(Cleanup cleanup)
+{
+	std::promise<void> done;
+	std::future<void> completion = done.get_future();
+	std::thread worker;
+	bool finished;
+	{
+		NativeGameRenderOwnerScope pin;
+		worker = std::thread([&]() {
+			cleanup();
+			done.set_value();
+		});
+		finished = completion.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+	}
+	worker.join();
+	return finished;
+}
+
+int TestLastFrameTicketShutdown()
+{
+	int result = 0;
+	for (bool keepLive : { false, true })
+	{
+		FakeRenderDevice device;
+		NativeW3D2 product;
+		if (product.AttachBackend(&device, device.immediateContext()) != RENDER_RESULT_OK)
+			return result | Check(false, "shutdown ticket fixture attaches the backend");
+		BufferDescriptor descriptor;
+		descriptor.byteCount = 96;
+		descriptor.stride = 32;
+		descriptor.binding = RENDER_BUFFER_VERTEX;
+		descriptor.usage = RENDER_USAGE_DEFAULT;
+		std::unique_ptr<NativeW3DBufferOwner> queued(new NativeW3DBufferOwner);
+		std::unique_ptr<NativeW3DBufferOwner> live(new NativeW3DBufferOwner);
+		GpuHandle transferred, retained;
+		result |= Check(queued->Create(descriptor) == RENDER_RESULT_OK &&
+			queued->AcquireVertexBinding(&transferred) == RENDER_RESULT_OK &&
+			(!keepLive || (live->Create(descriptor) == RENDER_RESULT_OK &&
+				live->AcquireVertexBinding(&retained) == RENDER_RESULT_OK)),
+			"shutdown fixture owns each distinct ticket");
+		result |= Check(CompleteWhileOwnerPinned([&]() { queued.reset(); }) &&
+			product.Renderer().PendingCleanup() == 1 && device.DestroyCount() == 0,
+			"ticket arrives without another frame or explicit cleanup drain");
+		const RenderResult shutdown = product.Shutdown();
+		result |= Check(shutdown == (keepLive ? RENDER_RESULT_FAILED : RENDER_RESULT_OK) &&
+			device.DestroyCount() == 1 && device.lastDestroyed == transferred &&
+			product.Renderer().PendingCleanup() == 0,
+			"shutdown drains the accepted ticket but never consumes an external one");
+		if (keepLive)
+		{
+			result |= Check(product.Resources().IsValid(retained) && device.LiveCount() == 1,
+				"live ticket keeps its exact backend resource after shutdown refusal");
+			live.reset();
+			result |= Check(product.Shutdown() == RENDER_RESULT_OK &&
+				device.DestroyCount() == 2 && device.lastDestroyed == retained,
+				"shutdown retry succeeds after the remaining owner releases its ticket");
+		}
+		result |= Check(device.LiveCount() == 0 && device.isOperational(),
+			"borrowed shutdown preserves the backend without leaking handles");
+	}
+	return result;
+}
+
+int TestPinnedResourceRetirementCpu()
+{
+	const int shutdownResult = TestLastFrameTicketShutdown();
+	int result = shutdownResult | Check(CompleteWhileOwnerPinned([]() {
+		NativeW3DTextureCandidate emptyCandidate;
+		NativeW3DTextureOwner emptyTexture;
+		NativeW3DBufferOwner emptyBuffer;
+	}), "empty facades can die while a command holds the owner pin");
+
+	enum Resource { Candidate, Publication, VertexBuffer };
+	for (Resource kind : { Candidate, Publication, VertexBuffer })
+	for (bool foreign : { false, true })
+	{
+		FakeRenderControl control;
+		control.passMode = control.rigidMode = true;
+		FakeRenderDevice device(true, &control);
+		NativeW3D2 product;
+		if (product.AttachBackend(&device, device.immediateContext()) != RENDER_RESULT_OK)
+			return result | Check(false, "retirement fixture attaches a synchronous backend");
+
+		std::unique_ptr<NativeW3DBufferOwner> buffer;
+		std::unique_ptr<NativeW3DTextureCandidate> candidate;
+		std::unique_ptr<NativeW3DTextureOwner> texture;
+		GpuHandle vertex, index, watched;
+		if (kind == VertexBuffer)
+		{
+			buffer.reset(new NativeW3DBufferOwner);
+			BufferDescriptor descriptor;
+			descriptor.byteCount = 3 * 32;
+			descriptor.stride = 32;
+			descriptor.binding = RENDER_BUFFER_VERTEX;
+			descriptor.usage = RENDER_USAGE_DEFAULT;
+			result |= Check(buffer->Create(descriptor) == RENDER_RESULT_OK &&
+				buffer->AcquireVertexBinding(&vertex) == RENDER_RESULT_OK,
+				"capture uses the initialized ticket-owned vertex buffer");
+			watched = vertex;
+		}
+		else
+		{
+			texture.reset(new NativeW3DTextureOwner);
+			candidate.reset(new NativeW3DTextureCandidate);
+			TextureDescriptor descriptor;
+			descriptor.width = descriptor.height = 4;
+			descriptor.format = RENDER_FORMAT_R8G8B8A8_UNORM;
+			descriptor.binding = RENDER_TEXTURE_SHADER_RESOURCE;
+			descriptor.usage = RENDER_USAGE_DEFAULT;
+			unsigned char pixels[64] = {};
+			TextureSubresourceData data;
+			data.data = pixels; data.rowPitch = 16; data.slicePitch = sizeof(pixels);
+			result |= Check(texture->CreateCandidate(descriptor, &data, 1,
+				candidate.get()) == RENDER_RESULT_OK, "retirement owns a typed candidate");
+			watched = candidate->Handle().resource;
+			if (kind == Publication)
+				result |= Check(texture->PublishCandidate(candidate.get(), 0) == RENDER_RESULT_OK,
+					"retirement transfers the exact ticket to a publication");
+		}
+
+		result |= Check(BeginPassFrame(product, false) == RENDER_RESULT_OK,
+			"retirement opens the actual game frame");
+		if (kind != VertexBuffer)
+		{
+			GameRenderCommand bind = {};
+			bind.type = GAME_RENDER_COMMAND_SET_TEXTURE;
+			bind.resource0.index = watched.index();
+			bind.resource0.generation = watched.generation();
+			result |= Check(product.ExecuteGameRenderCommand(bind) == RENDER_RESULT_OK,
+				"pending draw samples the ticket-owned texture");
+		}
+		result |= Check(QueueBarrierRigidTriangle(product, &vertex, &index) == RENDER_RESULT_OK &&
+			ReadCount(&control.drawCalls) == 0 && product.Resources().IsValid(watched),
+			"one accepted rigid draw is still pending when destruction starts");
+		const unsigned int before = device.DestroyCount();
+		const auto retire = [&]() {
+			if (kind == VertexBuffer) buffer.reset();
+			else if (kind == Publication) texture.reset();
+			else candidate.reset();
+		};
+		if (foreign)
+		{
+			result |= Check(CompleteWhileOwnerPinned(retire) &&
+				product.Renderer().PendingCleanup() == 1 && product.Resources().IsValid(watched) &&
+				device.DestroyCount() == before && ReadCount(&control.drawCalls) == 0,
+				"foreign destructor transfers exactly one ticket without waiting or rendering");
+			unsigned int drained = 0;
+			result |= Check(product.DrainResourceCleanup(0, &drained) == RENDER_RESULT_OK &&
+				drained == 1, "owner drains the transferred ticket after its draw barrier");
+		}
+		else
+		{
+			// Exercise the blocking producer barrier under a foreign query pin.
+			// A try-lock shortcut would skip submission and retire a live input.
+			std::promise<void> pinned;
+			std::future<void> ready = pinned.get_future();
+			std::thread query([&]() {
+				NativeGameRenderOwnerScope pin;
+				pinned.set_value();
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			});
+			result |= Check(ready.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+				"foreign query pins the published game owner");
+			retire();
+			query.join();
+		}
+		result |= Check(device.DestroyCount() == before + 1 && device.lastDestroyed == watched &&
+			device.drawsAtDestroy == 1 && ReadCount(&control.drawCalls) == 1 &&
+			!product.Resources().IsValid(watched) && product.Renderer().PendingCleanup() == 0,
+			"the pending draw executes before exact synchronous or queued retirement");
+		result |= Check(EndHiddenPass(product) == RENDER_RESULT_OK &&
+			(kind == VertexBuffer || product.Resources().Destroy(vertex)) &&
+			product.Resources().Destroy(index) && product.Shutdown() == RENDER_RESULT_OK &&
+			device.LiveCount() == 0 && ReadCount(&control.drawCalls) == 1,
+			"retirement leaves no stranded ticket or duplicate submission");
+	}
 	return result;
 }
 
@@ -3584,6 +3775,8 @@ int TestRawHandlesAcrossFreshBackends()
 
 int main(int argc, char **argv)
 {
+	if (argc == 2 && std::strcmp(argv[1], "--pinned-resource-retirement-cpu") == 0)
+		return TestPinnedResourceRetirementCpu();
 	if (argc == 2 && std::strcmp(argv[1], "--sorted-texture-barriers-cpu") == 0)
 		return TestSortedTextureBarriersCpu();
 	if (argc == 2 && std::strcmp(argv[1], "--sorted-pass-ownership-cpu") == 0)
@@ -3593,6 +3786,7 @@ int main(int argc, char **argv)
 		sizeof(benchmark)) == 1 && benchmark[0] == '1')
 		return BenchmarkThreadedAdjacentBufferPublication();
 	int result = 0;
+	result |= TestPinnedResourceRetirementCpu();
 	result |= TestSortedTextureBarriersCpu();
 	result |= TestSortedPassOwnershipCpu();
 	result |= TestBufferUpdatePreflight();

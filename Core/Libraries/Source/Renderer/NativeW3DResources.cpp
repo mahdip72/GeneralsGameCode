@@ -476,6 +476,24 @@ struct NativeW3DResources::Impl
 	NativeW3DTextureCleanupTicket *cleanupTickets;
 	NativeW3DBufferCleanupTicket *bufferCleanupTickets;
 
+	// A live facade ticket retains this table even after the public registry
+	// disappears. Pin its original state while synchronized with detach. Do
+	// not nest the queue's owner query or the game owner gate under this lock.
+	bool IsCleanupOwnerThread() const
+	{
+		NativeW3DRenderState *snapshot;
+		{
+			ScopedResourceTableLock lock(cleanupLock);
+			snapshot = state;
+			if (snapshot == 0)
+				return false;
+			snapshot->AddRef();
+		}
+		const bool owner = snapshot->IsOwnerThread();
+		snapshot->Release();
+		return owner;
+	}
+
 	~Impl()
 	{
 		// Each ticket owns one table reference, so the final table release can
@@ -2461,6 +2479,20 @@ RenderResult NativeW3DResources::AcquireTextureCleanupTicket(
 	}
 	*ticket = created;
 	return RENDER_RESULT_OK;
+}
+
+bool NativeW3DResources::IsCleanupOwnerThread(
+	const NativeW3DTextureCleanupTicket *ticket)
+{
+	const Impl *impl = ticket == 0 ? 0 : static_cast<const Impl *>(ticket->m_table);
+	return impl != 0 && impl->IsCleanupOwnerThread();
+}
+
+bool NativeW3DResources::IsCleanupOwnerThread(
+	const NativeW3DBufferCleanupTicket *ticket)
+{
+	const Impl *impl = ticket == 0 ? 0 : static_cast<const Impl *>(ticket->m_table);
+	return impl != 0 && impl->IsCleanupOwnerThread();
 }
 
 bool NativeW3DResources::AddTextureTicketReference(

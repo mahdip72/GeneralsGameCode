@@ -179,7 +179,11 @@ RenderResult NativeW3DBufferOwner::Create(
 
 RenderResult NativeW3DBufferOwner::Reset()
 {
-	const RenderResult rigidBarrier = FlushGameRigidDraws();
+	// Both tickets originate from the same binding. A foreign destructor
+	// must be able to transfer them while the render owner holds its pin.
+	const bool onOwner = NativeW3DResources::IsCleanupOwnerThread(
+		m_cleanupTicket != 0 ? m_cleanupTicket : m_deferredCleanupTicket);
+	const RenderResult rigidBarrier = onOwner ? FlushGameRigidDraws() : RENDER_RESULT_OK;
 	// A failed flush has relinquished its unsubmitted prefix and latched the
 	// original draw failure. Cleanup must still reach ordered owner retirement
 	// or the allocation-free ticket queue before a destructor drops this facade.

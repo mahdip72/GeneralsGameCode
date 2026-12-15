@@ -344,6 +344,8 @@ private:
 		NativeW3DTextureCleanupTicket **ticket);
 	RenderResult AcquireTextureCleanupTicket(NativeW3DTextureHandle handle,
 		bool retireOnRelease, NativeW3DTextureCleanupTicket **ticket);
+	static bool IsCleanupOwnerThread(const NativeW3DTextureCleanupTicket *ticket);
+	static bool IsCleanupOwnerThread(const NativeW3DBufferCleanupTicket *ticket);
 	static bool AddTextureTicketReference(NativeW3DTextureCleanupTicket *ticket);
 	static RenderResult ReleaseTextureCleanupTicket(
 		NativeW3DTextureCleanupTicket *ticket);

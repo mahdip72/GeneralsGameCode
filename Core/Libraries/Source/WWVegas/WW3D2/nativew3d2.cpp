@@ -2,6 +2,7 @@
 #include "nativew3d2.h"
 
 #include "Renderer/RenderGameClient.h"
+#include "Renderer/NativeW3DRenderState.h"
 #include "Renderer/ThreadedRenderDevice.h"
 #include "Renderer/LegacyAsyncFramePolicy.h"
 #include "Renderer/GameRigidDrawBatch.h"
@@ -1381,6 +1382,19 @@ rts::render::RenderResult NativeW3D2::Shutdown()
 		lifecycleScope.Publish(0);
 	}
 	m_line3DContext.DrainLine3D();
+	// A foreign facade may have transferred its final ticket after the last
+	// frame. Drain the accepted snapshot while the backend is still usable,
+	// after the draw barrier and any threaded fence. Waiting until renderer
+	// teardown would leave the table blocked by its own queued tickets.
+	// A live or newly arriving ticket still prevents operational shutdown.
+	if (m_renderer.m_state != 0)
+	{
+		unsigned int drained = 0;
+		const rts::render::RenderResult cleanup =
+			m_renderer.m_state->DrainCleanup(0, &drained);
+		if (cleanup != rts::render::RENDER_RESULT_OK)
+			return cleanup;
+	}
 	const rts::render::RenderResult unbindResult =
 		UnbindNativeResourceOwners(&m_resources);
 	if (unbindResult != rts::render::RENDER_RESULT_OK)
