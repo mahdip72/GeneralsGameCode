@@ -220,11 +220,8 @@ def sparse_sample(r, frame):
 
 def rendered_battle_profile(marker):
     expected_keys={"schema","id","roster_contract","phase_contract","units_per_player","total_units"}
-    pairs=KV.findall(marker["_line"])
-    keys=[key for key,_ in pairs]
-    req(len(keys)==len(set(keys)) and set(keys)==expected_keys,
-        "R2 profile identity fields are duplicate, missing, or unknown")
-    value=fields(marker["_line"])
+    value=strict_marker_fields(marker,"R2 profile identity",
+        "RENDERED_BATTLE_BENCHMARK_PROFILE ",expected_keys=expected_keys)
     req(value.get("schema")==R2_PROFILE_SCHEMA,"R2 profile schema mismatch")
     profile_id=value.get("id")
     contract=R2_PROFILE_CONTRACTS.get(profile_id)
@@ -642,14 +639,13 @@ def rendered_battle_rosters(rec, profile):
     req(len(rosters)==8,"expected eight roster lines")
     if profile:
         for marker in rosters:
-            keys=[key for key,_ in KV.findall(marker["_line"])]
-            req(len(keys)==len(set(keys)) and set(keys)==
-                {"slot","faction","team","count","templates","profile_id","roster_contract","unit_type_sequence","ids"},
-                "R2 roster marker fields are duplicate, missing, or unknown")
-            req(marker.get("profile_id")==profile["profile_id"] and
-                marker.get("roster_contract")==profile["roster_contract"],
+            values=strict_marker_fields(marker,"R2 roster marker",
+                "RENDERED_BATTLE_DIAGNOSTIC_ROSTER ",
+                expected_keys={"slot","faction","team","count","templates","profile_id","roster_contract","unit_type_sequence","ids"})
+            req(values.get("profile_id")==profile["profile_id"] and
+                values.get("roster_contract")==profile["roster_contract"],
                 "R2 roster marker identity mismatch")
-            req(marker.get("unit_type_sequence")==profile["unit_type_sequence"],
+            req(values.get("unit_type_sequence")==profile["unit_type_sequence"],
                 "R2 roster unit sequence differs from its immutable profile contract")
         # ME512 geometry already requires the full versioned layout above.
         geometry={}
@@ -723,11 +719,12 @@ def diagnostic(path, ready):
             "measurement_stop":{"phase","frame","tick","qpc","qpc_frequency","complete","warmup_frames","requested_measure_frames","actual_measure_frames","measured_attack_samples","measured_loss_samples","alive0","alive1","attacking","fps_source","profile_id","phase_contract"},
         }
         for phase_name,marker in (("warmup_begin",warm),("measurement_begin",mb),("measurement_stop",ms)):
-            keys=[key for key,_ in KV.findall(marker["_line"])]
+            values=strict_marker_fields(marker,"R2 phase marker",
+                "RENDERED_BATTLE_BENCHMARK_PHASE ")
             expected=phase_keys[phase_name]
-            actual=set(keys)
+            actual=set(values)
             allowed=(expected,expected|RIGID_METRIC_FIELDS) if phase_name in ("warmup_begin","measurement_stop") else (expected,)
-            req(len(keys)==len(set(keys)) and actual in allowed,
+            req(actual in allowed,
                 "R2 phase marker fields are duplicate, missing, or unknown")
             req(marker.get("profile_id")==profile["profile_id"] and
                 marker.get("phase_contract")==profile["phase_contract"],

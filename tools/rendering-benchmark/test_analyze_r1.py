@@ -882,6 +882,69 @@ class VisualCaptureTests(unittest.TestCase):
                 with self.assertRaises(r1.Reject):
                     r1.diagnostic(self.path, self.ready)
 
+    def assert_named_marker_grammar(self, prefix, field, label, key_error):
+        base = self.profile_fixture("combined_arms_256")
+        index = next(i for i, line in enumerate(base) if line.startswith(prefix))
+        token = " " + field + "=combined_arms_256"
+        self.assertIn(token, base[index])
+        cases = (
+            ("attached suffix", lambda line: line.replace(
+                token, " " + field + '="combined_arms_256"x', 1),
+             label + " fields are not whitespace-separated"),
+            ("unmatched quote", lambda line: line.replace(
+                token, " " + field + '="combined_arms_256x', 1),
+             label + " contains an unmatched or malformed quoted value"),
+            ("unparsed suffix", lambda line: line + " garbage",
+             label + " contains a malformed or unparsed suffix"),
+            ("empty duplicate", lambda line: line + " " + field + "=",
+             label + " contains a malformed or unparsed suffix"),
+            ("quoted empty duplicate", lambda line: line.replace(
+                token, " " + field + '=""' + token, 1),
+             label + " contains duplicate fields"),
+            ("unknown field", lambda line: line + " unexpected=1", key_error),
+            ("missing field", lambda line: line.replace(token, "", 1), key_error),
+        )
+        for case, mutate, error in cases:
+            with self.subTest(marker=prefix, case=case):
+                self.lines = list(base)
+                self.lines[index] = mutate(self.lines[index])
+                self.write()
+                with self.assertRaisesRegex(r1.Reject, error):
+                    r1.diagnostic(self.path, self.ready)
+
+    def test_named_profile_rejects_partial_marker_tokens(self):
+        self.assert_named_marker_grammar(
+            "RENDERED_BATTLE_BENCHMARK_PROFILE ", "id", "R2 profile identity",
+            "R2 profile identity fields are missing or unknown")
+
+    def test_named_roster_rejects_partial_marker_tokens(self):
+        self.assert_named_marker_grammar(
+            "RENDERED_BATTLE_DIAGNOSTIC_ROSTER ", "profile_id", "R2 roster marker",
+            "R2 roster marker fields are missing or unknown")
+
+    def test_named_phases_reject_partial_marker_tokens(self):
+        for phase in ("warmup_begin", "measurement_begin", "measurement_stop"):
+            self.assert_named_marker_grammar(
+                "RENDERED_BATTLE_BENCHMARK_PHASE phase=" + phase + " ",
+                "profile_id", "R2 phase marker",
+                "R2 phase marker fields are duplicate, missing, or unknown")
+
+    def test_named_markers_accept_complete_quoted_values(self):
+        self.lines = self.profile_fixture("combined_arms_256")
+        for index, line in enumerate(self.lines):
+            if line.startswith("RENDERED_BATTLE_BENCHMARK_PROFILE "):
+                self.lines[index] = line.replace(
+                    " id=combined_arms_256", ' id="combined_arms_256"', 1)
+            elif line.startswith(("RENDERED_BATTLE_DIAGNOSTIC_ROSTER ",
+                                  "RENDERED_BATTLE_BENCHMARK_PHASE ")):
+                self.lines[index] = line.replace(
+                    " profile_id=combined_arms_256", " profile_id='combined_arms_256'", 1)
+        self.write()
+        fixture = r1.diagnostic(self.path, self.ready)
+        self.assertEqual(fixture["profile_contract"]["profile_id"], "combined_arms_256")
+        self.assertEqual(len(fixture["roster"]), 8)
+        self.assertEqual(fixture["phase"]["measured_frames"], 450)
+
     def test_r2_profile_rejects_unknown_schema_density_and_partial_identity(self):
         base = self.profile_fixture("combined_arms_256")
         profile_index = next(i for i, line in enumerate(base)
