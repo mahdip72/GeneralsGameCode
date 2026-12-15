@@ -200,6 +200,7 @@ private:
 	rts::render::NativeW3DSubmissionSequence m_sortedPassIdentity;
 	bool m_sortedFlushFailed;
 	bool m_sortedBlockedByRigidFailure;
+	bool m_restoreDefaultOnRigidCancel;
 	bool m_sortedReplayActive;
 	bool m_sortedContextRestoreFailed;
 	bool m_debugConsoleDisabled;

@@ -76,6 +76,7 @@ struct FakeRenderControl
 	bool rigidMode;
 	volatile long failDraw;
 	volatile long failDrawOnCall;
+	RenderResult failDrawResult = RENDER_RESULT_FAILED;
 	volatile long drawCalls;
 	volatile long failTargetOnCall;
 	volatile long targetCalls;
@@ -200,7 +201,7 @@ public:
 		{
 			const long call = InterlockedIncrement(&m_control->drawCalls);
 			if (IsSet(&m_control->failDraw) || call == ReadCount(&m_control->failDrawOnCall))
-				return RENDER_RESULT_FAILED;
+				return m_control->failDrawResult;
 			m_control->draws.push_back(Observation());
 		}
 		return m_frameOpen ? RENDER_RESULT_OK : RENDER_RESULT_INVALID_ARGUMENT;
@@ -1914,6 +1915,101 @@ int TestSortedTextureBarriersCpu()
 	return result;
 }
 
+int TestRigidTargetRestoreCpu()
+{
+	int result = 0;
+	enum Repair { Direct, Retry, AfterCancel };
+	for (Repair repair : { Direct, Retry, AfterCancel })
+	{
+		const bool retained = repair != Direct;
+		ResetTrackedLegacyState();
+		FakeRenderControl control;
+		control.passMode = control.rigidMode = true;
+		control.failDrawResult = RENDER_RESULT_OUT_OF_MEMORY;
+		FakeRenderDevice device(true, &control);
+		NativeW3D2 product;
+		TextureDescriptor descriptor;
+		descriptor.width = descriptor.height = 4;
+		descriptor.format = RENDER_FORMAT_R8G8B8A8_UNORM;
+		descriptor.binding = RENDER_TEXTURE_RENDER_TARGET | RENDER_TEXTURE_SHADER_RESOURCE;
+		descriptor.usage = RENDER_USAGE_DEFAULT;
+		GpuHandle vertex, index;
+		RenderTargetBinding custom;
+		custom.useBackBufferColor = false;
+		custom.hasColor = true;
+		const RenderViewport viewport(0, 0, 4, 4, 0, 1);
+		result |= Check(product.AttachBackend(&device, device.immediateContext()) == RENDER_RESULT_OK &&
+			product.Resources().CreateTexture(descriptor, 0, 0, &custom.color.resource) == RENDER_RESULT_OK &&
+			BeginPassFrame(product, false) == RENDER_RESULT_OK &&
+			SelectPassTarget(product, custom) == RENDER_RESULT_OK &&
+			product.ActiveRenderTargetKind() == GAME_RENDER_TARGET_TEXTURE &&
+			(!retained || QueuePassTriangle(product, 51, 1) == RENDER_RESULT_OK) &&
+			QueueBarrierRigidTriangle(product, &vertex, &index) == RENDER_RESULT_OK &&
+			ReadCount(&control.drawCalls) == 0, "custom pass holds an eligible rigid singleton");
+
+		InterlockedExchange(&control.failDrawOnCall, 1);
+		if (retained)
+		{
+			// A separate backend refusal must not commit the restore or replace
+			// the first draw error. Retry only the binding with the latch set.
+			const long calls = ReadCount(&control.targetCalls);
+			InterlockedExchange(&control.failTargetOnCall, calls + 1);
+			result |= Check(SelectPassTarget(product, RenderTargetBinding()) == control.failDrawResult &&
+				ReadCount(&control.targetCalls) == calls + 1 &&
+				product.ActiveRenderTargetKind() == GAME_RENDER_TARGET_TEXTURE,
+				"rejected default binding preserves the original rigid error and target");
+		}
+		if (repair != AfterCancel)
+		{
+			const long before = ReadCount(&control.targetCalls);
+			result |= Check(SelectPassTarget(product, RenderTargetBinding()) == control.failDrawResult &&
+				ReadCount(&control.targetCalls) == before + 1 &&
+				product.ActiveRenderTargetKind() == GAME_RENDER_TARGET_BACK_BUFFER,
+				"failed rigid draw still restores the default target before End");
+		}
+		const long restored = ReadCount(&control.targetCalls);
+		result |= Check(SelectPassTarget(product, custom) == control.failDrawResult &&
+			ReadCount(&control.targetCalls) == restored && ReadCount(&control.drawCalls) == 1 &&
+			control.draws.empty(), "failed frame rejects custom output without retrying draws");
+		result |= Check(product.Resources().Destroy(custom.color.resource) == !retained,
+			"only a retained sorted pass keeps the old target pinned");
+		GameRenderCommand end = {};
+		end.type = GAME_RENDER_COMMAND_END_RENDER;
+		end.value0 = 1;
+		result |= Check(product.ExecuteGameRenderCommand(end) == control.failDrawResult &&
+			!product.Renderer().IsFrameOpen() && ReadCount(&control.endCalls) == 1 &&
+			ReadCount(&control.presentCalls) == 0 && ReadCount(&control.drawCalls) == 1,
+			"target repair preserves the first error and cancels exactly once");
+		result |= Check(product.ActiveRenderTargetKind() == GAME_RENDER_TARGET_BACK_BUFFER &&
+			ReadCount(&control.targetCalls) == restored,
+			"cancel adopts a refused default restore without issuing another draw or bind");
+
+		const size_t prefix = retained ? 1 : 0;
+		result |= Check(BeginPassFrame(product, true) == RENDER_RESULT_OK &&
+			control.clears.size() == 1 && control.clears[0].target.useBackBufferColor &&
+			control.clears[0].target.useBackBufferDepth && control.drawsBeforeClear == prefix &&
+			control.draws.size() == prefix &&
+			(!retained || IsPassDraw(control.draws[0], 51, custom.color.resource, viewport)),
+			"next Begin clears the back buffer after any retained custom draw");
+		if (retained)
+			result |= Check(product.Resources().Destroy(custom.color.resource),
+				"replayed pass releases its old target");
+		if (result == 0)
+			result |= Check(QueuePassTriangle(product, 52, 2) == RENDER_RESULT_OK &&
+				EndHiddenPass(product) == RENDER_RESULT_OK && control.draws.size() == prefix + 1 &&
+				IsPassDraw(control.draws.back(), 52, GpuHandle(), viewport) &&
+				ReadCount(&control.drawCalls) == (retained ? 3 : 2),
+				"next frame draws on the back buffer without replaying the rigid singleton");
+		if (product.Renderer().IsFrameOpen()) (void)EndHiddenPass(product);
+		result |= Check(product.Resources().Destroy(vertex) && product.Resources().Destroy(index) &&
+			product.Shutdown() == RENDER_RESULT_OK && device.LiveCount() == 0,
+			"target repair releases all resources");
+		if (result != 0) break;
+	}
+	ResetTrackedLegacyState();
+	return result;
+}
+
 int TestSortedPassesAfterRigidFailureCpu()
 {
 	int result = 0;
@@ -1980,7 +2076,9 @@ int TestSortedPassesAfterRigidFailureCpu()
 
 int TestSortedPassOwnershipCpu()
 {
-	int result = TestSortedPassesAfterRigidFailureCpu();
+	int result = TestRigidTargetRestoreCpu();
+	if (result != 0) return result;
+	result = TestSortedPassesAfterRigidFailureCpu();
 	if (result != 0) return result;
 	result = TestDeferredNativePassAdmissionsCpu();
 	if (result != 0) return result;

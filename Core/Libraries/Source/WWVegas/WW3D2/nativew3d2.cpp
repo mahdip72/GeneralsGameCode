@@ -609,6 +609,7 @@ NativeW3D2::NativeW3D2() : m_resourceHost(256), m_resources(4096),
 	m_gameRenderTargetBinding(),
 	m_gameViewport(), m_gameViewportValid(false), m_sortedPassIdentity(1),
 	m_sortedFlushFailed(false), m_sortedBlockedByRigidFailure(false),
+	m_restoreDefaultOnRigidCancel(false),
 	m_sortedReplayActive(false), m_sortedContextRestoreFailed(false),
 	m_debugConsoleDisabled(false), m_gameFailure(), m_deferredFailure(),
 	m_deferredFailureSequence(0), m_recoveredFailureSequence(0),
@@ -881,7 +882,7 @@ rts::render::RenderResult NativeW3D2::ReplaceBackendContext(
 		m_nativeSortingRenderer.Clear();
 		m_gameViewportValid = false;
 		m_sortedPassIdentity = 1;
-		m_sortedFlushFailed = m_sortedBlockedByRigidFailure = false;
+		m_sortedFlushFailed = m_sortedBlockedByRigidFailure = m_restoreDefaultOnRigidCancel = false;
 		m_sortedReplayActive = m_sortedContextRestoreFailed = false;
 		m_gameRenderTargetBinding = rts::render::RenderTargetBinding();
 		m_activeRenderTargetKind =
@@ -1244,7 +1245,7 @@ rts::render::RenderResult NativeW3D2::RecoverOwnedDevice()
 	m_nativeSortingRenderer.Clear();
 	m_gameViewportValid = false;
 	m_sortedPassIdentity = 1;
-	m_sortedFlushFailed = m_sortedBlockedByRigidFailure = false;
+	m_sortedFlushFailed = m_sortedBlockedByRigidFailure = m_restoreDefaultOnRigidCancel = false;
 	m_sortedReplayActive = m_sortedContextRestoreFailed = false;
 	m_gameResourcesOperational = false;
 	m_activeRenderTargetKind = rts::render::GAME_RENDER_TARGET_UNKNOWN;
@@ -1374,7 +1375,7 @@ rts::render::RenderResult NativeW3D2::Shutdown()
 	m_nativeSortingRenderer.Clear();
 	m_gameViewportValid = false;
 	m_sortedPassIdentity = 1;
-	m_sortedFlushFailed = m_sortedBlockedByRigidFailure = false;
+	m_sortedFlushFailed = m_sortedBlockedByRigidFailure = m_restoreDefaultOnRigidCancel = false;
 	m_sortedReplayActive = m_sortedContextRestoreFailed = false;
 	m_gameFailure.reset();
 	m_deferredFailure = rts::render::RenderFrameOutcome();
@@ -1491,7 +1492,18 @@ rts::render::RenderResult NativeW3D2::FinishGameRenderFrame(bool capture,
 		// the consumed batch latch. End and the frame outcome keep the failure.
 		if (!m_renderer.IsFrameOpen() && m_renderer.CurrentThreadedFrameSequence() == 0 &&
 			!m_rigidDrawBatch.Emitting() && m_rigidDrawBatch.Count() == 0)
+		{
 			m_rigidDrawBatch.Abandon();
+			// A refused default restore must leave the active binding intact
+			// until cancellation. With no frame open the validated request is
+			// logical only. Begin binds it after replaying any retained passes.
+			if (m_restoreDefaultOnRigidCancel)
+			{
+				m_gameRenderTargetBinding = rts::render::RenderTargetBinding();
+				m_activeRenderTargetKind = rts::render::GAME_RENDER_TARGET_BACK_BUFFER;
+				m_restoreDefaultOnRigidCancel = false;
+			}
+		}
 		return FirstNativeThreadedFailure(rigidBarrier, cancelled);
 	}
 	using namespace rts::render;
@@ -1709,11 +1721,13 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 	if (command.type == GAME_RENDER_COMMAND_BEGIN_RENDER &&
 		!m_renderer.IsFrameOpen() && m_rigidDrawBatch.Count() == 0)
 		m_rigidDrawBatch.Abandon();
+	RenderResult rigidResult = RENDER_RESULT_OK;
 	if (!RigidCommandMayPrepareLogicalState(command.type) &&
 		command.type != GAME_RENDER_COMMAND_COPY_ACTIVE_TARGET_TO_TEXTURE)
 	{
-		const RenderResult rigidResult = FlushNativeGameRigidDraws(*this);
+		rigidResult = FlushNativeGameRigidDraws(*this);
 		if (rigidResult != RENDER_RESULT_OK &&
+			command.type != GAME_RENDER_COMMAND_SET_RENDER_TARGET &&
 			command.type != GAME_RENDER_COMMAND_END_RENDER &&
 			command.type != GAME_RENDER_COMMAND_END_TEXTURE_RENDER_PASS &&
 			command.type != GAME_RENDER_COMMAND_FLIP_RENDERER) return rigidResult;
@@ -2813,10 +2827,13 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 			if (validationResult != RENDER_RESULT_OK)
 			{
 				RecordGameFailure(validationResult, __FUNCTION__, __LINE__);
-				return validationResult;
+				return FirstNativeThreadedFailure(rigidResult, validationResult);
 			}
-			RenderResult pendingResult = RENDER_RESULT_OK;
-			if (m_renderer.IsFrameOpen() && !m_nativeSortingRenderer.Empty())
+			// A failed rigid prefix is consumed. Leave its sorted passes and
+			// their target pins for the next Begin, before the clear.
+			RenderResult pendingResult = rigidResult;
+			if (pendingResult == RENDER_RESULT_OK && m_renderer.IsFrameOpen() &&
+				!m_nativeSortingRenderer.Empty())
 				pendingResult = FlushGameSortedTriangles();
 			// Restoration must still run after failure. A new custom output may
 			// not overwrite an unfinished pass, but default restoration is repair.
@@ -2830,19 +2847,27 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 					m_renderer.SetRenderTargetsExternal(requestedBinding);
 				if (result != RENDER_RESULT_OK)
 				{
+					if (rigidResult != RENDER_RESULT_OK &&
+						m_activeRenderTargetKind == GAME_RENDER_TARGET_TEXTURE)
+						m_restoreDefaultOnRigidCancel = true;
 					RecordGameFailure(result, __FUNCTION__, __LINE__);
-					return result;
+					return FirstNativeThreadedFailure(pendingResult, result);
 				}
 			}
 			// Update the logical state only after descriptor validation and, when a
-			// frame is open, after the backend transition succeeded. A failed request
-			// therefore leaves the previous target available for the next BeginFrame.
+			// frame is open, after the backend transition succeeded. A successful
+			// explicit selection supersedes any deferred default restoration.
+			m_restoreDefaultOnRigidCancel = false;
 			m_gameRenderTargetBinding = requestedBinding;
 			m_activeRenderTargetKind =
 				(!requestedBinding.useBackBufferColor ||
 				 !requestedBinding.useBackBufferDepth) ?
 				GAME_RENDER_TARGET_TEXTURE : GAME_RENDER_TARGET_BACK_BUFFER;
 			m_sortedContextRestoreFailed = false;
+			// Repair does not open another pass in a cancelled frame. End
+			// owns the rigid failure latch and Begin advances the identity.
+			if (rigidResult != RENDER_RESULT_OK)
+				return rigidResult;
 			const RenderResult identityResult = AdvanceSortedPassIdentity();
 			if (identityResult != RENDER_RESULT_OK)
 				RecordGameFailure(identityResult, __FUNCTION__, __LINE__);

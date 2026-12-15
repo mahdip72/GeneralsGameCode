@@ -911,8 +911,16 @@ Bool ScreenCrossFadeFilter::postRender(FilterModes mode, Coord2D &scrollDelta,Bo
 		//don't render anything to frame buffer because we still need to draw the new scene
 		//that we're fading into.  Okay to render on the next call.
 		m_skipRender = false;
+		tex = W3DShaderManager::endRenderToTexture();
+#if defined(_WIN64)
+		if (!tex)
+		{
+			doExtraRender = FALSE;
+			reset();
+			return false;
+		}
+#endif
 		doExtraRender = TRUE;
-		tex =	W3DShaderManager::endRenderToTexture();
 		return true;
 	}
 
@@ -3009,6 +3017,17 @@ void W3DShaderManager::drawViewport(Int color)
 		GAME_VERTEX_XYZRHW | GAME_VERTEX_DIFFUSE | GAME_VERTEX_TEX1);
 }
 
+static void ReleaseInactiveFilterTarget(TextureClass *&texture)
+{
+#if defined(_WIN64)
+	// A backend refusal can leave the output bound. Keep its owner alive
+	// until shader shutdown or reinitialization, but never expose it to filters.
+	if (!rts::render::IsGameRenderTargetOperational() || rts::render::IsGameRenderingToTexture())
+		return;
+#endif
+	REF_PTR_RELEASE(texture);
+}
+
 // W3DShaderManager::startRenderToTexture =======================================================
 /** Starts rendering to a texture.
  */
@@ -3018,17 +3037,24 @@ void W3DShaderManager::startRenderToTexture()
 	DEBUG_ASSERTCRASH(!m_renderingToTexture, ("Already rendering to texture - cannot nest calls."));
 
 	if (m_renderingToTexture || !canRenderToTexture()) return;
+#if defined(_WIN64)
+	// The backend can bind the output before publishing its texture fails.
+	const bool selected = rts::render::SetGameRenderTargetChecked(m_renderTexture, nullptr, true) ==
+		rts::render::RENDER_RESULT_OK;
+#else
 	rts::render::SetGameRenderTarget(m_renderTexture, nullptr, true);
+	const bool selected = true;
+#endif
 
 	// A rejected target is latched off for this device lifetime.  Restore the
 	// default target before releasing the publication so an optional filter can
 	// never leave the frame pointed at an invalid resource.
-	if (!rts::render::IsGameRenderingToTexture())
+	if (!selected || !rts::render::IsGameRenderingToTexture())
 	{
 		rts::render::SetGameRenderTarget(nullptr, nullptr, true);
 		m_renderingToTexture = false;
 		m_renderTargetAvailable = false;
-		REF_PTR_RELEASE(m_renderTexture);
+		ReleaseInactiveFilterTarget(m_renderTexture);
 		return;
 	}
 
@@ -3065,7 +3091,7 @@ void W3DShaderManager::startRenderToTexture()
 				rts::render::SetGameRenderTarget(nullptr, nullptr, true);
 				m_renderingToTexture = false;
 				m_renderTargetAvailable = false;
-				REF_PTR_RELEASE(m_renderTexture);
+				ReleaseInactiveFilterTarget(m_renderTexture);
 			}
 		}
 	}
@@ -3080,8 +3106,16 @@ TextureClass *W3DShaderManager::endRenderToTexture()
 	DEBUG_ASSERTCRASH(m_renderingToTexture, ("Not rendering to texture."));
 	if (!m_renderingToTexture) return nullptr;
 	TextureClass *texture = m_renderTexture;
-	rts::render::SetGameRenderTarget(nullptr, nullptr, true);	//restore original render target
-	if (!rts::render::IsGameRenderingToTexture())
+#if defined(_WIN64)
+	// Restoring the back buffer can succeed even when the draw failed.
+	// Never sample that incomplete output, including on a later crossfade.
+	const bool complete = rts::render::SetGameRenderTargetChecked(nullptr, nullptr, true) ==
+		rts::render::RENDER_RESULT_OK;
+#else
+	rts::render::SetGameRenderTarget(nullptr, nullptr, true);
+	const bool complete = true;
+#endif
+	if (complete && !rts::render::IsGameRenderingToTexture())
 	{
 		//assume render target texture will be in stage 0.  Most hardware has "conditional" support for
 		//non-power-of-2 textures so we must force some required states:
@@ -3096,12 +3130,10 @@ TextureClass *W3DShaderManager::endRenderToTexture()
 		return texture;
 	}
 
-	// Restoring the default target failed.  Do not return a texture that may
-	// still be bound as an active target; disable this optional path until the
-	// next renderer initialization.
+	// Disable the failed filter output until the next renderer initialization.
 	m_renderingToTexture = false;
 	m_renderTargetAvailable = false;
-	REF_PTR_RELEASE(m_renderTexture);
+	ReleaseInactiveFilterTarget(m_renderTexture);
 	return nullptr;
 }
 
@@ -3110,7 +3142,7 @@ textures.  Used mostly for cross-fading effects that need an unmodified version 
 was applied.  NOTE: This texture does not survive device reset.. so quit effect on reset!*/
 TextureClass *W3DShaderManager::getRenderTexture()
 {
-	return m_renderTexture;
+	return m_renderTargetAvailable ? m_renderTexture : nullptr;
 }
 
 enum GraphicsVenderID CPP_11(: Int)
