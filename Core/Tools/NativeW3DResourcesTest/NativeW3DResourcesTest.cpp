@@ -1298,6 +1298,62 @@ bool CompleteWhileOwnerPinned(Cleanup cleanup)
 	return finished;
 }
 
+int TestRigidBatchOwnerCpu()
+{
+	int result = 0;
+	enum Boundary { Begin, Display, Replace };
+	for (Boundary boundary : { Begin, Display, Replace })
+	{
+		ResetTrackedLegacyState();
+		FakeRenderControl control;
+		control.passMode = control.rigidMode = true;
+		FakeRenderDevice device(true, &control);
+		IRenderContext *context = device.immediateContext();
+		NativeW3D2 product;
+		if (product.AttachBackend(&device, context) != RENDER_RESULT_OK)
+			return result | Check(false, "rigid boundary fixture attaches the owner");
+
+		GpuHandle vertex, index;
+		InterlockedExchange(&control.failDrawOnCall, 1);
+		const bool queued = BeginPassFrame(product, false) == RENDER_RESULT_OK &&
+			QueueBarrierRigidTriangle(product, &vertex, &index) == RENDER_RESULT_OK;
+		// Close the raw frame without consuming the aggregate's failure latch.
+		// The next *owner* boundary can now retire that latch.
+		const RenderResult flushed = product.FlushGameRigidDraws();
+		const RenderResult ended = product.Renderer().EndFrame(false);
+		const bool latched = queued && flushed == RENDER_RESULT_FAILED &&
+			ended == RENDER_RESULT_FAILED && !product.Renderer().IsFrameOpen() &&
+			product.FlushGameRigidDraws() == RENDER_RESULT_FAILED;
+		result |= Check(latched, "closed frame retains a failed singleton draw");
+		if (latched)
+		{
+			RenderResult rejected = RENDER_RESULT_OK;
+			std::thread worker([&]() {
+				if (boundary == Begin) rejected = BeginPassFrame(product, false);
+				else if (boundary == Display) rejected = product.BeginGameDisplayIteration();
+				else rejected = product.ReplaceBackendContext(context);
+			});
+			worker.join();
+			result |= Check(rejected == RENDER_RESULT_INVALID_ARGUMENT,
+				"foreign frame or context change is rejected");
+			result |= Check(product.FlushGameRigidDraws() == RENDER_RESULT_FAILED,
+				boundary == Begin ? "foreign Begin preserves the rigid failure" :
+				boundary == Display ? "foreign display preserves the rigid failure" :
+				"foreign context replacement preserves the rigid failure");
+			result |= Check(product.BeginGameDisplayIteration() == RENDER_RESULT_OK &&
+				product.FlushGameRigidDraws() == RENDER_RESULT_OK &&
+				ReadCount(&control.drawCalls) == 1 && ReadCount(&control.presentCalls) == 0,
+				"owner retires the failure without replay or presentation");
+		}
+		if (vertex.isValid()) result |= Check(product.Resources().Destroy(vertex), "release boundary vertex");
+		if (index.isValid()) result |= Check(product.Resources().Destroy(index), "release boundary index");
+		result |= Check(product.Shutdown() == RENDER_RESULT_OK && device.LiveCount() == 0,
+			"rigid boundary fixture releases its resources");
+	}
+	ResetTrackedLegacyState();
+	return result;
+}
+
 int TestRigidUnlockFailureCpu()
 {
 	// Use the synchronous backend so the draw fails inside the first Unlock.
@@ -3909,6 +3965,8 @@ int TestRawHandlesAcrossFreshBackends()
 
 int main(int argc, char **argv)
 {
+	if (argc == 2 && std::strcmp(argv[1], "--rigid-batch-owner-cpu") == 0)
+		return TestRigidBatchOwnerCpu();
 	if (argc == 2 && std::strcmp(argv[1], "--rigid-unlock-failure-cpu") == 0)
 		return TestRigidUnlockFailureCpu();
 	if (argc == 2 && std::strcmp(argv[1], "--pinned-resource-retirement-cpu") == 0)
@@ -3922,6 +3980,7 @@ int main(int argc, char **argv)
 		sizeof(benchmark)) == 1 && benchmark[0] == '1')
 		return BenchmarkThreadedAdjacentBufferPublication();
 	int result = 0;
+	result |= TestRigidBatchOwnerCpu();
 	result |= TestRigidUnlockFailureCpu();
 	result |= TestPinnedResourceRetirementCpu();
 	result |= TestSortedTextureBarriersCpu();

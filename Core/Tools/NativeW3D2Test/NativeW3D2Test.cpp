@@ -15,6 +15,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <thread>
 #include <windows.h>
 
 namespace rts
@@ -128,6 +129,14 @@ public:
 	static unsigned int PendingRigidDraws(const NativeW3D2 *owner)
 	{
 		return owner->m_rigidDrawBatch.Count();
+	}
+
+	static bool HasRigidHint(const NativeW3D2 *owner, bool enabled,
+		const void *geometry, const void *category)
+	{
+		return owner->m_rigidHintEnabled == enabled &&
+			owner->m_rigidGeometry == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(geometry)) &&
+			owner->m_rigidCategory == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(category));
 	}
 
 	static bool HasShadowBindings(const NativeW3D2 *owner, GpuHandle vb,
@@ -1397,6 +1406,28 @@ int TestPinnedOwnedRecoveryFailure(HWND window)
 			RENDER_RESULT_INVALID_ARGUMENT && !owner.Renderer().IsFrameOpen() &&
 			NativeW3DRecoveryTestAccess::ServiceCompletions(&owner) == RENDER_RESULT_OK,
 			"next command and poll observe detached state without a stale device borrow");
+	}
+	result |= Check(!owner.Renderer().HasBackendState() &&
+		owner.Resources().IsOwnerThread() &&
+		GetGameRenderClientNativeOwner() == &owner,
+		"terminal recovery retains its published owner and attached resource state");
+	// The command pin above has been released. The original owner thread waits
+	// for the worker before inspecting the result or touching the aggregate.
+	ShutdownRequest foreignShutdown = { &owner, RENDER_RESULT_OK };
+	HANDLE shutdownThread = CreateThread(0, 0, ShutdownFromWorker,
+		&foreignShutdown, 0, 0);
+	result |= Check(shutdownThread != 0,
+		"terminal recovery starts an off-owner shutdown probe");
+	if (shutdownThread != 0)
+	{
+		WaitForSingleObject(shutdownThread, INFINITE);
+		CloseHandle(shutdownThread);
+		result |= Check(foreignShutdown.result == RENDER_RESULT_INVALID_ARGUMENT,
+			"terminal recovery rejects off-owner shutdown");
+		result |= Check(GetGameRenderClientNativeOwner() == &owner,
+			"rejected off-owner shutdown preserves owner publication");
+		result |= Check(owner.Resources().IsOwnerThread(),
+			"rejected off-owner shutdown preserves the attached resource state");
 	}
 	(void)extraRegistry.Shutdown();
 	(void)owner.Shutdown();
@@ -3788,6 +3819,85 @@ int TestOffOwnerAggregatePublication(HWND window)
 }
 
 
+// The owner is idle while each foreign call runs; join before reading either
+// the result or the hint. Re-arm after the first probe so a failed Begin does
+// not mask an independently broken End.
+int TestRigidDrawScopeOwnerThread(HWND window)
+{
+	using namespace rts::render;
+	NativeW3D2 owner;
+	NativeW3DRendererDescriptor descriptor;
+	descriptor.width = descriptor.height = 64;
+	descriptor.enableVsync = false;
+	descriptor.allowSoftwareFallback = true;
+	const RenderResult initialized = owner.Initialize(window, descriptor);
+	if (initialized == RENDER_RESULT_UNSUPPORTED) return 77;
+	if (initialized != RENDER_RESULT_OK)
+		return Check(false, "rigid scope fixture initializes production owner");
+	if (!owner.Renderer().SupportsRigidInstancing())
+	{
+		const RenderResult shutdown = owner.Shutdown();
+		if (shutdown != RENDER_RESULT_OK)
+			return Check(false, "unsupported rigid scope fixture shuts down");
+		std::fprintf(stderr, "SKIP: rigid instancing unavailable for owner scope probe\n");
+		return 77;
+	}
+	const RenderResult frame = owner.Renderer().BeginFrame();
+	if (frame != RENDER_RESULT_OK)
+	{
+		(void)owner.Shutdown();
+		return Check(false, "rigid scope fixture opens a frame");
+	}
+
+	int geometry = 0, category = 0, foreignGeometry = 0, foreignCategory = 0;
+	int result = Check(owner.Resources().IsOwnerThread() &&
+		owner.BeginGameRigidDrawScope(&geometry, &category) == RENDER_RESULT_OK &&
+		NativeW3DRecoveryTestAccess::HasRigidHint(&owner, true, &geometry, &category),
+		"owner opens a valid rigid hint");
+	RenderResult foreignBegin = RENDER_RESULT_OK;
+	bool beginJoined = false;
+	try
+	{
+		std::thread worker([&]() {
+			foreignBegin = owner.BeginGameRigidDrawScope(&foreignGeometry, &foreignCategory);
+		});
+		worker.join();
+		beginJoined = true;
+	}
+	catch (...) {}
+	result |= Check(beginJoined && foreignBegin == RENDER_RESULT_UNSUPPORTED &&
+		NativeW3DRecoveryTestAccess::HasRigidHint(&owner, true, &geometry, &category),
+		"foreign Begin is rejected without changing the active owner hint");
+
+	result |= Check(owner.BeginGameRigidDrawScope(&geometry, &category) == RENDER_RESULT_OK &&
+		NativeW3DRecoveryTestAccess::HasRigidHint(&owner, true, &geometry, &category),
+		"owner reopens the rigid hint before the foreign End probe");
+	bool endJoined = false;
+	try
+	{
+		std::thread worker([&]() { owner.EndGameRigidDrawScope(); });
+		worker.join();
+		endJoined = true;
+	}
+	catch (...) {}
+	result |= Check(endJoined &&
+		NativeW3DRecoveryTestAccess::HasRigidHint(&owner, true, &geometry, &category),
+		"foreign End leaves the active owner hint untouched");
+	owner.EndGameRigidDrawScope();
+	result |= Check(NativeW3DRecoveryTestAccess::HasRigidHint(&owner, false, 0, 0),
+		"owner End clears the rigid hint and its identities");
+
+	const RenderResult end = owner.Renderer().EndFrame(false);
+	const RenderResult finalized = end == RENDER_RESULT_OK ?
+		owner.Renderer().FinalizeEndedFrame(false) : end;
+	const RenderResult drained = owner.Renderer().DrainThreaded();
+	result |= Check(end == RENDER_RESULT_OK && finalized == RENDER_RESULT_OK &&
+		drained == RENDER_RESULT_OK, "rigid scope fixture closes its frame");
+	result |= Check(owner.Shutdown() == RENDER_RESULT_OK,
+		"rigid scope fixture shuts down");
+	return result;
+}
+
 int TestCompactShadowVolumeCommand(HWND window)
 {
 	using namespace rts::render;
@@ -4706,6 +4816,15 @@ int main(int argc, char **argv)
 		DestroyWindow(window);
 		return shadowResult;
 	}
+	if (argc == 2 && std::strcmp(argv[1], "--rigid-scope-owner-thread") == 0)
+	{
+		const int scopeResult = TestRigidDrawScopeOwnerThread(window);
+		DestroyWindow(window);
+		return scopeResult;
+	}
+	const int scopeResult = TestRigidDrawScopeOwnerThread(window);
+	if (scopeResult == 77) skipped = true;
+	else result |= scopeResult;
 	// Keep the owned/borrowed threaded lifecycle fixture independent from the
 	// longer native contract sequence below. Earlier negative assertions in the
 	// latter must not suppress coverage for capture ordering, failed clear

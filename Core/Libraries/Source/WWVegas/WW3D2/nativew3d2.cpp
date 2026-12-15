@@ -545,9 +545,11 @@ NativeW3D2::NativeShaderEntry::NativeShaderEntry() : live(false),
 rts::render::RenderResult NativeW3D2::BeginGameRigidDrawScope(
 	const void *geometry, const void *category)
 {
+	if (!m_resources.IsOwnerThread())
+		return rts::render::RENDER_RESULT_UNSUPPORTED;
 	m_rigidHintEnabled = false;
-	if (!IsOperational() || !m_resources.IsOwnerThread() ||
-		!m_renderer.IsFrameOpen() || !m_renderer.SupportsRigidInstancing() ||
+	if (!IsOperational() || !m_renderer.IsFrameOpen() ||
+		!m_renderer.SupportsRigidInstancing() ||
 		m_rigidContextEpoch == ~static_cast<uint64_t>(0))
 		return rts::render::RENDER_RESULT_UNSUPPORTED;
 	if (geometry == 0 || category == 0)
@@ -560,6 +562,9 @@ rts::render::RenderResult NativeW3D2::BeginGameRigidDrawScope(
 
 void NativeW3D2::EndGameRigidDrawScope()
 {
+	// Teardown can close rendering before the owner retires its hint.
+	if (!m_resources.IsOwnerThread())
+		return;
 	m_rigidHintEnabled = false;
 	m_rigidGeometry = 0;
 	m_rigidCategory = 0;
@@ -728,7 +733,6 @@ rts::render::RenderResult NativeW3D2::Initialize(void *window,
 		m_renderer.Shutdown();
 		return rts::render::RENDER_RESULT_INVALID_ARGUMENT;
 	}
-	m_renderer.m_recoveryResources = &m_resources;
 	m_deferredFailure = rts::render::RenderFrameOutcome();
 	m_deferredFailureSequence = 0;
 	m_recoveredFailureSequence = 0;
@@ -747,6 +751,7 @@ rts::render::RenderResult NativeW3D2::Initialize(void *window,
 		m_renderer.Shutdown();
 		return rts::render::RENDER_RESULT_INVALID_ARGUMENT;
 	}
+	m_renderer.m_recoveryResources = &m_resources;
 	ownerLifecycleScope.Publish(this);
 	rts::render::NativeLine3DSubmitterLifecycleScope lineLifecycleScope;
 	lineLifecycleScope.Publish(&m_line3DContext);
@@ -833,7 +838,8 @@ rts::render::RenderResult NativeW3D2::ReplaceBackendContext(
 	rts::render::IRenderContext *context)
 {
 	if (rts::render::IsNativeGameRenderOwnerPinnedByCurrentThread() ||
-		!m_borrowedBackend || context == 0 || m_renderer.IsFrameOpen())
+		!m_resources.IsOwnerThread() || !m_borrowedBackend ||
+		context == 0 || m_renderer.IsFrameOpen())
 	{
 		return rts::render::RENDER_RESULT_INVALID_ARGUMENT;
 	}
@@ -1312,7 +1318,10 @@ rts::render::RenderResult NativeW3D2::Shutdown()
 		// still executing and leave the caller dereferencing detached state.
 		return rts::render::RENDER_RESULT_INVALID_ARGUMENT;
 	}
-	if (m_renderer.HasBackendState() && !m_resources.IsOwnerThread())
+	// Failed owned recovery can detach the renderer while its resource
+	// table is still bound. Only a fully detached aggregate has no owner.
+	if ((m_renderer.HasBackendState() || m_renderer.m_recoveryResources == &m_resources) &&
+		!m_resources.IsOwnerThread())
 	{
 		// Do not bind/cancel/unpublish anything from an arbitrary thread.  The
 		// resource state and all backend interfaces are owned by the render thread.
@@ -1688,6 +1697,8 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 		*static_cast<NativeW3DGpuContentLease *>(command.output) =
 			NativeW3DGpuContentLease();
 	}
+	if (!m_resources.IsOwnerThread())
+		return RENDER_RESULT_INVALID_ARGUMENT;
 	if (command.type == GAME_RENDER_COMMAND_BEGIN_RENDER &&
 		!m_renderer.IsFrameOpen() && m_rigidDrawBatch.Count() == 0)
 		m_rigidDrawBatch.Abandon();
@@ -1713,8 +1724,7 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 
 	if (command.type == GAME_RENDER_COMMAND_INVALID ||
 		!IsWellFormedGameHandle(command.resource0) ||
-		!IsWellFormedGameHandle(command.resource1) ||
-		!IsOperational() || !m_resources.IsOwnerThread())
+		!IsWellFormedGameHandle(command.resource1) || !IsOperational())
 	{
 		RecordGameFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__);
 		return RENDER_RESULT_INVALID_ARGUMENT;
@@ -4244,6 +4254,8 @@ rts::render::RenderResult NativeW3D2::SubmitNativeSortedPassBatch(
 
 rts::render::RenderResult NativeW3D2::BeginGameDisplayIteration()
 {
+	if (!m_resources.IsOwnerThread())
+		return rts::render::RENDER_RESULT_INVALID_ARGUMENT;
 	if (!m_renderer.IsFrameOpen() && m_rigidDrawBatch.Count() == 0)
 		m_rigidDrawBatch.Abandon();
 	const rts::render::RenderResult rigidBarrier = rts::render::FlushNativeGameRigidDraws(*this);
@@ -4254,7 +4266,7 @@ rts::render::RenderResult NativeW3D2::BeginGameDisplayIteration()
 	if (serviceResult != rts::render::RENDER_RESULT_OK &&
 		!m_renderer.IsBackendOperational())
 		return serviceResult;
-	if (!IsOperational() || !m_resources.IsOwnerThread())
+	if (!IsOperational())
 		return rts::render::RENDER_RESULT_INVALID_ARGUMENT;
 	m_displayIterationEpoch = rts::render::Advance_D3D11_Display_Epoch(
 		m_displayIterationEpoch);
