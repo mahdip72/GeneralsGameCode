@@ -297,15 +297,22 @@ inline bool ConfigureTestOptions(int argc, const char *const *argv,
 			*reason = "test_requires_explicit_1920x1080_windowed";
 		if (!*reason && requested.visualSamples && !ValidateVisualSamplesGrammar(argc, argv))
 			*reason = "visual_samples_invalid_cli_grammar";
-		if (!*reason && validation::ReadProcessLocalProfileRoot(requested.profileRoot, sizeof(requested.profileRoot)) !=
+		requested.benchmarkRequested = benchmarks == 1;
+		if (requested.visualSamples && requested.benchmarkRequested) requested.visualCaptureOnly = true;
+	}
+	// Named native battles publish frame integrity even without a background
+	// or capture opt-in. Share the isolated root checks, but not their CLI grammar.
+	if (nativeSupported && IsExplicitBenchmarkProfile(requested.benchmarkProfile))
+		requested.benchmarkRequested = true;
+	if (!*reason && (requested.benchmarkRequested || requested.visualSamples))
+	{
+		if (validation::ReadProcessLocalProfileRoot(requested.profileRoot, sizeof(requested.profileRoot)) !=
 			validation::PROCESS_LOCAL_PROFILE_ROOT_VALID)
 			*reason = "test_requires_valid_process_local_profile";
 		if (!*reason && !IsNonReparseDirectoryTree(requested.profileRoot))
 			*reason = "test_profile_reparse_ancestor";
 		if (!*reason && requested.visualSamples && strlen(requested.profileRoot) + 80 >= MAX_PATH)
 			*reason = "visual_samples_profile_path_too_long";
-		requested.benchmarkRequested = benchmarks == 1;
-		if (requested.visualSamples && requested.benchmarkRequested) requested.visualCaptureOnly = true;
 	}
 	if (*reason) return false;
 	ProcessTestOptions() = requested;

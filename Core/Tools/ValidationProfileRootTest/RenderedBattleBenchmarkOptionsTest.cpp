@@ -303,6 +303,50 @@ int main(int argc, char **argv)
 		CHECK(strcmp(contract.phaseContract,
 			"ggc.r2.rendered-battle.phase.normal30hz-150-450-1080p.v1") == 0);
 	}
+	// A named native benchmark must enter frame-integrity accounting even
+	// without the background, visual-capture, or visual-samples opt-ins.
+	SetEnvironmentVariableA("RTS_RENDERED_BATTLE_PROFILE", "mechanized_512");
+	SetEnvironmentVariableA("RTS_STAGE5_VALIDATION_PROFILE_ROOT", NULL);
+	CHECK(!rts::rendered_battle::ConfigureTestOptions(3, benchmarkOnly, true, &error, true));
+	CHECK(error && strcmp(error, "test_requires_valid_process_local_profile") == 0);
+	SetEnvironmentVariableA("RTS_STAGE5_VALIDATION_PROFILE_ROOT", "relative-profile");
+	CHECK(!rts::rendered_battle::ConfigureTestOptions(3, benchmarkOnly, true, &error, true));
+	CHECK(error && strcmp(error, "test_requires_valid_process_local_profile") == 0);
+	SetEnvironmentVariableA("RTS_STAGE5_VALIDATION_PROFILE_ROOT", argv[1]);
+	// The existing native benchmark CLI also permits omission of window and
+	// resolution flags; named-profile admission must not change that grammar.
+	CHECK(rts::rendered_battle::ConfigureTestOptions(3, benchmarkOnly, true, &error, true));
+	CHECK(rts::rendered_battle::ProcessTestOptions().benchmarkRequested);
+	CHECK(rts::rendered_battle::ProcessTestOptions().benchmarkProfile ==
+		rts::rendered_battle::BENCHMARK_PROFILE_MECHANIZED_512);
+	for (unsigned int nativeIndex = 0; nativeIndex < sizeof(profiles) / sizeof(profiles[0]); ++nativeIndex)
+	{
+		SetEnvironmentVariableA("RTS_RENDERED_BATTLE_PROFILE", profileNames[nativeIndex]);
+		CHECK(rts::rendered_battle::ConfigureTestOptions(8, request, true, &error, true));
+		const rts::rendered_battle::TestOptions &options = rts::rendered_battle::ProcessTestOptions();
+		CHECK(options.benchmarkRequested && options.benchmarkProfile == profiles[nativeIndex]);
+		CHECK(!options.backgroundStartup && !options.visualCaptureOnly && !options.visualSamples);
+		const size_t rootLength = strlen(argv[1]);
+		CHECK(strncmp(options.profileRoot, argv[1], rootLength) == 0 &&
+			options.profileRoot[rootLength] == '\\' && options.profileRoot[rootLength + 1] == '\0');
+	}
+	// Legacy/default, ordinary play and non-native profile selection retain
+	// their existing behavior and do not require a local profile root.
+	SetEnvironmentVariableA("RTS_STAGE5_VALIDATION_PROFILE_ROOT", NULL);
+	SetEnvironmentVariableA("RTS_RENDERED_BATTLE_PROFILE", NULL);
+	CHECK(rts::rendered_battle::ConfigureTestOptions(8, request, true, &error, true));
+	CHECK(!rts::rendered_battle::ProcessTestOptions().benchmarkRequested);
+	CHECK(rts::rendered_battle::ProcessTestOptions().benchmarkProfile ==
+		rts::rendered_battle::BENCHMARK_PROFILE_LEGACY_512);
+	SetEnvironmentVariableA("RTS_RENDERED_BATTLE_PROFILE", "mechanized_512");
+	CHECK(rts::rendered_battle::ConfigureTestOptions(2, ordinary, true, &error, true));
+	CHECK(!rts::rendered_battle::ProcessTestOptions().benchmarkRequested);
+	CHECK(rts::rendered_battle::ProcessTestOptions().benchmarkProfile ==
+		rts::rendered_battle::BENCHMARK_PROFILE_LEGACY_512);
+	CHECK(rts::rendered_battle::ConfigureTestOptions(3, benchmarkOnly, true, &error));
+	CHECK(!rts::rendered_battle::ProcessTestOptions().benchmarkRequested);
+	CHECK(rts::rendered_battle::ProcessTestOptions().benchmarkProfile ==
+		rts::rendered_battle::BENCHMARK_PROFILE_MECHANIZED_512);
 	SetEnvironmentVariableA("RTS_RENDERED_BATTLE_PROFILE", "unknown_profile");
 	CHECK(!rts::rendered_battle::ConfigureTestOptions(3, benchmarkOnly, true, &error));
 	CHECK(error && strcmp(error, "invalid_rendered_battle_profile") == 0);
@@ -538,6 +582,10 @@ int main(int argc, char **argv)
 		SetEnvironmentVariableA("RTS_STAGE5_VALIDATION_PROFILE_ROOT", aliasedLeaf);
 		SetEnvironmentVariableA("RTS_RENDER_VISUAL_CAPTURE_SAMPLES", "1");
 		CHECK(!rts::rendered_battle::ConfigureTestOptions(8, menu, true, &error, true));
+		SetEnvironmentVariableA("RTS_RENDER_VISUAL_CAPTURE_SAMPLES", NULL);
+		SetEnvironmentVariableA("RTS_RENDERED_BATTLE_PROFILE", "mechanized_512");
+		CHECK(!rts::rendered_battle::ConfigureTestOptions(3, benchmarkOnly, true, &error, true));
+		CHECK(error && strcmp(error, "test_profile_reparse_ancestor") == 0);
 	}
 	CHECK(RemoveDirectoryA(alias) != FALSE);
 	CHECK(RemoveDirectoryA(leaf) != FALSE);
