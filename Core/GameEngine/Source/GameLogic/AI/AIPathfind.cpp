@@ -49,6 +49,7 @@
 #include "GameLogic/Module/PhysicsUpdate.h"
 #include "GameLogic/Object.h"
 #include "GameLogic/PartitionManager.h"
+#include "GameLogic/PathfindLineAdmissionCache.h"
 #include "GameLogic/TerrainLogic.h"
 #include "GameLogic/Weapon.h"
 #include "GameNetwork/NetworkDefs.h"
@@ -1050,7 +1051,10 @@ void Path::appendNode( const Coord3D *pos, PathfindLayerEnum layer )
 	node->setPosition( pos );
 	node->setLayer(layer);
 
-	m_path = node->appendToList( m_path );
+	if (m_path && m_pathTail && !m_pathTail->getNext())
+		m_pathTail->append(node);
+	else
+		m_path = node->appendToList(m_path);
 
 	if (m_isOptimized && m_pathTail)
 	{
@@ -2470,7 +2474,7 @@ void PathfindCell::forwardInsertionSortRetailCompatible(PathfindCellList& list)
 #endif
 
 // Forward insertion sort, returns early if the list is being initialized or we are prepending the list
-void PathfindCell::forwardInsertionSort(PathfindCellList& list)
+void PathfindCell::forwardInsertionSort(PathfindCellList& list, PathfindCell *after)
 {
 	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
 	DEBUG_ASSERTCRASH(m_info->m_closed == FALSE && m_info->m_open == FALSE, ("Serious error - Invalid flags. jba"));
@@ -2497,7 +2501,7 @@ void PathfindCell::forwardInsertionSort(PathfindCellList& list)
 	}
 
 	// Traverse the list to find correct position
-	PathfindCell* current = list.m_head;
+	PathfindCell* current = after ? after : list.m_head;
 	while (current->m_info->m_nextOpen && current->m_info->m_nextOpen->m_totalCost <= m_info->m_totalCost) {
 		current = current->getNextOpen();
 	}
@@ -2562,7 +2566,7 @@ void PathfindCell::reverseInsertionSort(PathfindCellList& list)
 }
 
 /// put self on "open" list in ascending cost order, return new list
-void PathfindCell::putOnSortedOpenList( PathfindCellList &list )
+void PathfindCell::putOnSortedOpenList(PathfindCellList &list)
 {
 #if RETAIL_COMPATIBLE_PATHFINDING
 	if (!s_useFixedPathfinding) {
@@ -2571,15 +2575,27 @@ void PathfindCell::putOnSortedOpenList( PathfindCellList &list )
 	}
 #endif
 
-	// TheSuperHackers @performance Mauller 20/03/2026 Implement reverse insertion sorting.
-	// Long and complex paths often append PathfindCell's, with high total path costs, to the open list.
-	// Appending and reverse traversal allow faster insertion of these cells, reducing pathfinding overhead by 50 - 66%.
-	if (list.canReverseSort(*this)) {
+	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
+	if (!list.m_head)
+		list.m_directory.begin();
+
+	// The directory covers this entire fixed list, including layer changes,
+	// rays, and searches without a ground-line cache. Keep the original
+	// endpoint shortcuts and require a live upper-bound gap before jumping.
+	const UnsignedShort cost = m_info->m_totalCost;
+	PathfindCell *after = nullptr;
+	if (list.m_tail && cost < list.m_tail->getTotalCost() && cost >= list.m_head->getTotalCost()) {
+		PathfindCell *candidate = list.m_directory.predecessor(cost);
+		PathfindCellInfo *info = candidate ? candidate->m_info : nullptr;
+		if (candidate != this && info && info->m_cell == candidate && info->m_open && !info->m_closed &&
+			info->m_totalCost <= cost && info->m_nextOpen && info->m_nextOpen->m_totalCost > cost)
+			after = candidate;
+	}
+	if (!after && list.canReverseSort(*this))
 		reverseInsertionSort(list);
-	}
-	else {
-		forwardInsertionSort(list);
-	}
+	else
+		forwardInsertionSort(list, after);
+	list.m_directory.record(cost, this);
 }
 
 /// remove self from "open" list
@@ -2587,6 +2603,15 @@ void PathfindCell::removeFromOpenList( PathfindCellList &list )
 {
 	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
 	DEBUG_ASSERTCRASH(m_info->m_closed==FALSE && m_info->m_open==TRUE, ("Serious error - Invalid flags. jba"));
+#if RETAIL_COMPATIBLE_PATHFINDING
+	if (s_useFixedPathfinding)
+#endif
+	{
+		PathfindCellInfo *previous = m_info->m_prevOpen;
+		PathfindCellInfo *next = m_info->m_nextOpen;
+		list.m_directory.remove(this, previous ? previous->m_cell : nullptr,
+			previous ? previous->m_totalCost : 0, next ? next->m_totalCost : PathfindOpenDirectory::noKey);
+	}
 	if (m_info->m_nextOpen)
 		m_info->m_nextOpen->m_prevOpen = m_info->m_prevOpen;
 	else {
@@ -7433,24 +7458,33 @@ bool Pathfinder::checkCellOutsideExtents(ICoord2D& cell) {
 }
 
 
+template <class Visit>
+static Int walkPathfindLine(Pathfinder *pathfinder, const ICoord2D &start, const ICoord2D &end,
+	PathfindLayerEnum layer, Visit visit, void *userData);
+
 struct ExamineCellsStruct
 {
 	Pathfinder					*thePathfinder;
 	const LocomotorSet	*theLoco;
 	Bool								centerInCell;
 	Bool								isHuman;
+	Bool								isCrusher;
 	Int									radius;
 	const Object				*obj;
 	PathfindCell				*goalCell;
+	PathfindLineAdmissionCache *lineAdmissions;
+	PathfindLineAdmissionCache *invalidateLineCosts;
 };
 
 /*static*/ Int Pathfinder::examineCellsCallback(Pathfinder* pathfinder, PathfindCell* from, PathfindCell* to, Int to_x, Int to_y, void* userData)
 {
 	ExamineCellsStruct* d = (ExamineCellsStruct*)userData;
-	Bool isCrusher = d->obj ? d->obj->getCrusherLevel() > 0 : false;
 	if (d->thePathfinder->m_isTunneling) return 1; // abort.
 	if (from && to) {
-			if (!d->thePathfinder->validMovementPosition( isCrusher, d->theLoco->getValidSurfaces(), to, from )) {
+		unsigned short *admission = d->lineAdmissions ? &d->lineAdmissions->get(to_x, to_y) : nullptr;
+		const bool needsAdmission = !admission || !*admission;
+		if (needsAdmission) {
+			if (!d->thePathfinder->validMovementPosition( d->isCrusher, d->theLoco->getValidSurfaces(), to, from )) {
 				return 1;
 			}
 			if ( (to->getLayer() == LAYER_GROUND) && !d->thePathfinder->m_zoneManager.isPassable(to_x, to_y) ) {
@@ -7486,49 +7520,55 @@ struct ExamineCellsStruct
 			if (info.allyFixedCount) {
 				return 1; //abort.
 			}
+		}
 
-			UnsignedInt newCostSoFar = from->getCostSoFar() + 0.5f*COST_ORTHOGONAL;
-			if (to->getType() == PathfindCell::CELL_CLIFF ) {
+		UnsignedInt newCostSoFar = from->getCostSoFar() + 0.5f*COST_ORTHOGONAL;
+		if (needsAdmission) {
+			if (to->getType() == PathfindCell::CELL_CLIFF)
 				return 1;
-			}
+			if (admission)
+				*admission = 1;
+		}
 
-			ICoord2D newCellCoord;
-			newCellCoord.x = to_x;
-			newCellCoord.y = to_y;
+		ICoord2D newCellCoord;
+		newCellCoord.x = to_x;
+		newCellCoord.y = to_y;
 
-			if (!to->allocateInfo(newCellCoord)) {
-				// Out of cells for pathing...
- 				return 1;
-			}
-			to->setBlockedByAlly(false);
-			Int costRemaining = 0;
-			costRemaining = to->costToGoal( d->goalCell );
+		if (!to->allocateInfo(newCellCoord)) {
+			// Out of cells for pathing...
+			return 1;
+		}
+		to->setBlockedByAlly(false);
 
-			// check if this neighbor cell is already on the open (waiting to be tried)
-			// or closed (already tried) lists
-			if ( to->hasInfo() && (to->getOpen() || to->getClosed()) )
-			{
-				// already on one of the lists - if existing costSoFar is less,
-				// the new cell is on a longer path, so skip it
-				if (to->getCostSoFar() <= newCostSoFar)
-					return 0; // keep going.
-			}
+		// check if this neighbor cell is already on the open (waiting to be tried)
+		// or closed (already tried) lists
+		if ( to->hasInfo() && (to->getOpen() || to->getClosed()) )
+		{
+			// already on one of the lists - if existing costSoFar is less,
+			// the new cell is on a longer path, so skip it
+			if (to->getCostSoFar() <= newCostSoFar)
+				return 0; // keep going.
+		}
 
-			to->setCostSoFar(newCostSoFar);
-			// keep track of path we're building - point back to cell we moved here from
-			to->setParentCell(from) ;
-			to->setTotalCost(to->getCostSoFar() + costRemaining) ;
+		Int costRemaining = to->costToGoal( d->goalCell );
+		to->setCostSoFar(newCostSoFar);
+		// keep track of path we're building - point back to cell we moved here from
+		to->setParentCell(from) ;
+		to->setTotalCost(to->getCostSoFar() + costRemaining) ;
 
-			// if to was on closed list, remove it from the list
-			if (to->getClosed())
-				to->removeFromClosedList( d->thePathfinder->m_closedList );
+		// if to was on closed list, remove it from the list
+		if (to->getClosed())
+			to->removeFromClosedList( d->thePathfinder->m_closedList );
 
-			// if the to was already on the open list, remove it so it can be re-inserted in order
-			if (to->getOpen())
-				to->removeFromOpenList( d->thePathfinder->m_openList );
+		// if the to was already on the open list, remove it so it can be re-inserted in order
+		if (to->getOpen())
+			to->removeFromOpenList( d->thePathfinder->m_openList );
 
-			// insert to in open list such that open list is sorted, smallest total path cost first
-			to->putOnSortedOpenList( d->thePathfinder->m_openList );
+		// insert to in open list such that open list is sorted, smallest total path cost first
+		to->putOnSortedOpenList(d->thePathfinder->m_openList);
+		// Non-ground rays can lower a ground cost through getCell fallback.
+		if (d->invalidateLineCosts)
+			d->invalidateLineCosts->invalidateCost(to_x, to_y);
 	}
 
 	return 0;	// keep going
@@ -7537,7 +7577,7 @@ struct ExamineCellsStruct
 
 Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *goalCell, const LocomotorSet& locomotorSet,
 																		 Bool isHuman, Bool centerInCell, Int radius, const ICoord2D &startCellNdx,
-																		 const Object *obj, Int attackDistance, Bool skipDirectLine)
+																	 const Object *obj, Int attackDistance, Bool skipDirectLine, PathfindLineAdmissionCache *lineAdmissions)
 {
 		Bool canPathThroughUnits = false;
 		if (obj && obj->getAIUpdateInterface()) {
@@ -7552,13 +7592,37 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 			info.radius = radius;
 			info.obj = obj;
 			info.isHuman = isHuman;
+			info.isCrusher = isCrusher;
 			info.goalCell = goalCell;
+			const PathfindLayerEnum layer = parentCell->getLayer();
+			info.lineAdmissions = layer == LAYER_GROUND ? lineAdmissions : nullptr;
 			ICoord2D start, end;
 			start.x = parentCell->getXIndex();
 			start.y = parentCell->getYIndex();
 			end.x = goalCell->getXIndex();
 			end.y = goalCell->getYIndex();
-			iterateCellsAlongLine(start, end, parentCell->getLayer(), examineCellsCallback, &info);
+			if (info.lineAdmissions &&
+#if RETAIL_COMPATIBLE_PATHFINDING
+				s_useFixedPathfinding && !s_forceCleanCells &&
+#endif
+				getCell(layer, start.x, start.y) == parentCell) {
+				info.invalidateLineCosts = nullptr;
+				PathfindGroundLineVisit<Pathfinder, PathfindCell, CellAlongLineProc> visit(
+					*info.lineAdmissions, examineCellsCallback, parentCell->getCostSoFar(), COST_ORTHOGONAL / 2);
+	#if defined(_WIN64)
+			// Ground getCell resolves to &m_map[x][y] throughout the rectangle.
+			// The start was checked above. Keep the generic walk for invalid goals.
+			if (getCell(layer, end.x, end.y))
+				visit.walkGround(this, m_map, layer, start.x, start.y, end.x, end.y, &info);
+			else
+#endif
+				walkPathfindLine(this, start, end, layer, visit, &info);
+			} else {
+				// A fallback ray can change a cached ground cost but must check every admission.
+				info.lineAdmissions = nullptr;
+				info.invalidateLineCosts = lineAdmissions;
+				iterateCellsAlongLine(start, end, layer, examineCellsCallback, &info);
+			}
 		}
 
 		Int cellCount = 0;
@@ -7766,7 +7830,7 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 				newCell->removeFromOpenList( m_openList );
 
 			// insert newCell in open list such that open list is sorted, smallest total path cost first
-			newCell->putOnSortedOpenList( m_openList );
+			newCell->putOnSortedOpenList(m_openList);
 		}
 	return cellCount;
 }
@@ -9489,6 +9553,21 @@ Path *Pathfinder::internalFindPath( Object *obj, const LocomotorSet& locomotorSe
 	m_closedList.reset();
 
 	Int cellCount = 0;
+	PathfindLineAdmissionCache lineAdmissions;
+	Int remainingBeforeCaching = 0;
+#if !defined(MEMORYPOOL_OVERRIDE_MALLOC) && (!defined(_MSC_VER) || _MSC_VER >= 1300)
+	// Wait for repeated ground expansions to amortize the map-sized allocation.
+	const Int expansionsBeforeCaching = 512;
+	if (
+#if RETAIL_COMPATIBLE_PATHFINDING
+		s_useFixedPathfinding && !s_forceCleanCells &&
+#endif
+		obj && radius > 0 && !locomotorSet.isDownhillOnly() &&
+		m_extent.lo.x >= 0 && m_extent.lo.y >= 0)
+	{
+		remainingBeforeCaching = expansionsBeforeCaching;
+	}
+#endif
 
 	//
 	// Continue search until "open" list is empty, or
@@ -9549,7 +9628,15 @@ Path *Pathfinder::internalFindPath( Object *obj, const LocomotorSet& locomotorSe
 		// Check to see if we can change layers in this cell.
 		checkChangeLayers(parentCell);
 
-		cellCount += examineNeighboringCells(parentCell, goalCell, locomotorSet, isHuman, centerInCell, radius, startCellNdx, obj, NO_ATTACK);
+		if (remainingBeforeCaching > 0 && parentCell->getLayer() == LAYER_GROUND && !m_isTunneling &&
+			--remainingBeforeCaching == 0)
+		{
+			lineAdmissions.activate(m_extent.hi.x, m_extent.hi.y);
+		}
+		// The serial search leaves terrain, occupancy and movement inputs stable.
+		// Exact listed costs skip only ground steps with no route or list update.
+		cellCount += examineNeighboringCells(parentCell, goalCell, locomotorSet, isHuman, centerInCell, radius,
+			startCellNdx, obj, NO_ATTACK, FALSE, lineAdmissions.isActive() ? &lineAdmissions : nullptr);
 
 	}
 
@@ -12082,6 +12169,13 @@ Int Pathfinder::iterateCellsAlongLine( const Coord3D& startWorld, const Coord3D&
 Int Pathfinder::iterateCellsAlongLine( const ICoord2D &start, const ICoord2D &end,
 																			PathfindLayerEnum layer, CellAlongLineProc proc, void* userData )
 {
+	return walkPathfindLine(this, start, end, layer, proc, userData);
+}
+
+template <class Visit>
+static Int walkPathfindLine(Pathfinder *pathfinder, const ICoord2D &start, const ICoord2D &end,
+	PathfindLayerEnum layer, Visit visit, void *userData)
+{
 	Int delta_x = abs(end.x - start.x);			// The difference between the x's
 	Int delta_y = abs(end.y - start.y);			// The difference between the y's
 	Int x = start.x;												// Start x off at the first pixel
@@ -12136,10 +12230,10 @@ Int Pathfinder::iterateCellsAlongLine( const ICoord2D &start, const ICoord2D &en
 	PathfindCell* from = nullptr;
 	for (Int curpixel = 0; curpixel <= numpixels; curpixel++)
 	{
-		PathfindCell* to = getCell( layer, x, y );
+		PathfindCell* to = pathfinder->getCell( layer, x, y );
 		if (to==nullptr) return 0;
 
-		Int ret = (*proc)(this, from, to, x, y, userData);
+		Int ret = visit(pathfinder, from, to, x, y, userData);
 		if (ret != 0)
 			return ret;
 
@@ -12150,9 +12244,9 @@ Int Pathfinder::iterateCellsAlongLine( const ICoord2D &start, const ICoord2D &en
 			x += xinc1;											// Change the x as appropriate
 			y += yinc1;											// Change the y as appropriate
 			from = to;
-			to = getCell( layer, x, y );
+			to = pathfinder->getCell( layer, x, y );
 			if (to==nullptr) return 0;
-			Int ret = (*proc)(this, from, to, x, y, userData);
+			Int ret = visit(pathfinder, from, to, x, y, userData);
 			if (ret != 0)
 				return ret;
 		}

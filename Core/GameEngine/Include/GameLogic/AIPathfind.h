@@ -34,6 +34,7 @@
 //#include "GameLogic/Locomotor.h"	// no, do not include this, unless you like long recompiles
 #include "GameLogic/LocomotorSet.h"
 #include "GameLogic/GameLogic.h"
+#include "GameLogic/PathfindOpenDirectory.h"
 
 class Bridge;
 class AIUpdateInterface;
@@ -41,6 +42,7 @@ class Object;
 class Weapon;
 class PathfindZoneManager;
 class PathfindCell;
+class PathfindLineAdmissionCache;
 
 #if !defined(_MSC_VER) || _MSC_VER >= 1300
 namespace rts { struct DirectPathCellFact; }
@@ -337,9 +339,9 @@ public:
 	PathfindCellList() : m_head(nullptr), m_tail(nullptr) {}
 
 #if RETAIL_COMPATIBLE_PATHFINDING
-	void reset(PathfindCell* newHead = nullptr) { m_head = newHead; m_tail = nullptr; }
+	void reset(PathfindCell* newHead = nullptr) { m_head = newHead; m_tail = nullptr; m_directory.reset(); }
 #else
-	void reset() { m_head = nullptr; m_tail = nullptr; }
+	void reset() { m_head = nullptr; m_tail = nullptr; m_directory.reset(); }
 #endif
 
 	PathfindCell* getHead() const { return m_head; }
@@ -351,6 +353,7 @@ public:
 private:
 	PathfindCell* m_head;
 	PathfindCell* m_tail;
+	PathfindOpenDirectory m_directory;
 };
 
 /**
@@ -419,13 +422,13 @@ public:
 #endif
 
 	// Forward insertion sort, in ascending cost order
-	void forwardInsertionSort(PathfindCellList& list);
+	void forwardInsertionSort(PathfindCellList& list, PathfindCell *after = nullptr);
 
 	// Reverse insertion sort, in ascending cost order
 	void reverseInsertionSort(PathfindCellList& list);
 
 	/// put self on "open" list in ascending cost order
-	void putOnSortedOpenList( PathfindCellList &list );
+	void putOnSortedOpenList(PathfindCellList &list);
 
 	/// remove self from "open" list
 	void removeFromOpenList( PathfindCellList &list );
@@ -906,7 +909,7 @@ protected:
 										const LocomotorSet& locomotorSet, Bool isHumanPlayer,
 										Bool centerInCell, Int radius, const ICoord2D &startCellNdx,
 										const Object *obj, Int attackDistance,
-										Bool skipDirectLine = FALSE);
+										Bool skipDirectLine = FALSE, PathfindLineAdmissionCache *lineAdmissions = nullptr);
 
 	Int checkPathCost(Object *obj, const LocomotorSet& locomotorSet, const Coord3D *from,
 		const Coord3D *to);
