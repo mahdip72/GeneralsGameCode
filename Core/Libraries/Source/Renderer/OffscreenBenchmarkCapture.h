@@ -2,10 +2,27 @@
 
 #include "../../Include/Renderer/OffscreenBenchmark.h"
 #include "../../Include/Renderer/BenchmarkFrameIntegrity.h"
+#include <dxgi.h>
 #include <stdint.h>
 #include <stdio.h>
 
 namespace rts { namespace render { namespace detail {
+
+// The copy has already been submitted by the owner. Retry only a busy
+// staging resource and never turn device removal into a timeout.
+template<class Map, class Clock, class Yield>
+HRESULT MapOffscreenReadback(Map map, Clock clock, Yield yield, ULONGLONG timeoutMs)
+{
+	const ULONGLONG start = clock();
+	do
+	{
+		const HRESULT result = map();
+		if (result != DXGI_ERROR_WAS_STILL_DRAWING)
+			return result;
+		yield();
+	} while (clock() - start < timeoutMs);
+	return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+}
 
 class OffscreenBenchmarkCapture
 {

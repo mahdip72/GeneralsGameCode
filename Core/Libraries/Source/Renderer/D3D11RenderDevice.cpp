@@ -3691,7 +3691,20 @@ public:
 		{
 			m_context->CopyResource(staging, backBuffer);
 			D3D11_MAPPED_SUBRESOURCE mapped;
-			result = m_context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
+			if (m_offscreenBenchmark)
+			{
+				// No Present will submit this copy. Flush once, then bound the
+				// offscreen diagnostic wait without changing ordinary screenshots.
+				m_context->Flush();
+				result = detail::MapOffscreenReadback(
+					[&] { return m_context->Map(staging, 0, D3D11_MAP_READ,
+						D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped); },
+					[] { return GetTickCount64(); }, [] { Sleep(1); }, OffscreenWaitTimeoutMs);
+			}
+			else
+			{
+				result = m_context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
+			}
 			if (SUCCEEDED(result))
 			{
 				if (mapped.pData == 0 || mapped.RowPitch < requiredRowBytes)

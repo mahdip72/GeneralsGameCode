@@ -14,6 +14,7 @@
 #include "GameLogic/TerrainLogic.h"
 #include "Lib/ValidationProfileRoot.h"
 #include "Renderer/RenderGameClient.h"
+#include "Renderer/BenchmarkFrameIntegrity.h"
 #include <windows.h>
 #include <share.h>
 #include <stdio.h>
@@ -139,6 +140,7 @@ inline void ObserveCompletedFrame() {
         c.ready=Now();
         if (c.ready <= 0) { Fail("clock_failed"); return; }
         if (!Row("shell_ready",c.ready,c.ready)) { Fail("ready_marker_failed"); return; }
+        render::BenchmarkFrames().expectDisplay = true;
         c.phase=1; return;
     }
     if (!ShellReady() || !NormalLogic() || _stricmp(TheTerrainLogic->getSourceFilename().str(),c.map.c_str()) != 0) {
@@ -153,6 +155,7 @@ inline void ObserveCompletedFrame() {
     }
     if (c.phase==2 && now>=stop) {
         if (now-stop>c.frequency/2 || !Row("measurement_stop",stop,now)) { Fail("measurement_stop_failed_or_late"); return; }
+        render::BenchmarkFrames().expectDisplay = false;
         c.phase=3; c.complete=true;
     }
     // One bounded, excluded tail second permits passive post-stop window observation.

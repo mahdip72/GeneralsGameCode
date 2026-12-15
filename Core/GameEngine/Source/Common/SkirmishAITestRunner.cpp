@@ -61,6 +61,7 @@
 #include "Renderer/RenderGameClientNative.h"
 #endif
 #if defined(_WIN64)
+#include "Renderer/BenchmarkFrameIntegrity.h"
 #include "Common/FileSystem.h"
 #include "Common/Stage5MapResolution.h"
 #include "Common/PerformanceReceiptRuntime.h"
@@ -6055,6 +6056,9 @@ Bool StageRenderedBattleDiagnostic()
 	}
 	s_renderedBattle.nextSummaryFrame = s_renderedBattle.startFrame;
 	s_renderedBattle.staged = TRUE;
+#if defined(_WIN64)
+	if (benchmark) rts::render::BenchmarkFrames().expectDisplay = true;
+#endif
 	if (benchmark && rts::rendered_battle::ProcessTestOptions().visualSamples)
 		rts::rendered_battle::ProcessVisualSampleState().battleStaged = true;
 	s_runner.lastObservedFrame = s_renderedBattle.startFrame;
@@ -6210,6 +6214,9 @@ void UpdateRenderedBattleDiagnostic()
 		s_runner.endFrame = frame;
 		if (benchmark)
 		{
+#if defined(_WIN64)
+			rts::render::BenchmarkFrames().expectDisplay = false;
+#endif
 			LARGE_INTEGER qpc;
 			const Bool clockValid = QueryPerformanceCounter(&qpc) != FALSE;
 			const Bool complete = s_renderedBattle.measurementStarted &&

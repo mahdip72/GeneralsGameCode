@@ -39,10 +39,13 @@ inline BenchmarkLogicCapture &BenchmarkCapture()
 // never enter the visible EndGameRender/FlipGameRenderer path.
 struct BenchmarkFrameIntegrity
 {
-	BenchmarkFrameIntegrity() : active(false), requested(0), submitted(0), failedBegins(0),
+	BenchmarkFrameIntegrity() : active(false), expectDisplay(false), requested(0), submitted(0), failedBegins(0),
 		terminal(0), successful(0) {}
 
 	bool active;
+	// Producer only. Suppression is permitted during loading and shutdown,
+	// but every display pass in warmup and measurement needs an admission.
+	bool expectDisplay;
 	unsigned long long requested, submitted, failedBegins;
 	unsigned long long terminal, successful;
 
@@ -78,6 +81,28 @@ struct BenchmarkFrameIntegrity
 			terminal, successful) > 0;
 		return fclose(file) == 0 && written && valid();
 	}
+};
+
+// A hidden, throttled or otherwise suppressed display may return before
+// calling Begin_Render. Only consult producer counters here. The owner can
+// still be completing an earlier submission when this scope ends.
+class BenchmarkDisplayAttempt
+{
+public:
+	explicit BenchmarkDisplayAttempt(BenchmarkFrameIntegrity &frames) :
+		m_frames(frames.active && frames.expectDisplay ? &frames : 0),
+		m_requested(frames.requested), m_failures(frames.failedBegins) {}
+	~BenchmarkDisplayAttempt()
+	{
+		if (m_frames && m_frames->requested == m_requested && m_frames->failedBegins == m_failures)
+			++m_frames->failedBegins;
+	}
+	void dismiss() { m_frames = 0; }
+	BenchmarkDisplayAttempt(const BenchmarkDisplayAttempt &) = delete;
+	BenchmarkDisplayAttempt &operator=(const BenchmarkDisplayAttempt &) = delete;
+private:
+	BenchmarkFrameIntegrity *m_frames;
+	unsigned long long m_requested, m_failures;
 };
 
 inline BenchmarkFrameIntegrity &BenchmarkFrames()

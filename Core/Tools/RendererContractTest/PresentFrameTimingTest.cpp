@@ -205,6 +205,25 @@ public:
 	const wchar_t *name;
 	std::wstring saved;
 };
+int OffscreenReadbackWait()
+{
+	ULONGLONG now = 7;
+	int attempts = 0;
+	auto clock = [&] { return now; };
+	auto advance = [&] { ++now; };
+	const HRESULT busy = DXGI_ERROR_WAS_STILL_DRAWING;
+	HRESULT hr = MapOffscreenReadback([&] { return ++attempts < 3 ? busy : S_OK; }, clock, advance, 5);
+	int result = Check(hr == S_OK && now == 9 && attempts == 3, "busy readback recovers before deadline");
+	attempts = 0;
+	hr = MapOffscreenReadback([&] { ++attempts; return DXGI_ERROR_DEVICE_REMOVED; }, clock, advance, 5);
+	result |= Check(hr == DXGI_ERROR_DEVICE_REMOVED && now == 9 && attempts == 1,
+		"readback preserves permanent failure without a retry");
+	attempts = 0;
+	hr = MapOffscreenReadback([&] { ++attempts; return busy; }, clock, advance, 5);
+	return result | Check(hr == HRESULT_FROM_WIN32(WAIT_TIMEOUT) && now == 14 && attempts == 5,
+		"busy readback stops at deadline");
+}
+
 int StrictOffscreenOptIn()
 {
 	const wchar_t *name = L"GGC_BENCHMARK_OFFSCREEN";
@@ -218,6 +237,8 @@ int StrictOffscreenOptIn()
 	{
 		result |= Check(SetEnvironmentVariableW(name, value) && !rts::render::IsOffscreenBenchmarkRequested(),
 			"offscreen requires the exact value 1");
+		result |= Check(rts::render::IsValidOffscreenBenchmarkSelection() == (wcscmp(value, L"0") == 0),
+			"an invalid mode must fail before opening a window");
 	}
 	result |= Check(SetEnvironmentVariableW(name, L"1") && rts::render::IsOffscreenBenchmarkRequested() &&
 		rts::render::IsOffscreenBenchmarkCaptureRequested(), "two exact opt-ins enable the diagnostic capture lane");
@@ -456,6 +477,37 @@ int main()
 {
 	int result = ClockModesAndOutcomes(); result |= IndependentQueryCoverage();
 #if defined(_WIN64)
+	using rts::render::BenchmarkDisplayAttempt;
+	rts::render::BenchmarkFrameIntegrity observed;
+	observed.active = true;
+	{ BenchmarkDisplayAttempt loading(observed); }
+	observed.expectDisplay = true;
+	{
+		BenchmarkDisplayAttempt entry(observed);
+		entry.dismiss();
+		BenchmarkDisplayAttempt pass(observed);
+		observed.admitted(true);
+	}
+	observed.completed(true);
+	result |= Check(observed.valid(), "loading excluded and measured display accounted once");
+	{ BenchmarkDisplayAttempt suppressed(observed); }
+	result |= Check(!observed.valid() && observed.failedBegins == 1,
+		"early return or suppressed pass fails a measured stream");
+	{
+		BenchmarkDisplayAttempt failedBegin(observed);
+		++observed.failedBegins;
+	}
+	{
+		BenchmarkDisplayAttempt rejected(observed);
+		observed.admitted(false);
+	}
+	observed.expectDisplay = false;
+	{ BenchmarkDisplayAttempt tail(observed); }
+	observed.expectDisplay = true;
+	observed.active = false;
+	{ BenchmarkDisplayAttempt ordinaryGame(observed); }
+	result |= Check(observed.failedBegins == 2 && observed.requested == 2 && observed.submitted == 1,
+		"no duplicate failure on rejected frames, excluded tail or ordinary gameplay");
 	rts::render::BenchmarkFrameIntegrity frames;
 	result |= Check(!frames.valid(), "empty frame stream rejected");
 	frames.admitted(true);
@@ -474,6 +526,7 @@ int main()
 	result |= Check(!frames.valid(), "producer failure cannot be concealed by completion");
 #endif
 	result |= BoundsAndExport(); result |= NativeConfigurationAndCsv(); result |= StrictOffscreenOptIn();
+	result |= OffscreenReadbackWait();
 	result |= Check(!rts::render::HasOffscreenBenchmarkFailed(), "offscreen failure latch starts clear");
 	std::thread owner(rts::render::MarkOffscreenBenchmarkFailed);
 	owner.join();

@@ -898,6 +898,11 @@ Int APIENTRY WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance,
                       LPSTR lpCmdLine, Int nCmdShow )
 {
 	Int exitcode = 1;
+	if (!rts::render::IsValidOffscreenBenchmarkSelection())
+	{
+		fprintf(stderr, "GGC_OFFSCREEN_BENCHMARK_FAIL reason=invalid_mode_selection\n");
+		return 2;
+	}
 	if (rts::render::IsOffscreenBenchmarkRequested())
 	{
 		printf("GGC_OFFSCREEN_BENCHMARK_FAIL reason=unsupported_title\n");

@@ -1961,6 +1961,9 @@ void W3DDisplay::step()
 //DECLARE_PERF_TIMER(W3DDisplay_draw)
 void W3DDisplay::draw()
 {
+#if defined(_WIN64)
+	rts::render::BenchmarkDisplayAttempt entry(rts::render::BenchmarkFrames());
+#endif
 	//USE_PERF_TIMER(W3DDisplay_draw)
 
 	extern HWND ApplicationHWnd;
@@ -2116,8 +2119,16 @@ AGAIN:
 		// limit the framerate, because while fast time is on, the game logic is running as fast as it can.
 	}
 
+#if defined(_WIN64)
+	// The frozen camera can render more than once per call. Check each pass
+	// separately once we have made it past all the early returns.
+	entry.dismiss();
+#endif
 	do {
 		bool renderTargetTexturesReady = true;
+#if defined(_WIN64)
+		rts::render::BenchmarkDisplayAttempt pass(rts::render::BenchmarkFrames());
+#endif
 		// The native render owner retires transient GPU-copy leases at its frame
 		// boundary.  The display only submits semantic render work here.
 
