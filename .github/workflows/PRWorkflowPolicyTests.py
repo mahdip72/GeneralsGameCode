@@ -9,7 +9,8 @@ import sys
 import tempfile
 import unittest
 
-from PRWorkflowPolicy import (LANES, OUTPUTS, PolicyError, evaluate_readiness, load_yaml,
+from PRWorkflowPolicy import (EXTENDED_FOCUSED_RUNTIME_REGEX, LANES, OUTPUTS, PolicyError,
+                               evaluate_readiness, load_yaml,
                                validate_ctest_inventory, validate_policy)
 
 
@@ -76,12 +77,12 @@ class CTestInventoryTests(unittest.TestCase):
 
     def inventory(self):
         return {'tests': [
-            {'name': name, 'properties': []}
-            for name in (
-                'core_threaded_render_device_tests',
-                'core_native_w3d_render_state_tests',
-                'unrelated_test',
-            )
+            {'name': 'core_threaded_render_device_tests', 'properties': [],
+             'command': ['D:/build dir/Core/Release/core_threaded_render_device_tests.exe']},
+            {'name': 'core_native_w3d_render_state_tests', 'properties': [],
+             'command': [r'D:\build dir\Core\Release\core_native_w3d_render_state_tests.EXE']},
+            # Unbuilt, nonselected targets can have no command in CTest JSON.
+            {'name': 'core_task_runtime_tests', 'properties': []},
         ]}
 
     def test_configured_inventory_accepts_each_exact_focused_registration(self):
@@ -91,6 +92,56 @@ class CTestInventoryTests(unittest.TestCase):
         validate_ctest_inventory(
             self.inventory(),
             '^core_(threaded_render_device_tests|native_w3d_render_state_tests)$')
+
+    def test_selected_command_must_name_the_expected_executable(self):
+        for command in (None, [], 'cmake', [42], ['cmake.exe', '-E', 'true'],
+                        ['core_native_w3d_render_state_tests.exe'],
+                        ['core_threaded_render_device_tests.cmd'],
+                        ['core_threaded_render_device_tests.exe', '--pipeline-stall-trace']):
+            with self.subTest(command=command):
+                inventory = self.inventory()
+                test = inventory['tests'][0]
+                if command is None:
+                    del test['command']
+                else:
+                    test['command'] = command
+                with self.assertRaisesRegex(PolicyError, 'focused CTest command'):
+                    validate_ctest_inventory(inventory, self.pattern)
+
+    def test_shared_executables_require_the_registered_case(self):
+        for name, command in (
+            ('core_threaded_render_pipeline_stall_trace_tests',
+             ['core_threaded_render_device_tests.exe', '--pipeline-stall-trace']),
+            ('core_deterministic_crc_runtime_adapter_tests', ['core_crc_runtime_tests']),
+            ('g_skirmish_ai_runner_contract_tests', ['g_skirmish_ai_runner_contract_tests.exe']),
+            ('g_xfer_crc_snapshot_tests', ['g_skirmish_ai_runner_contract_tests.exe', '--xfer-crc-snapshot']),
+            ('z_skirmish_ai_runner_contract_tests',
+             ['z_runtime_regression_tests.exe', '--skirmish-ai-runner-contract']),
+            ('z_texture_load_queue_contract_tests',
+             ['z_runtime_regression_tests.exe', '--texture-load-queue-contract']),
+            ('z_skirmish_ai_replay_epoch_tests',
+             ['z_runtime_regression_tests.exe', '--skirmish-ai-replay-epoch']),
+        ):
+            with self.subTest(name=name):
+                pattern = f'^({name})$'
+                test = {'name': name, 'command': command}
+                inventory = {'tests': [test]}
+                validate_ctest_inventory(inventory, pattern)
+                for wrong in ([command[0], '--other'], ['wrong.exe', *command[1:]], command[:-1]):
+                    test['command'] = wrong
+                    with self.assertRaisesRegex(PolicyError, 'focused CTest command'):
+                        validate_ctest_inventory(inventory, pattern)
+
+    def test_extended_filter_keeps_runtime_commands_and_ignores_unbuilt_smoke_tests(self):
+        inventory = {'tests': [
+            {'name': 'core_job_system_tests', 'command': ['core_job_system_tests.exe', '--local-capacity']},
+            {'name': 'core_deterministic_simulation_shadow_startup_failure_test',
+             'command': ['core_deterministic_simulation_tests.exe', 'startup-failure', 'shadow']},
+            {'name': 'core_pipeline_execution_policy_parser_test',
+             'command': ['core_pipeline_execution_policy_tests.exe', 'parser', 'D:/src/CommandLine.cpp']},
+            {'name': 'core_threaded_render_device_tests'},
+        ]}
+        validate_ctest_inventory(inventory, EXTENDED_FOCUSED_RUNTIME_REGEX)
 
     def test_inventory_cli_accepts_configured_json(self):
         with tempfile.TemporaryDirectory() as directory:

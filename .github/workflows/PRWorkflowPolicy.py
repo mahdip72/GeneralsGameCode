@@ -5,6 +5,7 @@ PyYAML is needed only for policy validation, not for the readiness evaluator.
 """
 import argparse
 import json
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -91,9 +92,46 @@ def required_smoke_tests(prefix):
     ))
 
 
+def title_harness(prefix):
+    return 'g_skirmish_ai_runner_contract_tests' if prefix == 'g' else 'z_runtime_regression_tests'
+
+
 def required_smoke_targets(prefix):
-    harness = 'g_skirmish_ai_runner_contract_tests' if prefix == 'g' else 'z_runtime_regression_tests'
+    harness = title_harness(prefix)
     return CORE_SMOKE_TARGETS | {prefix + '_generals', harness}
+
+
+def title_smoke_commands(prefix):
+    harness = title_harness(prefix)
+    return {
+        prefix + '_skirmish_ai_runner_contract_tests':
+            (harness,) if prefix == 'g' else (harness, '--skirmish-ai-runner-contract'),
+        prefix + '_xfer_crc_snapshot_tests': (harness, '--xfer-crc-snapshot'),
+        prefix + '_texture_load_queue_contract_tests': (harness, '--texture-load-queue-contract'),
+        prefix + '_skirmish_ai_replay_epoch_tests': (harness, '--skirmish-ai-replay-epoch'),
+    }
+
+
+# Some CTest names select different cases in the same binary. Check the target
+# name and case arguments, including the absence of arguments for the default case.
+PR_SMOKE_COMMANDS = {
+    **{name: (name,) for name in CORE_SMOKE_TESTS},
+    'core_threaded_render_pipeline_stall_trace_tests': (
+        'core_threaded_render_device_tests', '--pipeline-stall-trace'),
+    'core_deterministic_crc_runtime_adapter_tests': ('core_crc_runtime_tests',),
+    **title_smoke_commands('g'),
+    **title_smoke_commands('z'),
+}
+
+
+def validate_smoke_command(name, command):
+    target, *arguments = PR_SMOKE_COMMANDS[name]
+    require(isinstance(command, list) and command and isinstance(command[0], str),
+            f'focused CTest command missing or malformed: {name}')
+    # The policy also runs on Linux against Windows CTest JSON.
+    executable = ntpath.basename(command[0]).lower()
+    require(executable in (target, target + '.exe') and command[1:] == arguments,
+            f'focused CTest command mismatch for {name}: expected {target} {arguments}, got {command}')
 
 
 def focused_test_names(pattern):
@@ -157,7 +195,7 @@ def validate_ctest_inventory(document, pattern):
             require(property_name not in property_map,
                     f'duplicate CTest property {property_name} for {name}')
             property_map[property_name] = prop.get('value')
-        by_name[name] = property_map
+        by_name[name] = property_map, test.get('command')
 
     registered = {name for name in by_name if re.fullmatch(pattern, name)}
     if exact_names is not None:
@@ -175,7 +213,9 @@ def validate_ctest_inventory(document, pattern):
         names = sorted(registered)
 
     for name in names:
-        properties = by_name[name]
+        properties, command = by_name[name]
+        if name in PR_SMOKE_COMMANDS:
+            validate_smoke_command(name, command)
         require(not _ctest_property_is_true(properties.get('DISABLED', False)),
                 f'focused CTest is disabled in the configured inventory: {name}')
         require(not _ctest_property_is_true(properties.get('WILL_FAIL', False)),
@@ -424,7 +464,7 @@ def validate_policy(pr, extended, root, reusable=None):
                     f'expensive qualification selected: {name}')
             require(name.startswith(('core_', prefix + '_')), f'wrong-title CTest selected: {name}')
         targets = settings.get('focused_targets', '').split(',')
-        harness = 'g_skirmish_ai_runner_contract_tests' if prefix == 'g' else 'z_runtime_regression_tests'
+        harness = title_harness(prefix)
         require(prefix + '_generals' in targets and harness in targets,
                 f'{lane} must compile product and title runtime harness')
         require(len(set(targets)) == len(targets), f'{lane} build targets must be distinct')
@@ -435,6 +475,9 @@ def validate_policy(pr, extended, root, reusable=None):
                 f'{lane} must retain the exact required 17 smoke tests')
         require(set(targets) == required_smoke_targets(prefix),
                 f'{lane} must retain the exact required 14 build targets')
+        for name in names:
+            require(name in PR_SMOKE_COMMANDS and PR_SMOKE_COMMANDS[name][0] in targets,
+                    f'CTest executable is not selected for compilation: {name}')
     policy = jobs['workflow-policy']
     require('if' not in policy and 'needs' not in policy, 'workflow policy must run unconditionally')
     policy_commands = (
