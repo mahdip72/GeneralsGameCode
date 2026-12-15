@@ -4009,6 +4009,7 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 		W3DVolumetricShadowRenderTask *shadowDynamicTasksStart,*shadowDynamicTask;
 #if defined(_WIN64) && !defined(SV_DEBUG_BOUNDS) && !defined(SV_DEBUG)
 		ShadowVolumeUploadBatch dynamicBatch;
+		unsigned int fullBatches = 0;
 		ShadowVolumeUploadBatch *batch=shadowUploadBatchingEnabled &&
 			rts::render::IsNativeGameRendererActive() ? &dynamicBatch : 0;
 #else
@@ -4031,6 +4032,10 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 					if (batch && batch->count == ShadowVolumeUploadBatch::MaximumTasks)
 					{
 						batch->Flush();
+						// Offer one prefix of a dense stencil pass while the producer
+						// records the remaining volumes. Never wait for a free packet.
+						if (++fullBatches == 64U)
+							rts::render::PublishGamePendingDraws();
 					}
 #endif
 					//move to next dynamic task

@@ -2154,10 +2154,17 @@ void CheckNativeSortedMapping(const LegacyLogicalState &actual, const LegacyLogi
 #ifdef _WIN64
 void NativeShadowSnapshotDecoding()
 {
+	enum class Prefix { Skip, Publish, FailDraw, Cancel };
 	for (unsigned int capacity : { 6U, 32U })
 	for (unsigned int serial = 0; serial != 2; ++serial)
 	for (unsigned int shadow = 0; shadow != 2; ++shadow)
+	for (Prefix prefix : { Prefix::Skip, Prefix::Publish, Prefix::FailDraw, Prefix::Cancel })
 	{
+		const bool publish = prefix != Prefix::Skip;
+		if (publish && (capacity != 6 || serial || !shadow)) continue;
+		const bool failDraw = prefix == Prefix::FailDraw;
+		const bool cancel = prefix == Prefix::Cancel;
+		const bool failed = failDraw || cancel;
 		Fixture f; ThreadedRenderOptions options; options.serial = serial != 0;
 		options.maxPacketCommands = capacity;
 		auto device = Device(f, options);
@@ -2184,7 +2191,16 @@ void NativeShadowSnapshotDecoding()
 		LegacyPipelineState pipeline;
 		pipeline.depthStencil.stencilReference = 3;
 		TrackLegacyPipelineState(pipeline);
+		ReleaseGate release(f);
+		f.events.clear();
+		if (publish) f.gateEvent = BEGIN;
+		if (failDraw)
+		{
+			f.returnedFailureEvent = DRAW_INDEXED;
+			f.returnedFailureOccurrence = 7;
+		}
 		CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+		const auto sequence = CurrentThreadedRenderFrameSequence(device.get());
 		// Two in-frame uploads grow this packet before ThreadedDrawWriter
 		// checks for room for each full uncompressed scratch record.
 		auto context = device->immediateContext();
@@ -2195,6 +2211,16 @@ void NativeShadowSnapshotDecoding()
 		unsigned long long previous = 0;
 		for (unsigned int i = 0; i != 8; ++i)
 		{
+			if (publish && i == 7)
+			{
+				// With BEGIN blocked in packet one, publish draws 4-7 in packet two.
+				// Reuse the snapshot for draw 8 before the owner decodes draw 7.
+				f.waitForGate();
+				device->PublishPendingDraws();
+				f.checkGateStillHeld();
+				ThreadedRenderMetrics pending;
+				CHECK(GetThreadedRenderMetrics(device.get(), &pending) && pending.pendingPackets == 2);
+			}
 			RenderMatrix4 world; world.values[12] = worlds[i];
 			CHECK(TrackLegacyTransform(LEGACY_TRANSFORM_WORLD, world.values));
 			if (i == 4)
@@ -2222,12 +2248,26 @@ void NativeShadowSnapshotDecoding()
 			CHECK(renderer.Submit(resources, *state, packet) == RENDER_RESULT_OK);
 		}
 		ResetTrackedLegacyState();
-		CHECK(renderer.EndFrame(true) == RENDER_RESULT_OK);
-		const auto completion = Complete(device.get());
-		CHECK(completion.presented && !completion.resourceFailure && !f.wrongThread);
+		if (publish)
+		{
+			f.release();
+			f.waitForEvent(DRAW_INDEXED, 7);
+			ThreadedRenderFrameCompletion premature;
+			CHECK(!PollThreadedRenderCompletion(device.get(), &premature));
+		}
+		if (cancel)
+			CHECK(renderer.CancelThreadedFrame(RENDER_RESULT_FAILED) == RENDER_RESULT_OK);
+		else
+			CHECK(renderer.EndFrame(true) == RENDER_RESULT_OK);
+		const auto completion = Complete(device.get(), cancel ? RENDER_RESULT_FAILED :
+			failDraw ? RENDER_RESULT_UNSUPPORTED : RENDER_RESULT_OK);
+		CHECK(completion.sequence == sequence && completion.presented == !failed);
+		CHECK(completion.outcome.hasCommandFailure() == failed && !completion.resourceFailure && !f.wrongThread);
+		CHECK(std::count(f.events.begin(), f.events.end(), END) == 1 && f.presents == (failed ? 0U : 1U));
 		CHECK(resources.PublishThreadedCompletion(completion.sequence, false) == RENDER_RESULT_OK);
-		CHECK(f.indexedExecutions.size() == 8);
-		for (unsigned int i = 0; i != 8; ++i)
+		const unsigned int executed = failed ? 7U : 8U;
+		CHECK(f.indexedExecutions.size() == executed && f.submittedLayoutStates.size() == executed);
+		for (unsigned int i = 0; i != executed; ++i)
 		{
 			const auto &draw = f.indexedExecutions[i];
 			CHECK(std::memcmp(&draw.state.constants.world.values[12], &worlds[i], sizeof(float)) == 0);
@@ -2244,6 +2284,34 @@ void NativeShadowSnapshotDecoding()
 		CHECK(metrics.peakPacketBytes == uploads + (3 + draws) * commandBytes +
 			draws * sizeof(ThreadedIndexedDraw) - shared * sizeof(LegacyLogicalState) +
 			overrides * sizeof(RenderMatrix4));
+		if (failed)
+		{
+			// Retry the suppressed draw with changed world and pipeline state.
+			f.returnedFailureEvent = -1;
+			CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+			const auto retrySequence = CurrentThreadedRenderFrameSequence(device.get());
+			pipeline.depthStencil.stencilReference = 43;
+			TrackLegacyPipelineState(pipeline);
+			TrackLegacyVertexProgram(RENDER_LEGACY_VERTEX_FIXED_FUNCTION);
+			RenderMatrix4 world; world.values[12] = 23;
+			CHECK(TrackLegacyTransform(LEGACY_TRANSFORM_WORLD, world.values));
+			{
+				LegacyShadowSnapshot lease;
+				const LegacyLogicalState *state = lease.TryAcquire();
+				CHECK(state && renderer.Submit(resources, *state, packet) == RENDER_RESULT_OK);
+			}
+			ResetTrackedLegacyState();
+			CHECK(renderer.EndFrame(true) == RENDER_RESULT_OK);
+			const auto retry = Complete(device.get());
+			CHECK(retry.sequence == retrySequence && retry.sequence > sequence && retry.presented);
+			CHECK(!retry.outcome.hasCommandFailure() && !retry.resourceFailure && !f.wrongThread);
+			CHECK(resources.PublishThreadedCompletion(retry.sequence, false) == RENDER_RESULT_OK);
+			CHECK(std::count(f.events.begin(), f.events.end(), END) == 2 && f.presents == 1);
+			CHECK(f.indexedExecutions.size() == executed + 1 && f.submittedLayoutStates.size() == executed + 1);
+			const auto &draw = f.indexedExecutions.back();
+			CHECK(draw.state.constants.world.values[12] == 23 && draw.state.pipeline.depthStencil.stencilReference == 43);
+			CHECK(draw.first == 3 && draw.count == 3 && draw.layout.elementCount == 1);
+		}
 		CHECK(resources.Shutdown() == RENDER_RESULT_OK);
 		CHECK(renderer.Shutdown() == RENDER_RESULT_OK);
 	}
