@@ -6,7 +6,9 @@
 
 // Device-free C++98 checks for generation- and range-safe shadow upload reuse.
 #include "Renderer/ShadowSecondPassUploadReusePolicy.h"
+#include "Renderer/ShadowVolumeUploadBatch.h"
 #include <stdio.h>
+#include <vector>
 
 static int failures = 0;
 
@@ -97,8 +99,144 @@ static bool SameShadowPageArrayFields(
 	return true;
 }
 
+struct TestShadowVolume
+{
+	unsigned int vertexCount;
+	unsigned int indexCount;
+};
+
+struct TestShadowDraw
+{
+	unsigned int volume;
+	unsigned int vertexStart;
+	unsigned int indexStart;
+};
+
+struct TestShadowVolumeSubmitter
+{
+	enum { VertexCapacity = 8, IndexCapacity = 12 };
+
+	const TestShadowVolume *volumes;
+	rts::render::ShadowStreamPageState vertexPage;
+	rts::render::ShadowStreamPageState indexPage;
+	unsigned int sequence;
+	bool failIndexCommit;
+	bool groupCommitted;
+	std::vector<TestShadowDraw> draws;
+	std::vector<char> events;
+
+	explicit TestShadowVolumeSubmitter(const TestShadowVolume *geometry)
+		: volumes(geometry), sequence(0), failIndexCommit(false), groupCommitted(false)
+	{
+		rts::render::InitializeShadowStreamPageState(&vertexPage, &vertexPage);
+		rts::render::InitializeShadowStreamPageState(&indexPage, &indexPage);
+	}
+
+	bool Reserve(const TestShadowVolume &volume,
+		rts::render::ShadowStreamPageReservation &vertices,
+		rts::render::ShadowStreamPageReservation &indices)
+	{
+		++sequence;
+		return rts::render::ReserveShadowStreamPageAppend(
+			&vertexPage, 1, 0, 1, VertexCapacity, volume.vertexCount, sequence, &vertices) &&
+			rts::render::ReserveShadowStreamPageAppend(
+				&indexPage, 1, 0, 1, IndexCapacity, volume.indexCount, sequence, &indices);
+	}
+
+	bool Upload(const TestShadowVolume *, unsigned int,
+		const rts::render::ShadowStreamPageReservation &vertices,
+		const rts::render::ShadowStreamPageReservation &indices)
+	{
+		events.push_back('U');
+		groupCommitted = rts::render::CommitShadowStreamPageAppend(&vertexPage, 1, VertexCapacity, vertices) &&
+			!failIndexCommit &&
+			rts::render::CommitShadowStreamPageAppend(&indexPage, 1, IndexCapacity, indices);
+		return groupCommitted;
+	}
+
+	void Invalidate()
+	{
+		events.push_back('R');
+		Check(vertexPage.cursor != 0 && indexPage.cursor == 0,
+			"failed index upload leaves a committed vertex range to invalidate");
+		rts::render::InvalidateShadowStreamPageState(&vertexPage);
+		rts::render::InvalidateShadowStreamPageState(&indexPage);
+	}
+
+	void DrawUploaded(unsigned int volume, unsigned int vertexStart, unsigned int indexStart)
+	{
+		Check(groupCommitted, "grouped draw requires both buffer commits");
+		events.push_back('D');
+		const TestShadowDraw range = { volume, vertexStart, indexStart };
+		draws.push_back(range);
+	}
+
+	void DrawSingleton(unsigned int volume)
+	{
+		events.push_back('S');
+		rts::render::ShadowStreamPageReservation vertices;
+		rts::render::ShadowStreamPageReservation indices;
+		const bool committed = Reserve(volumes[volume], vertices, indices) &&
+			rts::render::CommitShadowStreamPageAppend(&vertexPage, 1, VertexCapacity, vertices) &&
+			rts::render::CommitShadowStreamPageAppend(&indexPage, 1, IndexCapacity, indices);
+		Check(committed, "the ordinary path can recover its exact ranges");
+		const TestShadowDraw range = { volume, vertices.start, indices.start };
+		draws.push_back(range);
+	}
+
+	bool MatchesEvents(const char *expected) const
+	{
+		unsigned int i = 0;
+		for (; i < events.size() && expected[i] != 0; ++i)
+			if (events[i] != expected[i])
+				return false;
+		return i == events.size() && expected[i] == 0;
+	}
+
+	bool MatchesDraw(unsigned int ordinal, unsigned int vertexStart, unsigned int indexStart) const
+	{
+		return ordinal < draws.size() && draws[ordinal].volume == ordinal &&
+			draws[ordinal].vertexStart == vertexStart && draws[ordinal].indexStart == indexStart;
+	}
+};
+
+static void CheckShadowVolumeUploadBatch()
+{
+	const TestShadowVolume volumes[] = {{2, 3}, {2, 3}, {2, 6}, {2, 3}, {2, 3}};
+	TestShadowVolumeSubmitter submitter(volumes);
+	rts::render::ShadowStreamPageReservation vertices;
+	rts::render::ShadowStreamPageReservation indices;
+	const TestShadowVolume existing = {1, 3};
+	Check(submitter.Reserve(existing, vertices, indices) &&
+		rts::render::CommitShadowStreamPageAppend(&submitter.vertexPage, 1,
+			TestShadowVolumeSubmitter::VertexCapacity, vertices) &&
+		rts::render::CommitShadowStreamPageAppend(&submitter.indexPage, 1,
+			TestShadowVolumeSubmitter::IndexCapacity, indices),
+		"batch setup begins from independent vertex and index tails");
+
+	rts::render::SubmitShadowVolumeUploadBatch(volumes, 5,
+		TestShadowVolumeSubmitter::VertexCapacity, TestShadowVolumeSubmitter::IndexCapacity, submitter);
+	Check(submitter.MatchesEvents("UDDSUDD"),
+		"independent page boundaries split ordered groups with a singleton between");
+	Check(submitter.MatchesDraw(0, 1, 3) && submitter.MatchesDraw(1, 3, 6) &&
+		submitter.MatchesDraw(2, 5, 0) && submitter.MatchesDraw(3, 0, 6) &&
+		submitter.MatchesDraw(4, 2, 9),
+		"every draw retains its original order and independent vertex and index ranges");
+
+	TestShadowVolumeSubmitter failed(volumes);
+	failed.failIndexCommit = true;
+	rts::render::SubmitShadowVolumeUploadBatch(volumes, 3,
+		TestShadowVolumeSubmitter::VertexCapacity, TestShadowVolumeSubmitter::IndexCapacity, failed);
+	Check(failed.MatchesEvents("URSSS"),
+		"a partial upload invalidates before retrying each volume in order");
+	Check(failed.MatchesDraw(0, 0, 0) && failed.MatchesDraw(1, 2, 3) &&
+		failed.MatchesDraw(2, 4, 6),
+		"recovery discards the partial upload and draws every volume once");
+}
+
 int main()
 {
+	CheckShadowVolumeUploadBatch();
 	int geometryA = 0, geometryB = 0;
 	float transformA[12]={0};
 	int vertexBufferA = 0, vertexBufferB = 0;

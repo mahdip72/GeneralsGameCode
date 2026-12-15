@@ -35,6 +35,7 @@
 ///@todo: Find better way to determine when shadow volumes need updating - lights move, objects move.
 
 // SYSTEM INCLUDES ////////////////////////////////////////////////////////////
+#include <algorithm>
 #include <assert.h>
 
 // USER INCLUDES //////////////////////////////////////////////////////////////
@@ -60,6 +61,9 @@
 #include "GameClient/Drawable.h"
 #include "Renderer/RenderGameClient.h"
 #include "Renderer/ShadowSecondPassUploadReusePolicy.h"
+#if defined(_WIN64)
+#include "Renderer/ShadowVolumeUploadBatch.h"
+#endif
 
 
 // Global Variables and Functions /////////////////////////////////////////////
@@ -152,6 +156,8 @@ static bool ShadowReuseSwitch(const char *name)
 static rts::render::ShadowStreamReuseRow *shadowReuseStats=0;
 #if !defined(SV_DEBUG_BOUNDS) && !defined(SV_DEBUG)
 static const bool shadowReuseEnabled=ShadowReuseSwitch("RTS_SHADOW_UPLOAD_REUSE");
+static const bool shadowUploadBatchingEnabled=ShadowReuseSwitch("RTS_SHADOW_UPLOAD_BATCHING");
+static const bool shadowCompactCommandsEnabled=ShadowReuseSwitch("RTS_SHADOW_COMPACT_COMMANDS");
 #else
 static const bool shadowReuseEnabled=false;
 #endif
@@ -323,6 +329,7 @@ struct Geometry
 	Int GetNumActiveVertex ()	{ return m_numActiveVertex;}
 	Int SetNumActivePolygon (Int numPolygons) { return m_numActivePolygon=numPolygons;}
 	Int SetNumActiveVertex (Int numVertices)	{ return m_numActiveVertex=numVertices;}
+	const UnsignedShort *GetIndexData() const { return m_indices; }
 	UnsignedShort *GetPolygonIndex (long dwPolyId, short *psIndexList, int dwNSize) const
 	{
 		*psIndexList++ = m_indices[dwPolyId*3];
@@ -1347,7 +1354,276 @@ void W3DVolumetricShadow::getRenderCost(RenderCost & rc) const
 #endif
 
 /************************************ New Buffered Rendering Code ************************/
-void W3DVolumetricShadow::RenderVolume(W3DVolumetricShadowRenderTask *task, Bool secondPass)
+struct ShadowVolumeUpload
+{
+	Geometry *geometry;
+	unsigned int vertexCount;
+	unsigned int indexCount;
+};
+
+static bool ReserveShadowVolumeUpload(const ShadowVolumeUpload &first,
+	rts::render::ShadowStreamPageReservation &vertexReservation,
+	rts::render::ShadowStreamPageReservation &indexReservation)
+{
+	const unsigned int sequence=NextShadowPageUseSequence();
+	return rts::render::ReserveShadowStreamPageAppend(shadowVertexPageStates,
+		shadowStreamPageCount,shadowVertexActivePage,shadowUploadRenderEpoch,
+		static_cast<unsigned int>(SHADOW_VERTEX_SIZE),first.vertexCount,sequence,&vertexReservation) &&
+		rts::render::ReserveShadowStreamPageAppend(shadowIndexPageStates,
+			shadowStreamPageCount,shadowIndexActivePage,shadowUploadRenderEpoch,
+			static_cast<unsigned int>(SHADOW_INDEX_SIZE),first.indexCount,sequence,&indexReservation);
+}
+
+static bool UploadShadowVolumes(const ShadowVolumeUpload *volumes, unsigned int count,
+	const rts::render::ShadowStreamPageReservation &vertexReservation,
+	const rts::render::ShadowStreamPageReservation &indexReservation, Bool secondPass)
+{
+	shadowVertexActivePage=static_cast<int>(vertexReservation.pageIndex);
+	shadowIndexActivePage=static_cast<int>(indexReservation.pageIndex);
+	shadowVertexBufferOwner=shadowVertexPageBuffers[shadowVertexActivePage];
+	shadowIndexBufferOwner=shadowIndexPageBuffers[shadowIndexActivePage];
+
+	const size_t vertexBytes=vertexReservation.appendCount*sizeof(SHADOW_DYNAMIC_VOLUME_VERTEX);
+	const size_t indexBytes=indexReservation.appendCount*sizeof(UnsignedShort);
+	SHADOW_DYNAMIC_VOLUME_VERTEX *vertices=0;
+#if !defined(_WIN64)
+	(void)secondPass;
+#else
+	if (shadowReuseStats && vertexReservation.discard)
+	{
+		if (secondPass) ++shadowReuseStats->secondVertexDiscards;
+		else ++shadowReuseStats->firstVertexDiscards;
+	}
+#endif
+	if (!rts::render::Lock_W3D_Buffer_For_Full_Overwrite(shadowVertexBufferOwner,
+		vertexReservation.start*sizeof(*vertices), vertexBytes,
+		vertexReservation.discard ? NATIVE_BUFFER_LOCK_DISCARD : NATIVE_BUFFER_LOCK_NO_OVERWRITE,
+		reinterpret_cast<void **>(&vertices)))
+		return false;
+	if (vertices == 0)
+	{
+		shadowVertexBufferOwner->Unlock_Buffer();
+		return false;
+	}
+
+#ifdef SV_DEBUG
+	srand(0x1345465);
+#endif
+	for (unsigned int i=0; i<count; ++i)
+	{
+		const ShadowVolumeUpload &volume=volumes[i];
+#ifdef SV_DEBUG
+		for (unsigned int v=0; v<volume.vertexCount; ++v)
+		{
+			(*((Vector3 *)vertices))=*volume.geometry->GetVertex(v);
+			vertices->diffuse=(rand()%255) | ((rand()%255)<<8) | ((rand()%255)<<16);
+			++vertices;
+		}
+#else
+		memcpy(vertices,volume.geometry->GetVertex(0),volume.vertexCount*sizeof(*vertices));
+		vertices+=volume.vertexCount;
+#endif
+	}
+	if (!shadowVertexBufferOwner->Unlock_Buffer() ||
+		!rts::render::CommitShadowStreamPageAppend(shadowVertexPageStates,shadowStreamPageCount,
+			static_cast<unsigned int>(SHADOW_VERTEX_SIZE),vertexReservation))
+		return false;
+
+	UnsignedShort *indices=0;
+#if defined(_WIN64)
+	if (shadowReuseStats && indexReservation.discard)
+	{
+		if (secondPass) ++shadowReuseStats->secondIndexDiscards;
+		else ++shadowReuseStats->firstIndexDiscards;
+	}
+#endif
+	if (!rts::render::Lock_W3D_Buffer_For_Full_Overwrite(shadowIndexBufferOwner,
+		indexReservation.start*sizeof(*indices), indexBytes,
+		indexReservation.discard ? NATIVE_BUFFER_LOCK_DISCARD : NATIVE_BUFFER_LOCK_NO_OVERWRITE,
+		reinterpret_cast<void **>(&indices)))
+		return false;
+	if (indices == 0)
+	{
+		shadowIndexBufferOwner->Unlock_Buffer();
+		return false;
+	}
+
+	for (unsigned int index=0; index<count; ++index)
+	{
+		const ShadowVolumeUpload &volume=volumes[index];
+		memcpy(indices,volume.geometry->GetIndexData(),volume.indexCount*sizeof(*indices));
+		indices+=volume.indexCount;
+	}
+	if (!shadowIndexBufferOwner->Unlock_Buffer() ||
+		!rts::render::CommitShadowStreamPageAppend(shadowIndexPageStates,shadowStreamPageCount,
+			static_cast<unsigned int>(SHADOW_INDEX_SIZE),indexReservation))
+		return false;
+
+#if defined(_WIN64)
+	if (shadowReuseStats)
+	{
+		if (secondPass) { ++shadowReuseStats->secondUploads; shadowReuseStats->secondBytes+=vertexBytes+indexBytes; }
+		else { ++shadowReuseStats->firstUploads; shadowReuseStats->firstBytes+=vertexBytes+indexBytes; }
+	}
+#endif
+	return true;
+}
+
+#if defined(_WIN64) && !defined(SV_DEBUG_BOUNDS) && !defined(SV_DEBUG)
+static void RecordShadowVolumeUpload(W3DVolumetricShadowRenderTask *task,
+	const ShadowVolumeUpload &volume, const Matrix3D &transform,
+	unsigned int vertexStart, unsigned int indexStart)
+{
+	rts::render::ShadowSecondPassUploadReuseQuery query;
+	InitializeShadowUploadReuseQuery(&query,task,volume.geometry,&transform,
+		task->m_geometryRevision,volume.vertexCount,volume.indexCount,
+		&shadowVertexPageStates[shadowVertexActivePage],&shadowIndexPageStates[shadowIndexActivePage]);
+	rts::render::RecordShadowSecondPassUpload(&task->m_secondPassUploadReuse,
+		query,vertexStart,indexStart);
+}
+#endif
+
+static void DrawShadowVolume(const Matrix3D &transform, unsigned int vertexStart,
+	unsigned int indexStart, unsigned int vertexCount, unsigned int polygonCount)
+{
+	const int vertexPage=shadowVertexActivePage;
+	const int indexPage=shadowIndexActivePage;
+#if defined(_WIN64) && !defined(SV_DEBUG_BOUNDS) && !defined(SV_DEBUG)
+	if (shadowCompactCommandsEnabled && rts::render::TryDrawGameShadowVolume(
+		shadowIndexBufferOwner, shadowVertexBufferOwner, transform,
+		static_cast<unsigned short>(vertexStart), static_cast<unsigned short>(indexStart),
+		static_cast<unsigned short>(polygonCount), static_cast<unsigned short>(vertexCount)))
+	{
+		lastActiveVertexBuffer=shadowVertexBufferOwner;
+		Debug_Statistics::Record_DX8_Polys_And_Vertices(polygonCount,vertexCount,
+			ShaderClass::_PresetOpaqueShader);
+	}
+	else
+#endif
+	{
+		rts::render::SetGameIndexBuffer(shadowIndexBufferOwner,
+			static_cast<unsigned short>(vertexStart));
+		rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_WORLD,transform);
+		lastActiveVertexBuffer=shadowVertexBufferOwner;
+		rts::render::SetGameVertexBuffer(shadowVertexBufferOwner);
+		rts::render::SetGameVertexShader(SHADOW_DYNAMIC_VOLUME_FVF);
+		Debug_Statistics::Record_DX8_Polys_And_Vertices(polygonCount,vertexCount,
+			ShaderClass::_PresetOpaqueShader);
+		rts::render::DrawGameTriangles(static_cast<unsigned short>(indexStart),
+			static_cast<unsigned short>(polygonCount),0,static_cast<unsigned short>(vertexCount));
+	}
+
+	// Publish the selected pages' append tails for projected shadows.
+	nShadowVertsInBuf=static_cast<int>(shadowVertexPageStates[vertexPage].cursor);
+	nShadowIndicesInBuf=static_cast<int>(shadowIndexPageStates[indexPage].cursor);
+	nShadowStartBatchVertex=nShadowVertsInBuf;
+	nShadowStartBatchIndex=nShadowIndicesInBuf;
+}
+
+#if defined(_WIN64) && !defined(SV_DEBUG_BOUNDS) && !defined(SV_DEBUG)
+struct ShadowVolumeUploadBatch
+{
+	enum { MaximumTasks = 32 };
+
+	struct Draw
+	{
+		W3DVolumetricShadowRenderTask *task;
+		Matrix3D transform;
+	};
+
+	ShadowVolumeUpload volumes[MaximumTasks];
+	Draw draws[MaximumTasks];
+	unsigned int count;
+
+	ShadowVolumeUploadBatch() : count(0) {}
+
+	bool Add(W3DVolumetricShadowRenderTask *task, Geometry *geometry,
+		const Matrix3D &transform);
+	void Flush();
+	bool Reserve(const ShadowVolumeUpload &volume,
+		rts::render::ShadowStreamPageReservation &vertices,
+		rts::render::ShadowStreamPageReservation &indices) const;
+	bool Upload(const ShadowVolumeUpload *group, unsigned int groupCount,
+		const rts::render::ShadowStreamPageReservation &vertices,
+		const rts::render::ShadowStreamPageReservation &indices) const;
+	void Invalidate() const { ResetVolumetricStreamAfterUploadFailure(); }
+	void DrawUploaded(unsigned int drawIndex, unsigned int vertexStart, unsigned int indexStart) const;
+	void DrawSingleton(unsigned int drawIndex) const;
+};
+
+bool ShadowVolumeUploadBatch::Add(W3DVolumetricShadowRenderTask *task,
+	Geometry *geometry, const Matrix3D &transform)
+{
+	if (geometry == 0)
+		return false;
+	const Int vertexCount=geometry->GetNumActiveVertex();
+	const Int polygonCount=geometry->GetNumActivePolygon();
+	if (vertexCount == 0 || polygonCount == 0)
+		return true;
+	if (vertexCount < 0 || polygonCount < 0 || vertexCount > SHADOW_VERTEX_SIZE ||
+		polygonCount > SHADOW_INDEX_SIZE/3)
+		return false;
+
+	// Each update owns its caster geometry. Copy the transform while its
+	// mesh is current and keep the per-task geometry until this pass ends.
+	assert(count < MaximumTasks);
+	volumes[count].geometry=geometry;
+	volumes[count].vertexCount=static_cast<unsigned int>(vertexCount);
+	volumes[count].indexCount=static_cast<unsigned int>(polygonCount)*3;
+	draws[count].task=task;
+	draws[count].transform=transform;
+	++count;
+	return true;
+}
+
+bool ShadowVolumeUploadBatch::Reserve(const ShadowVolumeUpload &volume,
+	rts::render::ShadowStreamPageReservation &vertices,
+	rts::render::ShadowStreamPageReservation &indices) const
+{
+	return rts::render::IsGameRendererInitialized() &&
+		rts::render::IsGameRenderTargetOperational() && ShadowStreamPagePoolReady() &&
+		ReserveShadowVolumeUpload(volume, vertices, indices);
+}
+
+bool ShadowVolumeUploadBatch::Upload(const ShadowVolumeUpload *group, unsigned int groupCount,
+	const rts::render::ShadowStreamPageReservation &vertices,
+	const rts::render::ShadowStreamPageReservation &indices) const
+{
+	return UploadShadowVolumes(group, groupCount, vertices, indices, FALSE);
+}
+
+void ShadowVolumeUploadBatch::DrawUploaded(unsigned int drawIndex, unsigned int vertexStart,
+	unsigned int indexStart) const
+{
+	const ShadowVolumeUpload &volume = volumes[drawIndex];
+	const Draw &draw = draws[drawIndex];
+	if (shadowReuseStats)
+	{
+		++shadowReuseStats->firstTasks;
+		shadowReuseStats->firstVertices += volume.vertexCount;
+		shadowReuseStats->firstIndices += volume.indexCount;
+	}
+	RecordShadowVolumeUpload(draw.task, volume, draw.transform, vertexStart, indexStart);
+	DrawShadowVolume(draw.transform, vertexStart, indexStart, volume.vertexCount, volume.indexCount / 3);
+}
+
+void ShadowVolumeUploadBatch::DrawSingleton(unsigned int drawIndex) const
+{
+	const Draw &draw = draws[drawIndex];
+	W3DVolumetricShadowRenderTask *task = draw.task;
+	task->m_parentShadow->RenderDynamicMeshVolume(task, task->m_meshIndex,
+		task->m_lightIndex, &draw.transform, FALSE);
+}
+
+void ShadowVolumeUploadBatch::Flush()
+{
+	rts::render::SubmitShadowVolumeUploadBatch(volumes, count, SHADOW_VERTEX_SIZE, SHADOW_INDEX_SIZE, *this);
+	count = 0;
+}
+#endif
+
+void W3DVolumetricShadow::RenderVolume(W3DVolumetricShadowRenderTask *task, Bool secondPass,
+	ShadowVolumeUploadBatch *batch)
 {
 	if (task == 0)
 		return;
@@ -1363,16 +1639,28 @@ void W3DVolumetricShadow::RenderVolume(W3DVolumetricShadowRenderTask *task, Bool
 	else
 		mesh = (MeshClass *)m_robj;
 
-	if (mesh)
-	{
+	if (mesh == 0)
+		return;
+
 #ifdef SV_DEBUG_BOUNDS
-			RenderMeshVolumeBounds(meshIndex,lightIndex, &mesh->Get_Transform());
+	RenderMeshVolumeBounds(meshIndex,lightIndex,&mesh->Get_Transform());
 #endif
-			if (m_shadowVolume[0][ meshIndex ]->GetFlags() & SHADOW_DYNAMIC)
-				RenderDynamicMeshVolume(task,meshIndex,lightIndex,&mesh->Get_Transform(),secondPass);
-			else
-				RenderMeshVolume(meshIndex,lightIndex,&mesh->Get_Transform());
+	const Bool dynamicVolume=(m_shadowVolume[0][meshIndex]->GetFlags() & SHADOW_DYNAMIC) != 0;
+	const Matrix3D &transform=mesh->Get_Transform();
+#if defined(_WIN64) && !defined(SV_DEBUG_BOUNDS) && !defined(SV_DEBUG)
+	if (batch)
+	{
+		if (dynamicVolume && batch->Add(task,m_shadowVolume[lightIndex][meshIndex],transform))
+			return;
+		batch->Flush();
 	}
+#else
+	(void)batch;
+#endif
+	if (dynamicVolume)
+		RenderDynamicMeshVolume(task,meshIndex,lightIndex,&transform,secondPass);
+	else
+		RenderMeshVolume(meshIndex,lightIndex,&transform);
 }
 
 void W3DVolumetricShadow::RenderMeshVolume(Int meshIndex, Int lightIndex, const Matrix3D *meshXform)
@@ -1437,8 +1725,6 @@ void W3DVolumetricShadow::RenderDynamicMeshVolume(W3DVolumetricShadowRenderTask 
 {
 	Geometry *geometry;
 	Int numVerts, numPolys, numIndex;
-	SHADOW_DYNAMIC_VOLUME_VERTEX* pvVertices;
-	UnsignedShort *pvIndices;
 
 	if (!rts::render::IsGameRendererInitialized() ||
 		!rts::render::IsGameRenderTargetOperational() ||
@@ -1464,12 +1750,9 @@ void W3DVolumetricShadow::RenderDynamicMeshVolume(W3DVolumetricShadowRenderTask 
 		return;
 
 	Bool reusedUpload=FALSE;
-int vertexPageIndex=-1;
-int indexPageIndex=-1;
-const unsigned int pageUseSequence=NextShadowPageUseSequence();
-rts::render::ShadowStreamPageReservation vertexReservation;
-rts::render::ShadowStreamPageReservation indexReservation;
 #if defined(_WIN64)
+	int vertexPageIndex=-1;
+	int indexPageIndex=-1;
 	rts::render::ShadowSecondPassUploadReuseQuery reuseQuery;
 	const rts::render::ShadowStreamPageState *reuseVertexPage=0;
 	const rts::render::ShadowStreamPageState *reuseIndexPage=0;
@@ -1529,6 +1812,7 @@ rts::render::ShadowStreamPageReservation indexReservation;
 		shadowIndexBufferOwner=shadowIndexPageBuffers[indexPageIndex];
 		shadowVertexActivePage=vertexPageIndex;
 		shadowIndexActivePage=indexPageIndex;
+		const unsigned int pageUseSequence=NextShadowPageUseSequence();
 		rts::render::MarkShadowStreamPageUsed(&shadowVertexPageStates[vertexPageIndex],
 			shadowUploadRenderEpoch,pageUseSequence);
 		rts::render::MarkShadowStreamPageUsed(&shadowIndexPageStates[indexPageIndex],
@@ -1537,186 +1821,24 @@ rts::render::ShadowStreamPageReservation indexReservation;
 	}
 	else
 	{
-	if (!rts::render::ReserveShadowStreamPageAppend(shadowVertexPageStates,
-		shadowStreamPageCount,shadowVertexActivePage,shadowUploadRenderEpoch,
-		static_cast<unsigned int>(SHADOW_VERTEX_SIZE),static_cast<unsigned int>(numVerts),
-		pageUseSequence,&vertexReservation) ||
-		!rts::render::ReserveShadowStreamPageAppend(shadowIndexPageStates,
-			shadowStreamPageCount,shadowIndexActivePage,shadowUploadRenderEpoch,
-			static_cast<unsigned int>(SHADOW_INDEX_SIZE),static_cast<unsigned int>(numIndex),
-			pageUseSequence,&indexReservation))
-	{
-		ResetVolumetricStreamAfterUploadFailure();
-		return;
-	}
-	vertexPageIndex=static_cast<int>(vertexReservation.pageIndex);
-	indexPageIndex=static_cast<int>(indexReservation.pageIndex);
-	shadowVertexActivePage=vertexPageIndex;
-	shadowIndexActivePage=indexPageIndex;
-	shadowVertexBufferOwner=shadowVertexPageBuffers[vertexPageIndex];
-	shadowIndexBufferOwner=shadowIndexPageBuffers[indexPageIndex];
-	nShadowVertsInBuf=vertexReservation.discard ? SHADOW_VERTEX_SIZE :
-		static_cast<int>(shadowVertexPageStates[vertexPageIndex].cursor);
-	nShadowIndicesInBuf=indexReservation.discard ? SHADOW_INDEX_SIZE :
-		static_cast<int>(shadowIndexPageStates[indexPageIndex].cursor);
-	nShadowStartBatchVertex=static_cast<int>(vertexReservation.start);
-	nShadowStartBatchIndex=static_cast<int>(indexReservation.start);
-
-	if (rts::render::Native_W3D_Stream_Needs_Discard(nShadowVertsInBuf,
-		SHADOW_VERTEX_SIZE, numVerts))	//check if room for model verts
-	{	//flush the buffer by drawing the contents and re-locking again
-#if defined(_WIN64)
-		if (shadowReuseStats) { if (secondPass) ++shadowReuseStats->secondVertexDiscards; else ++shadowReuseStats->firstVertexDiscards; }
-#endif
-		if (!rts::render::Lock_W3D_Buffer_For_Full_Overwrite(shadowVertexBufferOwner, 0,
-			numVerts*sizeof(SHADOW_DYNAMIC_VOLUME_VERTEX),
-			NATIVE_BUFFER_LOCK_DISCARD, reinterpret_cast<void **>(&pvVertices)))
+		const ShadowVolumeUpload volume={ geometry, static_cast<unsigned int>(numVerts),
+			static_cast<unsigned int>(numIndex) };
+		rts::render::ShadowStreamPageReservation vertexReservation;
+		rts::render::ShadowStreamPageReservation indexReservation;
+		if (!ReserveShadowVolumeUpload(volume,vertexReservation,indexReservation) ||
+			!UploadShadowVolumes(&volume,1,vertexReservation,indexReservation,secondPass))
 		{
 			ResetVolumetricStreamAfterUploadFailure();
 			return;
 		}
-		nShadowVertsInBuf=0;
-		nShadowStartBatchVertex=0;
-	}
-	else
-	{	if (!rts::render::Lock_W3D_Buffer_For_Full_Overwrite(shadowVertexBufferOwner,
-			static_cast<size_t>(nShadowVertsInBuf) * sizeof(SHADOW_DYNAMIC_VOLUME_VERTEX),
-			static_cast<size_t>(numVerts) * sizeof(SHADOW_DYNAMIC_VOLUME_VERTEX),
-			NATIVE_BUFFER_LOCK_NO_OVERWRITE, reinterpret_cast<void **>(&pvVertices)))
-		{
-			ResetVolumetricStreamAfterUploadFailure();
-			return;
-		}
-	}
-	if (pvVertices == nullptr)
-	{
-		shadowVertexBufferOwner->Unlock_Buffer();
-		ResetVolumetricStreamAfterUploadFailure();
-		return;
-	}
-#ifdef SV_DEBUG
-	srand(0x1345465);
-#endif
-	if(pvVertices)
-	{
-#ifdef SV_DEBUG
-		for (Int i=0; i<numVerts; i++)
-		{
-			(*((Vector3 *)pvVertices))=*geometry->GetVertex(i);	//cast is valid since both start with xyz
-			pvVertices->diffuse=(rand()%255) | ((rand()%255)<<8) | ((rand()%255)<<16);
-			pvVertices++;
-		}
-#else
-		memcpy(pvVertices,geometry->GetVertex(0),numVerts*sizeof(SHADOW_DYNAMIC_VOLUME_VERTEX));
+		drawVertexStart=vertexReservation.start;
+		drawIndexStart=indexReservation.start;
+#if defined(_WIN64) && !defined(SV_DEBUG_BOUNDS) && !defined(SV_DEBUG)
+		if (!secondPass && task != 0)
+			RecordShadowVolumeUpload(task,volume,*meshXform,drawVertexStart,drawIndexStart);
 #endif
 	}
-
-	if (!shadowVertexBufferOwner->Unlock_Buffer())
-	{
-		ResetVolumetricStreamAfterUploadFailure();
-		return;
-	}
-	if (!rts::render::CommitShadowStreamPageAppend(shadowVertexPageStates,
-		shadowStreamPageCount,static_cast<unsigned int>(SHADOW_VERTEX_SIZE),vertexReservation))
-	{
-		ResetVolumetricStreamAfterUploadFailure();
-		return;
-	}
-	nShadowVertsInBuf=static_cast<int>(shadowVertexPageStates[vertexPageIndex].cursor);
-	nShadowStartBatchVertex=static_cast<int>(vertexReservation.start);
-
-	if (rts::render::Native_W3D_Stream_Needs_Discard(nShadowIndicesInBuf,
-		SHADOW_INDEX_SIZE, numIndex))	//check if room for model verts
-	{	//flush the buffer by drawing the contents and re-locking again
-#if defined(_WIN64)
-		if (shadowReuseStats) { if (secondPass) ++shadowReuseStats->secondIndexDiscards; else ++shadowReuseStats->firstIndexDiscards; }
-#endif
-		if (!rts::render::Lock_W3D_Buffer_For_Full_Overwrite(shadowIndexBufferOwner, 0,
-			static_cast<size_t>(numIndex) * sizeof(short),
-			NATIVE_BUFFER_LOCK_DISCARD, reinterpret_cast<void **>(&pvIndices)))
-		{
-			ResetVolumetricStreamAfterUploadFailure();
-			return;
-		}
-		nShadowIndicesInBuf=0;
-		nShadowStartBatchIndex=0;
-	}
-	else
-	{	if (!rts::render::Lock_W3D_Buffer_For_Full_Overwrite(shadowIndexBufferOwner,
-			static_cast<size_t>(nShadowIndicesInBuf) * sizeof(short),
-			static_cast<size_t>(numIndex) * sizeof(short),
-			NATIVE_BUFFER_LOCK_NO_OVERWRITE, reinterpret_cast<void **>(&pvIndices)))
-		{
-			ResetVolumetricStreamAfterUploadFailure();
-			return;
-		}
-	}
-	if (pvIndices == nullptr)
-	{
-		shadowIndexBufferOwner->Unlock_Buffer();
-		ResetVolumetricStreamAfterUploadFailure();
-		return;
-	}
-	if(pvIndices)
-	{
-		memcpy(pvIndices,geometry->GetPolygonIndex(0,(short *)pvIndices,3),numPolys*3*sizeof(short));
-	}
-
-	if (!shadowIndexBufferOwner->Unlock_Buffer())
-	{
-		ResetVolumetricStreamAfterUploadFailure();
-		return;
-	}
-	if (!rts::render::CommitShadowStreamPageAppend(shadowIndexPageStates,
-		shadowStreamPageCount,static_cast<unsigned int>(SHADOW_INDEX_SIZE),indexReservation))
-	{
-		ResetVolumetricStreamAfterUploadFailure();
-		return;
-	}
-	nShadowIndicesInBuf=static_cast<int>(shadowIndexPageStates[indexPageIndex].cursor);
-	nShadowStartBatchIndex=static_cast<int>(indexReservation.start);
-
-#if defined(_WIN64)
-	if (shadowReuseStats)
-	{
-		const unsigned int bytes=numVerts*sizeof(SHADOW_DYNAMIC_VOLUME_VERTEX)+numIndex*sizeof(short);
-		if (secondPass) { ++shadowReuseStats->secondUploads; shadowReuseStats->secondBytes+=bytes; }
-		else { ++shadowReuseStats->firstUploads; shadowReuseStats->firstBytes+=bytes; }
-	}
-#endif
-	drawVertexStart=static_cast<unsigned int>(nShadowStartBatchVertex);
-	drawIndexStart=static_cast<unsigned int>(nShadowStartBatchIndex);
-	#if defined(_WIN64) && !defined(SV_DEBUG_BOUNDS) && !defined(SV_DEBUG)
-	if (!secondPass && task != 0)
-	{
-		InitializeShadowUploadReuseQuery(&reuseQuery, task, geometry, meshXform,
-			task->m_geometryRevision, static_cast<unsigned int>(numVerts),
-			static_cast<unsigned int>(numIndex), &shadowVertexPageStates[vertexPageIndex],
-			&shadowIndexPageStates[indexPageIndex]);
-		rts::render::RecordShadowSecondPassUpload(&task->m_secondPassUploadReuse,
-			reuseQuery, drawVertexStart, drawIndexStart);
-	}
-	#endif
-	}
-
-	rts::render::SetGameIndexBuffer(shadowIndexBufferOwner,
-		static_cast<unsigned short>(drawVertexStart));
-	rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_WORLD, *meshXform);
-	lastActiveVertexBuffer = shadowVertexBufferOwner;
-	rts::render::SetGameVertexBuffer(shadowVertexBufferOwner);
-	rts::render::SetGameVertexShader(SHADOW_DYNAMIC_VOLUME_FVF);
-	Debug_Statistics::Record_DX8_Polys_And_Vertices(numPolys, numVerts,
-		ShaderClass::_PresetOpaqueShader);
-	rts::render::DrawGameTriangles(static_cast<unsigned short>(drawIndexStart),
-		static_cast<unsigned short>(numPolys), 0,
-		static_cast<unsigned short>(numVerts));
-	// The projected-shadow renderer shares these legacy globals and runs before
-	// the next volumetric pass, so publish this concrete page's append tail.
-	nShadowVertsInBuf=static_cast<int>(shadowVertexPageStates[vertexPageIndex].cursor);
-	nShadowIndicesInBuf=static_cast<int>(shadowIndexPageStates[indexPageIndex].cursor);
-	nShadowStartBatchVertex=nShadowVertsInBuf;
-	nShadowStartBatchIndex=nShadowIndicesInBuf;
-
+	DrawShadowVolume(*meshXform,drawVertexStart,drawIndexStart,numVerts,numPolys);
 }
 
 /** Debug function to draw bounding boxes around shadow volumes */
@@ -2930,9 +3052,8 @@ void W3DVolumetricShadow::constructVolume( Vector3 *lightPosObject,Real shadowEx
 		for (k=i+2; k<indicesPerMesh; k+=2)
 			if (silhouetteIndices[k]==currentEdgeEnd)
 			{	//swap the two edges
-				Int tempIndex=*(Int *)(&silhouetteIndices[i+2]);
-				*(Int *)&silhouetteIndices[i+2]=*(Int *)&silhouetteIndices[k];
-				*(Int *)&silhouetteIndices[k]=tempIndex;
+				std::swap(silhouetteIndices[i + 2], silhouetteIndices[k]);
+				std::swap(silhouetteIndices[i + 3], silhouetteIndices[k + 1]);
 				break;
 			}
 
@@ -3082,6 +3203,13 @@ void W3DVolumetricShadow::constructVolume( Vector3 *lightPosObject,Real shadowEx
 // the volume.
 //
 // ============================================================================
+static void SetShadowVertexPosition(VertexFormatXYZ &vertex, const Vector3 &position)
+{
+	vertex.x = position.X;
+	vertex.y = position.Y;
+	vertex.z = position.Z;
+}
+
 void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadowExtrudeDistance, Int volumeIndex, Int meshIndex )
 {
 	Geometry *shadowVolume;
@@ -3158,9 +3286,8 @@ void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadow
 			for (k=i+2; k<indicesPerMesh; k+=2)
 				if (silhouetteIndices[k]==currentEdgeEnd)
 				{	//swap the two edges
-					Int tempIndex=*(Int *)(&silhouetteIndices[i+2]);
-					*(Int *)&silhouetteIndices[i+2]=*(Int *)&silhouetteIndices[k];
-					*(Int *)&silhouetteIndices[k]=tempIndex;
+					std::swap(silhouetteIndices[i + 2], silhouetteIndices[k]);
+					std::swap(silhouetteIndices[i + 3], silhouetteIndices[k + 1]);
 					break;
 				}
 
@@ -3288,8 +3415,8 @@ void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadow
 	extrude2 *= shadowExtrudeDistance;
 	extrude2 += edgeVertex2;
 
-	*vb++ = *(VertexFormatXYZ *)&edgeVertex2;
-	*vb++ = *(VertexFormatXYZ *)&extrude2;
+	SetShadowVertexPosition(*vb++, edgeVertex2);
+	SetShadowVertexPosition(*vb++, extrude2);
 
 	vertexCount=2;
 	polygonCount=0;
@@ -3320,7 +3447,7 @@ void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadow
 			else
 			{	//add end of strip.  Finishes the last 2 polygons.
 				geomMesh->GetVertex( currentEdgeEnd, &edgeVertex2 );
-				*vb++ = *(VertexFormatXYZ *)&edgeVertex2;
+				SetShadowVertexPosition(*vb++, edgeVertex2);
 
 				//
 				// add the polygon consisting of the two edge vertices and the
@@ -3337,7 +3464,7 @@ void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadow
 				extrude2 *= shadowExtrudeDistance;
 				extrude2 += edgeVertex2;
 				// add the one new vertex
-				*vb++ = *(VertexFormatXYZ *)&extrude2;
+				SetShadowVertexPosition(*vb++, extrude2);
 
 				lastEdgeVertex2Index=vertexCount;
 				lastExtrude2Index=vertexCount+1;
@@ -3363,8 +3490,8 @@ void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadow
 			stripStartIndex=silhouetteIndices[ i+2 ];
 			stripStartVertex=lastEdgeVertex2Index;
 
-			*vb++ = *(VertexFormatXYZ *)&edgeVertex2;
-			*vb++ = *(VertexFormatXYZ *)&extrude2;
+			SetShadowVertexPosition(*vb++, edgeVertex2);
+			SetShadowVertexPosition(*vb++, extrude2);
 			vertexCount += 2;
 
 			polygonCount += 2;
@@ -3374,7 +3501,7 @@ void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadow
 		{	//continue existing strip by adding extra vertex and extrusion
 
 			geomMesh->GetVertex( currentEdgeEnd, &edgeVertex2 );
-			*vb++ = *(VertexFormatXYZ *)&edgeVertex2;
+			SetShadowVertexPosition(*vb++, edgeVertex2);
 			//
 			// add the polygon consisting of the two edge vertices and the
 			// first extruded point
@@ -3391,7 +3518,7 @@ void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadow
 			extrude2 += edgeVertex2;
 
 			// add the one new vertex
-			*vb++ = *(VertexFormatXYZ *)&extrude2;
+			SetShadowVertexPosition(*vb++, extrude2);
 
 			lastEdgeVertex2Index=vertexCount;
 			lastExtrude2Index=vertexCount+1;
@@ -3880,6 +4007,13 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 
 		m_dynamicShadowVolumesToRender=nullptr;	//clear list of pending dynamic shadows
 		W3DVolumetricShadowRenderTask *shadowDynamicTasksStart,*shadowDynamicTask;
+#if defined(_WIN64) && !defined(SV_DEBUG_BOUNDS) && !defined(SV_DEBUG)
+		ShadowVolumeUploadBatch dynamicBatch;
+		ShadowVolumeUploadBatch *batch=shadowUploadBatchingEnabled &&
+			rts::render::IsNativeGameRendererActive() ? &dynamicBatch : 0;
+#else
+		ShadowVolumeUploadBatch *batch=0;
+#endif
 
 		// step through each of our shadows and render
 		for( shadow = m_shadowList; shadow; shadow = shadow->m_next )
@@ -3891,16 +4025,27 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 				shadow->Update();
 				shadowDynamicTask=m_dynamicShadowVolumesToRender;
 				while (shadowDynamicTask != shadowDynamicTasksStart)
-				{	//update() added a dynamic shadow
-					//dynamic shadow columns don't need to wait in queue since they
-					//all use the same vertex buffer.  Flush them ASAP.
-					shadow->RenderVolume(shadowDynamicTask,FALSE);
+				{
+					shadow->RenderVolume(shadowDynamicTask,FALSE,batch);
+#if defined(_WIN64) && !defined(SV_DEBUG_BOUNDS) && !defined(SV_DEBUG)
+					if (batch && batch->count == ShadowVolumeUploadBatch::MaximumTasks)
+					{
+						batch->Flush();
+					}
+#endif
 					//move to next dynamic task
 					shadowDynamicTask=(W3DVolumetricShadowRenderTask *)shadowDynamicTask->m_nextTask;
 					numRenderedShadows++;
 				}
 			}
 		}
+
+#if defined(_WIN64) && !defined(SV_DEBUG_BOUNDS) && !defined(SV_DEBUG)
+		if (batch && batch->count != 0)
+		{
+			batch->Flush();
+		}
+#endif
 
 		// Set vertex format to that used by static shadow volumes
 		rts::render::SetGameVertexShader(SHADOW_STATIC_VOLUME_FVF);

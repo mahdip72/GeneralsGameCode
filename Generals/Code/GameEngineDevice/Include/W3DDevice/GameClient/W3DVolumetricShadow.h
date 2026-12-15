@@ -36,6 +36,7 @@
 
 class W3DShadowGeometry;	//forward reference
 class W3DShadowGeometryManager;	//forward reference
+struct ShadowVolumeUploadBatch;
 struct Geometry;	//forward reference
 struct PolyNeighbor;	//forward reference
 class W3DVolumetricShadow;	//forward reference
@@ -97,6 +98,7 @@ extern W3DVolumetricShadowManager *TheW3DVolumetricShadowManager;
 class W3DVolumetricShadow	: public Shadow
 {
 	friend class W3DVolumetricShadowManager;
+	friend struct ShadowVolumeUploadBatch;
 
 	enum
 	{
@@ -132,7 +134,8 @@ class W3DVolumetricShadow	: public Shadow
 		void updateMeshVolume(Int meshIndex, Int lightIndex, const Matrix3D *meshXform, const AABoxClass &meshBox, float floorZ);///<update shadow volume of this mesh.
 
 		// rendering interface
-		void RenderVolume(W3DVolumetricShadowRenderTask *task, Bool secondPass);	///<renders a specific volume from the model hierarchy
+		void RenderVolume(W3DVolumetricShadowRenderTask *task, Bool secondPass,
+			ShadowVolumeUploadBatch *batch = 0);	///<renders a specific volume from the model hierarchy
 		///render single mesh which could belong to a larger hierarchy (optimized for static meshes).
 		void RenderMeshVolume(Int meshIndex, Int lightIndex, const Matrix3D *meshXform);
 		///render single mesh which could belong to a larger hierarchy (optimized for animated meshes).
