@@ -20,6 +20,10 @@ template <class Volume, class Submitter>
 void SubmitShadowVolumeUploadBatch(const Volume *volumes, unsigned int count,
 	unsigned int vertexCapacity, unsigned int indexCapacity, Submitter &submitter)
 {
+	// A draw can synchronously service device loss and release the stream
+	// pages. Never retry or publish offsets from a retired render epoch.
+	if (!submitter.IsCurrent())
+		return;
 	unsigned int first = 0;
 	while (first < count)
 	{
@@ -43,6 +47,8 @@ void SubmitShadowVolumeUploadBatch(const Volume *volumes, unsigned int count,
 			if (end > first + 1)
 			{
 				uploaded = submitter.Upload(volumes + first, end - first, vertices, indices);
+				if (!submitter.IsCurrent())
+					return;
 				if (!uploaded)
 					submitter.Invalidate();
 			}
@@ -64,6 +70,8 @@ void SubmitShadowVolumeUploadBatch(const Volume *volumes, unsigned int count,
 			{
 				submitter.DrawSingleton(first);
 			}
+			if (!submitter.IsCurrent())
+				return;
 		}
 	}
 }

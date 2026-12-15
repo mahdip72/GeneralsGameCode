@@ -1596,12 +1596,17 @@ static void DrawShadowVolume(const Matrix3D &transform, unsigned int vertexStart
 	rts::frame_timing::Scope dynamicCommandsTiming(rts::frame_timing::RendererVolumeDynamicCommands);
 	const int vertexPage=shadowVertexActivePage;
 	const int indexPage=shadowIndexActivePage;
+#if defined(_WIN64)
+	const unsigned int drawEpoch=shadowUploadRenderEpoch;
+#endif
 #if defined(_WIN64) && !defined(SV_DEBUG_BOUNDS) && !defined(SV_DEBUG)
 	if (shadowCompactCommandsEnabled && rts::render::TryDrawGameShadowVolume(
 		shadowIndexBufferOwner, shadowVertexBufferOwner, transform,
 		static_cast<unsigned short>(vertexStart), static_cast<unsigned short>(indexStart),
 		static_cast<unsigned short>(polygonCount), static_cast<unsigned short>(vertexCount)))
 	{
+		if (drawEpoch != shadowUploadRenderEpoch)
+			return;
 		lastActiveVertexBuffer=shadowVertexBufferOwner;
 		Debug_Statistics::Record_DX8_Polys_And_Vertices(polygonCount,vertexCount,
 			ShaderClass::_PresetOpaqueShader);
@@ -1612,6 +1617,10 @@ static void DrawShadowVolume(const Matrix3D &transform, unsigned int vertexStart
 		rts::render::SetGameIndexBuffer(shadowIndexBufferOwner,
 			static_cast<unsigned short>(vertexStart));
 		rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_WORLD,transform);
+#if defined(_WIN64)
+		if (drawEpoch != shadowUploadRenderEpoch)
+			return;
+#endif
 		lastActiveVertexBuffer=shadowVertexBufferOwner;
 		rts::render::SetGameVertexBuffer(shadowVertexBufferOwner);
 		rts::render::SetGameVertexShader(SHADOW_DYNAMIC_VOLUME_FVF);
@@ -1621,6 +1630,11 @@ static void DrawShadowVolume(const Matrix3D &transform, unsigned int vertexStart
 			static_cast<unsigned short>(polygonCount),0,static_cast<unsigned short>(vertexCount));
 	}
 
+#if defined(_WIN64)
+	// A recovery callback has already invalidated the projected-shadow cursors.
+	if (drawEpoch != shadowUploadRenderEpoch)
+		return;
+#endif
 	// Publish the selected pages' append tails for projected shadows.
 	nShadowVertsInBuf=static_cast<int>(shadowVertexPageStates[vertexPage].cursor);
 	nShadowIndicesInBuf=static_cast<int>(shadowIndexPageStates[indexPage].cursor);
@@ -1643,7 +1657,10 @@ struct ShadowVolumeUploadBatch
 	Draw draws[MaximumTasks];
 	unsigned int count;
 
-	ShadowVolumeUploadBatch() : count(0) {}
+	const unsigned int renderEpoch;
+
+	ShadowVolumeUploadBatch() : count(0), renderEpoch(shadowUploadRenderEpoch) {}
+	bool IsCurrent() const { return renderEpoch == shadowUploadRenderEpoch; }
 
 	bool Add(W3DVolumetricShadowRenderTask *task, Geometry *geometry,
 		const Matrix3D &transform);
