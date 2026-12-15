@@ -474,7 +474,24 @@ int main()
 	Check(!rts::render::ReserveShadowStreamPageAppend(vertexPages,4,0,20,4,5,9,
 		&invalidReservation) && !invalidReservation.valid,
 		"an append larger than one page cannot wrap or reserve a range");
-	Check(!rts::render::ReserveShadowStreamPageAppend(vertexPages,5,0,20,4,1,9,
+	enum { PoolSize = rts::render::ShadowStreamPageMaximumCount };
+	int poolOwners[PoolSize];
+	rts::render::ShadowStreamPageState pool[PoolSize];
+	rts::render::ShadowStreamPageReservation append;
+	for (unsigned int slot=0; slot<PoolSize; ++slot)
+	{
+		rts::render::InitializeShadowStreamPageState(&pool[slot],&poolOwners[slot]);
+		Check(rts::render::ReserveShadowStreamPageAppend(pool,PoolSize,-1,20,4,4,slot+1,&append) &&
+			append.discard && append.pageIndex==slot &&
+			rts::render::CommitShadowStreamPageAppend(pool,PoolSize,4,append),
+			"every configured page fills before the first eviction");
+	}
+	Check(rts::render::ReserveShadowStreamPageAppend(pool,PoolSize,-1,20,4,1,PoolSize+1,&append) &&
+		append.discard && append.pageIndex==0 && pool[0].discardGeneration==2 &&
+		rts::render::CommitShadowStreamPageAppend(pool,PoolSize,4,append) &&
+		pool[0].discardGeneration==3 && pool[PoolSize-1].discardGeneration==2,
+		"overflow discards only the oldest page at the configured limit");
+	Check(!rts::render::ReserveShadowStreamPageAppend(pool,PoolSize+1,0,20,4,1,PoolSize+2,
 		&invalidReservation) && !invalidReservation.valid,
 		"page count is bounded by the fixed owner array");
 

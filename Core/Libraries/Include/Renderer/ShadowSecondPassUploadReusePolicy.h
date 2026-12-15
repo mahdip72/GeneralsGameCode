@@ -74,7 +74,13 @@ struct ShadowSecondPassUploadReuseQuery
 // Fixed-size native shadow-stream page bookkeeping. Each page belongs to one
 // concrete buffer owner; cursors and discard generations remain local so all
 // draw offsets can continue using the unsigned-short renderer API.
+// Keep more first-pass ranges resident on native x64 without increasing
+// either buffer's per-page size or changing projected-shadow limits.
+#if defined(_WIN64)
+enum { ShadowStreamPageMaximumCount = 8U, ShadowStreamPageMaximumCapacity = 65535U };
+#else
 enum { ShadowStreamPageMaximumCount = 4U, ShadowStreamPageMaximumCapacity = 65535U };
+#endif
 
 struct ShadowStreamPageState
 {
