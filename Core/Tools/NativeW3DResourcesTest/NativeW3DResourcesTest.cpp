@@ -1353,6 +1353,10 @@ int TestPinnedResourceRetirementCpu()
 	for (Resource kind : { Candidate, Publication, VertexBuffer })
 	for (bool foreign : { false, true })
 	{
+		// Each fresh aggregate starts with empty texture handles. SET_TEXTURE
+		// also updates a process-wide presence mask, which pipeline seeding
+		// alone does not clear between these independent fixtures.
+		ResetTrackedLegacyState();
 		FakeRenderControl control;
 		control.passMode = control.rigidMode = true;
 		FakeRenderDevice device(true, &control);
@@ -1411,6 +1415,10 @@ int TestPinnedResourceRetirementCpu()
 		result |= Check(QueueBarrierRigidTriangle(product, &vertex, &index) == RENDER_RESULT_OK &&
 			ReadCount(&control.drawCalls) == 0 && product.Resources().IsValid(watched),
 			"one accepted rigid draw is still pending when destruction starts");
+		LegacyLogicalState tracked;
+		result |= Check(GetTrackedLegacyLogicalState(&tracked) &&
+			tracked.texturePresenceMask == (kind == VertexBuffer ? 0U : 1U),
+			"tracked texture presence agrees with this fixture's stage-zero binding");
 		const unsigned int before = device.DestroyCount();
 		const auto retire = [&]() {
 			if (kind == VertexBuffer) buffer.reset();
@@ -1447,12 +1455,17 @@ int TestPinnedResourceRetirementCpu()
 			device.drawsAtDestroy == 1 && ReadCount(&control.drawCalls) == 1 &&
 			!product.Resources().IsValid(watched) && product.Renderer().PendingCleanup() == 0,
 			"the pending draw executes before exact synchronous or queued retirement");
-		result |= Check(EndHiddenPass(product) == RENDER_RESULT_OK &&
-			(kind == VertexBuffer || product.Resources().Destroy(vertex)) &&
-			product.Resources().Destroy(index) && product.Shutdown() == RENDER_RESULT_OK &&
-			device.LiveCount() == 0 && ReadCount(&control.drawCalls) == 1,
+		// A failed submission must not short-circuit the remaining teardown.
+		const RenderResult ended = EndHiddenPass(product);
+		const bool vertexReleased = kind == VertexBuffer || product.Resources().Destroy(vertex);
+		const bool indexReleased = product.Resources().Destroy(index);
+		const RenderResult shutdown = product.Shutdown();
+		result |= Check(ended == RENDER_RESULT_OK && vertexReleased && indexReleased &&
+			shutdown == RENDER_RESULT_OK && device.LiveCount() == 0 &&
+			ReadCount(&control.drawCalls) == 1,
 			"retirement leaves no stranded ticket or duplicate submission");
 	}
+	ResetTrackedLegacyState();
 	return result;
 }
 
