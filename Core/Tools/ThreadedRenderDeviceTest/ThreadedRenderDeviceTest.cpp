@@ -639,10 +639,28 @@ std::vector<PipelineRow> ReadPipelineRows(const std::wstring &directory)
 	return rows;
 }
 
+// A reader can briefly hold a freshly closed CSV without FILE_SHARE_DELETE.
+// Retry only a sharing violation. A leaked handle still fails the test.
+bool DeleteTraceFile(const wchar_t *path)
+{
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+	while (!DeleteFileW(path))
+	{
+		const DWORD error = GetLastError();
+		if (error != ERROR_SHARING_VIOLATION || std::chrono::steady_clock::now() >= deadline)
+		{
+			fprintf(stderr, "Cannot delete trace file %ls (Win32 error %lu)\n", path, error);
+			return false;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	return true;
+}
+
 void RemovePipelineOutput(const std::wstring &directory)
 {
-	CHECK(DeleteFileW((directory + L"\\events.csv").c_str()));
-	CHECK(DeleteFileW((directory + L"\\summary.csv").c_str()));
+	CHECK(DeleteTraceFile((directory + L"\\events.csv").c_str()));
+	CHECK(DeleteTraceFile((directory + L"\\summary.csv").c_str()));
 	CHECK(RemoveDirectoryW(directory.c_str()));
 }
 
@@ -824,7 +842,7 @@ void PipelineTraceStagesFailedExports()
 			for (const wchar_t *name : { L"events.csv", L"summary.csv" })
 			{
 				const std::wstring path = output + L"\\" + name;
-				if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) CHECK(DeleteFileW(path.c_str()));
+				if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) CHECK(DeleteTraceFile(path.c_str()));
 			}
 			CHECK(RemoveDirectoryW(output.c_str()));
 		}
@@ -907,7 +925,7 @@ void PipelineTraceFollowsProductionWaitsAndShutdown()
 		char header[512]; CHECK(fgets(header, sizeof(header), ownerFile));
 		CHECK(strcmp(header, "session,mode,sequence_begin,sequence_end,executed_packets,wall_ms,phase,samples,total_ms,avg_ms,p95_upper_ms,p99_upper_ms,max_ms,over_33ms,over_100ms\n") == 0);
 		CHECK(fclose(ownerFile) == 0);
-		CHECK(DeleteFileW(timingFile.c_str()));
+		CHECK(DeleteTraceFile(timingFile.c_str()));
 		CHECK(RemoveDirectoryW(timing.c_str()) && (exportFailure || RemoveDirectoryW(directory.c_str())) && RemoveDirectoryW(parent.c_str()));
 	}
 }
