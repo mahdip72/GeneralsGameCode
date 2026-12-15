@@ -153,7 +153,8 @@ struct HeightMapRenderObjClass::StaticTileInputs
 	HeightMapTerrainSceneLight scene[MaxSceneLights];
 	HeightMapTerrainCellInput cells[VERTEX_BUFFER_TILE_LENGTH * VERTEX_BUFFER_TILE_LENGTH];
 
-	bool matches(const HeightMapTerrainSnapshot &s, unsigned control) const
+	bool matches(const HeightMapTerrainSnapshot &s, unsigned control,
+		const HeightMapTerrainCellInput *reusedCells) const
 	{
 		// Batch initialization zeroes the PODs, including padding. Normalize
 		// allocation addresses and compare the pointees in capture order.
@@ -167,7 +168,7 @@ struct HeightMapRenderObjClass::StaticTileInputs
 				s.globalLightCount * sizeof(globals[0]))) &&
 			(!s.sceneLightCount || !memcmp(scene, s.sceneLights,
 				s.sceneLightCount * sizeof(scene[0]))) &&
-			!memcmp(cells, s.cells, sizeof(cells));
+			(reusedCells ? reusedCells == cells : !memcmp(cells, s.cells, sizeof(cells)));
 	}
 
 	void remember(const HeightMapTerrainSnapshot &s, unsigned control, unsigned version)
@@ -495,12 +496,13 @@ Bool HeightMapRenderObjClass::captureHeightMapTerrainBatch(
 	globalLightCount = TheGlobalData->m_numGlobalLights;
 	if (globalLightCount < 0 || globalLightCount > HEIGHTMAP_TERRAIN_MAX_GLOBAL_LIGHTS ||
 #if defined(_WIN64)
-		!batch.beginCapture(static_cast<unsigned>(x1-x0),
+		!batch.beginCapture(static_cast<unsigned>(x1-x0), static_cast<unsigned>(y1-y0),
+			static_cast<unsigned>(globalLightCount), sceneLightCount, cachedCells != nullptr))
 #else
 		!batch.initialize(static_cast<unsigned>(x1-x0),
-#endif
 			static_cast<unsigned>(y1-y0), static_cast<unsigned>(globalLightCount),
 			sceneLightCount))
+#endif
 		return false;
 
 	terrainAmbient.red = TheGlobalData->m_terrainAmbient[0].red;
@@ -578,10 +580,11 @@ Bool HeightMapRenderObjClass::captureHeightMapTerrainBatch(
 	// normal snapshot, generation and native-resource checks still apply.
 	if (cachedCells)
 	{
-		memcpy(batch.cells(), cachedCells, batch.snapshot().cellCount * sizeof(*cachedCells));
+		// The height window already identified the exact retained cell array.
+		// Leave the batch incomplete until we know its workers need a copy.
 		rts::render_asset_timing::markEvent(TheGameLogic ? TheGameLogic->getFrame() : 0,
 			"terrain-tile-capture-reused");
-		return batch.markComplete();
+		return true;
 	}
 #else
 	(void)cachedCells;
@@ -732,13 +735,18 @@ Int HeightMapRenderObjClass::updateVBWithTerrainPreparation(
 		tile = nullptr;
 	rts::render::GpuHandle validated;
 	if (tile && previousGeneration && previousGeneration == pVB->Get_Generation() &&
-		tile->matches(snapshot, floatControl) &&
+		tile->matches(snapshot, floatControl, cachedCells) &&
 		pVB->Acquire_Native_Vertex_Buffer(sizeof(VERTEX_FORMAT), 0, 0, HEIGHTMAP_VERTEX_NUM, &validated))
 	{
 		tile->generation = previousGeneration;
 		rts::render_asset_timing::markEvent(TheGameLogic ? TheGameLogic->getFrame() : 0, "terrain-tile-reused");
 		return 0;
 	}
+	// A changed light or buffer still needs a fresh, complete worker input.
+	if (cachedCells && !batch.completeFromRetainedCells(cachedCells,
+		VERTEX_BUFFER_TILE_LENGTH * VERTEX_BUFFER_TILE_LENGTH))
+		return updateVBSerial(pVB, data, x0, y0, x1, y1, originX, originY,
+			pMap, pLightsIterator);
 #endif
 	bool prepared;
 	{

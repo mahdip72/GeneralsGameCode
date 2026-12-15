@@ -343,8 +343,12 @@ bool HeightMapTerrainWindow::matches(const HeightMapTerrainWindow &other) const
 }
 
 bool HeightMapTerrainBatch::beginCapture(unsigned width, unsigned height,
-	unsigned globalLightCount, unsigned sceneLightCount)
+	unsigned globalLightCount, unsigned sceneLightCount, bool deferCells)
 {
+	// A reuse hit left the old cell storage detached from the snapshot.
+	if (!m_complete && !m_snapshot.cells)
+		m_snapshot.cells = m_cells;
+
 	// Each prior synchronous run has joined, including on failure. Reuse
 	// only a verified identical layout. Preserve initialize() semantics.
 	if (!isAllocated() || !storageMetadataMatches() || width != m_width ||
@@ -352,18 +356,46 @@ bool HeightMapTerrainBatch::beginCapture(unsigned width, unsigned height,
 		sceneLightCount != m_sceneLightCount)
 	{
 		reset();
-		return initialize(width, height, globalLightCount, sceneLightCount);
+		if (!initialize(width, height, globalLightCount, sceneLightCount))
+			return false;
 	}
-	m_complete = false;
-	memset(m_cells, 0, m_cellCount * sizeof(*m_cells));
-	if (globalLightCount)
-		memset(m_globalLights, 0, globalLightCount * sizeof(*m_globalLights));
-	if (sceneLightCount)
-		memset(m_sceneLights, 0, sceneLightCount * sizeof(*m_sceneLights));
-	// Fresh NaNs still detect a partial write, including after a cache hit.
-	memset(m_output, 0xFF, m_outputCapacityBytes);
+	else
+	{
+		m_complete = false;
+		if (!deferCells)
+		{
+			memset(m_cells, 0, m_cellCount * sizeof(*m_cells));
+			memset(m_output, 0xFF, m_outputCapacityBytes);
+		}
+		if (globalLightCount)
+			memset(m_globalLights, 0, globalLightCount * sizeof(*m_globalLights));
+		if (sceneLightCount)
+			memset(m_sceneLights, 0, sceneLightCount * sizeof(*m_sceneLights));
+	}
+	// Reject completion and validation of stale inputs or output on a hit.
+	if (deferCells)
+		m_snapshot.cells = 0;
 	const HeightMapTerrainRgb ambient = { 0, 0, 0 };
 	return setParameters(1.0f, 1.0f, ambient, 0, 0, 0, 0, 0);
+}
+
+bool HeightMapTerrainBatch::completeFromRetainedCells(
+	const HeightMapTerrainCellInput *cells, unsigned count)
+{
+	if (!isAllocated() || m_complete || m_snapshot.cells || !cells ||
+		cells == m_cells || count != m_cellCount)
+		return false;
+
+	m_snapshot.cells = m_cells;
+	if (!storageMetadataMatches())
+	{
+		m_snapshot.cells = 0;
+		return false;
+	}
+	memcpy(m_cells, cells, m_cellCount * sizeof(*m_cells));
+	// Re-poison before dispatch so a partial worker write cannot pass validation.
+	memset(m_output, 0xFF, m_outputCapacityBytes);
+	return markComplete();
 }
 #endif
 

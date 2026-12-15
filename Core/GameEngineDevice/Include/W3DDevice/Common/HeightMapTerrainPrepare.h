@@ -80,8 +80,12 @@ public:
 		unsigned globalLightCount, unsigned sceneLightCount);
 #if defined(_WIN64)
 	// For the next tile only after the prior synchronous consumer has joined.
+	// A deferred snapshot has no cells until a reuse miss supplies the
+	// retained tile. The next beginCapture discards a hit's pending state.
 	bool beginCapture(unsigned width, unsigned height,
-		unsigned globalLightCount, unsigned sceneLightCount);
+		unsigned globalLightCount, unsigned sceneLightCount, bool deferCells = false);
+	bool completeFromRetainedCells(const HeightMapTerrainCellInput *cells,
+		unsigned count);
 #endif
 	void reset();
 	/* Owner calls this only after all captured POD fields are populated. */

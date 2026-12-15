@@ -1997,6 +1997,62 @@ static int testOwnerBatchFallbackFailuresAndCleanup()
 }
 
 #if defined(_WIN64)
+static int testDeferredTerrainCapture()
+{
+	const char *testName = "testDeferredTerrainCapture";
+	enum { L = HeightMapTerrainWindow::Length, N = L * L };
+	HeightMapTerrainBatch batch, reference;
+	RadarTerrainPrepareService service;
+	CHECK(testName, reference.initialize(L, L, 1, 1));
+	reference.cells()[0].x[0] = 13;
+	reference.cells()[N-1].vertexHeight[3] = 41;
+	reference.globalLights()[0].rayZ = 1;
+	reference.sceneLights()[0].type = HEIGHTMAP_TERRAIN_LIGHT_DIRECTIONAL;
+	reference.sceneLights()[0].directionZ = -1;
+	reference.sceneLights()[0].ambient.red = 0.5f;
+	CHECK(testName, reference.markComplete());
+	CHECK(testName, PrepareHeightMapTerrainRows(reference.snapshot(), reference.output(), 0, L));
+
+	// A first hit and a second hit must leave stale tile bytes inaccessible.
+	CHECK(testName, batch.beginCapture(L, L, 1, 1, true));
+	CHECK(testName, !batch.markComplete());
+	batch.cells()[N-1].flip = 1;
+	memset(batch.output(), 0, batch.snapshot().outputCapacityBytes);
+	batch.output()[0].x = 27;
+	batch.globalLights()[0].rayX = 1;
+	batch.sceneLights()[0].range = 9;
+	CHECK(testName, batch.beginCapture(L, L, 1, 1, true));
+	CHECK(testName, !batch.snapshot().cells && !batch.isComplete());
+	CHECK(testName, batch.cells()[N-1].flip && batch.output()[0].x == 27);
+	CHECK(testName, batch.globalLights()[0].rayX == 0 && batch.sceneLights()[0].range == 0);
+	CHECK(testName, service.initialize(2, 2));
+	CHECK(testName, !RunHeightMapTerrainBatch(batch, service));
+
+	// A later light or buffer miss restores all cells into owned storage.
+	*batch.globalLights() = *reference.globalLights();
+	*batch.sceneLights() = *reference.sceneLights();
+	CHECK(testName, !batch.completeFromRetainedCells(reference.cells(), N-1));
+	CHECK(testName, batch.completeFromRetainedCells(reference.cells(), N));
+	CHECK(testName, batch.isComplete() && batch.snapshot().cells == batch.cells());
+	CHECK(testName, memcmp(batch.cells(), reference.cells(), N * sizeof(*batch.cells())) == 0);
+	CHECK(testName, PrepareHeightMapTerrainRows(batch.snapshot(), batch.output(), 1, L));
+	CHECK(testName, !ValidatePreparedHeightMapTerrainOutput(batch.snapshot(), batch.output()));
+	CHECK(testName, RunHeightMapTerrainBatch(batch, service));
+	CHECK(testName, service.pendingTaskCount() == 0);
+	service.shutdown();
+	CHECK(testName, memcmp(batch.output(), reference.output(),
+		batch.snapshot().outputCapacityBytes) == 0);
+
+	// A normal capture after a hit must still clear its cells and poison output.
+	CHECK(testName, batch.beginCapture(L, L, 1, 1, true));
+	CHECK(testName, !ValidatePreparedHeightMapTerrainOutput(batch.snapshot(), batch.output()));
+	CHECK(testName, batch.beginCapture(L, L, 1, 1));
+	CHECK(testName, batch.snapshot().cells == batch.cells() && batch.cells()[0].x[0] == 0);
+	CHECK(testName, batch.markComplete());
+	CHECK(testName, !ValidatePreparedHeightMapTerrainOutput(batch.snapshot(), batch.output()));
+	return 0;
+}
+
 static int testTerrainWindowAndBatchRecapture()
 {
 	const char *testName = "testTerrainWindowAndBatchRecapture";
@@ -2068,6 +2124,7 @@ int main()
 	result |= testCapturedWrapAndClampCells();
 #if defined(_WIN64)
 	result |= testTerrainWindowAndBatchRecapture();
+	result |= testDeferredTerrainCapture();
 #endif
 	result |= testOwnerCaptureCellSeam();
 	result |= testPaddedRowsAndFiniteScan();
