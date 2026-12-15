@@ -2625,6 +2625,9 @@ void BaseHeightMapRenderObjClass::renderShoreLinesSorted(CameraClass *pCamera)
 		releaseShoreVertices();
 	const bool retained = m_shoreVertices != nullptr;
 	const unsigned int shoreRevision = m_shoreVertexRevision;
+	const auto current = [&]() {
+		return shoreRevision == m_shoreVertexRevision && (!retained || m_shoreVertices);
+	};
 #endif
 
 	Bool isDone=FALSE;
@@ -2634,35 +2637,42 @@ void BaseHeightMapRenderObjClass::renderShoreLinesSorted(CameraClass *pCamera)
 	{
 #if defined(_M_X64) && !defined(_M_ARM64EC)
 		std::optional<DynamicVBAccessClass> vb_access;
-		if (!retained)
-			vb_access.emplace(GAME_BUFFER_TYPE_DYNAMIC_IMMEDIATE, dynamic_fvf_type,
-				DEFAULT_MAX_BATCH_SHORELINE_TILES * 4);
+		std::optional<DynamicIBAccessClass> ib_access;
 #else
 		DynamicVBAccessClass vb_access(GAME_BUFFER_TYPE_DYNAMIC_IMMEDIATE,dynamic_fvf_type,DEFAULT_MAX_BATCH_SHORELINE_TILES*4);
-#endif
 		DynamicIBAccessClass ib_access(GAME_BUFFER_TYPE_DYNAMIC_IMMEDIATE,DEFAULT_MAX_BATCH_SHORELINE_TILES*6);
+#endif
 
 		{	//Need to put this in another code block so vb/ib gets automatically locked/unlocked by destructors
 #if defined(_M_X64) && !defined(_M_ARM64EC)
 			std::optional<DynamicVBAccessClass::WriteLockClass> lock;
+			std::optional<DynamicIBAccessClass::WriteLockClass> lockib;
 			VertexFormatXYZNDUV2 *vb = nullptr;
-			if (vb_access)
-			{
-				lock.emplace(&*vb_access);
-				vb = lock->Get_Formatted_Vertex_Array();
-				if (!vb)
-					break;
-			}
+			UnsignedShort *ib = nullptr;
+			// A nonempty major-axis interval can have no visible tiles. Reserve
+			// dynamic storage only when the first visible tile needs it.
+			const auto beginBatch = [&]() {
+				if (!retained)
+					vb_access.emplace(GAME_BUFFER_TYPE_DYNAMIC_IMMEDIATE, dynamic_fvf_type,
+						DEFAULT_MAX_BATCH_SHORELINE_TILES * 4);
+				ib_access.emplace(GAME_BUFFER_TYPE_DYNAMIC_IMMEDIATE,
+					DEFAULT_MAX_BATCH_SHORELINE_TILES * 6);
+				if (vb_access)
+				{
+					lock.emplace(&*vb_access);
+					vb = lock->Get_Formatted_Vertex_Array();
+					if (!vb)
+						return false;
+				}
+				lockib.emplace(&*ib_access);
+				ib = lockib->Get_Index_Array();
+				return ib && current();
+			};
 #else
 			DynamicVBAccessClass::WriteLockClass lock(&vb_access);
 			VertexFormatXYZNDUV2 *vb= lock.Get_Formatted_Vertex_Array();
-#endif
 			DynamicIBAccessClass::WriteLockClass lockib(&ib_access);
 			UnsignedShort *ib=lockib.Get_Index_Array();
-#if defined(_M_X64) && !defined(_M_ARM64EC)
-			if (!ib)
-				break;
-#else
 			if (!ib || !vb)
 			{	rts::render::SetGameRenderState(GAME_RENDER_STATE_COLOR_WRITE_MASK,GAME_COLOR_WRITE_BLUE|GAME_COLOR_WRITE_GREEN|GAME_COLOR_WRITE_RED);
 				return;
@@ -2711,6 +2721,8 @@ void BaseHeightMapRenderObjClass::renderShoreLinesSorted(CameraClass *pCamera)
 						}
 
 #if defined(_M_X64) && !defined(_M_ARM64EC)
+						if (!ib && !beginBatch())
+							goto failedShoreBatch;
 						const bool flipped = m_map->getQuickFlipState(x,tileY) != 0;
 						if (retained)
 							rts::render::WriteNativeShorelineIndices(ib,
@@ -2845,6 +2857,8 @@ flushVertexBuffer0:
 						}
 
 #if defined(_M_X64) && !defined(_M_ARM64EC)
+						if (!ib && !beginBatch())
+							goto failedShoreBatch;
 						const bool flipped = m_map->getQuickFlipState(tileX,y) != 0;
 						if (retained)
 							rts::render::WriteNativeShorelineIndices(ib,
@@ -2939,34 +2953,29 @@ flushVertexBuffer1:
 				isDone = y >= drawEdgeY;
 			}
 #if defined(_M_X64) && !defined(_M_ARM64EC)
-			if (!lockib.Commit() || (lock && !lock->Commit()))
-				break;
+			if (indexCount > 0 && (!lockib->Commit() || (lock && !lock->Commit()) || !current()))
+				goto failedShoreBatch;
 #endif
 		}
 
 		if (indexCount > 0 && vertexCount > 0)
 		{
 #if defined(_M_X64) && !defined(_M_ARM64EC)
-			if (!rts::render::SetGameIndexBuffer(ib_access, 0))
+			// Checked binds record their own native failure. Successful commands
+			// can service recovery, so verify the revision before continuing.
+			if (!rts::render::SetGameIndexBuffer(*ib_access, 0))
 				break;
-			if (retained)
-			{
-				// Owner commands can service device recovery. Never continue with a
-				// release or replacement while admitting either bind.
-				if (shoreRevision != m_shoreVertexRevision || !m_shoreVertices ||
-					!rts::render::SetGameVertexBufferChecked(m_shoreVertices) ||
-					shoreRevision != m_shoreVertexRevision)
-					break;
-
-				rts::render::DrawGameTriangles(0, indexCount / 3, 0,
-					m_shoreVertices->Get_Vertex_Count());
-			}
-			else
-			{
-				if (!rts::render::SetGameVertexBuffer(*vb_access))
-					break;
-				rts::render::DrawGameTriangles(0, indexCount / 3, 0, vertexCount);
-			}
+			if (!current())
+				goto failedShoreBatch;
+			if (retained ? !rts::render::SetGameVertexBufferChecked(m_shoreVertices)
+				: !rts::render::SetGameVertexBuffer(*vb_access))
+				break;
+			if (!current())
+				goto failedShoreBatch;
+			rts::render::DrawGameTriangles(0, indexCount / 3, 0,
+				retained ? m_shoreVertices->Get_Vertex_Count() : vertexCount);
+			if (!current())
+				goto failedShoreBatch;
 #else
 			rts::render::SetGameIndexBuffer(ib_access,0);
 			rts::render::SetGameVertexBuffer(vb_access);
@@ -2977,6 +2986,15 @@ flushVertexBuffer1:
 
 		vertexCount=0;
 		indexCount=0;
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+		continue;
+
+failedShoreBatch:
+		// A visible batch is mandatory. The frame latch keeps any earlier
+		// native error, and the common exit restores RGB writes.
+		rts::render::RecordGameRenderFailure(rts::render::RENDER_RESULT_FAILED);
+		break;
+#endif
 	}
 
 	//Disable writes to destination alpha

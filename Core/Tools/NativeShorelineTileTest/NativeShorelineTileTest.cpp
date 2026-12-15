@@ -1,6 +1,8 @@
 #if defined(_M_X64) && !defined(_M_ARM64EC)
 #include "W3DDevice/GameClient/NativeShorelineTile.h"
 
+#include <initializer_list>
+#include <optional>
 #include <stdio.h>
 #include <string.h>
 
@@ -17,7 +19,7 @@ struct Vertex
 
 struct Tile
 {
-	int xy;
+	int m_xy;
 	float verts[12];
 	float t0, t1, t2, t3;
 };
@@ -109,8 +111,242 @@ bool CheckTile(int offset, int base, bool flipped, unsigned &seed)
 }
 }
 
+// Compile the actual sorted draw loop with observable native admissions.
+// One row or column spans two batches, so a rejected second batch also
+// exercises cleanup after a successful partial submission.
+namespace shoreline
+{
+using Int = int;
+using Bool = bool;
+using UnsignedShort = unsigned short;
+using VertexFormatXYZNDUV2 = Vertex;
+using shoreLineTileInfo = Tile;
+constexpr int DEFAULT_MAX_BATCH_SHORELINE_TILES = 512;
+constexpr int tiles = DEFAULT_MAX_BATCH_SHORELINE_TILES + 1;
+constexpr int WW3D_FORMAT_A8R8G8B8 = 1, GAME_RENDER_STATE_COLOR_WRITE_MASK = 2;
+constexpr int GAME_COLOR_WRITE_ALPHA = 8, GAME_COLOR_WRITE_RED = 4;
+constexpr int GAME_COLOR_WRITE_BLUE = 1, GAME_COLOR_WRITE_GREEN = 2;
+constexpr int GAME_TEXTURE_STAGE_COORDINATE_INDEX = 0, GAME_TRANSFORM_WORLD = 0;
+constexpr int GAME_BUFFER_TYPE_DYNAMIC_IMMEDIATE = 1, dynamic_fvf_type = 1;
+
+enum Fault { None, RevokeOptional, VertexLock, IndexLock, VertexUpload, IndexUpload,
+	PriorError, IndexBind, VertexBind, ReplaceAtIndex, ReplaceAtVertex };
+
+struct Probe
+{
+	Fault fault;
+	int batch, draws, vertexAccess, indexAccess, indexBinds, vertexBinds;
+	int failure, mask, invalidations;
+	unsigned revision;
+	bool hit(Fault phase) const { return fault == phase && draws == batch; }
+} probe;
+
+struct ShaderClass
+{
+	enum { PASS_LEQUAL = 1 };
+	static ShaderClass _PresetOpaque2DShader;
+	void Set_Depth_Compare(int) {}
+	static void Invalidate() { ++probe.invalidations; }
+};
+ShaderClass ShaderClass::_PresetOpaque2DShader;
+struct VertexMaterialClass
+{
+	enum { PRELIT_DIFFUSE = 1 };
+	static VertexMaterialClass *Get_Preset(int) { return nullptr; }
+};
+void REF_PTR_RELEASE(VertexMaterialClass *) {}
+struct Matrix3D { explicit Matrix3D(bool) {} };
+struct CameraClass {};
+struct Settings { bool m_showSoftWaterEdge = true; int m_transparentWaterDepth = 1; };
+Settings settings, *TheGlobalData = &settings, *TheWaterTransparency = &settings;
+
+struct DynamicVBAccessClass
+{
+	DynamicVBAccessClass(int, int, int) { ++probe.vertexAccess; }
+	struct WriteLockClass
+	{
+		explicit WriteLockClass(DynamicVBAccessClass *) {}
+		Vertex *Get_Formatted_Vertex_Array()
+		{
+			static Vertex vertices[DEFAULT_MAX_BATCH_SHORELINE_TILES * 4];
+			return probe.hit(VertexLock) ? nullptr : vertices;
+		}
+		bool Commit() { return !probe.hit(VertexUpload); }
+	};
+};
+
+namespace rts::render
+{
+using ::rts::render::CanRetainNativeShoreline;
+using ::rts::render::WriteNativeShorelineIndices;
+using ::rts::render::WriteNativeShorelineTile;
+struct GpuHandle {};
+constexpr int RENDER_RESULT_FAILED = 1, nativeError = 2;
+void RecordGameRenderFailure(int result)
+{
+	if (!probe.failure)
+		probe.failure = result;
+}
+int GetGameBackBufferFormat() { return WW3D_FORMAT_A8R8G8B8; }
+void SetGameShader(ShaderClass) {}
+void SetGameMaterial(VertexMaterialClass *) {}
+void SetGameTexture(int, int) {}
+void SetGameTransform(int, Matrix3D) {}
+void SetGameTextureStageState(int, int, int) {}
+void SetGameRenderState(int, int mask) { probe.mask = mask; }
+bool Bind(Fault failure, Fault replacement)
+{
+	if (probe.hit(replacement))
+		++probe.revision;
+	if (!probe.hit(failure))
+		return true;
+	RecordGameRenderFailure(nativeError);
+	return false;
+}
+}
+
+struct DynamicIBAccessClass
+{
+	DynamicIBAccessClass(int, int) { ++probe.indexAccess; }
+	struct WriteLockClass
+	{
+		explicit WriteLockClass(DynamicIBAccessClass *) {}
+		UnsignedShort *Get_Index_Array()
+		{
+			static UnsignedShort indices[DEFAULT_MAX_BATCH_SHORELINE_TILES * 6];
+			return probe.hit(IndexLock) ? nullptr : indices;
+		}
+		bool Commit()
+		{
+			if (probe.hit(PriorError))
+				rts::render::RecordGameRenderFailure(rts::render::nativeError);
+			return !probe.hit(IndexUpload) && !probe.hit(PriorError);
+		}
+	};
+};
+
+struct Resident
+{
+	int Get_Vertex_Count() const { return tiles * 4; }
+	bool Acquire_Native_Vertex_Buffer(size_t, int, int, int, rts::render::GpuHandle *)
+	{
+		return probe.fault != RevokeOptional;
+	}
+};
+
+namespace rts::render
+{
+bool SetGameIndexBuffer(DynamicIBAccessClass &, int)
+{
+	++probe.indexBinds;
+	return Bind(IndexBind, ReplaceAtIndex);
+}
+bool SetGameVertexBuffer(DynamicVBAccessClass &)
+{
+	++probe.vertexBinds;
+	return Bind(VertexBind, ReplaceAtVertex);
+}
+bool SetGameVertexBufferChecked(Resident *)
+{
+	++probe.vertexBinds;
+	return Bind(VertexBind, ReplaceAtVertex);
+}
+void DrawGameTriangles(int, int, int, int) { ++probe.draws; }
+}
+
+struct Map
+{
+	int edge;
+	int getDrawOrgX() const { return 0; }
+	int getDrawOrgY() const { return 0; }
+	int getDrawWidth() const { return edge; }
+	int getDrawHeight() const { return edge; }
+	int getXExtent() const { return tiles + 2; }
+	int getYExtent() const { return tiles + 2; }
+	bool getQuickFlipState(int, int) const { return false; }
+};
+struct shoreLineTileSortInfo
+{
+	int numTiles = tiles, minTileCoordinate = 1, maxTileCoordinate = tiles, tileStartIndex = 0;
+};
+struct BaseHeightMapRenderObjClass
+{
+	int m_numVisibleShoreLineTiles = 0, m_numShoreLineTiles = tiles, m_destAlphaTexture = 0;
+	int m_shoreLineTileSortMinCoordinate = 0, m_shoreLineTileSortMaxCoordinate = 0;
+	bool m_shoreLineSortInfosXMajor = false;
+	shoreLineTileSortInfo m_shoreLineSortInfos[1];
+	shoreLineTileInfo m_shoreLineTilePositions[tiles] = {};
+	Map map = {tiles + 2}, *m_map = &map, *m_shoreVertexMap = &map;
+	Resident resident, *m_shoreVertices = nullptr;
+	unsigned &m_shoreVertexRevision = probe.revision;
+	void releaseShoreVertices() { ++m_shoreVertexRevision; m_shoreVertices = nullptr; }
+	void renderShoreLinesSorted(CameraClass *);
+};
+
+#ifndef FALSE
+constexpr bool FALSE = false;
+#endif
+#include "SortedShorelineConsumer.inc"
+
+bool Check(bool xMajor, bool retained, bool visible, Fault fault, int batch)
+{
+	probe = {};
+	probe.fault = fault;
+	probe.batch = batch;
+	BaseHeightMapRenderObjClass terrain;
+	terrain.m_shoreLineSortInfosXMajor = xMajor;
+	terrain.m_shoreVertices = retained ? &terrain.resident : nullptr;
+	if (!visible)
+		terrain.map.edge = 2; // major coordinate zero intersects, minor starts at one
+	for (int i = 0; i < tiles; ++i)
+		terrain.m_shoreLineTilePositions[i].m_xy = (i + 1) << (xMajor ? 16 : 0);
+	terrain.renderShoreLinesSorted(nullptr);
+
+	const bool failed = visible && fault != None && fault != RevokeOptional;
+	const int draws = !visible ? 0 : (failed ? batch : 2);
+	const int attempts = draws + (failed ? 1 : 0);
+	const bool native = fault == PriorError || fault == IndexBind || fault == VertexBind;
+	const int reason = !failed ? 0 :
+		(native ? rts::render::nativeError : rts::render::RENDER_RESULT_FAILED);
+	const int counted = !visible ? 0 : (failed ? batch * DEFAULT_MAX_BATCH_SHORELINE_TILES : tiles);
+	const int vertexBinds = draws + (failed && (fault == VertexBind || fault == ReplaceAtVertex));
+	const int indexBinds = vertexBinds + (failed && (fault == IndexBind || fault == ReplaceAtIndex));
+	if (probe.failure != reason || probe.draws != draws || terrain.m_numVisibleShoreLineTiles != counted ||
+		probe.indexBinds != indexBinds || probe.vertexBinds != vertexBinds ||
+		probe.vertexAccess != (retained && fault != RevokeOptional ? 0 : attempts) ||
+		probe.indexAccess != attempts || probe.mask != 7 || probe.invalidations != 1)
+	{
+		fprintf(stderr, "Shoreline admission mismatch x=%d retained=%d visible=%d fault=%d batch=%d\n",
+			xMajor, retained, visible, static_cast<int>(fault), batch);
+		return false;
+	}
+	return true;
+}
+
+bool CheckAdmissions()
+{
+	bool ok = true;
+	for (bool x : {false, true})
+		for (bool retained : {false, true})
+		{
+			if (!Check(x, retained, true, None, 0) || !Check(x, retained, false, IndexUpload, 0) ||
+				(retained && !Check(x, true, true, RevokeOptional, 0)))
+				ok = false;
+			for (int batch = 0; batch < 2; ++batch)
+				for (Fault fault : {VertexLock, IndexLock, VertexUpload, IndexUpload, PriorError,
+					IndexBind, VertexBind, ReplaceAtIndex, ReplaceAtVertex})
+					if (!(retained && (fault == VertexLock || fault == VertexUpload)) &&
+						!Check(x, retained, true, fault, batch))
+						ok = false;
+		}
+	return ok;
+}
+}
+
 int main()
 {
+	if (!shoreline::CheckAdmissions())
+		return 1;
 	if (!CheckRetained())
 	{
 		fprintf(stderr, "Retained shoreline selection mismatch\n");
