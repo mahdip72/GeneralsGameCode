@@ -60,6 +60,12 @@ enum JobSystemTestPause
 	JOB_SYSTEM_TEST_PAUSE_OWNER_TIMED_WAIT = 131072
 };
 
+#if defined(_WIN64)
+extern "C" void rts_job_system_set_test_owner_topology(bool enabled);
+extern "C" unsigned rts_job_system_test_thread_cpu_set();
+extern "C" void rts_job_system_set_test_inherited_cpu(unsigned id);
+extern "C" unsigned rts_job_system_test_cpu_set_writes();
+#endif
 extern "C" void rts_job_system_set_test_fault(unsigned fault,
 	unsigned occurrence);
 #if !defined(_MSC_VER) || _MSC_VER >= 1300
@@ -584,7 +590,7 @@ int testAvailableCpuSetsAndOwnerReservations()
 	result |= check(rts::JobSystem::selectOwnerCpuSets(cpuSets, 12,
 		rts::JOB_WORKER_POLICY_AUTO, 0, owners, 2) == 2 &&
 		owners[0] == 100 && owners[1] == 102,
-		"auto reserves separate high-performance physical cores for game and render");
+		"auto selects logical CPUs on separate high-performance cores for GAME and RENDER");
 	const unsigned count = rts::JobSystem::selectWorkerCpuSets(cpuSets, 12,
 		rts::JOB_WORKER_POLICY_AUTO, 0, workers, 12);
 	result |= check(count == 7, "auto derives workers from process-available CPU sets");
@@ -2635,6 +2641,83 @@ int testServiceOwnerLifetimeAndWorkerRoleRejection()
 	return result;
 }
 
+#if defined(_WIN64) && defined(RTS_BUILD_CORE_EXTRAS)
+int testFrameOwnerCpuSelection()
+{
+	int result = 0;
+	rts::JobSystem &system = rts::JobSystem::instance();
+	rts::JobSystemConfig config;
+	config.queueCapacity = 64;
+	config.scratchBytesPerWorker = 4096;
+	rts_job_system_set_test_owner_topology(true);
+	auto checkRender = [&](bool parallel, unsigned inherited, unsigned expected) {
+		std::thread render([&]() {
+			rts_job_system_set_test_inherited_cpu(inherited);
+			const bool registered = parallel ? system.registerParallelRenderThread() :
+				system.registerCurrentThread(rts::JOB_OWNER_RENDER);
+			result |= check(registered && system.isCurrentThread(rts::JOB_OWNER_RENDER) &&
+				rts_job_system_test_thread_cpu_set() == expected,
+				"only parallel RENDER with interactive GAME keeps its inherited placement");
+			result |= check(system.unregisterCurrentThread(rts::JOB_OWNER_RENDER) &&
+				rts_job_system_test_thread_cpu_set() == inherited,
+				"RENDER releases with its original selection");
+			if (expected == inherited)
+				result |= check(rts_job_system_test_cpu_set_writes() == 0,
+					"parallel RENDER never changes its CPU selection");
+		});
+		render.join();
+	};
+	if (system.start(config))
+	{
+		unsigned gameId = 0, renderId = 0;
+		result |= check(system.workerCount() == 6 && system.selectedWorkerCpuSetCount() == 6 &&
+			system.ownerCpuSetCount() == 2 && system.ownerCpuSetIdAt(0, gameId) &&
+			system.ownerCpuSetIdAt(1, renderId) && gameId == 1 && renderId == 2,
+			"automatic topology keeps two reservations and six worker IDs");
+		for (unsigned index = 0; index < 6; ++index)
+		{
+			unsigned id = 0;
+			result |= check(system.selectedWorkerCpuSetIdAt(index, id) && id == index + 3,
+				"reserved owner CPUs stay outside the worker pool");
+		}
+		result |= check(system.registerInteractiveGameThread() &&
+			system.isCurrentThread(rts::JOB_OWNER_GAME) && !system.registerParallelRenderThread() &&
+			system.registerInteractiveGameThread() && rts_job_system_test_thread_cpu_set() == 8,
+			"interactive GAME preserves prior selection and exclusive role");
+		checkRender(true, 0, 0);
+		checkRender(true, 8, 8);
+		checkRender(false, 8, renderId);
+		result |= check(system.unregisterCurrentThread(rts::JOB_OWNER_GAME) &&
+			rts_job_system_test_thread_cpu_set() == 8 && rts_job_system_test_cpu_set_writes() == 0,
+			"interactive GAME never changes its prior selection");
+		result |= check(system.registerCurrentThread(rts::JOB_OWNER_GAME) &&
+			rts_job_system_test_thread_cpu_set() == gameId,
+			"ordinary GAME registration still selects the reserved CPU");
+		checkRender(true, 0, renderId);
+		system.shutdown();
+		result |= check(system.unregisterCurrentThread(rts::JOB_OWNER_GAME) &&
+			rts_job_system_test_thread_cpu_set() == 8 && system.metrics().affinityFailureCount == 0,
+			"ordinary GAME restores after shutdown without spurious affinity failures");
+	}
+	else result |= check(false, "automatic frame-owner fixture starts");
+	config.workerCount = 1;
+	if (system.start(config))
+	{
+		result |= check(system.ownerCpuSetCount() == 0 && system.registerInteractiveGameThread() &&
+			rts_job_system_test_thread_cpu_set() == 1,
+			"explicit count still selects the worker set for GAME");
+		checkRender(true, 0, 1);
+		system.shutdown();
+		result |= check(system.unregisterCurrentThread(rts::JOB_OWNER_GAME) &&
+			rts_job_system_test_thread_cpu_set() == 8 && system.metrics().affinityFailureCount == 0,
+			"explicit placement restores the existing GAME selection");
+	}
+	else result |= check(false, "explicit frame-owner fixture starts");
+	rts_job_system_set_test_owner_topology(false);
+	return result;
+}
+#endif
+
 int testProcessAffinityLimitsTopology()
 {
 #if defined(_WIN32)
@@ -2806,6 +2889,9 @@ int main(int argc, char **argv)
 #endif
 	result |= runTest("testBatchAdmissionAndWorkerWaitRejection", testBatchAdmissionAndWorkerWaitRejection);
 	result |= runTest("testServiceOwnerLifetimeAndWorkerRoleRejection", testServiceOwnerLifetimeAndWorkerRoleRejection);
+#if defined(_WIN64) && defined(RTS_BUILD_CORE_EXTRAS)
+	result |= runTest("testFrameOwnerCpuSelection", testFrameOwnerCpuSelection);
+#endif
 	result |= runTest("testProcessAffinityLimitsTopology", testProcessAffinityLimitsTopology);
 	result |= runTest("testLifecycleOwnershipAndResourceLimits", testLifecycleOwnershipAndResourceLimits);
 #endif

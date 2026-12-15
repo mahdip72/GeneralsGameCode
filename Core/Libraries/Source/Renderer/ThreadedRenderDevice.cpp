@@ -2681,7 +2681,13 @@ void ThreadedRenderDevice::run(RenderDeviceParameters parameters)
 {
 	m_trace.bindOwner();
 	RenderResult initial = RENDER_RESULT_FAILED;
+#if defined(_WIN64)
+	const bool registered = m_options.serial ?
+		rts::JobSystem::instance().registerCurrentThread(rts::JOB_OWNER_RENDER) :
+		rts::JobSystem::instance().registerParallelRenderThread();
+#else
 	const bool registered = rts::JobSystem::instance().registerCurrentThread(rts::JOB_OWNER_RENDER);
+#endif
 	try
 	{
 		m_backend = registered ? m_factory(m_factoryContext) : 0;

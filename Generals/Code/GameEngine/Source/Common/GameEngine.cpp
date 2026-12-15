@@ -681,7 +681,11 @@ void GameEngine::init()
 			{
 				DEBUG_LOG(("JobSystem startup failed; parallel consumers will use their serial fallback."));
 			}
+#if defined(_WIN64)
+			else if (!jobSystem.registerInteractiveGameThread())
+#else
 			else if (!jobSystem.registerCurrentThread(rts::JOB_OWNER_GAME))
+#endif
 			{
 				RELEASE_CRASH(("JobSystem was initialized by a different game owner."));
 			}

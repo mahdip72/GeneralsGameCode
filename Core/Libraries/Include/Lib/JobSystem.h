@@ -248,6 +248,12 @@ public:
 	// starts compute workers; optional affinity failure is reported in metrics.
 	// Unregister on that thread after native destruction, even after shutdown.
 	bool registerCurrentThread(JobOwnerRole role);
+#if defined(_WIN64)
+	// Interactive titles only. In automatic parallel mode, the two reserved
+	// CPU sets stay out of the worker pool without constraining frame owners.
+	bool registerInteractiveGameThread();
+	bool registerParallelRenderThread();
+#endif
 	bool unregisterCurrentThread(JobOwnerRole role);
 	bool isCurrentThread(JobOwnerRole role) const;
 	bool isRunning() const;
@@ -303,6 +309,9 @@ private:
 	JobSystem(const JobSystem &);
 	JobSystem &operator=(const JobSystem &);
 	bool startInternal(const JobSystemConfig &config, bool allowRestart);
+#if defined(_WIN64)
+	bool registerCurrentThreadInternal(JobOwnerRole role, bool frameOwner);
+#endif
 
 	struct State;
 	State *m_state;

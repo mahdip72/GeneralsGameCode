@@ -75,6 +75,11 @@ or return with no published output.
 - `-workerCount N` and `-workerPolicy auto|all` remain scheduler controls.
   Replay `-jobs` instead starts independent replay processes; it is not an
   in-process worker-count control.
+  With parallel pipelines, automatic worker selection and two reserved CPU
+  sets, native non-headless games leave the GAME and RENDER threads' existing
+  CPU-set selections unchanged. This includes rendered benchmarks and replay
+  playback. The reserved IDs identify logical processors excluded from worker
+  selection. They do not establish where either owner ran.
 - Existing `-runSkirmishAITest <seed>` remains the 4-vs-3 diagnostic.
   `-runSkirmishAITest4v2 <seed>` selects six AI players plus an observer and
   verifies the loaded setup before reporting completion.
