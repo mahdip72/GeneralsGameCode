@@ -172,7 +172,7 @@ function(_hard_ai_2v6_add_title_test target title test_name)
 	# The callbacks whose behavior this test observes are exact source bodies.
 	# All other table callbacks are generated as throwing dependency stubs below.
 	set(_connected_callbacks
-		parseWin parseNoWin parseHeadless parseReplay parseWorkerCount
+		parseWin parseNoWin parseRenderer parseXRes parseYRes parseHeadless parseReplay parseWorkerCount
 		parseWorkerPolicy parseNoLogo parseRunSkirmishAITest
 		parseRunSkirmishAITest4v2 parseRunSkirmishAITestPractical1v7
 		parseRunSkirmishAITestHardAI2v6 parseRunSkirmishAITestForStartup
@@ -236,7 +236,7 @@ function(_hard_ai_2v6_add_title_test target title test_name)
 	foreach(_marker IN ITEMS
 			"char *nextParam(char *newSource, const char *seps)"
 			"static bool hasIsolatedBenchmarkProfile()"
-			"static const char *validateOffscreenBenchmarkArguments(int argc, char *const *argv)"
+			"static const char *validateBenchmarkArguments(int argc, char *const *argv, bool offscreen)"
 			"static void prepareCommandLine(std::string &cmdLine, std::vector<char*> &argv)"
 			"static void parseCommandLine(const CommandLineParam* params, int numParams, std::vector<char*> &argv)"
 			"void createGlobalData()"

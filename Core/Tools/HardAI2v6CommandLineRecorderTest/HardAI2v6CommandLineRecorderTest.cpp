@@ -105,13 +105,14 @@ private:
 struct GlobalData
 {
 	GlobalData()
-		: m_headless(FALSE), m_windowed(FALSE), m_playIntro(TRUE), m_playSizzle(TRUE),
+		: m_headless(FALSE), m_windowed(FALSE), m_xResolution(0), m_yResolution(0), m_playIntro(TRUE), m_playSizzle(TRUE),
 		  m_shellMapOn(TRUE), m_useFpsLimit(TRUE), m_framesPerSecondLimit(30),
 		  m_simulateReplayJobs(-1), m_simulateReplays(), m_commandLineData() {}
 
 	CommandLineData m_commandLineData;
 	Bool m_headless;
 	Bool m_windowed;
+	Int m_xResolution, m_yResolution;
 	Bool m_playIntro;
 	Bool m_playSizzle;
 	Bool m_shellMapOn;
@@ -150,6 +151,17 @@ using ::rts::render::IsOffscreenBenchmarkCaptureRequested;
 using ::rts::render::IsOffscreenBenchmarkFlagSet;
 using ::rts::render::IsOffscreenBenchmarkRequested;
 Bool GameRenderer_IsWindowed = TRUE;
+// The production renderer callback dispatches to this bounded native backend double.
+enum RenderBackend { RENDER_BACKEND_DX8, RENDER_BACKEND_D3D11 };
+static RenderBackend requestedBackend = RENDER_BACKEND_DX8;
+static Bool ParseRenderBackend(const char *name, RenderBackend *backend)
+{
+	if (_stricmp(name, "d3d11") != 0) return FALSE;
+	*backend = RENDER_BACKEND_D3D11;
+	return TRUE;
+}
+static Bool IsRenderBackendSupported(RenderBackend backend) { return backend == RENDER_BACKEND_D3D11; }
+static void SetRequestedRenderBackend(RenderBackend backend) { requestedBackend = backend; }
 }
 
 namespace fixture
@@ -255,6 +267,7 @@ static void CaptureExit(Int code)
 // Match Common/Debug.h's native Release definitions for the extracted source.
 #define DEBUG_ASSERTCRASH(condition, message) ((void)0)
 #define DEBUG_LOG(message) ((void)0)
+#define DEBUG_CRASH(message) ((void)0)
 
 // The generated source includes every real table row.  Dependencies that are
 // not part of this contract are generated as throwing stubs by CMake, so an
@@ -295,6 +308,7 @@ static void Reset(const char *command)
 	s_globalData = GlobalData();
 	TheWritableGlobalData = &s_globalData;
 	rts::render::GameRenderer_IsWindowed = TRUE;
+	rts::render::requestedBackend = rts::render::RENDER_BACKEND_DX8;
 }
 
 static Bool RunPass(Bool startup, Int *exitCode)
@@ -559,7 +573,7 @@ static void TestRenderedBattleBenchmarkActualDispatch()
 }
 
 static const char *const profileVariable = "RTS_STAGE5_VALIDATION_PROFILE_ROOT";
-static const char *const menuCommand = "game -win -nologo -runAnimatedMenuBenchmark";
+static const char *const menuCommand = "game -win -nologo -xres 1920 -yres 1080 -runAnimatedMenuBenchmark -renderer d3d11";
 
 static void CheckMenuRejectedBeforeGlobalData(const char *command, const char *message)
 {
@@ -589,7 +603,7 @@ static void TestMenuProfileBoundary(const char *parent)
 
 	CheckMenuRejectedBeforeGlobalData(menuCommand, "missing menu profile fails before GlobalData");
 	Check(SetEnvironmentVariableA(profileVariable, "relative-profile") != 0, "set malformed profile");
-	CheckMenuRejectedBeforeGlobalData("\"game name.exe\" -nologo -RUNANIMATEDMENUBENCHMARK",
+	CheckMenuRejectedBeforeGlobalData("\"game name.exe\" -win -nologo -renderer d3d11 -xres 1920 -yres 1080 -RUNANIMATEDMENUBENCHMARK",
 		"malformed profile fails before GlobalData with a quoted executable and mixed-case flag");
 	SetEnvironmentVariableA(profileVariable, NULL);
 
@@ -626,6 +640,10 @@ static void TestMenuProfileBoundary(const char *parent)
 		TheWritableGlobalData = NULL;
 		Check(RunFullCommandLine(&exitCode) && TheGlobalData && rts::animated_menu::ProcessOptions().requested,
 			"Zero Hour accepts the isolated menu benchmark through both parser passes");
+		Check(TheGlobalData && rts::animated_menu::IsBenchmarkDisplay(
+			rts::render::requestedBackend == rts::render::RENDER_BACKEND_D3D11,
+			TheGlobalData->m_windowed, TheGlobalData->m_xResolution, TheGlobalData->m_yResolution),
+			"both passes dispatch the requested menu display");
 		Check(TheGlobalData && !TheGlobalData->m_headless && TheGlobalData->m_useFpsLimit &&
 			!TheGlobalData->m_commandLineData.hasRenderedBattleDiagnosticRequest(),
 			"menu benchmark keeps normal pacing preferences and does not arm a battle");
@@ -634,11 +652,45 @@ static void TestMenuProfileBoundary(const char *parent)
 #else
 		CheckMenuRejectedBeforeGlobalData(menuCommand, "Generals rejects even an isolated menu benchmark");
 #endif
-		const char *conflicts[] = { "-headless", "-quickstart", "-installedNet3Validation",
+		Check(!rts::animated_menu::IsBenchmarkDisplay(false, true, 1920, 1080) &&
+			!rts::animated_menu::IsBenchmarkDisplay(true, false, 1920, 1080) &&
+			!rts::animated_menu::IsBenchmarkDisplay(true, true, 1280, 1080) &&
+			!rts::animated_menu::IsBenchmarkDisplay(true, true, 1920, 720),
+			"effective renderer, window mode and dimensions must all match");
+		const char *invalidDisplays[] = {
+			"-xres 1920 -yres 1080 -renderer d3d11",
+			"-fullscreen -xres 1920 -yres 1080 -renderer d3d11",
+			"-win -renderer d3d11",
+			"-win -xres 1920 -renderer d3d11",
+			"-win -yres 1080 -renderer d3d11",
+			"-win -xres 1280 -yres 1080 -renderer d3d11",
+			"-win -xres 1920 -yres 720 -renderer d3d11",
+			"-win -xres 1920junk -yres 1080 -renderer d3d11",
+			"-win -xres 1920 -yres 1080",
+			"-win -xres 1920 -yres 1080 -renderer",
+			"-win -xres 1920 -yres 1080 -renderer dx8",
+			"-renderer -win -xres 1920 -yres 1080 -renderer d3d11"
+		};
+		for (unsigned i = 0; i < ARRAY_SIZE(invalidDisplays); ++i)
+		{
+			const std::string command = std::string("game -runAnimatedMenuBenchmark -nologo ") + invalidDisplays[i];
+			CheckMenuRejectedBeforeGlobalData(command.c_str(), invalidDisplays[i]);
+		}
+		Check(SetEnvironmentVariableA("GGC_BENCHMARK_OFFSCREEN", "1") != 0, "enable offscreen menu");
+#if RTS_ZEROHOUR
+		Reset(menuCommand);
+		Check(RunFullCommandLine(&exitCode) && rts::animated_menu::ProcessOptions().requested,
+			"documented offscreen menu remains valid with an isolated profile");
+#else
+		CheckMenuRejectedBeforeGlobalData(menuCommand, "Generals rejects the isolated offscreen menu");
+#endif
+		Check(SetEnvironmentVariableA("GGC_BENCHMARK_OFFSCREEN", NULL) != 0, "clear offscreen menu");
+		const char *conflicts[] = { "-fullscreen", "-win", "-xres 1920", "-yres 1080", "-renderer d3d11",
+			"-xres 1280", "-yres 720", "-renderer dx8", "-headless", "-quickstart", "-installedNet3Validation",
 			"-installedLockstepV2Validation", "-rendererCaptureFrame" };
 		for (unsigned i = 0; i < ARRAY_SIZE(conflicts); ++i)
 		{
-			const std::string before = std::string("game ") + conflicts[i] + " -runAnimatedMenuBenchmark";
+			const std::string before = std::string("game ") + conflicts[i] + " " + (menuCommand + strlen("game "));
 			const std::string after = std::string(menuCommand) + " " + conflicts[i];
 			CheckMenuRejectedBeforeGlobalData(before.c_str(),
 				"preceding menu conflict fails before GlobalData with a valid profile");

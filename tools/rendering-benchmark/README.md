@@ -33,6 +33,10 @@ python -m unittest -v test_analyze_r1.py
 
 The synthetic tests check parser behavior and do not measure game performance. They create disposable fixtures in Python's default temporary directory. To choose another location, set TEMP, TMP and TMPDIR for the test process to the same writable directory and verify the resolved tempfile location before running the suite.
 
+## Visible animated menu benchmark
+
+For 64-bit Zero Hour, use the installed runtime, isolated profile and menu command below with `GGC_BENCHMARK_OFFSCREEN` unset. Supply `-win`, `-xres 1920`, `-yres 1080` and `-renderer d3d11` exactly once. Keep `-nologo` for the documented launch. Fullscreen, missing or conflicting display options, and an invalid profile fail before game initialization. From shell readiness onward, a change away from windowed 1920x1080 native D3D11 fails the run.
+
 ## Invisible offscreen benchmark
 
 This benchmark runs a 64-bit Zero Hour build with the native hardware D3D11 renderer, a hidden window, and a 1920×1080 offscreen render target. Start after any existing game or headless replay has exited. Use the installed profile launcher for a runtime containing the candidate, its assets, `launcher.exe`, and `launcher.lcf`. Ensure the installation path resolves to that runtime.

@@ -106,12 +106,18 @@ inline bool ReadMap() {
     if (valid) c.mapCRC = crc.get();
     return valid;
 }
-inline bool Row(const char *name, LONGLONG target, LONGLONG observed) {
+struct DisplayState {
+    int width, height;
+    bool windowed;
+    bool Read() {
+        int bits;
+        return render::GetGameRendererResolution(&width, &height, &bits, &windowed) == render::RENDER_RESULT_OK &&
+            IsBenchmarkDisplay(render::IsNativeGameRendererActive(), windowed, width, height);
+    }
+};
+inline bool Row(const char *name, LONGLONG target, LONGLONG observed, const DisplayState &display) {
     Capture &c = ProcessCapture();
-    int width=0, height=0, bits=0; bool windowed=false;
-    const bool native = render::IsNativeGameRendererActive();
-    if (!ShellReady() || !NormalLogic() || !native || render::GetGameRendererResolution(&width,&height,&bits,&windowed) != render::RENDER_RESULT_OK)
-        return false;
+    if (!ShellReady() || !NormalLogic()) return false;
     const bool capped = TheFramePacer->isActualFramesPerSecondLimitEnabled() != FALSE;
     const int raw = TheFramePacer->getActualFramesPerSecondLimit();
     std::string hex; const char *digits="0123456789ABCDEF";
@@ -124,8 +130,8 @@ inline bool Row(const char *name, LONGLONG target, LONGLONG observed) {
         int(capped),capped?raw:0,raw,int(TheFramePacer->isLogicTimeScaleEnabled()),TheFramePacer->getLogicTimeScaleFps(),
         TheFramePacer->getActualLogicTimeScaleFps(),double(TheTacticalView->getTimeMultiplier()),int(TheScriptEngine->isTimeFast()),
         int(TheGlobalData->m_TiVOFastMode),int(TheGameLogic->isGamePaused()),int(TheFramePacer->isTimeFrozen()),
-        int(TheFramePacer->isGameHalted()),int(TheGameLogic->isInReplayGame()),int(TheGlobalData->m_headless),int(windowed),
-        native?"d3d11":"dx8",width,height,int(TheGlobalData->m_terrainLOD),int(TheGlobalData->m_enableDynamicLOD));
+        int(TheFramePacer->isGameHalted()),int(TheGameLogic->isInReplayGame()),int(TheGlobalData->m_headless),int(display.windowed),
+        "d3d11",display.width,display.height,int(TheGlobalData->m_terrainLOD),int(TheGlobalData->m_enableDynamicLOD));
     return result > 0 && fflush(c.file) == 0;
 }
 inline void ObserveCompletedFrame() {
@@ -135,11 +141,16 @@ inline void ObserveCompletedFrame() {
     if (!c.ready) {
         if (now-c.started > 30*c.frequency) { Fail("shell_ready_timeout"); return; }
         if (!ShellReady()) return;
+    }
+    // Check every completed frame from readiness onward, including between markers.
+    DisplayState display;
+    if (!display.Read()) { Fail("requires_1920x1080_d3d11_windowed"); return; }
+    if (!c.ready) {
         // Read exact loaded virtual-filesystem bytes once, before the cold-ready timestamp.
         if (!ReadMap()) { Fail("shell_map_identity_failed"); return; }
         c.ready=Now();
         if (c.ready <= 0) { Fail("clock_failed"); return; }
-        if (!Row("shell_ready",c.ready,c.ready)) { Fail("ready_marker_failed"); return; }
+        if (!Row("shell_ready",c.ready,c.ready,display)) { Fail("ready_marker_failed"); return; }
         render::BenchmarkFrames().expectDisplay = true;
         c.phase=1; return;
     }
@@ -148,13 +159,13 @@ inline void ObserveCompletedFrame() {
     }
     LONGLONG begin=c.ready+20*c.frequency, stop=begin+30*c.frequency;
     if (c.phase==1 && now>=begin) {
-        if (now-begin>c.frequency/2 || !Row("warmup_complete",begin,now) || !Row("measurement_begin",begin,now)) {
+        if (now-begin>c.frequency/2 || !Row("warmup_complete",begin,now,display) || !Row("measurement_begin",begin,now,display)) {
             Fail("measurement_begin_failed_or_late"); return;
         }
         c.phase=2;
     }
     if (c.phase==2 && now>=stop) {
-        if (now-stop>c.frequency/2 || !Row("measurement_stop",stop,now)) { Fail("measurement_stop_failed_or_late"); return; }
+        if (now-stop>c.frequency/2 || !Row("measurement_stop",stop,now,display)) { Fail("measurement_stop_failed_or_late"); return; }
         render::BenchmarkFrames().expectDisplay = false;
         c.phase=3; c.complete=true;
     }

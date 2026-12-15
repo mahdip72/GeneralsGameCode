@@ -7,7 +7,10 @@ struct Options {
     bool requested, active;
 };
 inline Options &ProcessOptions() { static Options options; return options; }
-// Validation precedes both parser passes; ordering cannot conceal a conflict.
+inline bool IsBenchmarkDisplay(bool native, bool windowed, int width, int height) {
+    return native && windowed && width == 1920 && height == 1080;
+}
+// Identify the mode and conflicts before CommandLine validates the full launch grammar.
 inline bool Configure(int argc, const char *const *argv, bool supported, const char **error) {
     int requests = 0; bool conflict = false;
     for (int i = 1; i < argc; ++i) {

@@ -2075,11 +2075,11 @@ static bool hasIsolatedBenchmarkProfile()
 		rts::rendered_battle::IsNonReparseDirectoryTree(profileRoot);
 }
 
-// The invisible benchmark has a small, positive command-line grammar. The
+// Menu and offscreen benchmarks share a positive command-line grammar. The
 // existing menu and battle validators still validate the selected mode and
 // battle seed; this prevents unrelated startup options from reaching either
 // parser pass or accidentally starting an interactive game.
-static const char *validateOffscreenBenchmarkArguments(int argc, char *const *argv)
+static const char *validateBenchmarkArguments(int argc, char *const *argv, bool offscreen)
 {
 	int menus = 0, battles = 0, windows = 0, renderers = 0, widths = 0, heights = 0;
 	int logos = 0, noAudio = 0, simulationModes = 0, workerPolicies = 0;
@@ -2126,13 +2126,13 @@ static const char *validateOffscreenBenchmarkArguments(int argc, char *const *ar
 		else return "invalid_cli_grammar";
 	}
 	if (menus + battles != 1) return "requires_one_benchmark";
-	if (rts::render::IsOffscreenBenchmarkFlagSet(L"GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC") &&
+	if (offscreen && rts::render::IsOffscreenBenchmarkFlagSet(L"GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC") &&
 		(battles != 1 || !rts::render::IsOffscreenBenchmarkCaptureRequested()))
 		return "logic_capture_requires_battle_and_capture";
 	if (windows != 1 || renderers != 1 || widths != 1 || heights != 1)
 		return "requires_explicit_1920x1080_d3d11_windowed";
-	if (logos != 1) return "requires_nologo";
-	if (noAudio > 1 || simulationModes > 1 || workerPolicies > 1)
+	if (offscreen && logos != 1) return "requires_nologo";
+	if (logos > 1 || noAudio > 1 || simulationModes > 1 || workerPolicies > 1)
 		return "duplicate_option";
 
 	// The old visual-sampling path requests readbacks and writes its own result
@@ -2166,8 +2166,8 @@ static void prepareCommandLine(std::string &cmdLine, std::vector<char*> &argv)
 	const bool offscreen = rts::render::IsOffscreenBenchmarkRequested();
 	if (offscreen)
 	{
-		const char *offscreenError = validateOffscreenBenchmarkArguments(
-			argc, argv.empty() ? NULL : &argv[0]);
+		const char *offscreenError = validateBenchmarkArguments(
+			argc, argv.empty() ? NULL : &argv[0], true);
 		if (offscreenError)
 		{
 			printf("GGC_OFFSCREEN_BENCHMARK_FAIL reason=%s\n", offscreenError);
@@ -2180,12 +2180,14 @@ static void prepareCommandLine(std::string &cmdLine, std::vector<char*> &argv)
 #if RTS_ZEROHOUR && defined(_WIN64)
 	menuSupported = true;
 #endif
-	if (!rts::animated_menu::Configure(argc, argv.empty() ? NULL : &argv[0], menuSupported, &menuError) ||
-		(rts::animated_menu::ProcessOptions().requested && !offscreen && !hasIsolatedBenchmarkProfile()))
+	const bool menuValid = rts::animated_menu::Configure(argc, argv.empty() ? NULL : &argv[0], menuSupported, &menuError);
+	if (menuValid && rts::animated_menu::ProcessOptions().requested && !offscreen)
+		menuError = validateBenchmarkArguments(argc, &argv[0], false);
+	if (!menuValid || menuError)
 	{
 		rts::animated_menu::ProcessOptions().requested = false;
 		printf("ANIMATED_MENU_BENCHMARK_FAIL reason=%s\n",
-			menuError ? menuError : "requires_valid_isolated_profile");
+			menuError ? menuError : "invalid_arguments");
 		fflush(stdout);
 		exit(2);
 	}
