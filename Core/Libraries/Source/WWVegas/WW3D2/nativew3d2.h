@@ -200,7 +200,7 @@ private:
 	rts::render::NativeW3DSubmissionSequence m_sortedPassIdentity;
 	bool m_sortedFlushFailed;
 	bool m_sortedBlockedByRigidFailure;
-	bool m_restoreDefaultOnRigidCancel;
+	bool m_restoreDefaultOnFrameClose;
 	bool m_sortedReplayActive;
 	bool m_sortedContextRestoreFailed;
 	bool m_debugConsoleDisabled;
@@ -312,6 +312,7 @@ private:
 	rts::render::RenderResult ReAcquireGameResources();
 	rts::render::RenderResult CancelOpenThreadedFrame(
 		rts::render::RenderResult reason);
+	void ApplyDeferredDefaultAfterClose();
 	bool CanRebuildResources() const;
 	rts::render::RenderResult PrepareGameBackBufferCapture(
 		rts::render::RenderBackBufferInfo *info,

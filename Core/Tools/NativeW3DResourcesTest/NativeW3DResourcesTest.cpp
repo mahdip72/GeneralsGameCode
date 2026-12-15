@@ -1915,6 +1915,84 @@ int TestSortedTextureBarriersCpu()
 	return result;
 }
 
+int TestFilterTargetRestoreCpu()
+{
+	int result = 0;
+	enum Scenario { Refused, HiddenRefused, SortedFailure, Reselected, RefusedCustom };
+	for (Scenario scenario : { Refused, HiddenRefused, SortedFailure, Reselected, RefusedCustom })
+	{
+		ResetTrackedLegacyState();
+		FakeRenderControl control;
+		control.passMode = true;
+		control.failDrawResult = RENDER_RESULT_OUT_OF_MEMORY;
+		FakeRenderDevice device(true, &control);
+		NativeW3D2 product;
+		TextureDescriptor descriptor;
+		descriptor.width = descriptor.height = 4;
+		descriptor.format = RENDER_FORMAT_R8G8B8A8_UNORM;
+		descriptor.binding = RENDER_TEXTURE_RENDER_TARGET | RENDER_TEXTURE_SHADER_RESOURCE;
+		descriptor.usage = RENDER_USAGE_DEFAULT;
+		RenderTargetBinding filter;
+		filter.useBackBufferColor = false;
+		filter.hasColor = true;
+		const bool sorted = scenario == SortedFailure;
+		const bool keepFilter = scenario == Reselected || scenario == RefusedCustom;
+		result |= Check(product.AttachBackend(&device, device.immediateContext()) == RENDER_RESULT_OK &&
+			product.Resources().CreateTexture(descriptor, 0, 0, &filter.color.resource) == RENDER_RESULT_OK &&
+			BeginPassFrame(product, false) == RENDER_RESULT_OK &&
+			SelectPassTarget(product, filter) == RENDER_RESULT_OK &&
+			(!sorted || QueuePassTriangle(product, 53, 1) == RENDER_RESULT_OK),
+			"filter pass opens without a rigid batch");
+
+		// A sorted draw binds its captured target and restores the context
+		// before the producer requests the default attachments.
+		const long refusal = ReadCount(&control.targetCalls) + (sorted ? 3 : 1);
+		InterlockedExchange(&control.failTargetOnCall, refusal);
+		if (sorted) InterlockedExchange(&control.failDrawOnCall, 1);
+		const RenderResult first = sorted ? control.failDrawResult : RENDER_RESULT_FAILED;
+		const RenderTargetBinding request = scenario == RefusedCustom ? filter : RenderTargetBinding();
+		result |= Check(SelectPassTarget(product, request) == first &&
+			ReadCount(&control.targetCalls) == refusal && product.Renderer().IsFrameOpen() &&
+			product.ActiveRenderTargetKind() == GAME_RENDER_TARGET_TEXTURE,
+			"refused binding keeps the filter target active until close and preserves the first error");
+		if (scenario == Reselected)
+			result |= Check(SelectPassTarget(product, filter) == RENDER_RESULT_OK,
+				"explicit filter reselection supersedes the refused default");
+		GameRenderCommand end = {};
+		end.type = GAME_RENDER_COMMAND_END_RENDER;
+		end.value0 = 1;
+		const long binds = ReadCount(&control.targetCalls);
+		const RenderResult closed = scenario == HiddenRefused ? EndHiddenPass(product) :
+			product.ExecuteGameRenderCommand(end);
+		result |= Check(closed == first && !product.Renderer().IsFrameOpen() &&
+			ReadCount(&control.endCalls) == 1 && ReadCount(&control.presentCalls) == 0 &&
+			ReadCount(&control.targetCalls) == binds && control.draws.empty(),
+			"filter failure closes once without presenting, rebinding or retrying draws");
+		result |= Check(product.ActiveRenderTargetKind() ==
+			(keepFilter ? GAME_RENDER_TARGET_TEXTURE : GAME_RENDER_TARGET_BACK_BUFFER),
+			"closed filter frame adopts the latest requested target");
+		if (sorted)
+			result |= Check(!product.Resources().Destroy(filter.color.resource),
+				"retained sorted filter pass keeps the old target pinned");
+		result |= Check(BeginPassFrame(product, true) == RENDER_RESULT_OK &&
+			ReadCount(&control.targetCalls) > binds && control.clears.size() == 1 &&
+			control.clears[0].target.useBackBufferDepth &&
+			(keepFilter ? control.clears[0].target.color.resource == filter.color.resource :
+				control.clears[0].target.useBackBufferColor),
+			"next Begin binds and clears the latest requested target");
+		if (sorted)
+			result |= Check(control.drawsBeforeClear == 1 && control.draws.size() == 1 &&
+				IsPassDraw(control.draws[0], 53, filter.color.resource, RenderViewport(0, 0, 4, 4, 0, 1)) &&
+				product.Resources().Destroy(filter.color.resource),
+				"failed sorted filter draw replays once on its original texture before clear");
+		result |= Check(EndHiddenPass(product) == RENDER_RESULT_OK &&
+			product.Shutdown() == RENDER_RESULT_OK && device.LiveCount() == 0,
+			"filter recovery releases all resources");
+	}
+	ResetTrackedLegacyState();
+	return result;
+}
+
 int TestRigidTargetRestoreCpu()
 {
 	int result = 0;
@@ -2076,7 +2154,9 @@ int TestSortedPassesAfterRigidFailureCpu()
 
 int TestSortedPassOwnershipCpu()
 {
-	int result = TestRigidTargetRestoreCpu();
+	int result = TestFilterTargetRestoreCpu();
+	if (result != 0) return result;
+	result = TestRigidTargetRestoreCpu();
 	if (result != 0) return result;
 	result = TestSortedPassesAfterRigidFailureCpu();
 	if (result != 0) return result;

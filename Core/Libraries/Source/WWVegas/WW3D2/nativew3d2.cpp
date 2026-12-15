@@ -609,7 +609,7 @@ NativeW3D2::NativeW3D2() : m_resourceHost(256), m_resources(4096),
 	m_gameRenderTargetBinding(),
 	m_gameViewport(), m_gameViewportValid(false), m_sortedPassIdentity(1),
 	m_sortedFlushFailed(false), m_sortedBlockedByRigidFailure(false),
-	m_restoreDefaultOnRigidCancel(false),
+	m_restoreDefaultOnFrameClose(false),
 	m_sortedReplayActive(false), m_sortedContextRestoreFailed(false),
 	m_debugConsoleDisabled(false), m_gameFailure(), m_deferredFailure(),
 	m_deferredFailureSequence(0), m_recoveredFailureSequence(0),
@@ -882,7 +882,7 @@ rts::render::RenderResult NativeW3D2::ReplaceBackendContext(
 		m_nativeSortingRenderer.Clear();
 		m_gameViewportValid = false;
 		m_sortedPassIdentity = 1;
-		m_sortedFlushFailed = m_sortedBlockedByRigidFailure = m_restoreDefaultOnRigidCancel = false;
+		m_sortedFlushFailed = m_sortedBlockedByRigidFailure = m_restoreDefaultOnFrameClose = false;
 		m_sortedReplayActive = m_sortedContextRestoreFailed = false;
 		m_gameRenderTargetBinding = rts::render::RenderTargetBinding();
 		m_activeRenderTargetKind =
@@ -1020,10 +1020,24 @@ rts::render::RenderResult NativeW3D2::CancelOpenThreadedFrame(
 		(!m_renderer.IsThreaded() ||
 		 m_renderer.CurrentThreadedFrameSequence() == 0))
 		return rts::render::RENDER_RESULT_OK;
-	if (m_renderer.IsThreaded())
-		return m_renderer.CancelThreadedFrame(reason);
-	const rts::render::RenderResult endResult = m_renderer.EndFrame(false);
-	return endResult == rts::render::RENDER_RESULT_OK ? reason : endResult;
+	const bool threaded = m_renderer.IsThreaded();
+	const rts::render::RenderResult result = threaded ?
+		m_renderer.CancelThreadedFrame(reason) : m_renderer.EndFrame(false);
+	ApplyDeferredDefaultAfterClose();
+	return !threaded && result == rts::render::RENDER_RESULT_OK ? reason : result;
+}
+
+void NativeW3D2::ApplyDeferredDefaultAfterClose()
+{
+	// A failed restore leaves the current pass intact until the producer
+	// closes. Begin replays retained passes on their own targets, then
+	// binds the logical default before clearing.
+	if (!m_restoreDefaultOnFrameClose || m_renderer.IsFrameOpen() ||
+		m_renderer.CurrentThreadedFrameSequence() != 0)
+		return;
+	m_restoreDefaultOnFrameClose = false;
+	m_gameRenderTargetBinding = rts::render::RenderTargetBinding();
+	m_activeRenderTargetKind = rts::render::GAME_RENDER_TARGET_BACK_BUFFER;
 }
 
 bool NativeW3D2::CanRebuildResources() const
@@ -1245,7 +1259,7 @@ rts::render::RenderResult NativeW3D2::RecoverOwnedDevice()
 	m_nativeSortingRenderer.Clear();
 	m_gameViewportValid = false;
 	m_sortedPassIdentity = 1;
-	m_sortedFlushFailed = m_sortedBlockedByRigidFailure = m_restoreDefaultOnRigidCancel = false;
+	m_sortedFlushFailed = m_sortedBlockedByRigidFailure = m_restoreDefaultOnFrameClose = false;
 	m_sortedReplayActive = m_sortedContextRestoreFailed = false;
 	m_gameResourcesOperational = false;
 	m_activeRenderTargetKind = rts::render::GAME_RENDER_TARGET_UNKNOWN;
@@ -1375,7 +1389,7 @@ rts::render::RenderResult NativeW3D2::Shutdown()
 	m_nativeSortingRenderer.Clear();
 	m_gameViewportValid = false;
 	m_sortedPassIdentity = 1;
-	m_sortedFlushFailed = m_sortedBlockedByRigidFailure = m_restoreDefaultOnRigidCancel = false;
+	m_sortedFlushFailed = m_sortedBlockedByRigidFailure = m_restoreDefaultOnFrameClose = false;
 	m_sortedReplayActive = m_sortedContextRestoreFailed = false;
 	m_gameFailure.reset();
 	m_deferredFailure = rts::render::RenderFrameOutcome();
@@ -1492,18 +1506,7 @@ rts::render::RenderResult NativeW3D2::FinishGameRenderFrame(bool capture,
 		// the consumed batch latch. End and the frame outcome keep the failure.
 		if (!m_renderer.IsFrameOpen() && m_renderer.CurrentThreadedFrameSequence() == 0 &&
 			!m_rigidDrawBatch.Emitting() && m_rigidDrawBatch.Count() == 0)
-		{
 			m_rigidDrawBatch.Abandon();
-			// A refused default restore must leave the active binding intact
-			// until cancellation. With no frame open the validated request is
-			// logical only. Begin binds it after replaying any retained passes.
-			if (m_restoreDefaultOnRigidCancel)
-			{
-				m_gameRenderTargetBinding = rts::render::RenderTargetBinding();
-				m_activeRenderTargetKind = rts::render::GAME_RENDER_TARGET_BACK_BUFFER;
-				m_restoreDefaultOnRigidCancel = false;
-			}
-		}
 		return FirstNativeThreadedFailure(rigidBarrier, cancelled);
 	}
 	using namespace rts::render;
@@ -1530,6 +1533,7 @@ rts::render::RenderResult NativeW3D2::FinishGameRenderFrame(bool capture,
 	const RenderResult endResult = m_renderer.EndFrame(false);
 	if (endResult != RENDER_RESULT_OK)
 	{
+		ApplyDeferredDefaultAfterClose();
 		// NativeW3DRenderer seals a failed threaded frame itself. Calling
 		// FinalizeEndedFrame again here would submit an empty second packet (and
 		// can hide the original failure behind INVALID_ARGUMENT). Keep callback
@@ -2837,9 +2841,9 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 				pendingResult = FlushGameSortedTriangles();
 			// Restoration must still run after failure. A new custom output may
 			// not overwrite an unfinished pass, but default restoration is repair.
-			if (pendingResult != RENDER_RESULT_OK &&
-				(!requestedBinding.useBackBufferColor ||
-				 !requestedBinding.useBackBufferDepth))
+			const bool defaultTarget = requestedBinding.useBackBufferColor &&
+				requestedBinding.useBackBufferDepth;
+			if (pendingResult != RENDER_RESULT_OK && !defaultTarget)
 				return pendingResult;
 			if (m_renderer.IsFrameOpen())
 			{
@@ -2847,9 +2851,8 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 					m_renderer.SetRenderTargetsExternal(requestedBinding);
 				if (result != RENDER_RESULT_OK)
 				{
-					if (rigidResult != RENDER_RESULT_OK &&
-						m_activeRenderTargetKind == GAME_RENDER_TARGET_TEXTURE)
-						m_restoreDefaultOnRigidCancel = true;
+					if (defaultTarget && m_activeRenderTargetKind == GAME_RENDER_TARGET_TEXTURE)
+						m_restoreDefaultOnFrameClose = true;
 					RecordGameFailure(result, __FUNCTION__, __LINE__);
 					return FirstNativeThreadedFailure(pendingResult, result);
 				}
@@ -2857,12 +2860,10 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 			// Update the logical state only after descriptor validation and, when a
 			// frame is open, after the backend transition succeeded. A successful
 			// explicit selection supersedes any deferred default restoration.
-			m_restoreDefaultOnRigidCancel = false;
+			m_restoreDefaultOnFrameClose = false;
 			m_gameRenderTargetBinding = requestedBinding;
-			m_activeRenderTargetKind =
-				(!requestedBinding.useBackBufferColor ||
-				 !requestedBinding.useBackBufferDepth) ?
-				GAME_RENDER_TARGET_TEXTURE : GAME_RENDER_TARGET_BACK_BUFFER;
+			m_activeRenderTargetKind = defaultTarget ?
+				GAME_RENDER_TARGET_BACK_BUFFER : GAME_RENDER_TARGET_TEXTURE;
 			m_sortedContextRestoreFailed = false;
 			// Repair does not open another pass in a cancelled frame. End
 			// owns the rigid failure latch and Begin advances the identity.
