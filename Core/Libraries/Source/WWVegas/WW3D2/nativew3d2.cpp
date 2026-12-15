@@ -2351,14 +2351,14 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 				command.value3 == 0 || command.value3 > USHRT_MAX ||
 				!m_resources.QueryBufferBinding(resource1, index) ||
 				(index.binding & RENDER_BUFFER_INDEX) == 0U ||
-				index.authorityFailure || index.stride != sizeof(unsigned short) ||
+				index.stride != sizeof(unsigned short) ||
 				!m_resources.QueryBufferBinding(resource0, vertex) ||
 				(vertex.binding & RENDER_BUFFER_VERTEX) == 0U ||
-				vertex.authorityFailure || vertex.stride != 3U * sizeof(float))
+				vertex.stride != 3U * sizeof(float))
 				goto invalid_command;
 #if defined(_WIN64)
-			// Only the CPU declaration is invariant. Check both live resources,
-			// authority and the exact stride on every command before using it.
+			// Only the CPU declaration is invariant. Stale handles and malformed
+			// layouts reject the entire command before any retained state changes.
 			static const RenderVertexLayout layout = []() {
 				RenderVertexLayout decoded;
 				if (!DecodeLegacyFvfVertexLayout(GAME_VERTEX_XYZ, 3U * sizeof(float), &decoded))
@@ -2375,7 +2375,9 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 				if (!IsFiniteGameFloat(world.values[i]))
 					goto invalid_command;
 
-			// Publish the same retained bindings as the individual setters.
+			// Completion publication can fail content without retiring the slot.
+			// The ordinary index setter already acquired its handle before service
+			// and binds a live slot independently of its content, then sets world.
 			m_gameIndexBuffer = resource1;
 			m_gameIndexFormat = RENDER_FORMAT_R16_UINT;
 			m_gameIndexOffset = 0;
@@ -2388,6 +2390,14 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 				SeedTrackedLegacyPipelineState();
 			if (!TrackLegacyTransform(LEGACY_TRANSFORM_WORLD, world.values))
 				goto invalid_command;
+			if (vertex.authorityFailure)
+			{
+				// The later vertex acquisition would fail. Keep its prior binding
+				// and run the ordinary shader barrier after latching that failure.
+				RecordGameFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__);
+				NativeW3D2::SetGameVertexShader(GAME_VERTEX_XYZ);
+				return RENDER_RESULT_INVALID_ARGUMENT;
+			}
 			m_gameVertexBuffer = resource0;
 			m_gameVertexStride = vertex.stride;
 			m_gameVertexOffset = 0;
@@ -2410,6 +2420,12 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 				return RENDER_RESULT_INVALID_ARGUMENT;
 			}
 			TrackLegacyVertexProgram(RENDER_LEGACY_VERTEX_FIXED_FUNCTION);
+			if (index.authorityFailure)
+			{
+				// Keep the setters, but never submit a draw with failed index data.
+				RecordGameFailure(RENDER_RESULT_INVALID_ARGUMENT, __FUNCTION__, __LINE__);
+				return RENDER_RESULT_INVALID_ARGUMENT;
+			}
 		}
 		if (!m_gameVertexBound || !m_gameIndexBound ||
 			command.value3 == 0U)

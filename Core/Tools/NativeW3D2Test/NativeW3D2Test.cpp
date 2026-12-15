@@ -249,12 +249,13 @@ struct CaptureProbe
 struct ThreadedCaptureFactoryContext
 {
 	ThreadedCaptureFactoryContext() : failCapture(false), failClear(false),
-		failUpdateRemoval(false),
+		failUpdateRemoval(false), failUpdate(false),
 		presentCalls(0), captureCalls(0), destroyCalls(0), destroyRefusals(0) {}
 
 	bool failCapture;
 	bool failClear;
 	bool failUpdateRemoval;
+	bool failUpdate;
 	unsigned int presentCalls;
 	unsigned int captureCalls;
 	unsigned int destroyCalls;
@@ -497,6 +498,8 @@ public:
 	{
 		if (m_contextState != 0 && m_contextState->failUpdateRemoval)
 			return rts::render::RENDER_RESULT_DEVICE_REMOVED;
+		if (m_contextState != 0 && m_contextState->failUpdate)
+			return rts::render::RENDER_RESULT_FAILED;
 		return m_backendContext == 0 ?
 			rts::render::RENDER_RESULT_INVALID_ARGUMENT :
 			m_backendContext->updateBuffer(buffer, data, byteCount,
@@ -939,6 +942,142 @@ DWORD WINAPI PollCompletionFromWorker(void *parameter)
 	return 0;
 }
 
+// The serial backend completes a failed upload without publishing its mailbox.
+// The next owner command publishes it while cancelling a different open frame.
+int TestShadowUploadPublication(NativeW3D2 &owner, ThreadedCaptureFactoryContext &context,
+	bool compact, bool failVertex, bool failIndex)
+{
+	using namespace rts::render;
+	NativeGameRenderOwnerScope scope;
+	NativeW3DBufferOwner previousVertices, previousIndices, vertices, indices;
+	const float xyz[6 * 3] = {};
+	const unsigned short triangle[3] = { 0, 1, 2 };
+	BufferDescriptor buffer;
+	buffer.usage = RENDER_USAGE_DYNAMIC;
+	buffer.binding = RENDER_BUFFER_VERTEX;
+	buffer.stride = 3 * sizeof(float);
+	buffer.byteCount = sizeof(xyz);
+	GpuHandle oldVb, oldIb, vb, ib;
+	if (Check(scope.Get() == &owner && previousVertices.Create(buffer) == RENDER_RESULT_OK &&
+		vertices.Create(buffer) == RENDER_RESULT_OK &&
+		previousVertices.AcquireVertexBinding(&oldVb) == RENDER_RESULT_OK &&
+		vertices.AcquireVertexBinding(&vb) == RENDER_RESULT_OK && oldVb != vb,
+		"shadow publication creates two distinct XYZ buffers")) return 1;
+	buffer.binding = RENDER_BUFFER_INDEX;
+	buffer.stride = sizeof(unsigned short);
+	buffer.byteCount = sizeof(triangle);
+	if (Check(previousIndices.Create(buffer) == RENDER_RESULT_OK &&
+		indices.Create(buffer) == RENDER_RESULT_OK &&
+		previousIndices.AcquireIndexBinding(&oldIb) == RENDER_RESULT_OK &&
+		indices.AcquireIndexBinding(&ib) == RENDER_RESULT_OK && oldIb != ib,
+		"shadow publication creates two distinct R16 buffers")) return 1;
+
+	GameRenderCommand vertex = {}, index = {}, transform = {};
+	vertex.type = GAME_RENDER_COMMAND_SET_VERTEX_BUFFER;
+	vertex.resource0 = { oldVb.index(), oldVb.generation() };
+	vertex.value0 = GAME_VERTEX_XYZ;
+	vertex.value1 = 3 * sizeof(float);
+	index.type = GAME_RENDER_COMMAND_SET_INDEX_BUFFER;
+	index.resource0 = { oldIb.index(), oldIb.generation() };
+	index.value0 = RENDER_FORMAT_R16_UINT;
+	RenderMatrix4 world;
+	transform.type = GAME_RENDER_COMMAND_SET_TRANSFORM;
+	transform.value0 = LEGACY_TRANSFORM_WORLD;
+	transform.input = &world;
+	transform.inputBytes = sizeof(world);
+	ResetTrackedLegacyState();
+	LegacyPipelineState pipeline;
+	pipeline.vertexProgram = RENDER_LEGACY_VERTEX_TREES;
+	TrackLegacyPipelineState(pipeline);
+	if (Check(owner.ExecuteGameRenderCommand(index) == RENDER_RESULT_OK &&
+		owner.ExecuteGameRenderCommand(transform) == RENDER_RESULT_OK &&
+		owner.ExecuteGameRenderCommand(vertex) == RENDER_RESULT_OK &&
+		NativeW3DRecoveryTestAccess::HasShadowBindings(&owner, oldVb, oldIb, 0),
+		"shadow publication starts with a different vertex, index and base")) return 1;
+
+	const unsigned int presents = context.presentCalls;
+	auto upload = [&]() {
+		return (!failVertex || owner.Resources().UpdateBuffer(vb, xyz, sizeof(xyz), 0,
+			RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_OK) &&
+			(!failIndex || owner.Resources().UpdateBuffer(ib, triangle, sizeof(triangle), 0,
+				RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_OK);
+	};
+	// In the paired case also fail the new DISCARD writes. A successful
+	// replacement during cancellation would restore the published ranges.
+	if (Check(owner.Renderer().BeginFrame() == RENDER_RESULT_OK && upload() &&
+		owner.Renderer().EndFrame(false) == RENDER_RESULT_OK &&
+		owner.Renderer().FinalizeEndedFrame(true) == RENDER_RESULT_FAILED &&
+		owner.Renderer().BeginFrame() == RENDER_RESULT_OK && (!(failVertex && failIndex) || upload()),
+		"failed upload leaves a completion for the next frame")) return 1;
+	const NativeW3DSubmissionSequence open = owner.Renderer().CurrentThreadedFrameSequence();
+	GpuHandle acquired;
+	if (Check(open != 0 && owner.IsReadyForRendering() &&
+		indices.AcquireIndexBinding(&acquired) == RENDER_RESULT_OK && acquired == ib &&
+		vertices.AcquireVertexBinding(&acquired) == RENDER_RESULT_OK && acquired == vb &&
+		!owner.Resources().HasBufferAuthorityFailure(vb) &&
+		!owner.Resources().HasBufferAuthorityFailure(ib),
+		"both shadow bindings are live and admitted before publication")) return 1;
+
+	world.values[12] = 0.375f;
+	index.resource0 = { ib.index(), ib.generation() };
+	index.signedValue0 = 3;
+	GameRenderCommand draw = {};
+	draw.value1 = 1;
+	draw.value3 = 3;
+	if (compact)
+	{
+		draw.type = GAME_RENDER_COMMAND_DRAW_SHADOW_VOLUME;
+		draw.resource0 = { vb.index(), vb.generation() };
+		draw.resource1 = index.resource0;
+		draw.signedValue0 = index.signedValue0;
+		draw.input = &world;
+		draw.inputBytes = sizeof(world);
+	}
+	else
+	{
+		// As in the title, acquire the vertex only after index and world.
+		if (Check(owner.ExecuteGameRenderCommand(index) == RENDER_RESULT_OK &&
+			owner.ExecuteGameRenderCommand(transform) == RENDER_RESULT_OK,
+			"ordinary index and world survive publication")) return 1;
+		const RenderResult bound = vertices.AcquireVertexBinding(&acquired);
+		if (failVertex)
+		{
+			if (Check(bound == RENDER_RESULT_FAILED && !acquired.isValid(),
+				"ordinary vertex acquisition rejects failed content")) return 1;
+			owner.RecordGameFailure(RENDER_RESULT_INVALID_ARGUMENT);
+		}
+		else
+		{
+			vertex.resource0 = { acquired.index(), acquired.generation() };
+			if (Check(bound == RENDER_RESULT_OK && acquired == vb &&
+				owner.ExecuteGameRenderCommand(vertex) == RENDER_RESULT_OK,
+				"ordinary vertex setter survives failed index content")) return 1;
+		}
+		owner.SetGameVertexShader(GAME_VERTEX_XYZ);
+		draw.type = GAME_RENDER_COMMAND_DRAW_TRIANGLES;
+	}
+	const RenderResult rejected = owner.ExecuteGameRenderCommand(draw);
+	LegacyLogicalState tracked;
+	int result = Check(rejected == RENDER_RESULT_INVALID_ARGUMENT && owner.IsOperational() &&
+		!owner.Renderer().IsFrameOpen() && owner.Renderer().CurrentThreadedFrameSequence() == 0 &&
+		owner.Renderer().LastThreadedSubmissionSequence() == open && context.presentCalls == presents &&
+		owner.Resources().IsValid(vb) && owner.Resources().IsValid(ib) &&
+		owner.Resources().HasBufferAuthorityFailure(vb) == failVertex &&
+		owner.Resources().HasBufferAuthorityFailure(ib) == failIndex,
+		"publication cancels the exact frame without presenting or retiring handles");
+	result |= Check(GetTrackedLegacyLogicalState(&tracked) &&
+		std::memcmp(tracked.constants.world.values, world.values, sizeof(world.values)) == 0 &&
+		tracked.pipeline.vertexProgram == RENDER_LEGACY_VERTEX_FIXED_FUNCTION &&
+		NativeW3DRecoveryTestAccess::HasShadowBindings(&owner, failVertex ? oldVb : vb, ib, 3),
+		compact ? "compact shadow retains the ordinary setters after failed publication" :
+			"ordinary shadow retains successful setters after failed publication");
+	result |= Check(owner.BeginGameDisplayIteration() == RENDER_RESULT_FAILED &&
+		owner.BeginGameDisplayIteration() == RENDER_RESULT_OK,
+		"shadow publication reports the deferred failure exactly once");
+	ResetTrackedLegacyState();
+	return result;
+}
+
 int TestPinnedCompletionPolling(HWND window)
 {
 	using namespace rts::render;
@@ -1147,6 +1286,14 @@ int TestPinnedCompletionPolling(HWND window)
 		result |= Check(NativeW3DRecoveryTestAccess::ServiceCompletions(&owner) ==
 			RENDER_RESULT_OK, "subsequent service obtains a fresh poll borrow");
 	}
+	factoryContext.failUpdate = true;
+	for (unsigned int path = 0; path != 2; ++path)
+	{
+		result |= TestShadowUploadPublication(owner, factoryContext, path != 0, true, false);
+		result |= TestShadowUploadPublication(owner, factoryContext, path != 0, false, true);
+		result |= TestShadowUploadPublication(owner, factoryContext, path != 0, true, true);
+	}
+	factoryContext.failUpdate = false;
 	factoryContext.failClear = true;
 	NativeW3DSubmissionSequence firstFailure = 0;
 	for (unsigned int frame = 0; frame != 2; ++frame)
