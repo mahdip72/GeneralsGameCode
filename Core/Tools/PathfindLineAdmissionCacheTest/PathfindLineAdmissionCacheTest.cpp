@@ -319,8 +319,108 @@ static bool testGroundRays()
 }
 #endif
 
+#if defined(_WIN64)
+struct GroundCell
+{
+	enum { NO_UNITS = 0 };
+	int layer, flags;
+	int getLayer() const { return layer; }
+	int getFlags() const { return flags; }
+};
+
+struct GroundZones
+{
+	enum { ZONE_BLOCK_SIZE = 10 };
+	bool clipIsPassable(int x, int y) const { return x / 10 == 1 && y / 10 == 1; }
+};
+
+static bool testGroundSummary()
+{
+	typedef PathfindLineAdmissionCache Cache;
+	enum { width = 15, height = 17 };
+	GroundCell cells[width][height];
+	GroundCell *rows[width];
+	GroundZones zones;
+	for (int x = 0; x < width; ++x) {
+		rows[x] = cells[x];
+		for (int y = 0; y < height; ++y) {
+			cells[x][y].layer = (x == 8 && y == 7) ? 15 : 1;
+			cells[x][y].flags = 0;
+		}
+	}
+	Cache inactive;
+	inactive.prepareGround(rows, zones, 1, 1, false);
+	if (inactive.ground())
+		return false;
+
+	// One occupied cell at every possible source. Compare the inverse
+	// scatter against an independent forward footprint at every center.
+	for (int radius = 1; radius <= 2; ++radius)
+	for (int centered = 0; centered <= 1; ++centered)
+	for (int ox = 0; ox < width; ++ox)
+	for (int oy = 0; oy < height; ++oy) {
+		Cache cache;
+		cache.activate(width - 1, height - 1);
+		if (!cache.isActive() || cache.ground())
+			return false;
+		cache.prepareGround(rows, zones, 1, 3, centered != 0);
+		if (cache.ground())
+			return false;
+		cache.get(4, 5) = 1;
+		cache.get(6, 7) = 65535;
+		cells[ox][oy].flags = 1 + (ox + oy) % 5;
+		cache.prepareGround(rows, zones, 1, radius, centered != 0);
+		cells[ox][oy].flags = 0;
+		if (!cache.ground())
+			return false;
+		for (int x = 0; x < width; ++x)
+		for (int y = 0; y < height; ++y) {
+			const bool occupied = ox >= x - radius && oy >= y - radius &&
+				ox < x + radius + centered && oy < y + radius + centered;
+			const bool mayStep = cells[x][y].layer != 1 || zones.clipIsPassable(x,y) ||
+				(x == 4 && y == 5) || (x == 6 && y == 7);
+			const int expected = (occupied ? Cache::CheckFootprint : 0) |
+				(mayStep ? Cache::MayTakeRayStep : 0);
+			if (cache.ground()[x * height + y] != expected)
+				return false;
+		}
+	}
+
+	const int dx[] = {1,0,-1,0,1,-1,-1,1}, dy[] = {0,1,0,-1,1,1,-1,-1};
+	unsigned char square[25] = {0};
+	unsigned char *center = square + 12;
+	for (unsigned listed = 0; listed < 256; ++listed)
+	for (unsigned may = 0; may < 256; ++may) {
+		for (int i = 0; i < 8; ++i)
+			center[dx[i] * 5 + dy[i]] = static_cast<unsigned char>(Cache::CheckFootprint |
+				((listed >> i) & 1 ? Cache::Listed : 0) |
+				((may >> i) & 1 ? Cache::MayTakeRayStep : 0));
+		if (Cache::pendingNeighbors(center, 5) != (listed ^ 255u) ||
+			Cache::rejectsFirstStep(center, 5) != ((may & 15u) == 0))
+			return false;
+	}
+	return true;
+}
+#endif
+
+#if defined(TEST_GROUND_EXPANSION)
+bool testGeneralsExpansion();
+bool testZeroHourExpansion();
+#endif
+
 int main()
 {
+#if defined(TEST_GROUND_EXPANSION)
+	if (!testGeneralsExpansion() || !testZeroHourExpansion())
+		return 1;
+#endif
+#if defined(_WIN64)
+	if (!testGroundSummary())
+	{
+		fputs("Pathfinding ground summary failed.\n", stderr);
+		return 1;
+	}
+#endif
 #if defined(_WIN64)
 	if (!testGroundRays())
 	{

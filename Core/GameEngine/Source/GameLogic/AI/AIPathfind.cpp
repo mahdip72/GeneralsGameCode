@@ -82,6 +82,10 @@
 #if defined(_WIN64)
 #include "Lib/KernelPerformanceDiagnostics.h"
 #include "Lib/KernelPerformanceReference.h"
+#if defined(_MSC_VER) && !defined(DEBUG_CRASHING)
+#include <intrin.h>
+#define PATHFIND_GROUND_SUMMARY
+#endif
 #endif
 #include <algorithm>
 #include <array>
@@ -7584,6 +7588,29 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 			canPathThroughUnits = obj->getAIUpdateInterface()->canPathThroughUnits();
 		}
 		Bool isCrusher = obj ? obj->getCrusherLevel() > 0 : false;
+#ifdef PATHFIND_GROUND_SUMMARY
+		unsigned char *ground = nullptr;
+		int stride = 0;
+		if (lineAdmissions && lineAdmissions->ground() &&
+#if RETAIL_COMPATIBLE_PATHFINDING
+			s_useFixedPathfinding && !s_forceCleanCells &&
+#endif
+			!m_isTunneling && parentCell->getLayer() == LAYER_GROUND) {
+			const int x = parentCell->getXIndex(), y = parentCell->getYIndex();
+			// Keep a full step plus the complete footprint inside the map.
+			const int margin = radius + 1;
+			if (x >= margin && x + margin <= m_extent.hi.x &&
+				y >= margin && y + margin <= m_extent.hi.y && &m_map[x][y] == parentCell) {
+				stride = lineAdmissions->stride();
+				ground = lineAdmissions->ground() + x * stride + y;
+				// The callbacks before zone rejection are read-only. A cold
+				// unmarked ground admission cannot turn positive in this search.
+				if (goalCell && PathfindLineAdmissionCache::rejectsFirstStep(ground, stride) &&
+					getCell(LAYER_GROUND, goalCell->getXIndex(), goalCell->getYIndex()))
+					skipDirectLine = true;
+			}
+		}
+#endif
 		if (!skipDirectLine && attackDistance==NO_ATTACK && !m_isTunneling && !locomotorSet.isDownhillOnly() && goalCell) {
 			ExamineCellsStruct info;
 			info.thePathfinder = this;
@@ -7641,14 +7668,35 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 
 		UnsignedInt newCostSoFar = 0;
 
+#ifdef PATHFIND_GROUND_SUMMARY
+		// Take the snapshot after the ray. Misses, including pre-activation
+		// and layer insertions, always reach the live membership check.
+		unsigned pending = ground ? PathfindLineAdmissionCache::pendingNeighbors(ground, stride) : 0;
+#endif
 		for( int i=0; i<numNeighbors; i++ )
 		{
+#ifdef PATHFIND_GROUND_SUMMARY
+			unsigned char *entry = nullptr;
+			if (ground) {
+				unsigned long direction;
+				if (!_BitScanForward(&direction, pending))
+					break;
+				i = static_cast<int>(direction);
+				pending &= pending - 1;
+				entry = ground + delta[i].x * stride + delta[i].y;
+			}
+#endif
 			neighborFlags[i] = false;
 			// determine neighbor cell to try
 			newCellCoord.x = parentCell->getXIndex() + delta[i].x;
 			newCellCoord.y = parentCell->getYIndex() + delta[i].y;
 
 			// get the neighboring cell
+#ifdef PATHFIND_GROUND_SUMMARY
+			if (entry)
+				newCell = &m_map[newCellCoord.x][newCellCoord.y];
+			else
+#endif
 			newCell = getCell(parentCell->getLayer(), newCellCoord.x, newCellCoord.y );
 
 			// check if cell is on the map
@@ -7656,6 +7704,11 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 				continue;
 
 			Bool notZonePassable = false;
+#ifdef PATHFIND_GROUND_SUMMARY
+			if (entry && !(*entry & PathfindLineAdmissionCache::MayTakeRayStep))
+				notZonePassable = true;
+			else
+#endif
 			if ((newCell->getLayer()==LAYER_GROUND) && !m_zoneManager.isPassable(newCellCoord.x, newCellCoord.y)) {
 				notZonePassable = true;
 			}
@@ -7723,6 +7776,12 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 			if (dy<0) dy = -dy;
 			if (dx>1+radius) info.considerTransient = false;
 			if (dy>1+radius) info.considerTransient = false;
+#ifdef PATHFIND_GROUND_SUMMARY
+			if (entry && !(*entry & PathfindLineAdmissionCache::CheckFootprint)) {
+				info.allyFixedCount = 0;
+				info.allyMoving = info.allyGoal = info.enemyFixed = false;
+			} else
+#endif
 			if (!checkForMovement(obj, info) || info.enemyFixed) {
 				if (!m_isTunneling) {
 					continue;
@@ -7831,6 +7890,12 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 
 			// insert newCell in open list such that open list is sorted, smallest total path cost first
 			newCell->putOnSortedOpenList(m_openList);
+#ifdef PATHFIND_GROUND_SUMMARY
+			// Non-goal pops close before expansion. Any ray unlink is
+			// immediately followed by reinsertion, so a positive stays live.
+			if (entry)
+				*entry |= PathfindLineAdmissionCache::Listed;
+#endif
 		}
 	return cellCount;
 }
@@ -9555,6 +9620,11 @@ Path *Pathfinder::internalFindPath( Object *obj, const LocomotorSet& locomotorSe
 	Int cellCount = 0;
 	PathfindLineAdmissionCache lineAdmissions;
 	Int remainingBeforeCaching = 0;
+#ifdef PATHFIND_GROUND_SUMMARY
+	// Defer the map scan to long searches. Recheck the session policy
+	// before activation since retail recovery can switch the live lists.
+	Int remainingBeforeSummary = 8192;
+#endif
 #if !defined(MEMORYPOOL_OVERRIDE_MALLOC) && (!defined(_MSC_VER) || _MSC_VER >= 1300)
 	// Wait for repeated ground expansions to amortize the map-sized allocation.
 	const Int expansionsBeforeCaching = 512;
@@ -9633,6 +9703,16 @@ Path *Pathfinder::internalFindPath( Object *obj, const LocomotorSet& locomotorSe
 		{
 			lineAdmissions.activate(m_extent.hi.x, m_extent.hi.y);
 		}
+#ifdef PATHFIND_GROUND_SUMMARY
+		if (remainingBeforeSummary > 0 && lineAdmissions.isActive() &&
+			parentCell->getLayer() == LAYER_GROUND && !m_isTunneling &&
+			--remainingBeforeSummary == 0 && m_extent.lo.x == 0 && m_extent.lo.y == 0 &&
+			ShouldUseCurrentNativeFixedPathfinding())
+		{
+			lineAdmissions.prepareGround(m_map, m_zoneManager,
+				LAYER_GROUND, radius, centerInCell != FALSE);
+		}
+#endif
 		// The serial search leaves terrain, occupancy and movement inputs stable.
 		// Exact listed costs skip only ground steps with no route or list update.
 		cellCount += examineNeighboringCells(parentCell, goalCell, locomotorSet, isHuman, centerInCell, radius,
@@ -9717,6 +9797,8 @@ Path *Pathfinder::internalFindPath( Object *obj, const LocomotorSet& locomotorSe
 	}
 	return nullptr;
 }
+
+#undef PATHFIND_GROUND_SUMMARY
 
 /**
  * Checks to see if there is enough path width at this cell for ground
