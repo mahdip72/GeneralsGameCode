@@ -19,6 +19,10 @@ endif()
 add_subdirectory(Code)
 
 if(TARGET z_launcher AND TARGET z_generals)
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        target_compile_definitions(z_launcher PRIVATE
+            RTS_OFFSCREEN_GAME_NAME="$<TARGET_FILE_NAME:z_generals>")
+    endif()
     set(_RTS_GENERATED_LAUNCHER_LCF_ZEROHOUR
         "${CMAKE_CURRENT_BINARY_DIR}/launcher.lcf")
     rts_generate_launcher_lcf(z_generals
