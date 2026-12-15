@@ -12,6 +12,7 @@
 #include "Utility/CppMacros.h"
 #include "Lib/FrameTimingDiagnostics.h"
 #include "Renderer/LegacyColorPacking.h"
+#include "Renderer/BenchmarkFrameIntegrity.h"
 #include "Renderer/RenderGameClient.h"
 #include "Renderer/RenderGameClientNative.h"
 #include "Renderer/NativeW3DResources.h"
@@ -1231,14 +1232,20 @@ RenderResult EndGameRender(bool present)
 	GameRenderCommand command;
 	InitializeCommand(&command, GAME_RENDER_COMMAND_END_RENDER);
 	command.value0 = present ? 1U : 0U;
-	return DispatchCommand(command);
+	const RenderResult result = DispatchCommand(command);
+	if (present && BenchmarkFrames().active)
+		BenchmarkFrames().admitted(result == RENDER_RESULT_OK);
+	return result;
 }
 
 RenderResult FlipGameRenderer()
 {
 	GameRenderCommand command;
 	InitializeCommand(&command, GAME_RENDER_COMMAND_FLIP_RENDERER);
-	return DispatchCommand(command);
+	const RenderResult result = DispatchCommand(command);
+	if (BenchmarkFrames().active)
+		BenchmarkFrames().admitted(result == RENDER_RESULT_OK);
+	return result;
 }
 
 RenderResult SyncGameRenderer(bool step)

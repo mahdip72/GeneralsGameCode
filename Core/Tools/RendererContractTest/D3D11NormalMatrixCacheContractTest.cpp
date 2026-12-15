@@ -191,7 +191,8 @@ struct QuietTiming
 {
 	bool enabled() const { return false; }
 	void begin(bool) {}
-	void beginFrame() {}
+	unsigned int begins = 0;
+	void beginFrame() { ++begins; }
 };
 class Fixture
 {
@@ -289,6 +290,10 @@ public:
 	bool m_cachedLegacyStateValid, m_cachedLegacyPipelineValid, m_renderTargetsBound, m_viewportBound;
 	GpuHandle m_boundTextures[LEGACY_TEXTURE_STAGE_COUNT];
 	QuietTiming m_gpuTiming, m_presentTiming;
+	bool m_offscreenBenchmark = false, m_offscreenFramePending = false;
+	HRESULT m_offscreenResult = S_OK, pollResult = S_OK;
+	unsigned int polls = 0;
+	HRESULT pollOffscreenFrames(bool drain) { ++polls; return drain ? E_INVALIDARG : pollResult; }
 };
 bool IsHit(Cache &cache, const RenderMatrix4 &matrix)
 {
@@ -1166,10 +1171,32 @@ int TestCanonicalReuse()
     return result;
 }
 
+int TestOffscreenBegin()
+{
+	Fixture f;
+	f.m_offscreenBenchmark = true;
+	f.m_offscreenResult = E_FAIL;
+	int result = Check(f.beginFrame() == RENDER_RESULT_FAILED && !f.m_frameOpen &&
+		!f.m_offscreenFramePending && f.polls == 0, "sticky failure prevents offscreen begin");
+	f.m_offscreenResult = S_OK;
+	f.pollResult = E_FAIL;
+	result |= Check(f.beginFrame() == RENDER_RESULT_FAILED && !f.m_frameOpen &&
+		!f.m_offscreenFramePending && f.polls == 1, "failed poll prevents offscreen begin");
+	f.pollResult = S_OK;
+	result |= Check(f.beginFrame() == RENDER_RESULT_OK && f.m_frameOpen &&
+		f.m_offscreenFramePending && f.polls == 2 && !f.m_presentTiming.begins,
+		"offscreen begin polls without draining or starting a desktop presentation");
+	Fixture visible;
+	result |= Check(visible.beginFrame() == RENDER_RESULT_OK && !visible.polls &&
+		!visible.m_offscreenFramePending && visible.m_presentTiming.begins == 1,
+		"normal begin still records desktop presentation");
+	return result;
+}
+
 int main()
 {
 	SetEnvironmentVariableA("RTS_FRAME_TIMING_DIR", NULL);
-	int result = TestKeysAndBytes() | TestFloatingPointDomain() |
+	int result = TestOffscreenBegin() | TestKeysAndBytes() | TestFloatingPointDomain() |
 		TestPublicationAndReset() | TestWorldViewIsolation() | TestArenaPublicationAndReset() | TestInstancedConstantDomain() | TestOrdinaryStateRestoreRetry() | TestOriginalWorldAdmissionMemo() | TestCanonicalReuse() | TestViewBoundaryRoute() | TestLocalInstancedWorldAdmission();
 	if (!result) printf("D3D11 normal matrix cache contracts passed.\n");
 	return result;

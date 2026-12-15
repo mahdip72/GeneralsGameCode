@@ -43,6 +43,7 @@
 #include "VideoDevice/FFmpeg/FFmpegMoviePlayback.h"
 
 #if defined(_WIN64)
+#include "Renderer/OffscreenBenchmark.h"
 #include "XAudio2AudioDevice/XAudio2AudioService.h"
 #include "XAudio2AudioDevice/XAudio2MoviePcmSink.h"
 #endif
@@ -151,7 +152,7 @@ void	FFmpegVideoPlayer::init()
 	// Need to load the stuff from the ini file.
 	VideoPlayer::init();
 #if defined(_WIN64)
-	if (m_audioService == nullptr) {
+	if (m_audioService == nullptr && !rts::render::IsOffscreenBenchmarkRequested()) {
 		m_audioService = NEW XAudio2AudioService();
 		if (m_audioService != nullptr && !m_audioService->open()) {
 			delete m_audioService;

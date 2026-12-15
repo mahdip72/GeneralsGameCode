@@ -1,0 +1,718 @@
+"""Synthetic checks for portable offscreen evidence; no game is launched."""
+import csv
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import analyze_offscreen as analyzer
+
+TIMING_HEADER = ("row_type,owner_session,process_id,owner_thread_id,owner_start_qpc,device_epoch,"
+                 "backend_frame_ordinal,completion_ordinal,submit_qpc,completion_qpc,"
+                 "cpu_qpc_frequency,completion_hresult,width,height,status,count").split(",")
+MENU_HEADER = ("row_type,process_id,title,marker_qpc,observed_qpc,qpc_frequency,logic_frame,game_mode,"
+               "shell_active,main_menu_visible,shell_map_hex,shell_map_crc,requested_cap_fps,"
+               "preference_cap_enabled,limiter_enabled,actual_cap_enabled,effective_cap_fps,"
+               "effective_cap_raw,logic_scaling_enabled,logic_limit_fps,actual_logic_fps,time_multiplier,"
+               "time_fast,tivo_fast,paused,time_frozen,game_halted,replay,headless,windowed,renderer,"
+               "width,height,terrain_lod,dynamic_lod").split(",")
+INTEGRITY_HEADER = "pid,mode,requested,submitted,failed_begins,terminal,successful".split(",")
+PID = 42
+FREQUENCY = 1000
+BEGIN, STOP = 21000, 51000
+
+
+def timing_rows(pairs=None):
+    # The first measured completion was submitted before the phase. The row
+    # at STOP is excluded. One interval overlaps the next submission.
+    if pairs is None:
+        pairs = [(20750, 20760), (20990, 21000)]
+        pairs += [(t, t + 10) for t in range(BEGIN, STOP, 250)]
+        pairs += [(STOP, STOP + 10)]
+    rows = []
+    for ordinal, (start, end) in enumerate(pairs, 1):
+        rows.append(dict(row_type="offscreen_complete", owner_session=1, process_id=PID,
+                         owner_thread_id=9, owner_start_qpc=50, device_epoch=1,
+                         backend_frame_ordinal=ordinal, completion_ordinal=ordinal,
+                         submit_qpc=start, completion_qpc=end, cpu_qpc_frequency=FREQUENCY,
+                         completion_hresult=0, width=1920, height=1080, status="s_ok", count=""))
+    rows += summary_rows(len(pairs))
+    return rows
+
+
+def summary_rows(count):
+    values = dict(capacity=32768, calls=count, retained=count, dropped=0, s_ok=count,
+                  positive=0, failed=0, invalid_clocks=0, io_failures=0, export_end=count)
+    rows = []
+    for name, value in values.items():
+        row = dict.fromkeys(TIMING_HEADER, "")
+        row.update(row_type="summary", owner_session=1, process_id=PID,
+                   owner_thread_id=9, owner_start_qpc=50, status=name, count=value)
+        rows.append(row)
+    return rows
+
+
+def write_csv(path, header, rows):
+    with path.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=header, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def write_integrity(path, count, **overrides):
+    # Native WinMain opens the receipt as a Windows text stream.
+    row = dict(pid=PID, mode="offscreen", requested=count, submitted=count,
+               failed_begins=0, terminal=count, successful=count)
+    row.update(overrides)
+    with path.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=INTEGRITY_HEADER, lineterminator="\r\n")
+        writer.writeheader()
+        writer.writerow(row)
+
+
+def battle_lines(profile=None):
+    lines = [
+        "RENDERED_BATTLE_BENCHMARK_PHASE phase=warmup_begin frame=1 tick=1 qpc=1000 qpc_frequency=1000 warmup_frames=150 measure_frames=450 logic_target_hz=30 render_pacing=uncapped resolution=1920x1080 windowed=1 fps_source=present_trace\n",
+        "RENDERED_BATTLE_DIAGNOSTIC_STAGED seed=637808953 frame=1 tick=1 created=512 camera=(0.0,0.0,0.0) yaw=default pitch=default zoom=1 scripted_camera=stopped camera_lock=none local_reveal_radius=700 frame_cap=601 wall_cap_ms=120000 map_crc=12345678 map_size=1000\n",
+        "RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_begin frame=151 tick=2 qpc=21000 qpc_frequency=1000 alive0=256 alive1=256 attacking=10\n",
+        "RENDERED_BATTLE_DIAGNOSTIC_SAMPLE frame=601 tick=3 elapsed_ms=30000 alive0=250 alive1=250 health0=10.000 health1=10.000 position_sum0=20.000 position_sum1=20.000 attacking=10 camera=combat\n",
+        "RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_stop frame=601 tick=3 qpc=51000 qpc_frequency=1000 complete=1 warmup_frames=150 requested_measure_frames=450 actual_measure_frames=450 measured_attack_samples=1 measured_loss_samples=0 alive0=250 alive1=250 attacking=10 fps_source=present_trace\n",
+        "RENDERED_BATTLE_DIAGNOSTIC_STOP reason=frame_cap frame=601 tick=3 alive0=250 alive1=250\n",
+        "RENDERED_BATTLE_DIAGNOSTIC_COMPLETE seed=637808953 reason=frame_cap created=512 end_frame=601 attack_samples=1 loss_samples=0 executable_sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa engine_exit_code=0 diagnostic_exit_code=0 terminal_sample=fresh_cap_sample acceptance=not_ai_or_replay heavy_conflict=requires_sample_review\n",
+    ]
+    if profile:
+        contract = "ggc.r2.rendered-battle.phase.normal30hz-150-450-1080p.v1"
+        units = int(profile.rsplit("_", 1)[1]) // 8
+        roster = "ggc.r2.rendered-battle.roster." + profile.replace("_", "-") + ".v1"
+        lines.insert(0, "RENDERED_BATTLE_BENCHMARK_PROFILE "
+                     f"schema=ggc.r2.rendered-battle-profile.v1 id={profile} "
+                     f"roster_contract={roster} phase_contract={contract} "
+                     f"units_per_player={units} total_units={units * 8}\n")
+        for index, line in enumerate(lines):
+            if units == 32:
+                line = line.replace("created=512", "created=256")
+                for side in ("alive0", "alive1"):
+                    line = line.replace(side + "=256", side + "=128").replace(side + "=250", side + "=125")
+                lines[index] = line
+            if line.startswith("RENDERED_BATTLE_BENCHMARK_PHASE "):
+                lines[index] = line.rstrip("\n") + f" profile_id={profile} phase_contract={contract}\n"
+    return lines
+
+
+def write_battle(path, lines=None, *, record_delta=0, byte_delta=0):
+    lines = battle_lines() if lines is None else lines
+    prefix = "".join(lines).encode("utf-8")
+    footer = ("RENDERED_BATTLE_DIAGNOSTIC_REPORT_WRITE status=complete diagnostic_exit_code=0 "
+              f"records={len(lines) + record_delta} bytes={len(prefix) + byte_delta} "
+              "buffer_failed=0 validation=requires_published_txt_and_matching_process_exit\n")
+    path.write_bytes(prefix + footer.encode("utf-8"))
+
+
+def menu_rows():
+    rows = []
+    for name, qpc, frame in (("shell_ready", 1000, 1), ("warmup_complete", BEGIN, 601),
+                             ("measurement_begin", BEGIN, 601), ("measurement_stop", STOP, 1501)):
+        rows.append(dict(row_type=name, process_id=PID, title="zero_hour", marker_qpc=qpc,
+                         observed_qpc=qpc, qpc_frequency=FREQUENCY, logic_frame=frame,
+                         game_mode=4, shell_active=1, main_menu_visible=1,
+                         shell_map_hex="4D6170732F5368656C6C", shell_map_crc=12345,
+                         requested_cap_fps=30, preference_cap_enabled=1, limiter_enabled=0,
+                         actual_cap_enabled=0, effective_cap_fps=0, effective_cap_raw=1000000,
+                         logic_scaling_enabled=1, logic_limit_fps=30, actual_logic_fps=30,
+                         time_multiplier=1, time_fast=0, tivo_fast=0, paused=0, time_frozen=0,
+                         game_halted=0, replay=0, headless=0, windowed=1, renderer="d3d11",
+                         width=1920, height=1080, terrain_lod=3, dynamic_lod=0))
+    return rows
+
+
+class OffscreenAnalyzerTests(unittest.TestCase):
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory(prefix="offscreen-analyzer-")
+        self.addCleanup(self.scratch.cleanup)
+        self.root = Path(self.scratch.name)
+        self.timing = self.root / "offscreen-frame-timing-42-9-1-50-0.csv"
+        self.battle = self.root / "RenderedBattleDiagnostic-42-run.txt"
+        self.menu = self.root / "AnimatedMenuBenchmark-markers-42.csv"
+        self.integrity = self.root / "RenderFrameIntegrity-42.csv"
+        self.rows = timing_rows()
+        self.write_rows(self.rows)
+        write_battle(self.battle)
+        write_csv(self.menu, MENU_HEADER, menu_rows())
+
+    def analyze(self, phase=None):
+        return analyzer.analyze(self.timing, phase or self.battle)
+
+    def write_rows(self, rows):
+        write_csv(self.timing, TIMING_HEADER, rows)
+        write_integrity(self.integrity, sum(row["row_type"] == "offscreen_complete" for row in rows))
+
+    def assert_bad_rows(self, rows):
+        self.write_rows(rows)
+        with self.assertRaises(ValueError):
+            self.analyze()
+
+    def test_battle_metrics_use_each_timestamp_and_half_open_window(self):
+        result = self.analyze()
+        self.assertTrue(result["valid"], result.get("issues"))
+        self.assertEqual(result["phase"]["scene"], "battle")
+        self.assertEqual(result["phase"]["begin_qpc"], BEGIN)
+        self.assertEqual(result["phase"]["stop_qpc"], STOP)
+        self.assertEqual(result["phase"]["duration_seconds"], 30)
+        submitted, completed = result["submission"], result["gpu_completion_observation"]
+        self.assertEqual(submitted["count"], 120)
+        self.assertEqual(completed["count"], 121)
+        self.assertAlmostEqual(submitted["frames_per_second"], 4.0)
+        self.assertAlmostEqual(completed["frames_per_second"], 121 / 30)
+        self.assertEqual(submitted["leading_gap_ms"], 0)
+        self.assertEqual(submitted["trailing_gap_ms"], 250)
+        self.assertEqual(completed["leading_gap_ms"], 0)
+        self.assertEqual(completed["trailing_gap_ms"], 240)
+        self.assertEqual(submitted["max_interframe_gap_ms"], 250)
+        self.assertEqual(completed["max_interframe_gap_ms"], 250)
+        self.assertEqual(submitted["interframe_gaps_over_500ms"], 0)
+        self.assertEqual(completed["interframe_gaps_over_500ms"], 0)
+        self.assertTrue(result["pacing_valid"])
+        self.assertEqual(result["pacing_issues"], [])
+        self.assertEqual(result["frame_integrity"], {
+            "valid": True, "issues": [],
+            "receipt": {"pid": PID, "mode": "offscreen", "requested": 123, "submitted": 123,
+                        "failed_begins": 0, "terminal": 123, "successful": 123},
+        })
+        for summary in (submitted, completed):
+            self.assertEqual(summary["interframe_gap_p50_ms"], 250)
+            self.assertEqual(summary["interframe_gap_p95_ms"], 250)
+            self.assertEqual(summary["interframe_gap_p99_ms"], 250)
+            self.assertEqual(summary["interframe_gaps_over_100ms"], 119)
+            self.assertEqual(summary["interframe_gaps_over_250ms"], 0)
+
+    def test_menu_phase_and_metrics(self):
+        result = self.analyze(self.menu)
+        self.assertTrue(result["valid"], result.get("issues"))
+        self.assertEqual(result["phase"]["scene"], "menu")
+        self.assertEqual((result["phase"]["begin_qpc"], result["phase"]["stop_qpc"]), (BEGIN, STOP))
+        self.assertEqual(result["phase"]["duration_seconds"], 30)
+        self.assertEqual(result["gpu_completion_observation"]["count"], 121)
+
+    def test_equal_ticks_and_overlapping_in_flight_intervals_are_valid(self):
+        # Consecutive queue observations may share a QPC value; a later
+        # submission may precede the previous frame's observed completion.
+        rows = timing_rows([(20000, 20020), (20000, 20020), (20001, 20030)] +
+                           [(t, t + 10) for t in range(BEGIN, STOP, 250)])
+        self.write_rows(rows)
+        self.assertTrue(self.analyze()["valid"])
+
+    def test_zero_phase_events_are_reported_as_invalid_not_crashed(self):
+        self.write_rows(timing_rows([(1000, 1010), (2000, 2010)]))
+        result = self.analyze()
+        self.assertFalse(result["valid"])
+        self.assertTrue(result["issues"])
+        self.assertEqual(result["submission"]["count"], 0)
+        self.assertEqual(result["gpu_completion_observation"]["count"], 0)
+        self.assertEqual(result["submission"]["frames_per_second"], 0)
+        self.assertFalse(result["pacing_valid"])
+        self.assertTrue(result["pacing_issues"])
+        self.assertTrue(result["frame_integrity"]["valid"])
+        for summary in (result["submission"], result["gpu_completion_observation"]):
+            for quantile in ("p50", "p95", "p99"):
+                self.assertIsNone(summary[f"interframe_gap_{quantile}_ms"])
+            self.assertEqual(summary["interframe_gaps_over_100ms"], 0)
+            self.assertEqual(summary["interframe_gaps_over_250ms"], 0)
+
+    def test_exact_500ms_gaps_pass_but_larger_gaps_fail(self):
+        pairs = [(t, t) for t in range(BEGIN + 500, STOP, 500)]
+        self.write_rows(timing_rows(pairs))
+        result = self.analyze()
+        self.assertTrue(result["valid"], result.get("issues"))
+        self.assertEqual(result["submission"]["leading_gap_ms"], 500)
+        self.assertEqual(result["submission"]["trailing_gap_ms"], 500)
+        self.assertEqual(result["submission"]["max_interframe_gap_ms"], 500)
+        self.assertEqual(result["submission"]["interframe_gaps_over_500ms"], 0)
+        for case, mutated in (("leading", pairs[1:]), ("trailing", pairs[:-1]),
+                              ("internal", pairs[:20] + pairs[21:])):
+            with self.subTest(case=case):
+                self.write_rows(timing_rows(mutated))
+                result = self.analyze()
+                self.assertFalse(result["valid"])
+                self.assertTrue(result["issues"])
+                if case == "internal":
+                    self.assertEqual(result["submission"]["interframe_gaps_over_500ms"], 1)
+                    self.assertEqual(result["submission"]["max_interframe_gap_ms"], 1000)
+
+    def test_each_stream_has_independent_gap_gates(self):
+        # Submissions remain continuous while the first completion is delayed.
+        pairs = [(t, max(t, BEGIN + 600)) for t in range(BEGIN, STOP, 250)]
+        self.write_rows(timing_rows(pairs))
+        report = self.analyze()
+        self.assertFalse(report["valid"])
+        self.assertEqual(report["submission"]["leading_gap_ms"], 0)
+        self.assertEqual(report["gpu_completion_observation"]["leading_gap_ms"], 600)
+
+    def test_header_row_shape_and_event_kind(self):
+        for change in ("header", "unknown_type", "missing_column", "extra_column"):
+            with self.subTest(change=change):
+                self.write_rows(self.rows)
+                data = self.timing.read_text(encoding="utf-8")
+                lines = data.splitlines(keepends=True)
+                if change == "header":
+                    lines[0] = lines[0].replace("completion_qpc", "present_end_qpc")
+                elif change == "unknown_type":
+                    lines[1] = lines[1].replace("offscreen_complete", "present")
+                elif change == "missing_column":
+                    lines[1] = lines[1].rstrip("\n").rsplit(",", 1)[0] + "\n"
+                else:
+                    lines[1] = lines[1].rstrip("\n") + ",extra\n"
+                self.timing.write_text("".join(lines), encoding="utf-8", newline="")
+                with self.assertRaises(ValueError):
+                    self.analyze()
+
+    def test_timing_publication_identity_and_final_sentinel(self):
+        wrong = self.root / "offscreen-frame-timing-42-9-1-51-0.csv"
+        wrong.write_bytes(self.timing.read_bytes())
+        with self.assertRaises(ValueError):
+            analyzer.analyze(wrong, self.battle)
+        self.rows[-1], self.rows[-2] = self.rows[-2], self.rows[-1]
+        self.assert_bad_rows(self.rows)
+
+    def test_footer_is_complete_unique_and_reconciled(self):
+        for case in ("missing", "duplicate", "wrong_calls", "wrong_retained", "wrong_export",
+                     "nonzero_dropped", "nonzero_failed", "nonzero_positive", "invalid_clocks",
+                     "io_failure", "wrong_capacity", "unknown_summary"):
+            with self.subTest(case=case):
+                rows = [dict(row) for row in self.rows]
+                summary = {row["status"]: row for row in rows if row["row_type"] == "summary"}
+                if case == "missing": rows.remove(summary["export_end"])
+                elif case == "duplicate": rows.append(dict(summary["export_end"]))
+                elif case == "wrong_calls": summary["calls"]["count"] += 1
+                elif case == "wrong_retained": summary["retained"]["count"] -= 1
+                elif case == "wrong_export": summary["export_end"]["count"] -= 1
+                elif case == "nonzero_dropped": summary["dropped"]["count"] = 1
+                elif case == "nonzero_failed": summary["failed"]["count"] = 1
+                elif case == "nonzero_positive": summary["positive"]["count"] = 1
+                elif case == "invalid_clocks": summary["invalid_clocks"]["count"] = 1
+                elif case == "io_failure": summary["io_failures"]["count"] = 1
+                elif case == "wrong_capacity": summary["capacity"]["count"] = 32767
+                else: summary["export_end"]["status"] = "unknown"
+                self.assert_bad_rows(rows)
+
+    def test_owner_epoch_ordinal_and_dimensions_are_checked(self):
+        for field, bad in (("owner_session", 2), ("process_id", 43), ("owner_thread_id", 10),
+                           ("owner_start_qpc", 51), ("device_epoch", 2),
+                           ("backend_frame_ordinal", 999), ("completion_ordinal", 999),
+                           ("width", 1280), ("height", 720)):
+            with self.subTest(field=field):
+                rows = [dict(row) for row in self.rows]
+                rows[4][field] = bad
+                self.assert_bad_rows(rows)
+        rows = [dict(row) for row in self.rows]
+        rows[-1]["owner_thread_id"] = 10
+        self.assert_bad_rows(rows)
+
+    def test_clock_and_status_validation(self):
+        for field, bad in (("submit_qpc", 0), ("completion_qpc", 0),
+                           ("cpu_qpc_frequency", 999), ("completion_hresult", -1),
+                           ("status", "failed"), ("completion_hresult", 1),
+                           ("submit_qpc", "1.5"), ("completion_qpc", "NaN")):
+            with self.subTest(field=field, bad=bad):
+                rows = [dict(row) for row in self.rows]
+                rows[4][field] = bad
+                self.assert_bad_rows(rows)
+        for field in ("submit_qpc", "completion_qpc"):
+            with self.subTest(nonmonotone=field):
+                rows = [dict(row) for row in self.rows]
+                rows[4][field] = rows[3][field] - 1
+                self.assert_bad_rows(rows)
+        rows = [dict(row) for row in self.rows]
+        rows[4]["completion_qpc"] = rows[4]["submit_qpc"] - 1
+        self.assert_bad_rows(rows)
+
+    def test_summary_fields_and_integer_values_are_strict(self):
+        for field, bad in (("count", "1.0"), ("count", "-1"), ("count", "NaN"),
+                           ("width", "1920")):
+            with self.subTest(field=field, bad=bad):
+                rows = [dict(row) for row in self.rows]
+                rows[-1][field] = bad
+                self.assert_bad_rows(rows)
+
+    def test_battle_phase_failures_and_footer_integrity(self):
+        for case in ("missing_begin", "duplicate_begin", "out_of_order", "bad_clock",
+                     "different_frequency", "wrong_begin_frame", "wrong_stop_frame", "incomplete",
+                     "no_attacks", "stop_reason", "engine_exit", "terminal_sample", "records", "bytes"):
+            with self.subTest(case=case):
+                lines = battle_lines()
+                if case == "missing_begin": del lines[2]
+                elif case == "duplicate_begin": lines.insert(3, lines[2])
+                elif case == "out_of_order": lines[2], lines[4] = lines[4], lines[2]
+                elif case == "bad_clock": lines[4] = lines[4].replace("qpc=51000", "qpc=21000")
+                elif case == "different_frequency": lines[2] = lines[2].replace("qpc_frequency=1000", "qpc_frequency=999")
+                elif case == "wrong_begin_frame": lines[2] = lines[2].replace("frame=151", "frame=152")
+                elif case == "wrong_stop_frame": lines[4] = lines[4].replace("frame=601", "frame=600")
+                elif case == "incomplete": lines[4] = lines[4].replace("complete=1", "complete=0")
+                elif case == "no_attacks": lines[4] = lines[4].replace("measured_attack_samples=1", "measured_attack_samples=0")
+                elif case == "stop_reason": lines[5] = lines[5].replace("reason=frame_cap", "reason=wall_cap")
+                elif case == "engine_exit": lines[6] = lines[6].replace("engine_exit_code=0", "engine_exit_code=1")
+                elif case == "terminal_sample": lines[6] = lines[6].replace("terminal_sample=fresh_cap_sample", "terminal_sample=unavailable_teardown_last_sparse")
+                write_battle(self.battle, lines, record_delta=int(case == "records"), byte_delta=int(case == "bytes"))
+                with self.assertRaises(ValueError):
+                    self.analyze()
+
+    def test_battle_required_warmup_and_stop_contract(self):
+        mutations = ((0, "warmup_frames=150", "warmup_frames=149"),
+                     (0, "measure_frames=450", "measure_frames=449"),
+                     (0, "logic_target_hz=30", "logic_target_hz=60"),
+                     (0, "render_pacing=uncapped", "render_pacing=capped"),
+                     (0, "resolution=1920x1080", "resolution=1280x720"),
+                     (0, "windowed=1", "windowed=0"),
+                     (4, "requested_measure_frames=450", "requested_measure_frames=449"),
+                     (4, "actual_measure_frames=450", "actual_measure_frames=449"))
+        for index, old, new in mutations:
+            with self.subTest(field=old):
+                lines = battle_lines()
+                lines[index] = lines[index].replace(old, new)
+                write_battle(self.battle, lines)
+                with self.assertRaises(ValueError):
+                    self.analyze()
+
+    def test_menu_order_clock_state_and_identity(self):
+        for case in ("missing", "duplicate", "order", "target20", "target30", "late", "early",
+                     "frequency", "frame", "paused", "renderer", "size", "pid", "map_change"):
+            with self.subTest(case=case):
+                rows = menu_rows()
+                if case == "missing": rows.pop()
+                elif case == "duplicate": rows.insert(2, dict(rows[1]))
+                elif case == "order": rows[1], rows[2] = rows[2], rows[1]
+                elif case == "target20": rows[1]["marker_qpc"] += 1
+                elif case == "target30": rows[3]["marker_qpc"] += 1
+                elif case == "late": rows[2]["observed_qpc"] += 501
+                elif case == "early": rows[2]["observed_qpc"] -= 1
+                elif case == "frequency": rows[2]["qpc_frequency"] -= 1
+                elif case == "frame": rows[3]["logic_frame"] = rows[2]["logic_frame"]
+                elif case == "paused": rows[2]["paused"] = 1
+                elif case == "renderer": rows[2]["renderer"] = "dx8"
+                elif case == "size": rows[2]["width"] = 1280
+                elif case == "pid": rows[2]["process_id"] = 43
+                else: rows[3]["shell_map_crc"] += 1
+                write_csv(self.menu, MENU_HEADER, rows)
+                with self.assertRaises(ValueError):
+                    self.analyze(self.menu)
+
+    def test_menu_observation_half_second_boundary_is_valid(self):
+        rows = menu_rows()
+        rows[1]["observed_qpc"] += 500
+        rows[2]["observed_qpc"] += 500
+        rows[3]["observed_qpc"] += 500
+        write_csv(self.menu, MENU_HEADER, rows)
+        self.assertTrue(self.analyze(self.menu)["valid"])
+
+    def test_phase_basename_pid_must_match_timing_owner(self):
+        wrong_battle = self.root / "RenderedBattleDiagnostic-43-run.txt"
+        write_battle(wrong_battle)
+        with self.assertRaises(ValueError): self.analyze(wrong_battle)
+        wrong_menu = self.root / "AnimatedMenuBenchmark-markers-43.csv"
+        write_csv(wrong_menu, MENU_HEADER, menu_rows())
+        with self.assertRaises(ValueError): self.analyze(wrong_menu)
+
+    def test_three_slot_queue_fifo_admission(self):
+        tail = [(t, t + 10) for t in range(BEGIN, STOP, 250)]
+        # The fourth submit may share the first observation's QPC, but may
+        # not precede it: the native query queue has only three slots.
+        prefix = [(19000, 19750), (19250, 19750), (19500, 19750), (19750, 19750)]
+        self.write_rows(timing_rows(prefix + tail))
+        self.assertTrue(self.analyze()["valid"])
+        impossible = [(start, 19751) for start, _ in prefix]
+        self.write_rows(timing_rows(impossible + tail))
+        with self.assertRaises(ValueError):
+            self.analyze()
+
+    def test_staged_terminal_sample_and_final_record_order(self):
+        for case in ("missing_staged", "duplicate_staged", "staged_after_begin", "staged_frame",
+                     "missing_sample", "duplicate_sample", "sample_frame", "sample_tick",
+                     "sample_camera", "stop_tick", "stop_complete_order", "record_after_complete"):
+            with self.subTest(case=case):
+                lines = battle_lines()
+                if case == "missing_staged": del lines[1]
+                elif case == "duplicate_staged": lines.insert(2, lines[1])
+                elif case == "staged_after_begin": lines[1], lines[2] = lines[2], lines[1]
+                elif case == "staged_frame": lines[1] = lines[1].replace("frame=1 ", "frame=2 ")
+                elif case == "missing_sample": del lines[3]
+                elif case == "duplicate_sample": lines.insert(4, lines[3])
+                elif case == "sample_frame": lines[3] = lines[3].replace("frame=601", "frame=600")
+                elif case == "sample_tick": lines[3] = lines[3].replace("tick=3", "tick=4")
+                elif case == "sample_camera": lines[3] = lines[3].replace("camera=combat", "camera=other")
+                elif case == "stop_tick": lines[5] = lines[5].replace("tick=3", "tick=4")
+                elif case == "stop_complete_order": lines[5], lines[6] = lines[6], lines[5]
+                else: lines.append("RENDERED_BATTLE_DIAGNOSTIC_SAMPLE frame=700 tick=4 camera=combat\n")
+                write_battle(self.battle, lines)
+                with self.assertRaises(ValueError):
+                    self.analyze()
+
+    def test_battle_frames_are_relative_to_the_staged_frame(self):
+        lines = battle_lines()
+        for index, line in enumerate(lines):
+            lines[index] = (line.replace("frame=601 ", "frame=701 ")
+                                .replace("frame=151 ", "frame=251 ")
+                                .replace("frame=1 ", "frame=101 "))
+        write_battle(self.battle, lines)
+        self.assertTrue(self.analyze()["valid"])
+
+    def test_all_six_named_profiles_match_the_native_phase_contract(self):
+        for profile in ("combined_arms_256", "combined_arms_512", "mechanized_256", "mechanized_512",
+                        "infantry_line_256", "infantry_line_512"):
+            with self.subTest(profile=profile):
+                write_battle(self.battle, battle_lines(profile))
+                result = self.analyze()
+                self.assertTrue(result["valid"], result.get("issues"))
+                self.assertEqual(result["phase"]["profile_id"], profile)
+
+    def test_profile_roster_and_terminal_state_must_agree(self):
+        for index, old, new in (
+            (0, "roster.mechanized-256", "roster.combined-arms-256"),
+            (0, "units_per_player=32", "units_per_player=64"), (0, "total_units=256", "total_units=512"),
+            (2, "created=256", "created=512"), (7, "created=256", "created=512"),
+            (4, "attacking=10", "attacking=0"), (6, "alive1=125", "alive1=124"),
+        ):
+            with self.subTest(index=index, field=old):
+                lines = battle_lines("mechanized_256")
+                self.assertIn(old, lines[index])
+                lines[index] = lines[index].replace(old, new)
+                write_battle(self.battle, lines)
+                with self.assertRaises(ValueError):
+                    self.analyze()
+
+    def test_invalid_menu_settings_rejected_even_if_stable(self):
+        for key in ("requested_cap_fps", "terrain_lod", "preference_cap_enabled", "limiter_enabled", "dynamic_lod"):
+            with self.subTest(key=key):
+                rows = menu_rows()
+                for row in rows:
+                    row[key] = "NaN"
+                write_csv(self.menu, MENU_HEADER, rows)
+                with self.assertRaises(ValueError):
+                    self.analyze(self.menu)
+
+    def test_named_profile_marker_and_phase_identity_are_bound(self):
+        for case in ("missing_profile", "duplicate_profile", "profile_after_warmup", "schema", "profile_id",
+                     "unknown_profile", "marker_contract", "phase_contract", "missing_phase_identity",
+                     "mixed_phase_identity", "orphan_identity"):
+            with self.subTest(case=case):
+                lines = battle_lines("combined_arms_256")
+                if case == "missing_profile": del lines[0]
+                elif case == "duplicate_profile": lines.insert(1, lines[0])
+                elif case == "profile_after_warmup": lines[0], lines[1] = lines[1], lines[0]
+                elif case == "schema": lines[0] = lines[0].replace("profile.v1", "profile.v2")
+                elif case == "profile_id": lines[0] = lines[0].replace("id=combined_arms_256", "id=mechanized_256")
+                elif case == "unknown_profile": lines = [line.replace("combined_arms_256", "other_256") for line in lines]
+                elif case == "marker_contract": lines[0] = lines[0].replace("normal30hz", "wrong30hz")
+                elif case == "phase_contract": lines[1] = lines[1].replace("normal30hz", "wrong30hz")
+                elif case == "missing_phase_identity": lines[3] = lines[3].replace(" profile_id=combined_arms_256", "")
+                elif case == "mixed_phase_identity": lines[3] = lines[3].replace("profile_id=combined_arms_256", "profile_id=mechanized_256")
+                else:
+                    lines = battle_lines()
+                    lines[0] = lines[0].rstrip("\n") + " profile_id=combined_arms_256\n"
+                write_battle(self.battle, lines)
+                with self.assertRaises(ValueError):
+                    self.analyze()
+
+    def test_menu_native_shared_observations_and_map_identity(self):
+        for case in ("ready_clock", "shared_clock", "bad_hex", "empty_map", "bad_crc", "negative_crc",
+                     "map_name_change", "requested_cap_change", "preference_change", "limiter_change",
+                     "terrain_change", "dynamic_change"):
+            with self.subTest(case=case):
+                rows = menu_rows()
+                if case == "ready_clock": rows[0]["observed_qpc"] += 1
+                elif case == "shared_clock": rows[1]["observed_qpc"] += 1
+                elif case == "bad_hex":
+                    for row in rows: row["shell_map_hex"] = "XX"
+                elif case == "empty_map":
+                    for row in rows: row["shell_map_hex"] = ""
+                elif case == "bad_crc":
+                    for row in rows: row["shell_map_crc"] = 2 ** 32
+                elif case == "negative_crc":
+                    for row in rows: row["shell_map_crc"] = -1
+                elif case == "map_name_change": rows[3]["shell_map_hex"] = "41"
+                elif case == "requested_cap_change": rows[3]["requested_cap_fps"] += 1
+                elif case == "preference_change": rows[3]["preference_cap_enabled"] = 0
+                elif case == "limiter_change": rows[3]["limiter_enabled"] = 1
+                elif case == "terrain_change": rows[3]["terrain_lod"] -= 1
+                else: rows[3]["dynamic_lod"] = 1
+                write_csv(self.menu, MENU_HEADER, rows)
+                with self.assertRaises(ValueError):
+                    self.analyze(self.menu)
+
+    def test_pending_siblings_reject_unpublished_evidence(self):
+        for path in (self.timing, self.battle, self.menu):
+            with self.subTest(path=path.name):
+                pending = path.with_name(path.name + ".pending")
+                pending.write_text("partial", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    self.analyze(self.menu if path == self.menu else self.battle)
+                pending.unlink()
+
+    def test_unterminated_final_record_rejects_truncation(self):
+        for path in (self.timing, self.battle, self.menu):
+            with self.subTest(path=path.name):
+                content = path.read_bytes()
+                self.assertTrue(content.endswith(b"\n"))
+                path.write_bytes(content[:-1])
+                with self.assertRaises(ValueError):
+                    self.analyze(self.menu if path == self.menu else self.battle)
+                path.write_bytes(content)
+
+    def test_nearest_rank_gap_percentiles_and_strict_thresholds(self):
+        # Twenty gaps make the nearest-rank p50/p95/p99 unambiguous and
+        # distinguish them from interpolated percentiles. Exact threshold
+        # gaps must not enter the strictly-greater counts.
+        gaps = [50] * 10 + [100] * 3 + [101] * 2 + [250] * 2 + [251, 500, 501]
+        timestamps = [BEGIN]
+        for gap in gaps:
+            timestamps.append(timestamps[-1] + gap)
+        self.write_rows(timing_rows([(t, t) for t in timestamps]))
+        result = self.analyze()
+        self.assertFalse(result["valid"])  # terminal coverage is intentionally absent
+        self.assertTrue(result["frame_integrity"]["valid"])
+        for summary in (result["submission"], result["gpu_completion_observation"]):
+            self.assertEqual(summary["count"], 21)
+            self.assertEqual(summary["interframe_gap_p50_ms"], 50)
+            self.assertEqual(summary["interframe_gap_p95_ms"], 500)
+            self.assertEqual(summary["interframe_gap_p99_ms"], 501)
+            self.assertEqual(summary["max_interframe_gap_ms"], 501)
+            self.assertEqual(summary["interframe_gaps_over_100ms"], 7)
+            self.assertEqual(summary["interframe_gaps_over_250ms"], 3)
+            self.assertEqual(summary["interframe_gaps_over_500ms"], 1)
+
+    def test_single_measured_frame_has_null_percentiles(self):
+        self.write_rows(timing_rows([(BEGIN + 100, BEGIN + 110)]))
+        result = self.analyze()
+        self.assertFalse(result["valid"])
+        self.assertTrue(result["frame_integrity"]["valid"])
+        for summary in (result["submission"], result["gpu_completion_observation"]):
+            self.assertEqual(summary["count"], 1)
+            for quantile in ("p50", "p95", "p99"):
+                self.assertIsNone(summary[f"interframe_gap_{quantile}_ms"])
+            self.assertEqual(summary["interframe_gaps_over_100ms"], 0)
+            self.assertEqual(summary["interframe_gaps_over_250ms"], 0)
+            self.assertEqual(summary["interframe_gaps_over_500ms"], 0)
+
+    def test_missing_integrity_preserves_pacing_and_metrics(self):
+        self.integrity.unlink()
+        result = self.analyze()
+        self.assertFalse(result["valid"])
+        self.assertTrue(result["pacing_valid"])
+        self.assertEqual(result["pacing_issues"], [])
+        self.assertFalse(result["frame_integrity"]["valid"])
+        self.assertIsNone(result["frame_integrity"]["receipt"])
+        self.assertTrue(result["frame_integrity"]["issues"])
+        self.assertTrue(result["issues"])
+        self.assertEqual(result["submission"]["count"], 120)
+        self.assertEqual(result["gpu_completion_observation"]["count"], 121)
+        self.assertAlmostEqual(result["submission"]["frames_per_second"], 4.0)
+
+    def test_structurally_malformed_integrity_reports_without_losing_metrics(self):
+        good = self.integrity.read_bytes()
+        header, row = good.split(b"\r\n", 1)
+        cases = {
+            "header": good.replace(b"failed_begins", b"fail_begins", 1),
+            "missing_row": header + b"\r\n",
+            "duplicate_row": good + row,
+            "missing_column": header + b"\r\n42,offscreen,123,123,0,123\r\n",
+            "extra_column": header + b"\r\n42,offscreen,123,123,0,123,123,1\r\n",
+            "fraction": header + b"\r\n42,offscreen,123.0,123,0,123,123\r\n",
+            "negative": header + b"\r\n42,offscreen,123,123,-1,123,123\r\n",
+            "overflow": header + b"\r\n42,offscreen,18446744073709551616,123,0,123,123\r\n",
+            "utf8": good.replace(b"offscreen", b"\xff", 1),
+            "unterminated": good[:-1],
+            "bad_csv": header + b'\r\n42,"offscreen,123,123,0,123,123\r\n',
+        }
+        for case, content in cases.items():
+            with self.subTest(case=case):
+                self.integrity.write_bytes(content)
+                result = self.analyze()
+                self.assertFalse(result["valid"])
+                self.assertTrue(result["pacing_valid"])
+                self.assertFalse(result["frame_integrity"]["valid"])
+                self.assertIsNone(result["frame_integrity"]["receipt"])
+                self.assertTrue(result["issues"])
+                self.assertEqual(result["submission"]["count"], 120)
+                self.assertEqual(result["gpu_completion_observation"]["count"], 121)
+
+    def test_invalid_integrity_counts_identity_and_mode_remain_visible(self):
+        count = 123
+        cases = {
+            "zero": dict(requested=0, submitted=0, terminal=0, successful=0),
+            "failed_begin": dict(failed_begins=1),
+            "requested_missing": dict(requested=count - 1),
+            "submitted_missing": dict(submitted=count - 1),
+            "terminal_missing": dict(terminal=count - 1),
+            "successful_missing": dict(successful=count - 1),
+            "all_equal_but_short": dict(requested=count - 1, submitted=count - 1,
+                                        terminal=count - 1, successful=count - 1),
+            "all_equal_but_extra": dict(requested=count + 1, submitted=count + 1,
+                                        terminal=count + 1, successful=count + 1),
+            "pid": dict(pid=43),
+            "mode": dict(mode="windowed"),
+        }
+        expected = dict(pid=PID, mode="offscreen", requested=count, submitted=count,
+                        failed_begins=0, terminal=count, successful=count)
+        for case, overrides in cases.items():
+            with self.subTest(case=case):
+                write_integrity(self.integrity, count, **overrides)
+                result = self.analyze()
+                self.assertFalse(result["valid"])
+                self.assertTrue(result["pacing_valid"])
+                self.assertFalse(result["frame_integrity"]["valid"])
+                self.assertEqual(result["frame_integrity"]["receipt"], {**expected, **overrides})
+                self.assertTrue(result["frame_integrity"]["issues"])
+                self.assertTrue(result["issues"])
+                self.assertEqual(result["submission"]["count"], 120)
+                self.assertEqual(result["gpu_completion_observation"]["count"], 121)
+
+    def test_pacing_and_integrity_failures_are_reported_independently(self):
+        self.write_rows(timing_rows([(1000, 1010), (2000, 2010)]))
+        self.integrity.unlink()
+        result = self.analyze()
+        self.assertFalse(result["valid"])
+        self.assertFalse(result["pacing_valid"])
+        self.assertFalse(result["frame_integrity"]["valid"])
+        self.assertTrue(all(issue in result["issues"] for issue in result["pacing_issues"]))
+        self.assertTrue(all("frame integrity: " + issue in result["issues"]
+                            for issue in result["frame_integrity"]["issues"]))
+        self.assertEqual(result["submission"]["count"], 0)
+
+    def test_explicit_integrity_override_api_and_cli(self):
+        override = self.root / "receipt-for-this-run.csv"
+        self.integrity.replace(override)
+        self.assertFalse(self.analyze()["valid"])
+        result = analyzer.analyze(self.timing, self.battle, override)
+        self.assertTrue(result["valid"], result.get("issues"))
+        completed = subprocess.run(
+            [sys.executable, "-B", str(HERE / "analyze_offscreen.py"), str(self.timing),
+             str(self.battle), "--integrity-csv", str(override)],
+            capture_output=True, text=True, check=False)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        cli_result = json.loads(completed.stdout)
+        self.assertTrue(cli_result["valid"])
+        self.assertTrue(cli_result["frame_integrity"]["valid"])
+
+    def test_cli_exit_codes_and_json(self):
+        script = HERE / "analyze_offscreen.py"
+        def run(*args):
+            return subprocess.run([sys.executable, "-B", str(script), *map(str, args)],
+                                  capture_output=True, text=True, check=False)
+        ok = run(self.timing, self.battle)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertTrue(json.loads(ok.stdout)["valid"])
+        self.write_rows(timing_rows([(1000, 1010), (2000, 2010)]))
+        no_data = run(self.timing, self.battle)
+        self.assertEqual(no_data.returncode, 1, no_data.stderr)
+        self.assertFalse(json.loads(no_data.stdout)["valid"])
+        bad = run(self.timing, self.root / "missing.txt")
+        self.assertEqual(bad.returncode, 1, bad.stderr)
+        self.assertFalse(json.loads(bad.stdout)["valid"])
+        self.assertEqual(run().returncode, 2)
+        self.assertEqual(run(self.timing, self.battle, self.menu).returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

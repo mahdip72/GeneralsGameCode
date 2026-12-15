@@ -39,6 +39,7 @@
 #include "Common/GameState.h"
 #include "Common/GameUtility.h"
 #include "Common/GlobalData.h"
+#include "Renderer/OffscreenBenchmark.h"
 #include "Common/PerfTimer.h"
 #include "Common/Player.h"
 #include "Common/PlayerList.h"
@@ -358,7 +359,7 @@ void GameClient::init()
 	}
 
 	// create the IME manager
-	TheIMEManager = CreateIMEManagerInterface();
+	TheIMEManager = rts::render::IsOffscreenBenchmarkRequested() ? nullptr : CreateIMEManagerInterface();
 	if ( TheIMEManager )
 	{
 		TheIMEManager->init();

@@ -51,6 +51,7 @@
 #include "VideoDevice/Bink/BinkVideoPlayer.h"
 #endif
 #include "Win32Device/GameClient/Win32DIKeyboard.h"
+#include "Renderer/OffscreenBenchmark.h"
 #include "Win32Device/GameClient/Win32DIMouse.h"
 #include "Win32Device/GameClient/Win32Mouse.h"
 #include "W3DDevice/GameClient/W3DMouse.h"
@@ -127,9 +128,22 @@ protected:
 
 };
 
-inline Keyboard *W3DGameClient::createKeyboard() { return NEW DirectInputKeyboard; }
+class OffscreenBenchmarkKeyboard : public Keyboard
+{
+public:
+	virtual Bool getCapsState() override { return FALSE; }
+protected:
+	virtual void getKey(KeyboardIO *key) override { key->key = KEY_NONE; }
+};
+
+inline Keyboard *W3DGameClient::createKeyboard()
+{
+	if (rts::render::IsOffscreenBenchmarkRequested()) return NEW OffscreenBenchmarkKeyboard;
+	return NEW DirectInputKeyboard;
+}
 inline Mouse *W3DGameClient::createMouse()
 {
+	if (rts::render::IsOffscreenBenchmarkRequested()) return NEW MouseDummy;
 	//return new DirectInputMouse;
 	Win32Mouse * mouse = NEW W3DMouse;
 	TheWin32Mouse = mouse;   ///< global cheat for the WndProc()

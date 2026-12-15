@@ -1,5 +1,7 @@
 #include "Renderer/RendererDevice.h"
 #include "Renderer/NormalMatrixSubgroupCache.h"
+#include "Renderer/OffscreenBenchmark.h"
+#include "Renderer/BenchmarkFrameIntegrity.h"
 #include "Renderer/RigidInstancingPolicy.h"
 #include "Lib/FrameTimingDiagnostics.h"
 
@@ -12,6 +14,7 @@
 #include "D3D11ResultTranslation.h"
 #include "D3D11GpuFrameTiming.h"
 #include "PresentFrameTiming.h"
+#include "OffscreenBenchmarkCapture.h"
 #include "IndexedDrawValidationCache.h"
 #include "TransformConstantArenaPolicy.h"
 #include "LegacyFixedFunctionPS.h"
@@ -42,6 +45,7 @@
 #include <stddef.h>
 #include <limits.h>
 #include <new>
+#include <stdio.h>
 #include <string.h>
 #include <vector>
 
@@ -709,10 +713,24 @@ bool CanDisableLegacyPixelShader(const LegacyPipelineState &pipeline)
 
 class D3D11RenderDevice : public IRenderDevice, public IRenderContext
 {
+	// Bound the GPU lead without waiting for each just-submitted frame.
+	enum { OffscreenQueueCapacity = 3, OffscreenWaitTimeoutMs = 5000 };
+	struct OffscreenFrame
+	{
+		ID3D11Query *query;
+		uint64_t ordinal;
+		uint64_t submitQpc;
+	};
+
 public:
 	D3D11RenderDevice() : m_device(0), m_context(0), m_context1(0),
 		m_featureLevel(D3D_FEATURE_LEVEL_9_1), m_debugLayer(0),
 		m_debugLayerActive(false), m_swapChain(0),
+		m_offscreenBenchmark(false), m_offscreenCaptureRequested(false),
+		m_offscreenCaptureWritten(false), m_offscreenFramePending(false),
+		m_offscreenResult(S_OK), m_offscreenFrames(),
+		m_offscreenHead(0), m_offscreenPending(0), m_offscreenFrequency(0),
+		m_offscreenSubmitted(0),
 		m_renderTarget(0), m_renderTargetResource(0),
 		m_multisampleColorTexture(0), m_multisampleRenderTarget(0),
 		m_presentationSource(0), m_presentationSourceView(0),
@@ -809,9 +827,22 @@ public:
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		}
 
+		m_offscreenBenchmark = IsOffscreenBenchmarkRequested();
+		m_offscreenCaptureRequested = m_offscreenBenchmark && IsOffscreenBenchmarkCaptureRequested();
+		m_offscreenCaptureWritten = false;
+		m_offscreenSubmitted = 0;
+		m_offscreenResult = S_OK;
+		if (m_offscreenBenchmark && (parameters.width != OffscreenBenchmarkWidth ||
+			parameters.height != OffscreenBenchmarkHeight))
+		{
+			return TranslateResult(failOffscreenBenchmark(E_INVALIDARG, "target_size"));
+		}
+
 		HRESULT result = createNativeDevice(parameters);
 		if (FAILED(result))
 		{
+			if (m_offscreenBenchmark)
+				failOffscreenBenchmark(result, "hardware_device");
 			releaseDeviceObjects();
 			return TranslateResult(result);
 		}
@@ -837,34 +868,54 @@ public:
 		}
 
 		m_ownerThread = GetCurrentThreadId();
-		m_swapInterval = parameters.enableVsync ? 1 : 0;
+		m_swapInterval = !m_offscreenBenchmark && parameters.enableVsync ? 1 : 0;
 		m_width = parameters.width;
 		m_height = parameters.height;
 		m_parameters = parameters;
-		if (parameters.window != 0)
-		{
+		if (!m_offscreenBenchmark && parameters.window != 0)
 			result = createSwapChain(static_cast<HWND>(parameters.window));
-			if (FAILED(result))
-			{
-				shutdownInternal();
-				return TranslateResult(result);
-			}
+		if (SUCCEEDED(result) && (m_offscreenBenchmark || m_swapChain != 0))
 			result = createBackBufferTargets(m_width, m_height);
-			if (FAILED(result))
-			{
-				shutdownInternal();
-				return TranslateResult(result);
-			}
-		}
-		result = createPipelineResources();
 		if (FAILED(result))
 		{
+			if (m_offscreenBenchmark)
+				failOffscreenBenchmark(result, "render_targets");
 			shutdownInternal();
 			return TranslateResult(result);
 		}
+
+		result = createPipelineResources();
+		if (FAILED(result))
+		{
+			if (m_offscreenBenchmark)
+				failOffscreenBenchmark(result, "render_pipeline");
+			shutdownInternal();
+			return TranslateResult(result);
+		}
+		if (m_offscreenBenchmark)
+		{
+			result = createOffscreenQueries();
+			if (FAILED(result))
+				failOffscreenBenchmark(result, "completion_queries");
+			else if (m_offscreenCaptureRequested)
+			{
+				if (!m_offscreenCapture.configure())
+					result = failOffscreenBenchmark(E_INVALIDARG, "capture_configuration");
+			}
+			else if (!m_presentTiming.attachDevice(true))
+				result = failOffscreenBenchmark(E_FAIL, "timing_configuration");
+			if (FAILED(result))
+			{
+				shutdownInternal();
+				m_presentTiming.writeOnShutdown();
+				return TranslateResult(result);
+			}
+		}
 		m_initialized = true;
-		m_gpuTiming.attach(m_device, m_context);
-		m_presentTiming.attachDevice();
+		if (!m_offscreenCaptureRequested)
+			m_gpuTiming.attach(m_device, m_context);
+		if (!m_offscreenBenchmark)
+			m_presentTiming.attachDevice();
 		return RENDER_RESULT_OK;
 	}
 
@@ -874,10 +925,19 @@ public:
 		{
 			return;
 		}
+		const bool exportOffscreenTiming =
+			m_initialized && m_offscreenBenchmark && !m_offscreenCaptureRequested;
+		if (m_offscreenBenchmark && m_initialized)
+		{
+			pollOffscreenFrames(true);
+			if (m_offscreenCaptureRequested && !m_offscreenCaptureWritten)
+				failOffscreenBenchmark(E_FAIL, "capture_frame_missing");
+		}
 		m_gpuTiming.release(detail::GpuTimingShutdownPending);
 		shutdownInternal();
 		m_gpuTiming.writeOnShutdown();
-		m_presentTiming.writeOnShutdown();
+		if (!m_presentTiming.writeOnShutdown() && exportOffscreenTiming)
+			failOffscreenBenchmark(E_FAIL, "timing_export");
 	}
 
 	virtual IRenderContext *immediateContext()
@@ -1565,6 +1625,8 @@ public:
 		{
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		}
+		if (m_offscreenBenchmark)
+			return TranslateResult(failOffscreenBenchmark(DXGI_ERROR_UNSUPPORTED, "device_recovery"));
 		m_parameters.width = m_width;
 		m_parameters.height = m_height;
 		m_gpuTiming.release(detail::GpuTimingDeviceReleased);
@@ -1675,6 +1737,8 @@ public:
 			// resize until a non-zero client area is reported.
 			return RENDER_RESULT_OK;
 		}
+		if (m_offscreenBenchmark)
+			return TranslateResult(failOffscreenBenchmark(E_INVALIDARG, "target_resize"));
 		m_gpuTiming.resize();
 		if (m_swapChain != 0)
 		{
@@ -1842,7 +1906,7 @@ public:
 		{
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		}
-		if (m_swapChain == 0)
+		if (!m_offscreenBenchmark && m_swapChain == 0)
 		{
 			m_gpuTiming.cancel(detail::GpuTimingUnpresented);
 			// Headless passes have no Present call to surface asynchronous device
@@ -1850,12 +1914,21 @@ public:
 			// silently reporting success after a lost GPU.
 			return TranslateResult(m_device->GetDeviceRemovedReason());
 		}
+		if (m_offscreenBenchmark)
+		{
+			if (FAILED(m_offscreenResult))
+				return TranslateResult(m_offscreenResult);
+			if (!m_offscreenFramePending)
+				return TranslateResult(failOffscreenBenchmark(E_FAIL, "frame_not_begun"));
+		}
 		const bool gammaApplied = !isPresentationIdentity() && isDefaultBackBufferTarget();
 		if (m_gpuTiming.enabled()) m_gpuTiming.beforeResolve(gpuTimingFrameInfo(gammaApplied));
 		const RenderResult resolveResult = resolveBackBuffer();
 		if (resolveResult != RENDER_RESULT_OK)
 		{
 			m_gpuTiming.cancel(detail::GpuTimingPresentFailed);
+			if (m_offscreenBenchmark)
+				rejectOffscreenFrame(TranslateInjectedFault(resolveResult), "resolve");
 			return resolveResult;
 		}
 		m_gpuTiming.afterResolve();
@@ -1865,15 +1938,22 @@ public:
 			if (transformResult != RENDER_RESULT_OK)
 			{
 				m_gpuTiming.cancel(detail::GpuTimingPresentFailed);
+				if (m_offscreenBenchmark)
+					rejectOffscreenFrame(TranslateInjectedFault(transformResult), "gamma_pass");
 				return transformResult;
 			}
 		}
 		m_gpuTiming.beforePresent();
+		if (m_offscreenBenchmark)
+			return TranslateResult(submitOffscreenFrame());
 		const uint64_t cpuPresentStart = detail::BeginPresentTiming(m_gpuTiming, m_presentTiming);
 		const HRESULT presentResult = m_swapChain->Present(
 			m_swapInterval, 0);
 		detail::EndPresentTiming(m_gpuTiming, m_presentTiming, cpuPresentStart, presentResult,
 			m_swapInterval, 0, m_width, m_height);
+#if defined(_WIN64)
+		if (BenchmarkFrames().active) BenchmarkFrames().completed(presentResult == S_OK);
+#endif
 		if (FAILED(presentResult))
 		{
 			return TranslateResult(presentResult);
@@ -1889,6 +1969,8 @@ public:
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		if (!isOperational())
 			return RENDER_RESULT_INVALID_ARGUMENT;
+		if (m_offscreenBenchmark)
+			return RENDER_RESULT_OK;
 		if (m_swapChain == 0)
 			return RENDER_RESULT_UNSUPPORTED;
 		m_swapInterval = interval;
@@ -1901,7 +1983,7 @@ public:
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		if (!isOperational())
 			return RENDER_RESULT_INVALID_ARGUMENT;
-		if (m_swapChain == 0)
+		if (!m_offscreenBenchmark && m_swapChain == 0)
 			return RENDER_RESULT_UNSUPPORTED;
 		*interval = m_swapInterval;
 		return RENDER_RESULT_OK;
@@ -1912,7 +1994,7 @@ public:
 	{
 		if (!isOwner() || m_frameOpen || !isOperational())
 			return RENDER_RESULT_INVALID_ARGUMENT;
-		if (m_swapChain == 0)
+		if (!m_offscreenBenchmark && m_swapChain == 0)
 			return RENDER_RESULT_UNSUPPORTED;
 		if (gamma != gamma || brightness != brightness || contrast != contrast)
 			return RENDER_RESULT_INVALID_ARGUMENT;
@@ -1936,7 +2018,7 @@ public:
 			calibrate == 0 || useLimit == 0 || !isOwner() || m_frameOpen ||
 			!isOperational())
 			return RENDER_RESULT_INVALID_ARGUMENT;
-		if (m_swapChain == 0)
+		if (!m_offscreenBenchmark && m_swapChain == 0)
 			return RENDER_RESULT_UNSUPPORTED;
 		*gamma = m_gamma;
 		*brightness = m_brightness;
@@ -1948,20 +2030,27 @@ public:
 
 	virtual RenderResult getBackBufferInfo(RenderBackBufferInfo *info) const
 	{
-		if (!isOwner() || info == 0 || m_swapChain == 0)
+		if (!isOwner() || info == 0 || (!m_offscreenBenchmark && m_swapChain == 0))
 		{
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		}
-		ID3D11Texture2D *backBuffer = 0;
-		const HRESULT result = m_swapChain->GetBuffer(0,
-			__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&backBuffer));
-		if (FAILED(result))
-		{
-			return TranslateResult(result);
-		}
 		D3D11_TEXTURE2D_DESC descriptor;
-		backBuffer->GetDesc(&descriptor);
-		backBuffer->Release();
+		if (m_offscreenBenchmark)
+		{
+			if (m_renderTargetResource == 0)
+				return RENDER_RESULT_FAILED;
+			static_cast<ID3D11Texture2D *>(m_renderTargetResource)->GetDesc(&descriptor);
+		}
+		else
+		{
+			ID3D11Texture2D *backBuffer = 0;
+			const HRESULT result = m_swapChain->GetBuffer(0,
+				__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&backBuffer));
+			if (FAILED(result))
+				return TranslateResult(result);
+			backBuffer->GetDesc(&descriptor);
+			backBuffer->Release();
+		}
 		const RenderFormat format = TranslateBackBufferFormat(descriptor.Format);
 		if (format == RENDER_FORMAT_UNKNOWN || descriptor.Width == 0 ||
 			descriptor.Height == 0 || descriptor.SampleDesc.Count != 1)
@@ -1981,8 +2070,20 @@ public:
 		{
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		}
+		if (m_offscreenBenchmark)
+		{
+			if (FAILED(m_offscreenResult))
+				return TranslateResult(m_offscreenResult);
+			// A projected-shadow texture producer can end without presenting.
+			// Its GPU commands remain ordered before the next terminal frame.
+			const HRESULT result = pollOffscreenFrames(false);
+			if (FAILED(result))
+				return TranslateResult(result);
+			m_offscreenFramePending = true;
+		}
 		if (m_gpuTiming.enabled()) m_gpuTiming.begin(gpuTimingFrameInfo(false));
-		m_presentTiming.beginFrame();
+		if (!m_offscreenBenchmark)
+			m_presentTiming.beginFrame();
 		bindDefaultRenderTargets();
 		bindDefaultViewport(m_width, m_height);
 		bool needsTextureReset = !m_textureBindingsValid;
@@ -3511,12 +3612,25 @@ public:
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		}
 		m_frameOpen = false;
-		return TranslateResult(m_device->GetDeviceRemovedReason());
+		const HRESULT result = m_device->GetDeviceRemovedReason();
+		if (m_offscreenBenchmark && FAILED(result))
+			rejectOffscreenFrame(result, "end_frame");
+		return TranslateResult(result);
 	}
 
 	virtual RenderResult captureBackBuffer(void *destination,
 		size_t destinationBytes, size_t destinationRowPitch,
 		RenderFormat *format)
+	{
+		// Game screenshot requests cannot introduce readback into this mode.
+		// The separate visual diagnostic reads its selected frame internally.
+		if (m_offscreenBenchmark)
+			return RENDER_RESULT_UNSUPPORTED;
+		return captureBackBufferPixels(destination, destinationBytes, destinationRowPitch, format, false);
+	}
+
+	RenderResult captureBackBufferPixels(void *destination, size_t destinationBytes,
+		size_t destinationRowPitch, RenderFormat *format, bool resolved)
 	{
 		size_t requiredRowBytes = 0;
 		size_t requiredBytes = 0;
@@ -3524,7 +3638,9 @@ public:
 			4, &requiredRowBytes) &&
 			Checked_Multiply(destinationRowPitch, static_cast<size_t>(m_height),
 				&requiredBytes);
-		if (!isOwner() || m_frameOpen || m_swapChain == 0 || destination == 0 ||
+		const bool hasCaptureSource = m_offscreenBenchmark ?
+			m_offscreenCaptureRequested && resolved && m_renderTargetResource != 0 : m_swapChain != 0;
+		if (!isOwner() || m_frameOpen || !hasCaptureSource || destination == 0 ||
 			format == 0 || m_width == 0 || m_height == 0 || !validSize ||
 			destinationRowPitch < requiredRowBytes ||
 			destinationBytes < requiredBytes)
@@ -3532,15 +3648,24 @@ public:
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		}
 		m_gpuTiming.markReadback();
-		const RenderResult resolveResult = resolveBackBuffer();
-		if (resolveResult != RENDER_RESULT_OK)
-			return resolveResult;
-		ID3D11Texture2D *backBuffer = 0;
-		HRESULT result = m_swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D),
-			reinterpret_cast<void **>(&backBuffer));
-		if (FAILED(result))
+		if (!resolved)
 		{
-			return TranslateResult(result);
+			const RenderResult resolveResult = resolveBackBuffer();
+			if (resolveResult != RENDER_RESULT_OK)
+				return resolveResult;
+		}
+		ID3D11Texture2D *backBuffer = 0;
+		if (m_offscreenBenchmark)
+		{
+			backBuffer = static_cast<ID3D11Texture2D *>(m_renderTargetResource);
+			backBuffer->AddRef();
+		}
+		else
+		{
+			const HRESULT result = m_swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D),
+				reinterpret_cast<void **>(&backBuffer));
+			if (FAILED(result))
+				return TranslateResult(result);
 		}
 		D3D11_TEXTURE2D_DESC descriptor;
 		backBuffer->GetDesc(&descriptor);
@@ -3558,7 +3683,7 @@ public:
 		descriptor.Usage = D3D11_USAGE_STAGING;
 		descriptor.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 		ID3D11Texture2D *staging = 0;
-		result = m_device->CreateTexture2D(&descriptor, 0, &staging);
+		HRESULT result = m_device->CreateTexture2D(&descriptor, 0, &staging);
 		if (SUCCEEDED(result))
 		{
 			m_context->CopyResource(staging, backBuffer);
@@ -3836,6 +3961,168 @@ private:
 		m_viewportMaximumDepth = viewport.MaxDepth;
 		m_viewportBound = true;
 		m_transformConstantsChanged = true;
+	}
+
+	HRESULT failOffscreenBenchmark(HRESULT result, const char *reason)
+	{
+		if (SUCCEEDED(m_offscreenResult))
+		{
+			m_offscreenResult = result;
+			MarkOffscreenBenchmarkFailed();
+			fprintf(stderr, "GGC_OFFSCREEN_BENCHMARK_FAIL reason=%s hresult=0x%08lx\n",
+				reason, static_cast<unsigned long>(result));
+		}
+		return m_offscreenResult;
+	}
+
+	HRESULT rejectOffscreenFrame(HRESULT result, const char *reason)
+	{
+		result = failOffscreenBenchmark(result, reason);
+		pollOffscreenFrames(false);
+		if (m_offscreenFramePending)
+		{
+			if (!m_offscreenCaptureRequested)
+				m_presentTiming.recordOffscreenCompletion(m_offscreenSubmitted + 1,
+					0, 0, m_offscreenFrequency, result, m_width, m_height);
+			m_offscreenFramePending = false;
+		}
+		return result;
+	}
+
+	HRESULT createOffscreenQueries()
+	{
+		detail::PresentTimingClockDriver clock;
+		m_offscreenFrequency = clock.cpuFrequency();
+		if (m_offscreenFrequency == 0 || clock.clock() == 0)
+			return E_FAIL;
+		const D3D11_QUERY_DESC descriptor = { D3D11_QUERY_EVENT, 0 };
+		for (unsigned int index = 0; index < OffscreenQueueCapacity; ++index)
+		{
+			const HRESULT result = m_device->CreateQuery(&descriptor, &m_offscreenFrames[index].query);
+			if (FAILED(result))
+				return result;
+		}
+		return S_OK;
+	}
+
+	HRESULT submitOffscreenFrame()
+	{
+		if (m_offscreenPending == OffscreenQueueCapacity)
+			return rejectOffscreenFrame(E_FAIL, "completion_queue_full");
+		const HRESULT deviceResult = m_device->GetDeviceRemovedReason();
+		if (FAILED(deviceResult))
+			return rejectOffscreenFrame(deviceResult, "submit_device");
+		const uint64_t submitQpc = detail::PresentTimingClockDriver().clock();
+		if (submitQpc == 0)
+			return rejectOffscreenFrame(E_FAIL, "submit_clock");
+
+		OffscreenFrame &frame = m_offscreenFrames[
+			(m_offscreenHead + m_offscreenPending) % OffscreenQueueCapacity];
+		frame.ordinal = ++m_offscreenSubmitted;
+		frame.submitQpc = submitQpc;
+		// An event query ends after the color/depth draws, resolve, and gamma.
+		// Flush submits the command buffer because DXGI Present is absent.
+		m_context->End(frame.query);
+		m_context->Flush();
+		++m_offscreenPending;
+		m_offscreenFramePending = false;
+		if (m_offscreenCaptureRequested && m_offscreenCapture.matches(frame.ordinal))
+			return captureOffscreenFrame();
+		return S_OK;
+	}
+
+	HRESULT captureOffscreenFrame()
+	{
+		const size_t rowPitch = static_cast<size_t>(m_width) * 4;
+		const size_t byteCount = rowPitch * m_height;
+		std::vector<unsigned char> pixels;
+		try
+		{
+			pixels.resize(byteCount);
+		}
+		catch (...)
+		{
+			return failOffscreenBenchmark(E_OUTOFMEMORY, "capture_allocation");
+		}
+		RenderFormat format = RENDER_FORMAT_UNKNOWN;
+		const RenderResult result = captureBackBufferPixels(pixels.data(), byteCount, rowPitch, &format, true);
+		if (result != RENDER_RESULT_OK)
+			return failOffscreenBenchmark(TranslateInjectedFault(result), "capture_readback");
+		if (format != RENDER_FORMAT_B8G8R8A8_UNORM)
+			return failOffscreenBenchmark(DXGI_ERROR_UNSUPPORTED, "capture_format");
+		if (!m_offscreenCapture.write(pixels.data(), m_width, m_height))
+			return failOffscreenBenchmark(E_FAIL, "capture_write");
+		m_offscreenCaptureWritten = true;
+		return S_OK;
+	}
+
+	HRESULT pollOffscreenFrames(bool drain)
+	{
+		const ULONGLONG startTick = m_offscreenPending != 0 &&
+			(drain || m_offscreenPending == OffscreenQueueCapacity) ? GetTickCount64() : 0;
+		while (m_offscreenPending != 0)
+		{
+			OffscreenFrame &frame = m_offscreenFrames[m_offscreenHead];
+			HRESULT result = m_offscreenResult;
+			uint64_t completionQpc = 0;
+			if (SUCCEEDED(result))
+			{
+				BOOL completed = FALSE;
+				result = m_context->GetData(frame.query, &completed, sizeof(completed),
+					D3D11_ASYNC_GETDATA_DONOTFLUSH);
+				if (result == S_FALSE)
+				{
+					if (!drain && m_offscreenPending < OffscreenQueueCapacity)
+						return S_OK;
+					if (GetTickCount64() - startTick < OffscreenWaitTimeoutMs)
+					{
+						Sleep(0);
+						continue;
+					}
+					result = HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+				}
+				else if (result == S_OK && completed)
+				{
+					// QPC marks when the owner observed GPU completion, which
+					// can be later than when the GPU reached the event.
+					completionQpc = detail::PresentTimingClockDriver().clock();
+					if (completionQpc < frame.submitQpc)
+						result = E_FAIL;
+				}
+				else if (SUCCEEDED(result))
+					result = E_FAIL;
+				if (FAILED(result))
+				{
+					const HRESULT removed = m_device->GetDeviceRemovedReason();
+					if (FAILED(removed))
+						result = removed;
+					failOffscreenBenchmark(result, "gpu_completion");
+				}
+			}
+#if defined(_WIN64)
+			if (BenchmarkFrames().active) BenchmarkFrames().completed(result == S_OK);
+#endif
+			if (!m_offscreenCaptureRequested)
+				m_presentTiming.recordOffscreenCompletion(frame.ordinal, frame.submitQpc,
+					completionQpc, m_offscreenFrequency, result, m_width, m_height);
+			m_offscreenHead = (m_offscreenHead + 1) % OffscreenQueueCapacity;
+			--m_offscreenPending;
+		}
+		return m_offscreenResult;
+	}
+
+	void releaseOffscreenQueries()
+	{
+		for (unsigned int index = 0; index < OffscreenQueueCapacity; ++index)
+		{
+			OffscreenFrame &frame = m_offscreenFrames[index];
+			if (frame.query != 0)
+				frame.query->Release();
+			frame = OffscreenFrame();
+		}
+		m_offscreenHead = m_offscreenPending = 0;
+		m_offscreenFrequency = 0;
+		m_offscreenFramePending = false;
 	}
 
 	detail::GpuTimingFrameInfo gpuTimingFrameInfo(bool gammaApplied) const
@@ -5411,13 +5698,30 @@ private:
 
 	HRESULT createBackBufferTargets(unsigned int width, unsigned int height)
 	{
-		if (m_swapChain == 0 || width == 0 || height == 0)
+		if ((!m_offscreenBenchmark && m_swapChain == 0) || width == 0 || height == 0)
 		{
 			return E_INVALIDARG;
 		}
 		ID3D11Texture2D *backBuffer = 0;
-		HRESULT result = m_swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D),
-			reinterpret_cast<void **>(&backBuffer));
+		HRESULT result;
+		if (m_offscreenBenchmark)
+		{
+			D3D11_TEXTURE2D_DESC descriptor = {};
+			descriptor.Width = width;
+			descriptor.Height = height;
+			descriptor.MipLevels = 1;
+			descriptor.ArraySize = 1;
+			descriptor.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+			descriptor.SampleDesc.Count = 1;
+			descriptor.Usage = D3D11_USAGE_DEFAULT;
+			descriptor.BindFlags = D3D11_BIND_RENDER_TARGET;
+			result = m_device->CreateTexture2D(&descriptor, 0, &backBuffer);
+		}
+		else
+		{
+			result = m_swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D),
+				reinterpret_cast<void **>(&backBuffer));
+		}
 		if (SUCCEEDED(result))
 		{
 			result = m_device->CreateRenderTargetView(backBuffer, 0,
@@ -5461,7 +5765,8 @@ private:
 			requestedMultisampleCount = 1;
 		}
 		for (unsigned int sampleCount = requestedMultisampleCount;
-			SUCCEEDED(result) && sampleCount >= 2; sampleCount /= 2)
+			SUCCEEDED(result) && sampleCount >= 2;
+			sampleCount = m_offscreenBenchmark ? 0 : sampleCount / 2)
 		{
 			UINT colorQualityLevels = 0;
 			UINT depthQualityLevels = 0;
@@ -5545,7 +5850,12 @@ private:
 				result = deviceResult;
 				break;
 			}
+			if (m_offscreenBenchmark)
+				result = multisampleResult;
 		}
+		if (m_offscreenBenchmark && SUCCEEDED(result) &&
+			m_multisampleCount != requestedMultisampleCount)
+			result = DXGI_ERROR_UNSUPPORTED;
 		if (FAILED(result))
 		{
 			releaseBackBufferTargets();
@@ -6388,6 +6698,38 @@ private:
 		return result;
 	}
 
+	HRESULT verifyOffscreenHardware()
+	{
+		IDXGIDevice *dxgiDevice = 0;
+		IDXGIAdapter *adapter = 0;
+		IDXGIAdapter1 *adapter1 = 0;
+		HRESULT result = m_device->QueryInterface(__uuidof(IDXGIDevice),
+			reinterpret_cast<void **>(&dxgiDevice));
+		if (SUCCEEDED(result))
+			result = dxgiDevice->GetAdapter(&adapter);
+		if (SUCCEEDED(result))
+			result = adapter->QueryInterface(__uuidof(IDXGIAdapter1),
+				reinterpret_cast<void **>(&adapter1));
+		DXGI_ADAPTER_DESC1 descriptor = {};
+		if (SUCCEEDED(result))
+			result = adapter1->GetDesc1(&descriptor);
+		if (adapter1 != 0)
+			adapter1->Release();
+		if (adapter != 0)
+			adapter->Release();
+		if (dxgiDevice != 0)
+			dxgiDevice->Release();
+		if (FAILED(result))
+			return result;
+		if ((descriptor.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0)
+			return DXGI_ERROR_UNSUPPORTED;
+		fprintf(stderr, "GGC_OFFSCREEN_BENCHMARK_ADAPTER vendor=0x%04x device=0x%04x luid=%08lx:%08lx\n",
+			descriptor.VendorId, descriptor.DeviceId,
+			static_cast<unsigned long>(descriptor.AdapterLuid.HighPart),
+			static_cast<unsigned long>(descriptor.AdapterLuid.LowPart));
+		return S_OK;
+	}
+
 	HRESULT createNativeDevice(const RenderDeviceParameters &parameters)
 	{
 		UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
@@ -6427,7 +6769,7 @@ private:
 		// diagnostics must never make the retail renderer fail to initialize when
 		// that component is absent; retry the same adapter without the flag only
 		// for the documented missing-component result.
-		if (FAILED(result) && parameters.enableDebugLayer &&
+		if (!m_offscreenBenchmark && FAILED(result) && parameters.enableDebugLayer &&
 			result == DXGI_ERROR_SDK_COMPONENT_MISSING)
 		{
 			flags &= ~static_cast<UINT>(D3D11_CREATE_DEVICE_DEBUG);
@@ -6440,7 +6782,7 @@ private:
 		{
 			selectedAdapter->Release();
 		}
-		if (FAILED(result) && parameters.adapterIndex == UINT_MAX &&
+		if (!m_offscreenBenchmark && FAILED(result) && parameters.adapterIndex == UINT_MAX &&
 			parameters.allowSoftwareFallback)
 		{
 			result = D3D11CreateDevice(0, D3D_DRIVER_TYPE_WARP, 0,
@@ -6456,6 +6798,8 @@ private:
 					&obtainedLevel, &m_context);
 			}
 		}
+		if (SUCCEEDED(result) && m_offscreenBenchmark)
+			result = verifyOffscreenHardware();
 		if (SUCCEEDED(result) && obtainedLevel != D3D_FEATURE_LEVEL_11_0)
 		{
 			releaseDeviceObjects();
@@ -6770,6 +7114,7 @@ private:
 
 	void releaseImmediateContext()
 	{
+		releaseOffscreenQueries();
 		if (m_context1 != 0)
 		{
 			m_context1->Release();
@@ -6809,6 +7154,16 @@ private:
 	ID3D11Debug *m_debugLayer;
 	bool m_debugLayerActive;
 	IDXGISwapChain1 *m_swapChain;
+	bool m_offscreenBenchmark;
+	bool m_offscreenCaptureRequested;
+	bool m_offscreenCaptureWritten;
+	bool m_offscreenFramePending;
+	HRESULT m_offscreenResult;
+	OffscreenFrame m_offscreenFrames[OffscreenQueueCapacity];
+	unsigned int m_offscreenHead, m_offscreenPending;
+	uint64_t m_offscreenFrequency;
+	uint64_t m_offscreenSubmitted;
+	detail::OffscreenBenchmarkCapture m_offscreenCapture;
 	ID3D11RenderTargetView *m_renderTarget;
 	ID3D11Resource *m_renderTargetResource;
 	ID3D11Texture2D *m_multisampleColorTexture;

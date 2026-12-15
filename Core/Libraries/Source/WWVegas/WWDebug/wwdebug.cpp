@@ -43,6 +43,10 @@
 
 
 #include "wwdebug.h"
+#ifdef _WIN32
+#include "Renderer/OffscreenBenchmark.h"
+#include <stdio.h>
+#endif
 //#include "win.h" can use this if allowed to see wwlib
 #include <stdlib.h>
 #include <stdarg.h>
@@ -294,6 +298,14 @@ void WWDebug_Printf_Error(const char * format,...)
 #ifdef WWDEBUG
 void WWDebug_Assert_Fail(const char * expr,const char * file, int line)
 {
+#ifdef _WIN32
+	if (rts::render::IsOffscreenBenchmarkRequested())
+	{
+		fputs("GGC_OFFSCREEN_BENCHMARK_FAIL reason=wwdebug_assert\n", stderr);
+		fflush(stderr);
+		ExitProcess(2);
+	}
+#endif
 	if (_CurAssertHandler != nullptr) {
 
 		char buffer[4096];

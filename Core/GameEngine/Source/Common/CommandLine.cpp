@@ -51,6 +51,7 @@
 #include "Lib/AnimatedMenuBenchmarkOptions.h"
 #include "Renderer/RenderGameClient.h"
 #include "Renderer/RendererDevice.h"
+#include "Renderer/OffscreenBenchmark.h"
 #include "WWLib/trim.h"
 
 #include <errno.h>
@@ -2066,6 +2067,84 @@ char *nextParam(char *newSource, const char *seps)
 	return first;
 }
 
+// The invisible benchmark has a small, positive command-line grammar. The
+// existing menu and battle validators still validate the selected mode and
+// battle seed; this prevents unrelated startup options from reaching either
+// parser pass or accidentally starting an interactive game.
+static const char *validateOffscreenBenchmarkArguments(int argc, char *const *argv)
+{
+	int menus = 0, battles = 0, windows = 0, renderers = 0, widths = 0, heights = 0;
+	int logos = 0, noAudio = 0, simulationModes = 0, workerPolicies = 0;
+	for (int i = 1; i < argc; ++i)
+	{
+		const char *option = argv[i];
+		if (_stricmp(option, "-runAnimatedMenuBenchmark") == 0) ++menus;
+		else if (_stricmp(option, "-runRenderedBattleBenchmark") == 0)
+		{
+			++battles;
+			if (++i >= argc) return "missing_battle_seed";
+		}
+		else if (_stricmp(option, "-win") == 0) ++windows;
+		else if (_stricmp(option, "-nologo") == 0) ++logos;
+		else if (_stricmp(option, "-noaudio") == 0) ++noAudio;
+		else if (_stricmp(option, "-renderer") == 0)
+		{
+			++renderers;
+			if (++i >= argc || _stricmp(argv[i], "d3d11") != 0) return "requires_d3d11";
+		}
+		else if (_stricmp(option, "-xres") == 0)
+		{
+			++widths;
+			if (++i >= argc || strcmp(argv[i], "1920") != 0) return "requires_1920x1080";
+		}
+		else if (_stricmp(option, "-yres") == 0)
+		{
+			++heights;
+			if (++i >= argc || strcmp(argv[i], "1080") != 0) return "requires_1920x1080";
+		}
+		else if (_stricmp(option, "-simulationMode") == 0)
+		{
+			++simulationModes;
+			if (++i >= argc || (_stricmp(argv[i], "serial") != 0 &&
+				_stricmp(argv[i], "parallel") != 0 && _stricmp(argv[i], "shadow") != 0))
+				return "invalid_simulation_mode";
+		}
+		else if (_stricmp(option, "-workerPolicy") == 0)
+		{
+			++workerPolicies;
+			if (++i >= argc || (_stricmp(argv[i], "auto") != 0 && _stricmp(argv[i], "all") != 0))
+				return "invalid_worker_policy";
+		}
+		else return "invalid_cli_grammar";
+	}
+	if (menus + battles != 1) return "requires_one_benchmark";
+	if (rts::render::IsOffscreenBenchmarkFlagSet(L"GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC") &&
+		(battles != 1 || !rts::render::IsOffscreenBenchmarkCaptureRequested()))
+		return "logic_capture_requires_battle_and_capture";
+	if (windows != 1 || renderers != 1 || widths != 1 || heights != 1)
+		return "requires_explicit_1920x1080_d3d11_windowed";
+	if (logos != 1) return "requires_nologo";
+	if (noAudio > 1 || simulationModes > 1 || workerPolicies > 1)
+		return "duplicate_option";
+
+	// The old visual-sampling path requests readbacks and writes its own result
+	// records. It is incompatible even with the separate offscreen diagnostic.
+	char value[2];
+	const char *visualOptions[] = { "RTS_RENDER_VISUAL_CAPTURE_SAMPLES", "RTS_RENDERED_BATTLE_VISUAL_CAPTURE" };
+	for (unsigned int i = 0; i < sizeof(visualOptions) / sizeof(visualOptions[0]); ++i)
+	{
+		SetLastError(ERROR_SUCCESS);
+		if (GetEnvironmentVariableA(visualOptions[i], value, sizeof(value)) != 0 ||
+			GetLastError() != ERROR_ENVVAR_NOT_FOUND) return "visual_capture_conflict";
+	}
+	char profileRoot[MAX_PATH];
+	if (rts::validation::ReadProcessLocalProfileRoot(profileRoot, sizeof(profileRoot)) !=
+		rts::validation::PROCESS_LOCAL_PROFILE_ROOT_VALID ||
+		!rts::rendered_battle::IsNonReparseDirectoryTree(profileRoot))
+		return "requires_valid_isolated_profile";
+	return NULL;
+}
+
 static void parseCommandLine(const CommandLineParam* params, int numParams)
 {
 	std::vector<char*> argv;
@@ -2078,6 +2157,17 @@ static void parseCommandLine(const CommandLineParam* params, int numParams)
 		token = nextParam(nullptr, "\" ");
 	}
 	int argc = argv.size();
+	if (rts::render::IsOffscreenBenchmarkRequested())
+	{
+		const char *offscreenError = validateOffscreenBenchmarkArguments(
+			argc, argv.empty() ? NULL : &argv[0]);
+		if (offscreenError)
+		{
+			printf("GGC_OFFSCREEN_BENCHMARK_FAIL reason=%s\n", offscreenError);
+			fflush(stdout);
+			exit(2);
+		}
+	}
 #if RTS_ZEROHOUR
 	// Validate mode conflicts before either parser pass can mutate startup
 	// state or dispatch a fixture handler. Argument order cannot hide a replay.

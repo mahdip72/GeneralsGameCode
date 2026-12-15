@@ -118,6 +118,8 @@ static void drawFramerateBar();
 #include "WW3D2/rddesc.h"
 #include "WWLib/TARGA.h"
 #include "Renderer/RenderGameClient.h"
+#include "Renderer/OffscreenBenchmark.h"
+#include "Renderer/BenchmarkFrameIntegrity.h"
 #include "Lib/RenderedBattleBenchmarkOptions.h"
 #include "Renderer/RenderSubmissionPolicy.h"
 
@@ -2278,6 +2280,7 @@ AGAIN:
 				// Diagnostic samples use the ordinary GAME-thread PNG request path.
 				// Uninstrumented frames do no extra clocks, environment reads, or IO.
 				if (rts::rendered_battle::ProcessTestOptions().visualSamples &&
+					!rts::render::IsOffscreenBenchmarkRequested() &&
 					TheGameClient && TheGameClient->getFrame() != 0 &&
 					rts::render::IsNativeGameRendererActive())
 				{
@@ -2304,6 +2307,13 @@ AGAIN:
 						}
 					}
 				}
+#if defined(_WIN64)
+				// Offscreen capture has its own validated opt-in. The windowed
+				// background-startup flag is absent in a fully hidden run.
+				if (rts::render::BenchmarkFrames().active && TheGameLogic)
+					rts::render::BenchmarkCapture().select(TheGameLogic->getFrame(),
+						rts::render::BenchmarkFrames().submitted);
+#endif
 				// render is all done!
 				const bool captureArmed = rendererCaptureFrameGate.arm(
 					rts::render::IsNativeGameRendererActive());
@@ -2321,6 +2331,11 @@ AGAIN:
 			}
 			else
 			{
+#if defined(_WIN64)
+				if (rts::render::BenchmarkFrames().active && !TheGlobalData->m_breakTheMovie &&
+					!TheGlobalData->m_disableRender)
+					++rts::render::BenchmarkFrames().failedBegins;
+#endif
 				if (couldRender)
 				{
 					couldRender = false;

@@ -27,6 +27,8 @@
 // Unhandled exception handler
 //////////////////////////////////////////////////////////////////////////////
 #include "debug.h"
+#include "Renderer/OffscreenBenchmark.h"
+#include <stdio.h>
 #include "internal_except.h"
 #include <windows.h>
 #include <commctrl.h>
@@ -408,6 +410,12 @@ LONG __stdcall DebugExceptionhandler::ExceptionFilter(struct _EXCEPTION_POINTERS
   static bool inExceptionFilter;
   if (inExceptionFilter)
   {
+    if (rts::render::IsOffscreenBenchmarkRequested())
+    {
+      fputs("GGC_OFFSCREEN_BENCHMARK_FAIL reason=legacy_exception_handler\n", stderr);
+      fflush(stderr);
+      ExitProcess(2);
+    }
     MessageBox(nullptr,"Exception in exception handler","Fatal error",MB_OK);
     return EXCEPTION_CONTINUE_SEARCH;
   }

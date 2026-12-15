@@ -108,6 +108,9 @@
 #include "rddesc.h"
 #include "WWMath/Vector3i.h"
 #include "Renderer/RenderGameClient.h"
+#if defined(RTS_RENDERER_HAS_D3D11)
+#include "Renderer/OffscreenBenchmark.h"
+#endif
 #include "WWLib/TARGA.h"
 #include "WWLib/thread.h"
 #include "WWLib/cpudetect.h"
@@ -736,9 +739,17 @@ WW3DErrorType WW3D::Init(void *hwnd, char *defaultpal, bool lite)
 	** Initialize the single renderer owner. It also enumerates the available
 	** devices and resolutions behind the neutral WW3D contract.
 	*/
+	unsigned int width = DEFAULT_RESOLUTION_WIDTH;
+	unsigned int height = DEFAULT_RESOLUTION_HEIGHT;
+#if defined(RTS_RENDERER_HAS_D3D11)
+	if (rts::render::IsOffscreenBenchmarkRequested())
+	{
+		width = rts::render::OffscreenBenchmarkWidth;
+		height = rts::render::OffscreenBenchmarkHeight;
+	}
+#endif
 	const rts::render::RenderResult initResult =
-		rts::render::InitializeGameRenderer(_Hwnd, DEFAULT_RESOLUTION_WIDTH,
-		DEFAULT_RESOLUTION_HEIGHT, lite, false);
+		rts::render::InitializeGameRenderer(_Hwnd, width, height, lite, false);
 	if (initResult != rts::render::RENDER_RESULT_OK) {
 		return ToWW3DError(initResult);
 	}

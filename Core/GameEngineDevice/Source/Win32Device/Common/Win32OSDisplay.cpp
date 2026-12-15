@@ -29,6 +29,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "Common/OSDisplay.h"
+#include "Renderer/OffscreenBenchmark.h"
+#include <stdio.h>
 
 #include "Common/SubsystemInterface.h"
 #include "Common/STLTypedefs.h"
@@ -87,6 +89,13 @@ static void RTSFlagsToOSFlags(UnsignedInt buttonFlags, UnsignedInt otherFlags, U
 //-------------------------------------------------------------------------------------------------
 OSDisplayButtonType OSDisplayWarningBox(AsciiString p, AsciiString m, UnsignedInt buttonFlags, UnsignedInt otherFlags)
 {
+	if (rts::render::IsOffscreenBenchmarkRequested())
+	{
+		rts::render::MarkOffscreenBenchmarkFailed();
+		fprintf(stderr, "GGC_OFFSCREEN_BENCHMARK_FAIL reason=os_warning_dialog\n");
+		fflush(stderr);
+		return OSDBT_ERROR;
+	}
 	if (!TheGameText) {
 		return OSDBT_ERROR;
 	}
@@ -110,6 +119,7 @@ OSDisplayButtonType OSDisplayWarningBox(AsciiString p, AsciiString m, UnsignedIn
 //-------------------------------------------------------------------------------------------------
 void OSDisplaySetBusyState(Bool busyDisplay, Bool busySystem)
 {
+	if (rts::render::IsOffscreenBenchmarkRequested()) return;
 	EXECUTION_STATE state = ES_CONTINUOUS;
 	state |= busyDisplay ? ES_DISPLAY_REQUIRED : 0;
 	state |= busySystem ? ES_SYSTEM_REQUIRED : 0;

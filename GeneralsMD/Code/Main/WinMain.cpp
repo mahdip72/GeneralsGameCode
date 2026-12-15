@@ -68,7 +68,10 @@
 #include "BuildVersion.h"
 #include "GeneratedVersion.h"
 #include "Renderer/RendererDevice.h"
+#include "Renderer/OffscreenBenchmark.h"
+#include "Renderer/BenchmarkFrameIntegrity.h"
 #include "Lib/RenderedBattleBenchmarkOptions.h"
+#include "Lib/AnimatedMenuBenchmarkOptions.h"
 #include "resource.h"
 
 #ifdef RTS_ENABLE_CRASHDUMP
@@ -303,6 +306,17 @@ static const char *messageToString(unsigned int message)
 LRESULT CALLBACK WndProc( HWND hWnd, UINT message,
 													WPARAM wParam, LPARAM lParam )
 {
+
+	if ((message == WM_MOUSEACTIVATE || message == WM_WINDOWPOSCHANGING) &&
+		rts::render::IsOffscreenBenchmarkRequested())
+	{
+		if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATEANDEAT;
+		if (message == WM_WINDOWPOSCHANGING && lParam)
+		{
+			WINDOWPOS *position = reinterpret_cast<WINDOWPOS *>(lParam);
+			position->flags = (position->flags & ~SWP_SHOWWINDOW) | SWP_NOACTIVATE;
+		}
+	}
 
 	try
 	{
@@ -752,7 +766,8 @@ static Bool initializeAppWindows( HINSTANCE hInstance, Int nCmdShow, Bool runWin
 	DWORD windowStyle;
 	DWORD windowExStyle = 0;
 	const Bool backgroundStartup = rts::rendered_battle::ProcessTestOptions().backgroundStartup;
-	if (backgroundStartup && !runWindowed) return false;
+	const Bool offscreen = rts::render::IsOffscreenBenchmarkRequested();
+	if ((backgroundStartup || offscreen) && !runWindowed) return false;
 	Int startWidth = DEFAULT_DISPLAY_WIDTH,
 			startHeight = DEFAULT_DISPLAY_HEIGHT;
 	Int windowX = 0;
@@ -762,10 +777,10 @@ static Bool initializeAppWindows( HINSTANCE hInstance, Int nCmdShow, Bool runWin
 			rts::render::RENDER_BACKEND_D3D11;
 	const Bool createWindowedBootstrap = runWindowed || d3d11Fullscreen;
 
-	if (backgroundStartup)
+	if (backgroundStartup || offscreen)
 	{
-		startWidth = 1920;
-		startHeight = 1080;
+		startWidth = rts::render::OffscreenBenchmarkWidth;
+		startHeight = rts::render::OffscreenBenchmarkHeight;
 	}
 	// register the window class
 
@@ -777,13 +792,15 @@ static Bool initializeAppWindows( HINSTANCE hInstance, Int nCmdShow, Bool runWin
   RegisterClass( &wndClass );
 
    // Create our main window
-	windowStyle = WS_POPUP | (backgroundStartup ? 0 : WS_VISIBLE);
-	if (backgroundStartup)
+	windowStyle = WS_POPUP | ((backgroundStartup || offscreen) ? 0 : WS_VISIBLE);
+	if (backgroundStartup || offscreen)
 		// WS_EX_NOACTIVATE is absent from some legacy SDK headers.
 		windowExStyle |= 0x08000000L;
-	if (createWindowedBootstrap)
+	if (offscreen)
+		windowExStyle |= WS_EX_TOOLWINDOW;
+	if (createWindowedBootstrap && !offscreen)
 		windowStyle |= WS_MINIMIZEBOX | WS_SYSMENU | WS_DLGFRAME | WS_CAPTION;
-	else
+	else if (!createWindowedBootstrap)
 		windowExStyle |= WS_EX_TOPMOST;
 
 	RECT rect;
@@ -794,7 +811,7 @@ static Bool initializeAppWindows( HINSTANCE hInstance, Int nCmdShow, Bool runWin
 	if (createWindowedBootstrap) {
 		AdjustWindowRectEx(&rect, windowStyle, FALSE, windowExStyle);
 		// Makes the normal debug 800x600 window center in the screen.
-		if (!backgroundStartup)
+		if (!backgroundStartup && !offscreen)
 		{
 			startWidth = DEFAULT_DISPLAY_WIDTH;
 			startHeight = DEFAULT_DISPLAY_HEIGHT;
@@ -817,6 +834,7 @@ static Bool initializeAppWindows( HINSTANCE hInstance, Int nCmdShow, Bool runWin
 	}
 
 	gInitializing = true;
+	if (offscreen) gDoPaint = false;
 
   HWND hWnd = CreateWindowEx( windowExStyle,
 							TEXT("Game Window"),
@@ -837,7 +855,18 @@ static Bool initializeAppWindows( HINSTANCE hInstance, Int nCmdShow, Bool runWin
 														nullptr );
 
 
-	if (backgroundStartup)
+	if (offscreen)
+	{
+		if (!hWnd || IsWindowVisible(hWnd))
+		{
+			if (hWnd) DestroyWindow(hWnd);
+			gInitializing = false;
+			fprintf(stderr, "GGC_OFFSCREEN_BENCHMARK_FAIL reason=hidden_window_creation\n");
+			fflush(stderr);
+			return false;
+		}
+	}
+	else if (backgroundStartup)
 	{
 		if (!hWnd) { gInitializing = false; return false; }
 		SetWindowPos(hWnd, NULL, 0, 0, 0, 0,
@@ -851,13 +880,13 @@ static Bool initializeAppWindows( HINSTANCE hInstance, Int nCmdShow, Bool runWin
 	else
 		SetWindowPos(hWnd, HWND_TOP, 0, 0, 0, 0,SWP_NOSIZE |SWP_NOMOVE);
 
-	if (!backgroundStartup)
+	if (!backgroundStartup && !offscreen)
 	{
 		SetFocus(hWnd);
 		SetForegroundWindow(hWnd);
 		ShowWindow(hWnd, nCmdShow);
 	}
-	UpdateWindow( hWnd );
+	if (!offscreen) UpdateWindow( hWnd );
 
 	// save our application window handle for future use
 	ApplicationHWnd = hWnd;
@@ -899,6 +928,49 @@ Int APIENTRY WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance,
                       LPSTR lpCmdLine, Int nCmdShow )
 {
 	Int exitcode = 1;
+
+	if (!rts::render::IsValidOffscreenBenchmarkSelection())
+	{
+		fprintf(stderr, "GGC_OFFSCREEN_BENCHMARK_FAIL reason=invalid_mode_selection\n");
+		return 2;
+	}
+
+#if defined(_WIN64)
+	if (rts::render::IsOffscreenBenchmarkRequested())
+	{
+		const UINT flags = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX;
+		const UINT previous = SetErrorMode(flags);
+		SetErrorMode(previous | flags);
+#if defined(_MSC_VER)
+		_set_error_mode(_OUT_TO_STDERR);
+		_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#if defined(_DEBUG)
+		_CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+		_CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+#endif
+#endif
+		// GlobalData constructs its user-data directory before the normal
+		// command-line parser runs, so reject an unsafe profile first.
+		char profileRoot[MAX_PATH];
+		if (rts::validation::ReadProcessLocalProfileRoot(profileRoot, sizeof(profileRoot)) !=
+			rts::validation::PROCESS_LOCAL_PROFILE_ROOT_VALID ||
+			!rts::rendered_battle::IsNonReparseDirectoryTree(profileRoot))
+		{
+			fprintf(stderr, "GGC_OFFSCREEN_BENCHMARK_FAIL reason=requires_valid_isolated_profile\n");
+			fflush(stderr);
+			return 2;
+		}
+	}
+#endif
+
+#if !defined(_WIN64)
+	if (rts::render::IsOffscreenBenchmarkRequested())
+	{
+		printf("GGC_OFFSCREEN_BENCHMARK_FAIL reason=unsupported_architecture\n");
+		fflush(stdout);
+		return 2;
+	}
+#endif
 
 #ifdef RTS_PROFILE_LEGACY
   Profile::StartRange("init");
@@ -950,6 +1022,8 @@ Int APIENTRY WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
 
 // Force "splash image" to be loaded from a file, not a resource so same exe can be used in different localizations.
+		if (!rts::render::IsOffscreenBenchmarkRequested())
+		{
 #if defined(RTS_DEBUG) || defined RTS_PROFILE_LEGACY
 
 			// check both localized directory and root dir
@@ -971,8 +1045,23 @@ Int APIENTRY WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance,
 		// in release, the file only ever lives in the root dir
 		gLoadScreenBitmap = (HBITMAP)LoadImage(hInstance, "Install_Final.bmp", IMAGE_BITMAP, 0, 0, LR_SHARED|LR_LOADFROMFILE);
 #endif
+		}
 
 		CommandLine::parseCommandLineForStartup();
+#if defined(_WIN64)
+		rts::render::BenchmarkFrames().active = rts::render::IsOffscreenBenchmarkRequested() ||
+			rts::rendered_battle::ProcessTestOptions().benchmarkRequested ||
+			rts::animated_menu::ProcessOptions().requested;
+#endif
+		if (rts::render::IsOffscreenBenchmarkRequested() &&
+			(TheGlobalData->m_headless || !TheGlobalData->m_windowed ||
+			 rts::render::RequestedRenderBackend() != rts::render::RENDER_BACKEND_D3D11 ||
+			 !rts::render::IsRenderBackendSupported(rts::render::RENDER_BACKEND_D3D11)))
+		{
+			printf("GGC_OFFSCREEN_BENCHMARK_FAIL reason=unsupported_configuration\n");
+			fflush(stdout);
+			return 2;
+		}
 #ifdef RTS_ENABLE_CRASHDUMP
 		// Initialize minidump facilities - requires TheGlobalData so performed after parseCommandLineForStartup
 		MiniDumper::initMiniDumper(TheGlobalData->getPath_UserData());
@@ -1009,7 +1098,8 @@ Int APIENTRY WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance,
 		if (!rts::ClientInstance::initialize())
 		{
 			HWND ccwindow = FindWindow(rts::ClientInstance::getFirstInstanceName(), nullptr);
-			if (ccwindow && !rts::rendered_battle::ProcessTestOptions().backgroundStartup)
+			if (ccwindow && !rts::rendered_battle::ProcessTestOptions().backgroundStartup &&
+				!rts::render::IsOffscreenBenchmarkRequested())
 			{
 				SetForegroundWindow(ccwindow);
 				ShowWindow(ccwindow, SW_RESTORE);
@@ -1058,6 +1148,23 @@ Int APIENTRY WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance,
 	TheDmaCriticalSection = nullptr;
 	TheMemoryPoolCriticalSection = nullptr;
 
+#if defined(_WIN64)
+	if (rts::render::BenchmarkFrames().active &&
+		!rts::render::BenchmarkFrames().publish(rts::render::IsOffscreenBenchmarkRequested()))
+	{
+		fprintf(stderr, "RENDER_BENCHMARK_FAIL reason=frame_integrity\n");
+		if (exitcode == 0) exitcode = 2;
+	}
+#endif
+	// GameMain has destroyed the display and joined the render owner. Shutdown
+	// may discover a missing capture or failed drain after the game loop ends.
+	if (rts::render::IsOffscreenBenchmarkRequested() &&
+		rts::render::HasOffscreenBenchmarkFailed())
+	{
+		fprintf(stderr, "GGC_OFFSCREEN_BENCHMARK_FAIL reason=renderer_shutdown\n");
+		fflush(stderr);
+		if (exitcode == 0) exitcode = 2;
+	}
 	return exitcode;
 
 }

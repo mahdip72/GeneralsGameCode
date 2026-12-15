@@ -67,6 +67,7 @@
 #include "BuildVersion.h"
 #include "GeneratedVersion.h"
 #include "Renderer/RendererDevice.h"
+#include "Renderer/OffscreenBenchmark.h"
 #include "Lib/RenderedBattleBenchmarkOptions.h"
 #include "resource.h"
 #ifdef RTS_ENABLE_CRASHDUMP
@@ -897,6 +898,12 @@ Int APIENTRY WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance,
                       LPSTR lpCmdLine, Int nCmdShow )
 {
 	Int exitcode = 1;
+	if (rts::render::IsOffscreenBenchmarkRequested())
+	{
+		printf("GGC_OFFSCREEN_BENCHMARK_FAIL reason=unsupported_title\n");
+		fflush(stdout);
+		return 2;
+	}
 	try {
 
 		SetUnhandledExceptionFilter( UnHandledExceptionFilter );

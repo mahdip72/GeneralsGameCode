@@ -28,6 +28,8 @@
 //////////////////////////////////////////////////////////////////////////////
 
 #include "debug.h"
+#include "Renderer/OffscreenBenchmark.h"
+#include <stdio.h>
 #include <windows.h>
 
 void DebugInternalAssert(const char *file, int line, const char *expr)
@@ -36,6 +38,12 @@ void DebugInternalAssert(const char *file, int line, const char *expr)
   // module only we know how long stuff can get
   char buf[512];
   wsprintf(buf,"File %s, line %i:\n%s",file,line,expr);
+  if (rts::render::IsOffscreenBenchmarkRequested())
+  {
+    fputs("GGC_OFFSCREEN_BENCHMARK_FAIL reason=legacy_internal_assert\n", stderr);
+    fflush(stderr);
+    ExitProcess(2);
+  }
   MessageBox(nullptr,buf,"Internal assert failed",
                         MB_OK|MB_ICONSTOP|MB_TASKMODAL|MB_SETFOREGROUND);
 

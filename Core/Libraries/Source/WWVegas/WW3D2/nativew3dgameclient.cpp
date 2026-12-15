@@ -10,6 +10,7 @@
 
 #include "Utility/CppMacros.h"
 #include "Renderer/LegacyColorPacking.h"
+#include "Renderer/OffscreenBenchmark.h"
 #include "Renderer/RenderGameClient.h"
 #include "Renderer/RenderGameClientNative.h"
 #include "Renderer/WindowPresentation.h"
@@ -895,6 +896,7 @@ RenderResult SetGameRendererResolution(int width, int height, int bitDepth,
 {
 	if (windowed < -1 || windowed > 1)
 		return Fail(0, RENDER_RESULT_INVALID_ARGUMENT);
+	const bool offscreen = IsOffscreenBenchmarkRequested();
 
 	NativeW3D2 *aggregate = 0;
 	NativeGameRendererState previous;
@@ -921,6 +923,14 @@ RenderResult SetGameRendererResolution(int width, int height, int bitDepth,
 		// format rather than leaving a false display depth in bootstrap state.
 		bitDepth = 32;
 		targetWindowed = windowed < 0 ? previous.windowed : windowed != 0;
+		if (offscreen)
+		{
+			if (!targetWindowed || width != OffscreenBenchmarkWidth ||
+				height != OffscreenBenchmarkHeight)
+				return Fail(0, RENDER_RESULT_INVALID_ARGUMENT);
+			// The fixed offscreen target is independent of the hidden HWND.
+			resizeWindow = false;
+		}
 		g_renderer_state.transitionInProgress = true;
 	}
 

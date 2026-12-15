@@ -1,5 +1,7 @@
 // Recording-driver proof of the production Present clock/capture path, not FPS.
 #include "../../Libraries/Source/Renderer/PresentFrameTiming.h"
+#include "../../Libraries/Source/Renderer/OffscreenBenchmarkCapture.h"
+#include "../../Libraries/Include/Renderer/BenchmarkFrameIntegrity.h"
 #include <vector>
 #include <string>
 #include <thread>
@@ -188,20 +190,191 @@ int BoundsAndExport()
 class Environment
 {
 public:
-	Environment()
+	explicit Environment(const wchar_t *variable) : name(variable)
 	{
-		const DWORD count = GetEnvironmentVariableW(L"RTS_PRESENT_FRAME_TIMING_DIR", 0, 0);
-		if (count) { std::vector<wchar_t> value(count); GetEnvironmentVariableW(L"RTS_PRESENT_FRAME_TIMING_DIR", &value[0], count); saved = &value[0]; }
-		SetEnvironmentVariableW(L"RTS_PRESENT_FRAME_TIMING_DIR", 0);
+		const DWORD count = GetEnvironmentVariableW(name, 0, 0);
+		if (count)
+		{
+			std::vector<wchar_t> value(count);
+			GetEnvironmentVariableW(name, &value[0], count);
+			saved = &value[0];
+		}
+		SetEnvironmentVariableW(name, 0);
 	}
-	~Environment() { SetEnvironmentVariableW(L"RTS_PRESENT_FRAME_TIMING_DIR", saved.empty() ? 0 : saved.c_str()); }
+	~Environment() { SetEnvironmentVariableW(name, saved.empty() ? 0 : saved.c_str()); }
+	const wchar_t *name;
 	std::wstring saved;
 };
+int StrictOffscreenOptIn()
+{
+	const wchar_t *name = L"GGC_BENCHMARK_OFFSCREEN";
+	const wchar_t *capture = L"GGC_BENCHMARK_OFFSCREEN_CAPTURE";
+	Environment environment(name), captureEnvironment(capture);
+	int result = Check(!rts::render::IsOffscreenBenchmarkRequested(), "missing opt-in keeps regular mode");
+	result |= Check(SetEnvironmentVariableW(capture, L"1") &&
+		!rts::render::IsOffscreenBenchmarkCaptureRequested(), "capture alone cannot activate any offscreen mode");
+	const wchar_t *invalid[] = { L"", L"0", L"true", L"01", L"1 ", L" 1", L"11" };
+	for (const wchar_t *value : invalid)
+	{
+		result |= Check(SetEnvironmentVariableW(name, value) && !rts::render::IsOffscreenBenchmarkRequested(),
+			"offscreen requires the exact value 1");
+	}
+	result |= Check(SetEnvironmentVariableW(name, L"1") && rts::render::IsOffscreenBenchmarkRequested() &&
+		rts::render::IsOffscreenBenchmarkCaptureRequested(), "two exact opt-ins enable the diagnostic capture lane");
+	const wchar_t *logic = L"GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC";
+	const wchar_t *frame = L"GGC_BENCHMARK_OFFSCREEN_CAPTURE_FRAME";
+	Environment logicEnvironment(logic), frameEnvironment(frame);
+	using rts::render::IsValidOffscreenBenchmarkSelection;
+	result |= Check(!IsValidOffscreenBenchmarkSelection(), "capture requires a selected frame");
+	result |= Check(SetEnvironmentVariableW(frame, L"425") && IsValidOffscreenBenchmarkSelection() &&
+		SetEnvironmentVariableW(logic, L"1") && IsValidOffscreenBenchmarkSelection(),
+		"explicit ordinal and logic captures are valid selections");
+	result |= Check(SetEnvironmentVariableW(logic, L"1 ") && !IsValidOffscreenBenchmarkSelection(),
+		"malformed logic capture cannot silently select an ordinal");
+	result |= Check(SetEnvironmentVariableW(logic, 0) && SetEnvironmentVariableW(capture, L"0") &&
+		!IsValidOffscreenBenchmarkSelection(), "orphan capture frame is invalid");
+	result |= Check(SetEnvironmentVariableW(frame, 0) && IsValidOffscreenBenchmarkSelection() &&
+		SetEnvironmentVariableW(capture, L"01") && !IsValidOffscreenBenchmarkSelection(),
+		"malformed capture cannot silently select a timing run");
+	result |= Check(SetEnvironmentVariableW(name, L"1 ") && !IsValidOffscreenBenchmarkSelection() &&
+		SetEnvironmentVariableW(name, L"0") && IsValidOffscreenBenchmarkSelection() &&
+		SetEnvironmentVariableW(name, L"1"), "distinguish malformed opt-in from explicit opt-out");
+	return result | Check(SetEnvironmentVariableW(capture, L"0") &&
+		rts::render::IsOffscreenBenchmarkRequested() && !rts::render::IsOffscreenBenchmarkCaptureRequested(),
+		"regular offscreen measurement requires no capture opt-in");
+}
+int OffscreenImage(const wchar_t *directory)
+{
+	const wchar_t *name = L"GGC_BENCHMARK_OFFSCREEN_CAPTURE_FRAME";
+	const wchar_t *logicName = L"GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC";
+	Environment environment(name), logicEnvironment(logicName);
+	OffscreenBenchmarkCapture image;
+	int result = Check(!image.configure(), "offscreen diagnostic requires an explicit selected frame");
+	const wchar_t *invalid[] = { L"0", L"-1", L"1.0", L"1 ", L" 1", L"18446744073709551616" };
+	for (const wchar_t *value : invalid)
+	{
+		result |= Check(SetEnvironmentVariableW(name, value) && !image.configure(),
+			"capture ordinal must be a positive unsigned integer without overflow");
+	}
+	if (!SetEnvironmentVariableW(name, L"73") || !image.configure() || image.frameOrdinal() != 73)
+		return result | Check(false, "capture selects the exact requested frame ordinal");
+	result |= Check(!image.matches(72) && image.matches(73), "ordinary capture selects an absolute submission");
+#if defined(_WIN64)
+	OffscreenBenchmarkCapture logic;
+	result |= Check(SetEnvironmentVariableW(logicName, L"1") && logic.configure(),
+		"battle capture accepts a simulation tick");
+	rts::render::BenchmarkCapture().select(0, 72);
+	rts::render::BenchmarkCapture().select(72, 845);
+	result |= Check(!logic.matches(73) && !logic.matches(846), "ignore loading and earlier ticks");
+	rts::render::BenchmarkCapture().select(73, 846);
+	rts::render::BenchmarkCapture().select(73, 847);
+	result |= Check(logic.matches(847) && !logic.matches(848), "capture first visible frame on selected tick");
+	result |= Check(SetEnvironmentVariableW(name, L"4294967296") && !logic.configure(),
+		"reject a logic tick beyond the game clock");
+#endif
+	const unsigned int width = rts::render::OffscreenBenchmarkWidth;
+	const unsigned int height = rts::render::OffscreenBenchmarkHeight;
+	std::vector<unsigned char> pixels(width * height * 4);
+	pixels.front() = 27;
+	pixels.back() = 81;
+	if (!image.write(&pixels[0], width, height))
+		return result | Check(false, "successfully publish diagnostic BMP");
+
+	wchar_t path[MAX_PATH];
+	_snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%ls\\offscreen-frame-%lu-73.bmp", directory, GetCurrentProcessId());
+	result |= Check(!image.write(&pixels[0], width, height), "diagnostic image publication never replaces evidence");
+	FILE *file = _wfopen(path, L"rb");
+	if (file)
+	{
+		BITMAPFILEHEADER header = {};
+		BITMAPINFOHEADER info = {};
+		result |= Check(fread(&header, sizeof(header), 1, file) == 1 && fread(&info, sizeof(info), 1, file) == 1 &&
+			header.bfType == 0x4D42 && header.bfOffBits == sizeof(header) + sizeof(info) &&
+			header.bfSize == header.bfOffBits + pixels.size() && info.biWidth == static_cast<LONG>(width) &&
+			info.biHeight == -static_cast<LONG>(height) && info.biBitCount == 32 && info.biSizeImage == pixels.size(),
+			"diagnostic BMP retains 1920x1080 BGRA storage and top-down row order");
+		result |= Check(fgetc(file) == pixels.front() && fseek(file, -1, SEEK_END) == 0 &&
+			fgetc(file) == pixels.back() && fgetc(file) == EOF && !ferror(file),
+			"diagnostic BMP stores the first and final pixel bytes");
+		fclose(file);
+	}
+	else result |= Check(false, "diagnostic image is readable");
+	return result | Check(DeleteFileW(path) != FALSE, "exact task-owned diagnostic BMP removed");
+}
+int OffscreenConfigurationAndCsv(const wchar_t *directory)
+{
+	D3D11PresentFrameTiming capture;
+	int result = Check(capture.attachDevice(true) && capture.enabled(), "offscreen requires capture on device attachment");
+	result |= Check(!capture.attachDevice(), "an offscreen owner cannot switch to native Present within a session");
+	const uint64_t submitted = capture.clock(), frequency = capture.cpuFrequency();
+	capture.record(submitted, submitted, frequency, 0, 1, 2, 1920, 1080);
+	capture.recordOffscreenCompletion(1, submitted, capture.clock(), frequency, 0, 1920, 1080);
+	capture.recordOffscreenCompletion(2, submitted, capture.clock(), frequency, E_FAIL, 1920, 1080);
+	result |= Check(capture.writeOnShutdown(), "owner publishes offscreen completion CSV at shutdown");
+
+	wchar_t pattern[MAX_PATH];
+	_snwprintf_s(pattern, MAX_PATH, _TRUNCATE, L"%ls\\present-frame-timing-*.csv*", directory);
+	WIN32_FIND_DATAW found;
+	HANDLE files = FindFirstFileW(pattern, &found);
+	result |= Check(files == INVALID_HANDLE_VALUE, "offscreen session publishes no Present rows or native Present CSV");
+	if (files != INVALID_HANDLE_VALUE) FindClose(files);
+	_snwprintf_s(pattern, MAX_PATH, _TRUNCATE, L"%ls\\offscreen-frame-timing-*.csv*", directory);
+	files = FindFirstFileW(pattern, &found);
+	if (files == INVALID_HANDLE_VALUE) return result | Check(false, "offscreen session publishes an independent capture");
+	wchar_t path[MAX_PATH];
+	_snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%ls\\%ls", directory, found.cFileName);
+	result |= Check(wcsstr(found.cFileName, L".pending") == 0 && !FindNextFileW(files, &found),
+		"one complete offscreen report is published");
+	FindClose(files);
+
+	FILE *file = _wfopen(path, L"rb");
+	if (file)
+	{
+		char line[1000];
+		result |= Check(fgets(line, sizeof(line), file) && strcmp(line, OffscreenTimingCsvHeader()) == 0,
+			"offscreen schema identifies submission and completion clocks");
+		unsigned int events = 0, summaries = 0;
+		bool success = false, failure = false, footer = false;
+		while (fgets(line, sizeof(line), file))
+		{
+			unsigned int fields = 1;
+			for (const char *p = line; *p; ++p) if (*p == ',') ++fields;
+			result |= Check(fields == OffscreenTimingCsvColumns, "offscreen rows have the published field count");
+			if (strncmp(line, "offscreen_complete,", 19) == 0)
+			{
+				++events;
+				unsigned long long epoch, frame, ordinal, start, end, rate;
+				unsigned int width, height;
+				long hr;
+				const int parsed = sscanf(line, "offscreen_complete,%*llu,%*lu,%*lu,%*llu,%llu,%llu,%llu,%llu,%llu,%llu,%ld,%u,%u",
+					&epoch, &frame, &ordinal, &start, &end, &rate, &hr, &width, &height);
+				result |= Check(parsed == 9 && epoch == 1 && frame == events && ordinal == events &&
+					start == submitted && end >= start && rate == frequency && width == 1920 && height == 1080 &&
+					hr == (events == 1 ? S_OK : E_FAIL), "delayed completion retains the original frame and result");
+			}
+			else if (strncmp(line, "summary,", 8) == 0)
+			{
+				++summaries;
+				success |= strstr(line, ",s_ok,1\n") != 0;
+				failure |= strstr(line, ",failed,1\n") != 0;
+				footer |= strstr(line, ",export_end,2\n") != 0;
+			}
+		}
+		result |= Check(events == 2 && summaries == 10 && success && failure && footer && !ferror(file),
+			"offscreen summary retains the success, failure, and complete publication counts");
+		fclose(file);
+	}
+	else result |= Check(false, "offscreen report is readable");
+	return result | Check(DeleteFileW(path) != FALSE, "exact task-owned offscreen file removed");
+}
 int NativeConfigurationAndCsv()
 {
-	Environment environment;
+	Environment environment(L"RTS_PRESENT_FRAME_TIMING_DIR");
 	D3D11PresentFrameTiming off; off.attachDevice(); off.beginFrame(); off.writeOnShutdown();
 	int result = Check(!off.enabled(), "production wrapper is off with no opt-in");
+	D3D11PresentFrameTiming offscreen;
+	result |= Check(!offscreen.attachDevice(true) && !offscreen.writeOnShutdown(),
+		"offscreen fails configuration without an output directory");
 	SetEnvironmentVariableW(L"RTS_PRESENT_FRAME_TIMING_DIR", L"relative-present-directory");
 	D3D11PresentFrameTiming relative; relative.attachDevice();
 	result |= Check(!relative.enabled(), "production configuration rejects relative directories");
@@ -273,6 +446,8 @@ int NativeConfigurationAndCsv()
 	}
 	result |= Check(fileCount == 1 && !capture.enabled(), "repeat shutdown creates no duplicate export");
 	}
+	result |= OffscreenConfigurationAndCsv(absolute);
+	result |= OffscreenImage(absolute);
 	result |= Check(RemoveDirectoryW(absolute) != FALSE, "owned empty test leaf removed");
 	return result;
 }
@@ -280,7 +455,29 @@ int NativeConfigurationAndCsv()
 int main()
 {
 	int result = ClockModesAndOutcomes(); result |= IndependentQueryCoverage();
-	result |= BoundsAndExport(); result |= NativeConfigurationAndCsv();
-	if (!result) puts("Independent native Present capture contracts passed (recording driver, no GPU)");
+#if defined(_WIN64)
+	rts::render::BenchmarkFrameIntegrity frames;
+	result |= Check(!frames.valid(), "empty frame stream rejected");
+	frames.admitted(true);
+	result |= Check(!frames.valid(), "missing terminal frame rejected");
+	frames.completed(true);
+	result |= Check(frames.valid(), "matched terminal frame accepted");
+	++frames.failedBegins;
+	result |= Check(!frames.valid(), "failed display begin rejected");
+	--frames.failedBegins;
+	frames.admitted(true);
+	frames.completed(false);
+	result |= Check(!frames.valid(), "failed presentation rejected");
+	frames = rts::render::BenchmarkFrameIntegrity();
+	frames.admitted(false);
+	frames.completed(true);
+	result |= Check(!frames.valid(), "producer failure cannot be concealed by completion");
+#endif
+	result |= BoundsAndExport(); result |= NativeConfigurationAndCsv(); result |= StrictOffscreenOptIn();
+	result |= Check(!rts::render::HasOffscreenBenchmarkFailed(), "offscreen failure latch starts clear");
+	std::thread owner(rts::render::MarkOffscreenBenchmarkFailed);
+	owner.join();
+	result |= Check(rts::render::HasOffscreenBenchmarkFailed(), "game thread observes renderer-owner shutdown failure");
+	if (!result) puts("Native Present and offscreen GPU completion capture contracts passed (recording driver)");
 	return result;
 }
