@@ -17,6 +17,11 @@ inline bool Configure(int argc, const char *const *argv, bool supported, const c
             _strnicmp(a, "-renderBenchmark", 16) == 0 ||
             _strnicmp(a, "-renderVisual", 13) == 0 ||
             _strnicmp(a, "-skirmishAI", 11) == 0 ||
+            _stricmp(a, "-installedNet3Validation") == 0 ||
+            _stricmp(a, "-installedLockstepV2Validation") == 0 ||
+            _stricmp(a, "-quickstart") == 0 || _stricmp(a, "-jobs") == 0 ||
+            _stricmp(a, "-noDraw") == 0 || _stricmp(a, "-jumpToFrame") == 0 ||
+            _stricmp(a, "-rendererCaptureFrame") == 0 ||
             _stricmp(a, "-headless") == 0 || _stricmp(a, "-replay") == 0 ||
             _stricmp(a, "-loadsave") == 0 || _stricmp(a, "-map") == 0 ||
             _stricmp(a, "-file") == 0 || _stricmp(a, "-shellmap") == 0 ||

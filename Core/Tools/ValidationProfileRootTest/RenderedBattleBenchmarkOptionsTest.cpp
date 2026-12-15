@@ -185,6 +185,8 @@ int main(int argc, char **argv)
 		CHECK(!rts::animated_menu::Configure(3, duplicateMenu, true, &menuError));
 		CHECK(menuError && strcmp(menuError, "conflicting_option") == 0);
 		const char *menuConflicts[] = {
+			"-installedNet3Validation", "-installedLockstepV2Validation", "-quickstart",
+			"-jobs", "-noDraw", "-jumpToFrame", "-rendererCaptureFrame",
 			"-headless", "-replay", "-loadsave", "-file", "-map", "-shellmap",
 			"-noshellmap", "-noShellAnim", "-fps", "-noFPSLimit", "-mod", "-noshaders",
 			"-particleEdit", "-benchmark", "-buildmapcache", "-runRenderedBattleDiagnostic",

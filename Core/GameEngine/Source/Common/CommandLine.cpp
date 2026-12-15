@@ -2067,6 +2067,14 @@ char *nextParam(char *newSource, const char *seps)
 	return first;
 }
 
+static bool hasIsolatedBenchmarkProfile()
+{
+	char profileRoot[MAX_PATH];
+	return rts::validation::ReadProcessLocalProfileRoot(profileRoot, sizeof(profileRoot)) ==
+		rts::validation::PROCESS_LOCAL_PROFILE_ROOT_VALID &&
+		rts::rendered_battle::IsNonReparseDirectoryTree(profileRoot);
+}
+
 // The invisible benchmark has a small, positive command-line grammar. The
 // existing menu and battle validators still validate the selected mode and
 // battle seed; this prevents unrelated startup options from reaching either
@@ -2137,19 +2145,17 @@ static const char *validateOffscreenBenchmarkArguments(int argc, char *const *ar
 		if (GetEnvironmentVariableA(visualOptions[visualIndex], value, sizeof(value)) != 0 ||
 			GetLastError() != ERROR_ENVVAR_NOT_FOUND) return "visual_capture_conflict";
 	}
-	char profileRoot[MAX_PATH];
-	if (rts::validation::ReadProcessLocalProfileRoot(profileRoot, sizeof(profileRoot)) !=
-		rts::validation::PROCESS_LOCAL_PROFILE_ROOT_VALID ||
-		!rts::rendered_battle::IsNonReparseDirectoryTree(profileRoot))
+	if (!hasIsolatedBenchmarkProfile())
 		return "requires_valid_isolated_profile";
 	return NULL;
 }
 
-static void parseCommandLine(const CommandLineParam* params, int numParams)
+// Debug initialization may reach startup before WinMain. Validate the same
+// tokens we will dispatch before GlobalData can create a live profile directory.
+// The caller owns cmdLine for as long as argv points into it.
+static void prepareCommandLine(std::string &cmdLine, std::vector<char*> &argv)
 {
-	std::vector<char*> argv;
-
-	std::string cmdLine = GetCommandLineA();
+	cmdLine = GetCommandLineA();
 	char *token = nextParam(&cmdLine[0], "\" ");
 	while (token != nullptr)
 	{
@@ -2157,7 +2163,8 @@ static void parseCommandLine(const CommandLineParam* params, int numParams)
 		token = nextParam(nullptr, "\" ");
 	}
 	int argc = argv.size();
-	if (rts::render::IsOffscreenBenchmarkRequested())
+	const bool offscreen = rts::render::IsOffscreenBenchmarkRequested();
+	if (offscreen)
 	{
 		const char *offscreenError = validateOffscreenBenchmarkArguments(
 			argc, argv.empty() ? NULL : &argv[0]);
@@ -2168,6 +2175,25 @@ static void parseCommandLine(const CommandLineParam* params, int numParams)
 			exit(2);
 		}
 	}
+	const char *menuError = NULL;
+	bool menuSupported = false;
+#if RTS_ZEROHOUR && defined(_WIN64)
+	menuSupported = true;
+#endif
+	if (!rts::animated_menu::Configure(argc, argv.empty() ? NULL : &argv[0], menuSupported, &menuError) ||
+		(rts::animated_menu::ProcessOptions().requested && !offscreen && !hasIsolatedBenchmarkProfile()))
+	{
+		rts::animated_menu::ProcessOptions().requested = false;
+		printf("ANIMATED_MENU_BENCHMARK_FAIL reason=%s\n",
+			menuError ? menuError : "requires_valid_isolated_profile");
+		fflush(stdout);
+		exit(2);
+	}
+}
+
+static void parseCommandLine(const CommandLineParam* params, int numParams, std::vector<char*> &argv)
+{
+	int argc = argv.size();
 #if RTS_ZEROHOUR
 	// Validate mode conflicts before either parser pass can mutate startup
 	// state or dispatch a fixture handler. Argument order cannot hide a replay.
@@ -2193,17 +2219,6 @@ static void parseCommandLine(const CommandLineParam* params, int numParams)
 		exit(2);
 	}
 #endif
-	const char *menuError = NULL;
-	bool menuSupported = false;
-#if RTS_ZEROHOUR && defined(_WIN64)
-	menuSupported = true;
-#endif
-	if (!rts::animated_menu::Configure(argc, argv.empty() ? NULL : &argv[0], menuSupported, &menuError))
-	{
-		printf("ANIMATED_MENU_BENCHMARK_FAIL reason=%s\n", menuError);
-		fflush(stdout);
-		exit(2);
-	}
 	const char *renderedBattleError = nullptr;
 	Bool renderedBattleSupported = FALSE;
 #if RTS_ZEROHOUR
@@ -2347,19 +2362,23 @@ void createGlobalData()
 
 void CommandLine::parseCommandLineForStartup()
 {
-	// We need the GlobalData initialized before parsing the command line.
-	// Note that this function is potentially called multiple times and only initializes the first time.
-	createGlobalData();
-
-	if (TheGlobalData->m_commandLineData.m_hasParsedCommandLineForStartup)
+	if (TheGlobalData && TheGlobalData->m_commandLineData.m_hasParsedCommandLineForStartup)
 		return;
+
+	std::string cmdLine;
+	std::vector<char*> argv;
+	prepareCommandLine(cmdLine, argv);
+	createGlobalData();
 	TheWritableGlobalData->m_commandLineData.m_hasParsedCommandLineForStartup = true;
 
-	parseCommandLine(paramsForStartup, ARRAY_SIZE(paramsForStartup));
+	parseCommandLine(paramsForStartup, ARRAY_SIZE(paramsForStartup), argv);
 }
 
 void CommandLine::parseCommandLineForEngineInit()
 {
+	std::string cmdLine;
+	std::vector<char*> argv;
+	prepareCommandLine(cmdLine, argv);
 	createGlobalData();
 
 	DEBUG_ASSERTCRASH(TheGlobalData->m_commandLineData.m_hasParsedCommandLineForStartup,
@@ -2368,5 +2387,5 @@ void CommandLine::parseCommandLineForEngineInit()
 		("parseCommandLineForEngineInit is expected to be called once only\n"));
 	TheWritableGlobalData->m_commandLineData.m_hasParsedCommandLineForEngineInit = true;
 
-	parseCommandLine(paramsForEngineInit, ARRAY_SIZE(paramsForEngineInit));
+	parseCommandLine(paramsForEngineInit, ARRAY_SIZE(paramsForEngineInit), argv);
 }

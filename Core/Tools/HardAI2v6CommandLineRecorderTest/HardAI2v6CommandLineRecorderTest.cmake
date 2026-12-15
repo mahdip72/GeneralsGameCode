@@ -235,14 +235,24 @@ function(_hard_ai_2v6_add_title_test target title test_name)
 
 	foreach(_marker IN ITEMS
 			"char *nextParam(char *newSource, const char *seps)"
+			"static bool hasIsolatedBenchmarkProfile()"
 			"static const char *validateOffscreenBenchmarkArguments(int argc, char *const *argv)"
-			"static void parseCommandLine(const CommandLineParam* params, int numParams)"
+			"static void prepareCommandLine(std::string &cmdLine, std::vector<char*> &argv)"
+			"static void parseCommandLine(const CommandLineParam* params, int numParams, std::vector<char*> &argv)"
 			"void createGlobalData()"
 			"void CommandLine::parseCommandLineForStartup()"
 			"void CommandLine::parseCommandLineForEngineInit()")
 		_hard_ai_2v6_extract_block(_command "${_marker}" FALSE _block)
 		string(APPEND _command_source "\n${_block}\n")
 	endforeach()
+
+	# Exercise a real junction with the same NT mount-point helper as the
+	# profile contract. The CLI fixture owns its directories and cleanup.
+	set(_profile_test "${CMAKE_SOURCE_DIR}/Core/Tools/ValidationProfileRootTest/RenderedBattleBenchmarkOptionsTest.cpp")
+	set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_profile_test}")
+	file(READ "${_profile_test}" _profile_source)
+	_hard_ai_2v6_extract_block(_profile_source "static bool CreateTestJunction(" FALSE _junction)
+	string(APPEND _command_source "\n${_junction}\n")
 
 	# This is exactly the GameMain branch that maps a request to the scenario;
 	# no test-side arm ladder is permitted.
@@ -295,6 +305,6 @@ function(_hard_ai_2v6_add_title_test target title test_name)
 		HARD_AI2V6_RECORDER_WRITER_SOURCE_INC="${_prefix}RecorderWriter.inc"
 		HARD_AI2V6_RECORDER_READER_PARSE_SOURCE_INC="${_prefix}RecorderReader.inc"
 		HARD_AI2V6_RECORDER_READER_APPLY_SOURCE_INC="${_prefix}RecorderApply.inc")
-	add_test(NAME "${test_name}" COMMAND ${target} --hard-ai-2v6-cli-recorder)
+	add_test(NAME "${test_name}" COMMAND ${target} --hard-ai-2v6-cli-recorder "${CMAKE_CURRENT_BINARY_DIR}")
 	set_tests_properties("${test_name}" PROPERTIES TIMEOUT 30)
 endfunction()
