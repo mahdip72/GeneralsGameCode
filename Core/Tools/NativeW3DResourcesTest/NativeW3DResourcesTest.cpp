@@ -3865,6 +3865,26 @@ int TestRawHandlesAcrossFreshBackends()
 		currentBinding.binding == 0 && currentBinding.stride == 0 &&
 		!resources.QueryBufferBinding(currentTexture, currentBinding),
 		"buffer binding rejects same-index stale generations and live textures");
+	NativeW3DBufferBinding foreignBinding;
+	foreignBinding.binding = RENDER_BUFFER_VERTEX;
+	foreignBinding.stride = bufferDescriptor.stride;
+	foreignBinding.authorityFailure = true;
+	bool foreignAccepted = true;
+	std::thread foreignQuery([&]() {
+		foreignAccepted = resources.QueryBufferBinding(currentBuffer, foreignBinding);
+	});
+	foreignQuery.join();
+	result |= Check(!foreignAccepted && !foreignBinding.binding &&
+		!foreignBinding.stride && !foreignBinding.authorityFailure &&
+		resources.QueryBufferBinding(currentBuffer, currentBinding),
+		"foreign binding query clears its output and leaves owner admission intact");
+	secondDevice.shutdown();
+	result |= Check(!resources.QueryBufferBinding(currentBuffer, currentBinding) &&
+		!currentBinding.binding && !currentBinding.stride && !currentBinding.authorityFailure,
+		"current generation still requires a live backend");
+	result |= Check(secondDevice.initialize(RenderDeviceParameters()) == RENDER_RESULT_OK &&
+		resources.QueryBufferBinding(currentBuffer, currentBinding),
+		"binding rechecks the fake backend after readiness returns");
 	result |= Check(staleBuffer.index() == currentBuffer.index() &&
 		staleTexture.index() == currentTexture.index() &&
 		staleBuffer != currentBuffer && staleTexture != currentTexture &&

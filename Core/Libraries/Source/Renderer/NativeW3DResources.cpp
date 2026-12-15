@@ -450,6 +450,24 @@ struct NativeW3DResources::Impl
 	PendingPublicationSlots pendingBuffers;
 	PendingPublicationSlots pendingTextures;
 
+	// Keep scan timing and its stack frame off the ordinary lookup path.
+#if defined(_WIN64) && defined(_MSC_VER)
+	__declspec(noinline)
+#endif
+	const Slot *ScanForHandle(GpuHandle handle) const
+	{
+		rts::frame_timing::Scope lookupScanTiming(
+			rts::frame_timing::RendererResourceLookupScan);
+		for (size_t index = 0; index < slots.size(); ++index)
+		{
+			if (slots[index].handle == handle)
+			{
+				return &slots[index];
+			}
+		}
+		return 0;
+	}
+
 	void InstallHandle(Slot &slot, GpuHandle handle)
 	{
 		// Write only at creation. Cleanup need not maintain this hint because
@@ -2892,6 +2910,19 @@ bool NativeW3DResources::QueryBufferBinding(GpuHandle handle,
 	NativeW3DBufferBinding &binding) const
 {
 	binding = NativeW3DBufferBinding();
+#if defined(_WIN64)
+	// IsOperational checks the accepting owner and both attached pointers.
+	// Find only reads the local table. No wait or callback precedes the
+	// generation check, and the live backend probe still runs last.
+	const NativeW3DRenderState *state = m_impl == 0 ? 0 : m_impl->state;
+	if (state == 0 || !state->IsOperational())
+		return false;
+	const Slot *slot = Find(handle);
+	if (slot == 0 || slot->kind != 1 || slot->retired ||
+		m_impl->stateGeneration != state->m_generation ||
+		!state->m_device->isOperational())
+		return false;
+#else
 	IRenderDevice *device = m_impl == 0 || m_impl->state == 0 ? 0 :
 		m_impl->state->Device();
 	if (device == 0 || !m_impl->state->IsOperational())
@@ -2901,6 +2932,7 @@ bool NativeW3DResources::QueryBufferBinding(GpuHandle handle,
 		m_impl->stateGeneration != m_impl->state->Generation() ||
 		!device->isOperational())
 		return false;
+#endif
 
 	// Owner acquisition and command execution can straddle completion
 	// publication or recovery. Each boundary performs its own live lookup.
@@ -2949,24 +2981,17 @@ const NativeW3DResources::Slot *NativeW3DResources::Find(
 		return 0;
 	}
 	const size_t handleIndex = handle.index();
-	if (handleIndex < m_impl->slotByHandleIndex.size())
+	// Both tables have the same fixed size for the lifetime of Impl.
+	const size_t capacity = m_impl->slotByHandleIndex.size();
+	if (handleIndex < capacity)
 	{
 		const unsigned int hint = m_impl->slotByHandleIndex[handleIndex];
-		if (hint < m_impl->slots.size() && m_impl->slots[hint].handle == handle)
+		if (hint < capacity && m_impl->slots[hint].handle == handle)
 			return &m_impl->slots[hint];
 		if (m_impl->slots[handleIndex].handle == handle)
 			return &m_impl->slots[handleIndex];
 	}
-	rts::frame_timing::Scope lookupScanTiming(
-		rts::frame_timing::RendererResourceLookupScan);
-	for (size_t index = 0; index < m_impl->slots.size(); ++index)
-	{
-		if (m_impl->slots[index].handle == handle)
-		{
-			return &m_impl->slots[index];
-		}
-	}
-	return 0;
+	return m_impl->ScanForHandle(handle);
 }
 
 NativeW3DContentAuthority NativeW3DResources::EffectiveAuthority(
@@ -3328,12 +3353,20 @@ void NativeW3DResources::ReleaseDeferredResourceTable(void *context)
 
 bool NativeW3DResources::IsBoundTo(const NativeW3DRenderer *renderer) const
 {
+#if defined(_WIN64)
+	const NativeW3DRenderState *state = m_impl == 0 ? 0 : m_impl->state;
+	// Recheck the current table generation after the virtual device probe.
+	return state != 0 && renderer != 0 && state == renderer->m_state &&
+		state->IsOperational() && state->m_device->isOperational() &&
+		m_impl->stateGeneration == m_impl->state->Generation();
+#else
 	IRenderDevice *device = m_impl == 0 || m_impl->state == 0 ? 0 :
 		m_impl->state->Device();
 	return m_impl != 0 && m_impl->state != 0 && renderer != 0 &&
 		m_impl->state == renderer->m_state && m_impl->state->IsOperational() &&
 		device != 0 && device->isOperational() &&
 		m_impl->stateGeneration == m_impl->state->Generation();
+#endif
 }
 }
 }
