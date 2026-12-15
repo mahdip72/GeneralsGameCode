@@ -10261,8 +10261,7 @@ try {
     Invoke-Stage5AcceptanceMutationCase {
         param($snapshot)
         Add-Stage5AcceptanceFileSnapshot $snapshot $combinedForgedSource
-        $combinedForgedDocument = Get-Content -LiteralPath $combinedForgedSource -Raw |
-            ConvertFrom-Json
+        $combinedForgedDocument = Read-TestJson $combinedForgedSource
         $combinedForgedDocument.producer = 'installed-runtime-validation-plan-v2'
         Write-JsonDocument $combinedForgedSource $combinedForgedDocument
         Assert-Throws {
@@ -10276,8 +10275,7 @@ try {
     Invoke-Stage5AcceptanceMutationCase {
         param($snapshot)
         Add-Stage5AcceptanceFileSnapshot $snapshot $combinedSingleTitleSource
-        $combinedSingleTitleDocument = Get-Content -LiteralPath $combinedSingleTitleSource -Raw |
-            ConvertFrom-Json
+        $combinedSingleTitleDocument = Read-TestJson $combinedSingleTitleSource
         $combinedSingleTitleDocument.title = 'Generals'
         Write-JsonDocument $combinedSingleTitleSource $combinedSingleTitleDocument
         Assert-Throws {
@@ -10291,8 +10289,7 @@ try {
     Invoke-Stage5AcceptanceMutationCase {
         param($snapshot)
         Add-Stage5AcceptanceFileSnapshot $snapshot $combinedStaleSource
-        $combinedStaleDocument = Get-Content -LiteralPath $combinedStaleSource -Raw |
-            ConvertFrom-Json
+        $combinedStaleDocument = Read-TestJson $combinedStaleSource
         $combinedStaleDocument.sourceCommit = 'B' * 40
         Write-JsonDocument $combinedStaleSource $combinedStaleDocument
         Assert-Throws {
@@ -10310,8 +10307,7 @@ try {
         'combined-source-receipts\Generals\validation-results-receipt.json'
     $combinedNonceZeroHourSource = Join-Path $combinedProducerRoot `
         'combined-source-receipts\ZeroHour\validation-results-receipt.json'
-    $combinedNonceZeroHourOriginal = Get-Content -LiteralPath $combinedNonceZeroHourSource -Raw |
-        ConvertFrom-Json
+    $combinedNonceZeroHourOriginal = Read-TestJson $combinedNonceZeroHourSource
     $combinedNonceNativeReference = $combinedNonceZeroHourOriginal.provenance.children[0].nativeReceipt
     $combinedNonceNativePath = Join-Path (Split-Path -Parent $combinedNonceZeroHourSource) `
         ([string]$combinedNonceNativeReference.path)
@@ -10319,17 +10315,14 @@ try {
         param($snapshot)
         Add-Stage5AcceptanceFileSnapshot $snapshot $combinedNonceZeroHourSource
         Add-Stage5AcceptanceFileSnapshot $snapshot $combinedNonceNativePath
-        $combinedNonceGeneralsDocument = Get-Content -LiteralPath $combinedNonceGeneralsSource -Raw |
-            ConvertFrom-Json
-        $combinedNonceZeroHourDocument = Get-Content -LiteralPath $combinedNonceZeroHourSource -Raw |
-            ConvertFrom-Json
+        $combinedNonceGeneralsDocument = Read-TestJson $combinedNonceGeneralsSource
+        $combinedNonceZeroHourDocument = Read-TestJson $combinedNonceZeroHourSource
         $combinedNonceZeroHourDocument.runNonce = $combinedNonceGeneralsDocument.runNonce
         $combinedNonceZeroHourDocument.provenance.children[0].runNonce =
             $combinedNonceGeneralsDocument.runNonce
         $combinedNonceNativeReference =
             $combinedNonceZeroHourDocument.provenance.children[0].nativeReceipt
-        $combinedNonceNativeDocument = Get-Content -LiteralPath $combinedNonceNativePath -Raw |
-            ConvertFrom-Json
+        $combinedNonceNativeDocument = Read-TestJson $combinedNonceNativePath
         $combinedNonceNativeDocument.runNonce = $combinedNonceGeneralsDocument.runNonce
         Write-JsonDocument $combinedNonceNativePath $combinedNonceNativeDocument
         $combinedNonceNativeReference.runNonce = $combinedNonceGeneralsDocument.runNonce
@@ -10362,12 +10355,12 @@ try {
                     'replay-results-receipt.json', 'ai-results-receipt.json')) {
                 $receiptPath = Join-Path $receiptDirectory $receiptName
                 $receiptDocuments[$receiptName] =
-                    Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
+                    Read-TestJson $receiptPath
             }
             $sourceDocument = $receiptDocuments['validation-results-receipt.json']
             $nativeReference = $sourceDocument.provenance.children[0].nativeReceipt
             $nativePath = Join-Path $receiptDirectory ([string]$nativeReference.path)
-            $nativeDocument = Get-Content -LiteralPath $nativePath -Raw | ConvertFrom-Json
+            $nativeDocument = Read-TestJson $nativePath
             $nativeReceiptAbsolute = [IO.Path]::GetFullPath($nativePath)
             if ($Mode -eq 'absolute' -or $Mode -eq 'upload-rebase') {
                 $nativeDocument.provenance.receiptPath = if ($Mode -eq 'upload-rebase') {
@@ -10421,7 +10414,7 @@ try {
             }
             $resultsPath = Join-Path $receiptDirectory 'validation-results.json'
             Add-Stage5AcceptanceFileSnapshot $Snapshot $resultsPath
-            $resultsDocument = Get-Content -LiteralPath $resultsPath -Raw | ConvertFrom-Json
+            $resultsDocument = Read-TestJson $resultsPath
             foreach ($result in @($resultsDocument)) {
                 if ($null -ne $result.executionProvenance -and
                     $null -ne $result.executionProvenance.nativeReceipt -and
@@ -11961,7 +11954,7 @@ try {
         $sourceCommit $artifactSetHash $artifactTestHashes['zerohour-executable']
 
     $versionOneScalingPath = Join-Path $attachmentRoot 'scaling-version-one.json'
-    $versionOneScaling = Get-Content -LiteralPath $scalingManifest -Raw | ConvertFrom-Json
+    $versionOneScaling = Read-TestJson $scalingManifest
     $versionOneScaling.schemaVersion = 1
     Write-JsonDocument $versionOneScalingPath $versionOneScaling
     Assert-Throws {
@@ -11971,7 +11964,7 @@ try {
         'authoritative scaling evidence rejects the superseded schema-v1 envelope'
 
     $missingScalingPath = Join-Path $attachmentRoot 'scaling-missing-fixture.json'
-    $missingScaling = Get-Content -LiteralPath $scalingManifest -Raw | ConvertFrom-Json
+    $missingScaling = Read-TestJson $scalingManifest
     $missingScaling.fixtures = @($missingScaling.fixtures | Select-Object -First 3)
     Write-JsonDocument $missingScalingPath $missingScaling
     Assert-Throws {
@@ -11981,7 +11974,7 @@ try {
         'scaling evidence rejects a missing realistic fixture'
 
     $tamperedScalingPath = Join-Path $attachmentRoot 'scaling-tampered-kernel.json'
-    $tamperedScaling = Get-Content -LiteralPath $scalingManifest -Raw | ConvertFrom-Json
+    $tamperedScaling = Read-TestJson $scalingManifest
     $tamperedScaling.kernelTimings[0].totalParallelMilliseconds = 5.0
     Write-JsonDocument $tamperedScalingPath $tamperedScaling
     Assert-Throws {
@@ -11991,10 +11984,14 @@ try {
         'scaling evidence rejects tampered aggregate kernel timing'
 
     $forgedScalingPath = Join-Path $attachmentRoot 'scaling-forged-summary.json'
-    $forgedScaling = Get-Content -LiteralPath $scalingManifest -Raw | ConvertFrom-Json
-    $forgedScaling.fixtures[0].stage5OneWorkerMilliseconds = 1010.0
-    $forgedScaling.fixtures[0].oneWorkerRegressionRatio = 1.01
-    $forgedScaling.fixtures[0].eightPhysicalCoreSpeedup = 2.02
+    $forgedScaling = Read-TestJson $scalingManifest
+    # Keep the forged ratios self-consistent so only the raw medians expose the change.
+    $forgedFixture = $forgedScaling.fixtures[0]
+    $forgedFixture.oneWorkerRegressionRatio = 1.01
+    $forgedFixture.stage5OneWorkerMilliseconds =
+        $forgedFixture.stage3OneWorkerMilliseconds * $forgedFixture.oneWorkerRegressionRatio
+    $forgedFixture.eightPhysicalCoreSpeedup =
+        $forgedFixture.stage5OneWorkerMilliseconds / $forgedFixture.eightPhysicalCoreMilliseconds
     Write-JsonDocument $forgedScalingPath $forgedScaling
     Assert-Throws {
         Read-Stage5PerformanceScalingEvidence -Path $forgedScalingPath `
@@ -12003,7 +12000,7 @@ try {
         'internally consistent forged summary cannot replace installed raw samples'
 
     $forgedCommandPath = Join-Path $attachmentRoot 'scaling-forged-command.json'
-    $forgedCommand = Get-Content -LiteralPath $scalingManifest -Raw | ConvertFrom-Json
+    $forgedCommand = Read-TestJson $scalingManifest
     $canonicalRawPath = Join-Path $attachmentRoot $forgedCommand.rawSampleManifest.path
     $canonicalClosureRoot = Split-Path -Parent $canonicalRawPath
     $forgedClosureLeaf = 'scaling-forged-command.authoritative'
@@ -12013,7 +12010,7 @@ try {
         -Destination $forgedClosureRoot -Recurse
     $forgedRawPath = Join-Path $forgedClosureRoot `
         'Stage5PerformanceScalingRawSamples.json'
-    $forgedRaw = Get-Content -LiteralPath $canonicalRawPath -Raw | ConvertFrom-Json
+    $forgedRaw = Read-TestJson $canonicalRawPath
     $forgedRaw.fixtureSamples[0].commandLine += ' -repeat 0'
     Write-JsonDocument $forgedRawPath $forgedRaw
     $forgedCommand.rawSampleManifest.path =
@@ -12027,7 +12024,7 @@ try {
         'raw scaling samples reject a forged unsupported executable command'
 
     $logicalOnlyScalingPath = Join-Path $attachmentRoot 'scaling-logical-only.json'
-    $logicalOnlyScaling = Get-Content -LiteralPath $scalingManifest -Raw | ConvertFrom-Json
+    $logicalOnlyScaling = Read-TestJson $scalingManifest
     $logicalOnlyScaling.selectedLanes[1].selectedDistinctPhysicalCores = 4
     Write-JsonDocument $logicalOnlyScalingPath $logicalOnlyScaling
     Assert-Throws {
@@ -12037,7 +12034,7 @@ try {
         'scaling evidence rejects eight logical workers backed by only four physical cores'
 
     $tamperedAmdahlPath = Join-Path $attachmentRoot 'scaling-tampered-amdahl.json'
-    $tamperedAmdahl = Get-Content -LiteralPath $scalingManifest -Raw | ConvertFrom-Json
+    $tamperedAmdahl = Read-TestJson $scalingManifest
     $tamperedAmdahl.amdahl.serialFraction = 0.1
     Write-JsonDocument $tamperedAmdahlPath $tamperedAmdahl
     Assert-Throws {
@@ -12055,7 +12052,7 @@ try {
         'scaling evidence rejects a Stage 3 regression baseline with a different independent hash'
 
     $staleCohortPath = Join-Path $attachmentRoot 'scaling-stale-cohort.json'
-    $staleCohort = Get-Content -LiteralPath $scalingManifest -Raw | ConvertFrom-Json
+    $staleCohort = Read-TestJson $scalingManifest
     $staleCohort.cohortNonce = '87654321-4321-4abc-8def-123456789abc'
     Write-JsonDocument $staleCohortPath $staleCohort
     Assert-Throws {
