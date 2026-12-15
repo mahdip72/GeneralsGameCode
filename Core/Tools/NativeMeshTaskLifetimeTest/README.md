@@ -22,9 +22,7 @@ The mock failure is an owner boundary result, not GPU failure injection. This te
 does not qualify backend draw execution, pixel parity, performance or the general
 native owner recovery state machine. Other native tests cover those contracts.
 
-Root-owned RED qualification may extract from a frozen pre-fix source tree by
-passing `-MeshSourceRoot` to ExtractMethods.ps1, preserving the current harness.
-Normal CMake never sets that option or relies on historical Git refs. RED must
-fail the reference/visibility/retained-list assertions; GREEN must pass against
-current production source. This is an executable failure-path test, not a regex
-assertion that certain cleanup statements appear in source.
+To test the regression against an older source tree, pass
+`-MeshSourceRoot` to `ExtractMethods.ps1`. Keep the harness unchanged and confirm
+that the original implementation fails the expected reference, visibility,
+or retained-list checks. Normal CMake builds always test the current source.

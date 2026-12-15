@@ -1,18 +1,20 @@
 # Rendering benchmark analyzer
 
-This standalone Python package analyzes completed rendered-battle runs. It reads captured evidence and emits JSON; it does not launch the game or alter run data.
+This Python package reads benchmark captures and produces JSON reports for rendered battles and offscreen menu runs. It leaves the captured data unchanged.
 
-The Source39 update binds only `mechanized_512` to the prospective R2 Mechanized Arena map while retaining layout schema 2. No live 512-unit cohort qualifies this map; the previous Iron Dragon attempt created zero units and is unusable. The other five named R2 profiles and legacy/default retain their existing map behavior.
+The `mechanized_512` profile uses R2 Mechanized Arena. The other five named profiles and the default workload use Fortress.
 
 ## Files and runtime
 
-The package contains exactly three files:
+The package includes:
 
 - `analyze_r1.py` parses per-run evidence and compares replicate groups.
 - `test_analyze_r1.py` contains synthetic parser and comparison checks.
+- `analyze_offscreen.py` analyzes native offscreen timing and phase markers.
+- `test_analyze_offscreen.py` contains synthetic offscreen analyzer checks.
 - `README.md` documents usage, evidence requirements, and interpretation limits.
 
-The analyzer and tests use only the Python standard library. Use CPython 3.12 for the documented workflow. The original 70-test run recorded CPython 3.12, but its exact patch version was not recorded. No third-party packages, game build tools, or GPU tools are needed to run the parser tests.
+Use CPython 3.12. The analyzers and their tests use the Python standard library.
 
 ## Usage
 
@@ -30,6 +32,74 @@ python -m unittest -v test_analyze_r1.py
 ```
 
 The synthetic tests check parser behavior and do not measure game performance. They create disposable fixtures in Python's default temporary directory. To choose another location, set TEMP, TMP and TMPDIR for the test process to the same writable directory and verify the resolved tempfile location before running the suite.
+
+## Invisible offscreen benchmark
+
+This benchmark runs a 64-bit Zero Hour build with the native hardware D3D11 renderer, a hidden window, and a 1920×1080 offscreen render target. Start after any existing game or headless replay has exited. Use the installed profile launcher for a runtime containing the candidate, its assets, `launcher.exe`, and `launcher.lcf`. Ensure the installation path resolves to that runtime.
+
+For each run, create fresh, writable profile and timing directories. Set the profile value to the complete isolated profile directory, using an existing absolute drive path without reparse-point components. Stage the test `Options.ini` in that profile and keep settings consistent between runs. Set `FPSLimit = no` there for an uncapped menu. Use a dedicated shell to scope the environment settings to the benchmark. Substitute the absolute paths and run one launcher command.
+
+```powershell
+$runtime = 'INSTALLED_ZERO_HOUR_DIRECTORY'
+$env:RTS_STAGE5_VALIDATION_PROFILE_ROOT = 'ABSOLUTE_PROFILE_DIRECTORY'
+$env:RTS_PRESENT_FRAME_TIMING_DIR = 'ABSOLUTE_TIMING_DIRECTORY'
+$env:GGC_BENCHMARK_OFFSCREEN = '1'
+$env:GGC_PROFILE_LAUNCH_WAIT = '1'
+Remove-Item Env:GGC_BENCHMARK_OFFSCREEN_CAPTURE, Env:GGC_BENCHMARK_OFFSCREEN_CAPTURE_FRAME, Env:GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC -ErrorAction SilentlyContinue
+Remove-Item Env:RTS_RENDER_VISUAL_CAPTURE_SAMPLES, Env:RTS_RENDERED_BATTLE_VISUAL_CAPTURE -ErrorAction SilentlyContinue
+
+# Choose menu:
+& (Join-Path $runtime 'Run_GeneralsGameCode_Profile.cmd') -win -nologo -xres 1920 -yres 1080 -runAnimatedMenuBenchmark -renderer d3d11
+
+# Or choose battle, using a fresh profile and timing directory:
+& (Join-Path $runtime 'Run_GeneralsGameCode_Profile.cmd') -win -nologo -xres 1920 -yres 1080 -runRenderedBattleBenchmark 637808953 -renderer d3d11
+```
+
+Use `launcher.lcf` for the game executable and pass the benchmark options once. Offscreen mode requires the explicit `-win`, `-nologo`, D3D11, and 1920×1080 arguments and exactly one benchmark mode. For battle, leave `RTS_RENDERED_BATTLE_PROFILE` unset for the legacy fixture or use one exact profile from the table below. Use the designated arena map for `mechanized_512`. The menu has a 20-second warmup and 30-second measurement after shell readiness. Battle uses 150 warmup and 450 measured logic advances. Both write QPC phase markers.
+
+Record the game process ID and exit code. While the game runs, use a second PowerShell window to retain its process handle and wait for exit.
+
+```powershell
+$game = Get-Process -Name generalszh -ErrorAction Stop
+$null = $game.Handle
+$game.WaitForExit()
+$game | Select-Object Id, ExitCode
+```
+
+After exit code 0, retain the published `offscreen-frame-timing-*.csv` from the timing directory and the matching native phase and frame integrity files from the isolated profile. The menu writes `AnimatedMenuBenchmark-markers-<PID>.csv`, the battle writes `RenderedBattleDiagnostic-<PID>-<nonce>.txt`, and both write `RenderFrameIntegrity-<PID>.csv`. Keep the original filenames and process-exit evidence. Analyze from the repository root. By default the analyzer looks for the integrity receipt beside the phase file.
+
+```powershell
+python -B tools/rendering-benchmark/analyze_offscreen.py TIMING_CSV PHASE_LOG
+
+# If the integrity receipt has been relocated:
+python -B tools/rendering-benchmark/analyze_offscreen.py TIMING_CSV PHASE_LOG --integrity-csv INTEGRITY_CSV
+```
+
+The required integrity receipt must match the phase and timing process ID and declare `mode=offscreen`. Its `requested`, `submitted`, `terminal`, and `successful` counts must agree with one another and with the full timing capture's submitted-frame count. `failed_begins` must be zero. Whole-run totals include warmup, measurement, and shutdown. A missing, malformed, mismatched, or failed receipt invalidates the run.
+
+The analyzer identifies menu or battle by the original native marker filename, validates its phase markers and selects the complete measured QPC interval. It independently counts `submission` and `gpu_completion_observation` timestamps in `[begin_qpc, stop_qpc)`. For each stream it reports rate, leading and trailing gaps, maximum internal gap, nearest-rank `interframe_gap_p50_ms`, `interframe_gap_p95_ms`, and `interframe_gap_p99_ms`, plus `interframe_gaps_over_100ms` and `interframe_gaps_over_250ms`. These counts use strictly greater thresholds. The original pacing gate remains: an empty stream or any leading, trailing, or internal gap over 500 ms invalidates pacing.
+
+JSON reports `pacing_valid` and `pacing_issues` separately from `frame_integrity`, which contains its own `valid`, `issues`, and `receipt`. Overall `valid` requires both to pass. A complete receipt can accompany a pacing stall. When the phase and timing files are structurally readable, pacing metrics can remain available to diagnose an invalid integrity receipt or pacing failure. Exit code `0` indicates valid numeric 1080p evidence under the analyzer's checks. Exit code `1` indicates invalid evidence. Exit code `2` indicates command-line misuse. Check the game's exit code and native failure output independently. The analyzer checks the recorded phase, timing, and integrity data for one run.
+
+The CPU submission timestamp is taken immediately before ending and flushing a D3D11 event query. The completion timestamp records when the render owner observes that query finish, which can lag the GPU event. The offscreen CSV defines both event streams even when legacy battle markers carry `fps_source=present_trace`. Native Present timings belong to the separate `analyze_r1.py` workflow below.
+
+For a separate visual diagnostic, use fresh profile and timing directories and the same launcher command. To capture by one-based offscreen submission ordinal, set `GGC_BENCHMARK_OFFSCREEN_CAPTURE=1`, set `GGC_BENCHMARK_OFFSCREEN_CAPTURE_FRAME` to a positive ordinal, and leave `GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC` unset. The readback writes `offscreen-frame-<PID>-<ordinal>.bmp` in the timing directory for visual inspection.
+
+For a battle-only diagnostic selected by simulation tick instead, use the same isolated setup and set the three capture variables before running the battle command above:
+
+```powershell
+$env:GGC_BENCHMARK_OFFSCREEN_CAPTURE = '1'
+$env:GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC = '1'
+$env:GGC_BENCHMARK_OFFSCREEN_CAPTURE_FRAME = '425'
+```
+
+Here `425` selects the first submitted render frame at that positive simulation tick. The screenshot is `offscreen-frame-<PID>-425.bmp` in the timing directory. These captures are separate visual runs and do not publish numeric timing CSV. For a numerical run, unset all three capture variables as shown in the setup above.
+
+For the synthetic offscreen analyzer suite, change into `tools/rendering-benchmark` and run:
+
+```powershell
+python -B -m unittest -v test_analyze_offscreen.py
+```
 
 ## Evidence and qualification
 
@@ -105,49 +175,20 @@ Comparison JSON exposes `data_comparable`. The legacy `accepted` field remains a
 
 The parser tests and package layout are portable, but captured runs retain their original Windows absolute-path provenance. Receipts refer to exact game and launcher binaries at their captured paths, and analysis verifies current files against recorded hashes and settings such as the profile's Options.ini. Preserve each executable as an immutable binary with its original absolute path and SHA-256. A receipt folder alone is insufficient for replaying analysis elsewhere; do not rewrite receipt paths to make a run appear portable. This analyzer does not bind captured binaries to a source commit or build manifest. The controller, game, window helper, and captured evidence producers are not included in this package.
 
-## Validation record
+## R2 Mechanized Arena identity
 
-Before the launcher-configuration comparison fix, the portable copy's 70-test synthetic suite passed in 0.666 seconds on CPython 3.12.10 (64-bit Windows) on 2026-10-04. Python ran with bytecode output disabled and the temporary-directory location verified. The tested analyzer and test hashes at that point were `0A080F250E148EF891DD0DBE02321F8C628D4334E4CC9A72AA40008763E70E65` and `825DD8A2592737957449E38FF7446708A4888E045C4CD9FCDC0FB37331F4BB8D`; the test log SHA-256 was `FAE8FE02C6112EBE3553A4B1713DEDC4420DFAD58595C8B530B06C3E7261C80C`. Earlier source-package 70-test results remain historical.
-
-After adding six launcher-configuration regressions, all 76 tests passed in 0.362 seconds on the same Python runtime on 2026-10-04 at 13:06 UTC. Bytecode output was disabled and the temporary-directory location verified. The tested analyzer and test hashes were `511C2DBB0E035A34A873A04A4E5E38CF074B1539634A8CA5320A973DAEB3394E` and `6ABCFD544F195349D1459E405143964A6A2C6336BCDFF87CFAB5D258E541BF6A`; the retained test log SHA-256 is `1D0BAF1DF8AB83F75CF4AD88B1BCBE097B0481FF2EBF2C1D1421438E3D3E29BD`.
-
-Strict integer validation added two regression tests covering JSON exit/PID values and CSV footer-count/QPC values. Those intermediate 78-test files were not separately executed; the 76/76 result above applies to the earlier hashes only.
-
-Multipage capture adds 18 regressions, and strict JSON-only integer and positive process identity validation adds three more. All 99 synthetic tests passed in 0.779 seconds on CPython 3.12.10 (64-bit Windows), completing on 2026-10-04 at 15:32:10 UTC with native process exit code 0. Python used `-B`; the disposable temporary-directory location was verified, and process affinity `0xFFF` was applied and restored with both checks verified. All three package hashes matched before and after execution: analyzer `48F4016F8F23173ACC7DCB9F269D51B0C78990B17FBCF8724D17010798F7E251`, tests `D1F9076A5E3B7560277A763C0A71993F0EDF2DFEA42C914A0A23BBBD59AB3A3E`, and tested README `7C398B6115548D36A90248DD86CB147A2568172B1C5B67DD87BADF5757044BC9`. The retained receipt is `portable-analyzer-tests-03-01d4f3b206ac4870b78f773337834801.json`; its log is `portable-analyzer-tests-03-01d4f3b206ac4870b78f773337834801.log`, SHA-256 `D4E73CC72093CEF4E8623853B28F9D59AAFFD63C25F0A1CC641708F9F294CAAB`. The README validation record was updated separately after that execution; subsequent analyzer/test edits are identified below. Historical passes above apply only to their recorded hashes.
-
-No test result or comparison output here qualifies a game runtime or accepts a stage.
-
-The visual-only refusal change added four regressions. Its 103-test suite subsequently passed on CPython 3.12.10 (64-bit Windows), completing on 2026-10-04 at 18:29:04 UTC with native process exit code 0. The receipt `portable-analyzer-tests-03-0d8f670eefe44aaa9a13a88545219114.json` records matching before/after analyzer `DC66759C0482EBE7BF994A9D15CE3D5843F3F57B9CFB0C8755C3E05F9D41A934`, tests `311391E71E89E3D8C1ECE17D36D8F017E2AF4950C93C016FD5B8CC4BAE51DF5E`, and README `B7BABA0CB243B447EB4628B1A6A423D705981FC2F48863BC91C46FC67D2504DD`. Its retained log SHA-256 is `F1524E17EB8410C2651B0633120F5A17329158CC7C1FF724FC0E2CFA19BE36FB`.
-
-Mandatory controller identity and bounded window sampling add eight regression methods, preserving all 103 methods above. All 111 tests passed in 0.943 seconds on CPython 3.12.10 (64-bit Windows), completing on 2026-10-04 at 19:24:31 UTC with exit code 0. Receipt `portable-analyzer-tests-03-c31589c7de964cf6ae76464164d1bfe2.json`, SHA-256 `594BB71E488555451DB1E1AB0DB213E185DC82E4A74068C123135D2B8DE822C4`, binds analyzer `3AF11047D535609FD4A79F1F63125020A3A45A5EAF21BD29ED3B0702D863E822` and tests `50C7F4DC1FF7B300C1E72D79C214F6B4396ACCD18819DD9779D15513556BBA22`, unchanged before and after execution. Log SHA-256 is `DE97B867FD4B4177CF691CBC61EF72E3C922A17A68C4E2793155536060294B77`. The reused helper did not capture the unittest process PID/start time; synchronous completion, exit code and the subsequent absence check are recorded. This README was updated afterward. Historical passes apply only to their recorded hashes; no existing run or numerical comparison was reassessed for the stricter contract.
-
-
-Mandatory fixture seed and BEGIN/START map linkage add five regression methods, retaining all 111 historical methods and bringing the static method count to 116. The recorded 111-test pass applies only to its historical hashes.
-
-Strict START seed and native per-faction roster checks add two further regressions, preserving all 116 methods and bringing the current static method count to 118. The synthetic completed fixture now uses the native START seed and template/count mix. All 118 tests passed in 1.193 seconds on CPython 3.12.10 (64-bit Windows) on 2026-10-04 at 20:23:59 UTC, with exit code 0. Receipt `portable-analyzer-tests-04-1ef084ed14d043478fb50b15557b0d5c.json`, SHA-256 `75D922CFB04A4F2E1A21F70D1646EF0FD0A5B8F7F1310BB969FDF0DB1285130F`, binds analyzer `A2A6AC0EC70843F5C8C3A8F37FCC7E316C7263E2C4C03B72BAC7FFC491202224` and tests `88C63749EF8D037998A7718C6F36E047186601CC245F42642F93A2905E1DB810`, unchanged before and after execution. Log SHA-256 is `3F58E6DDE793A589C46C169966A1952BF23AA0CDCE2498B337749BFD65373CED`. Affinity restoration and the subsequent absence check are recorded; the reused helper did not capture the unittest process PID/start time. This README was updated afterward. No runtime or numerical comparison was qualified by the suite.
-
-
-Historical Source32 compact-layout work started from a pinned Source31 analyzer with 140 `test_` methods and added nine layout acceptance/falsification tests, for 149 total. That proposal's CPython 3.12 `-B` suite and log are historical inputs; they do not validate the current package. These tests are synthetic and establish no game, map-feasibility, native, or performance result. The 118-test result above also remains historical and applies only to its recorded hashes.
-
-Source31's ME512 placement used grid spacing 64, diagonal offset 32 and player bands 256. The earlier Source32 proposal defined a compact-layout fixture identity without reinterpreting Source31 runs. Other five profile geometries remained unchanged. Planner diagnostics retained the first eight arena details and terminal detail, with an explicit omitted-detail count and full aggregate operation counts.
-
-## Source39 prospective R2 Mechanized Arena identity
-
-The Source39 update changes the fixed map/workload identity for `mechanized_512` only. It retains layout contract `ggc.r2.rendered-battle.layout.mechanized-512.rect16x4.v2`, layout schema 2, placement schema 9, search schema `mechanized512_rect16x4_refined10_mapwide100x104_local9_mrv_v9`, and the existing rect16x4 geometry. The ME512 map contract is `ggc.r2.rendered-battle.map.mechanized-512.r2-arena.v1`; the workload contract is `ggc.r2.rendered-battle.workload.mechanized-512.rect16x4.r2-arena.v4`.
+The `mechanized_512` profile requires layout contract `ggc.r2.rendered-battle.layout.mechanized-512.rect16x4.v2`, layout schema 2, placement schema 9, search schema `mechanized512_rect16x4_refined10_mapwide100x104_local9_mrv_v9`, and the existing rect16x4 geometry. The ME512 map contract is `ggc.r2.rendered-battle.map.mechanized-512.r2-arena.v1`. The workload contract is `ggc.r2.rendered-battle.workload.mechanized-512.rect16x4.r2-arena.v4`.
 
 The analyzer requires BEGIN `map=R2_Mechanized_Arena`, START the relative path `Maps\R2 Mechanized Arena\R2 Mechanized Arena.map`, and the fixed preflight marker values CRC `B5AAEB44` and size `3021429`. It records expected fixture map payload SHA-256 `D2A2FD87763C92BECA4CB081BC6DF57EF5918CB63626452C70CBC8BE6DB8444A` and `MapsZH.big` SHA-256 `63474BA13A64E098B74EA4C509686E0353EC08D41C83AF01EC6559D2208DD528` as expected metadata; those hashes are not observed from runtime markers. The analyzer validates the recorded marker identity and does not hash runtime map bytes.
 
 The map gate remains specific to ME512. The other five named R2 profiles and legacy/default retain their existing Fortress BEGIN/START and CRC/size behavior. Seed, roster and unit order, geometry and placement/search versions, phase and Present/GPU failure gates, and comparison identity checks remain unchanged. The parser does not add a general map override or relax acceptance.
 
-The former Iron Dragon ME512 identity is stale. Its attempted fixture created zero units and is not usable; the parser has regressions that reject both its complete marker tuple and each old map/workload field. R2 Mechanized Arena remains prospective: offline asset metadata and synthetic parser tests do not prove live map feasibility, full-roster placement, combat, renderer benefit, or benchmark acceptance. A fresh matched baseline/candidate cohort must satisfy all existing gates before performance can be evaluated.
+The analyzer rejects the older Iron Dragon map and workload identifiers. Validate placement, combat activity, and the full roster in fresh, matched captures before comparing performance.
 
-The Source39 update binds the ME512 game-source map descriptor and producer markers, their native contract test, the analyzer, synthetic tests, and this documentation to the new fixture identity. The other five profiles, ordinary startup, renderer implementation, and qualification gates remain unchanged. The suite result below applies only to the parser package.
+## Parser tests
 
-To run the synthetic suite in a repository checkout, change to
-`tools/rendering-benchmark/` and run:
+Run both suites from `tools/rendering-benchmark/`. Synthetic tests cover input validation and comparisons. Game performance and frame integrity require runtime evidence.
 
 ```powershell
-python -B -m unittest -v test_analyze_r1.py
+python -B -m unittest -v test_analyze_r1.py test_analyze_offscreen.py
 ```
-
-The Source39 private copy passed all 152 synthetic tests on CPython 3.12.10 (64-bit Windows) on 2026-10-14. The suite ran with `-B`, one-CPU affinity mask `0x1`, a task-owned temporary root, exit code 0, and captured output closed after process exit. Exact source/worktree before and proposal after hashes plus the test log hash are recorded in the private pin manifest and test receipt. This parser suite does not establish live R2 Mechanized Arena feasibility or accept a benchmark cohort.
