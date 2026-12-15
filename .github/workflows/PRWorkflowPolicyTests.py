@@ -317,6 +317,59 @@ class WorkflowMutationTests(unittest.TestCase):
                                **{'continue-on-error': True}),
             'fail the build lane')
 
+    def test_validation_scratch_check_is_conditional(self):
+        def change_scratch(workflow):
+            steps = workflow['jobs']['build']['steps']
+            step = next(s for s in steps
+                        if s.get('name') == 'Check the validation scratch directory before CTest')
+            if change is None:
+                steps.remove(step)
+            else:
+                step.update(change)
+
+        for change in (None, {'if': 'inputs.extras'}, {'if': False}, {'continue-on-error': True}):
+            with self.subTest(change=change):
+                self.reject_reusable(change_scratch, 'validation scratch checks')
+
+    def test_focused_ctest_execution_cannot_be_skipped(self):
+        def change_execution(workflow):
+            step = next(s for s in workflow['jobs']['build']['steps']
+                        if s.get('name', '').startswith('Run Core extras tests '))
+            step.update(change)
+
+        for change in ({'if': False}, {'shell': 'cmd'}, {'continue-on-error': True},
+                       {'working-directory': 'different-root'}, {'env': {'CTEST_PARALLEL_LEVEL': '0'}}):
+            with self.subTest(change=change):
+                self.reject_reusable(change_execution, 'CTest')
+        for change in ({'continue-on-error': True}, {'if': False}):
+            with self.subTest(job_change=change):
+                self.reject_reusable(lambda r: r['jobs']['build'].update(change), 'reusable build job')
+
+        def insert_step(workflow):
+            steps = workflow['jobs']['build']['steps']
+            guard = next(s for s in steps if s.get('name') == 'Verify focused CTest inventory')
+            steps.insert(steps.index(guard) + 1, {'run': 'echo inserted'})
+
+        self.reject_reusable(insert_step, 'immediately precede')
+
+    def test_focused_ctest_execution_must_propagate_failures(self):
+        def alter_execution(workflow):
+            step = next(s for s in workflow['jobs']['build']['steps']
+                        if s.get('name', '').startswith('Run Core extras tests '))
+            self.assertIn(source, step['run'])
+            step['run'] = step['run'].replace(source, replacement)
+
+        for source, replacement in (
+            ('& ctest @arguments', 'exit 0\n& ctest @arguments'),
+            ('& ctest @arguments', '# & ctest @arguments'),
+            ('& ctest @arguments', '$arguments = @()\n& ctest @arguments'),
+            ('$ctestExitCode = $LASTEXITCODE', '$ctestExitCode = 0'),
+            ('exit $ctestExitCode', 'exit 0'),
+            ("'--no-tests=error'", "'--no-tests=ignore'"),
+        ):
+            with self.subTest(replacement=replacement):
+                self.reject_reusable(alter_execution, 'propagate its exit status')
+
     def test_focused_ctest_gate_captures_exit_before_policy_cli(self):
         def move_capture_after_cli(reusable):
             step = next(step for step in reusable['jobs']['build']['steps']

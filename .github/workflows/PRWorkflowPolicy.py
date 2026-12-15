@@ -267,7 +267,10 @@ def validate_retained_authoring_matrices(extended):
 
 
 def validate_focused_ctest_gate(reusable):
-    steps = reusable.get('jobs', {}).get('build', {}).get('steps', [])
+    build = reusable.get('jobs', {}).get('build', {})
+    require('continue-on-error' not in build and 'if' not in build,
+            'the reusable build job must run and fail on CTest errors')
+    steps = build.get('steps', [])
     gates = [(index, step) for index, step in enumerate(steps)
              if step.get('name') == 'Verify focused CTest inventory']
     ctest_runs = [(index, step) for index, step in enumerate(steps)
@@ -276,7 +279,8 @@ def validate_focused_ctest_gate(reusable):
     require(len(ctest_runs) == 1, 'exactly one Core extras CTest step is required')
     gate_index, gate = gates[0]
     ctest_index, ctest_step = ctest_runs[0]
-    require(gate_index < ctest_index, 'configured CTest inventory guard must precede focused CTest')
+    require(gate_index + 1 == ctest_index,
+            'configured CTest inventory guard must immediately precede focused CTest')
     require(gate.get('if') == "inputs.focused_test_regex != ''" and gate.get('shell') == 'pwsh',
             'configured CTest inventory guard must run only for focused test lanes')
     require('continue-on-error' not in gate and 'continue-on-error' not in ctest_step,
@@ -295,12 +299,49 @@ def validate_focused_ctest_gate(reusable):
     run_lines = tuple(line.strip() for line in run.splitlines() if line.strip())
     require(run_lines == expected_run,
             'configured CTest inventory gate must preserve the exact fail-closed command sequence')
-    ctest_run = ctest_step.get('run', '')
-    require("$configuration = if ('${{ inputs.preset }}' -match 'debug|asan') { 'Debug' } else { 'Release' }" in ctest_run and
-            "$arguments += @('-C', $configuration)" in ctest_run and
-            "$arguments += @('-R', '${{ inputs.focused_test_regex }}')" in ctest_run and
-            '& ctest @arguments' in ctest_run,
-            'focused CTest execution must use the guarded regex without failure masking')
+    scratch = [(index, step) for index, step in enumerate(steps)
+               if step.get('name') == 'Check the validation scratch directory before CTest']
+    require(len(scratch) == 1 and scratch[0][0] < gate_index and
+            scratch[0][1].get('if') == 'inputs.extras && inputs.validation_scratch' and
+            scratch[0][1].get('shell') == 'pwsh' and 'continue-on-error' not in scratch[0][1],
+            'validation scratch checks must only run for lanes requesting scratch space')
+    require(all(set(step) == {'name', 'if', 'shell', 'run'} for step in (gate, ctest_step)),
+            'unexpected step settings can change focused CTest execution')
+    require(ctest_step.get('if') == 'inputs.extras' and ctest_step.get('shell') == 'pwsh',
+            'CTest must run in pwsh whenever extras are enabled')
+    # Validate the executable lines in order. A substring check also accepts
+    # a commented-out invocation or an early successful exit.
+    expected_execution = (
+        r"""$arguments = @('--test-dir', "build\${{ inputs.preset }}", '--output-on-failure', '--no-tests=error')""",
+        "if (-not [string]::IsNullOrWhiteSpace('${{ inputs.focused_test_regex }}')) {",
+        "$arguments += @('-R', '${{ inputs.focused_test_regex }}')",
+        '} else {',
+        "$arguments += @('-LE', '^stage5-extended$')",
+        '}',
+        "if ('${{ inputs.preset }}' -like 'win32*' -or '${{ inputs.preset }}' -like 'x64*') {",
+        "$configuration = if ('${{ inputs.preset }}' -match 'debug|asan') { 'Debug' } else { 'Release' }",
+        "$arguments += @('-C', $configuration)",
+        '}',
+        '$originalPsModulePath = $env:PSModulePath',
+        '$ctestExitCode = 1',
+        'try {',
+        'Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue',
+        '& ctest @arguments',
+        '$ctestExitCode = $LASTEXITCODE',
+        '}',
+        'finally {',
+        'if ($null -eq $originalPsModulePath) {',
+        'Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue',
+        '} else {',
+        '$env:PSModulePath = $originalPsModulePath',
+        '}',
+        '}',
+        'exit $ctestExitCode',
+    )
+    execution = tuple(line.strip() for line in ctest_step.get('run', '').splitlines()
+                      if line.strip() and not line.lstrip().startswith('#'))
+    require(execution == expected_execution,
+            'focused CTest must run the guarded selection and propagate its exit status')
 
 
 def evaluate_readiness(needs):
