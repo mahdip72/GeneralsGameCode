@@ -101,9 +101,16 @@ private:
 	NativeLine3DRenderContext(const NativeLine3DRenderContext &);
 	NativeLine3DRenderContext &operator=(const NativeLine3DRenderContext &);
 
+	RenderResult SubmitStreamedLine3D(const NativeLine3DGeometry &geometry,
+		const LegacyLogicalState &state);
+	void ReleaseLine3DStream();
+
 	NativeW3DRenderer *m_renderer;
 	NativeW3DResources *m_resources;
 	void *m_bufferSets;
+	GpuHandle m_lineVertexStream;
+	GpuHandle m_lineIndexBuffer;
+	unsigned int m_lineStreamCursor;
 };
 
 // This setter is render-owner state.  It must be changed only at the same
@@ -193,6 +200,16 @@ inline unsigned int Pack_Native_Line3D_Color(const RenderFloat4 &color)
 		static_cast<unsigned int>(color.z * 255.0f);
 }
 
+inline const unsigned short *Get_Native_Line3D_Indices()
+{
+	static const unsigned short indices[NATIVE_LINE3D_INDEX_COUNT] = {
+		3, 5, 1, 7, 5, 3, 1, 5, 0, 5, 4, 0,
+		4, 2, 0, 4, 6, 2, 7, 3, 2, 6, 7, 2,
+		7, 6, 5, 5, 6, 4, 2, 3, 1, 2, 1, 0
+	};
+	return indices;
+}
+
 inline bool Build_Native_Line3D_Geometry(const float *positions,
 	unsigned int vertexCount, const RenderFloat4 &color,
 	NativeLine3DGeometry *geometry)
@@ -212,11 +229,7 @@ inline bool Build_Native_Line3D_Geometry(const float *positions,
 		geometry->vertices[vertex].z = positions[position + 2];
 		geometry->vertices[vertex].color = packedColor;
 	}
-	static const unsigned short indices[NATIVE_LINE3D_INDEX_COUNT] = {
-		3, 5, 1, 7, 5, 3, 1, 5, 0, 5, 4, 0,
-		4, 2, 0, 4, 6, 2, 7, 3, 2, 6, 7, 2,
-		7, 6, 5, 5, 6, 4, 2, 3, 1, 2, 1, 0
-	};
+	const unsigned short *indices = Get_Native_Line3D_Indices();
 	for (unsigned int index = 0; index < NATIVE_LINE3D_INDEX_COUNT;
 		++index)
 	{
