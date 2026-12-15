@@ -206,6 +206,8 @@ private:
 	//
 	//	Private structures
 	//
+	friend struct Render2DSentenceTestAccess;
+
 	struct SentenceDataStruct {
 		SurfaceClass *		Surface;
 		RectClass			ScreenRect;
@@ -235,7 +237,7 @@ private:
 	//	Private methods
 	//
 	void	Reset_Sentence_Data ();
-	void	Build_Textures ();
+	bool	Build_Textures ();
 	void	Record_Sentence_Chunk ();
 	void	Allocate_New_Surface (const WCHAR *text, bool justCalcExtents = false);
 	void	Release_Pending_Surfaces ();
