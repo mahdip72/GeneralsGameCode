@@ -374,11 +374,14 @@ struct Packet
 		finalFrame = false; present = false; failure = RENDER_RESULT_OK;
 		control = CONTROL_NONE; reply.reset();
 		recentDrawState[0] = recentDrawState[1] = NoDrawState;
+		recentShadowIdentity = 0;
 	}
 	// Producer only. Offsets survive vector growth and are cleared on recycling.
 	// Two entries cover alternating sorted runs without hashing every draw.
 	size_t recentDrawState[2];
-	size_t findDrawState(const LegacyLogicalState &state, bool allowWorld, bool &writeWorld) const
+	uint64_t recentShadowIdentity; // Producer proof for slot zero only.
+	size_t findDrawState(const LegacyLogicalState &state, bool allowWorld,
+		bool &writeWorld, uint64_t shadowIdentity) const
 	{
 		const unsigned char *source = reinterpret_cast<const unsigned char *>(&state);
 		for (size_t offset : recentDrawState)
@@ -391,6 +394,14 @@ struct Packet
 			const bool differentWorld = std::memcmp(candidate + DrawWorldOffset,
 				&state.constants.world, sizeof(RenderMatrix4)) != 0;
 			if (differentWorld && !allowWorld) continue;
+			// Preserve the original world check and first matching slot. An
+			// override never replaces the world stored at the shared offset.
+			if (shadowIdentity && shadowIdentity == recentShadowIdentity &&
+				offset == recentDrawState[0])
+			{
+				writeWorld = differentWorld;
+				return offset;
+			}
 			if (std::memcmp(candidate, source, DrawWorldOffset) == 0 &&
 				std::memcmp(candidate + DrawWorldEnd, source + DrawWorldEnd,
 					sizeof(state) - DrawWorldEnd) == 0)
@@ -1735,6 +1746,12 @@ RenderResult ThreadedRenderDevice::indexedDrawRecord(const ThreadedIndexedDraw &
 		// A shared prefix must stay in this packet. If even the suffix would
 		// split the packet, reserve a complete, independently usable record.
 		const size_t tailBytes = payloadBytes - sizeof(state);
+#ifdef _WIN64
+		const uint64_t shadowIdentity = &draw == &m_drawScratch ?
+			LegacyShadowSnapshot::NonWorldIdentity(state) : 0;
+#else
+		const uint64_t shadowIdentity = 0;
+#endif
 		size_t shared = NoDrawState;
 		bool writeWorld = false;
 		if (m_current && m_current->commands.size() < m_options.maxPacketCommands &&
@@ -1759,7 +1776,7 @@ RenderResult ThreadedRenderDevice::indexedDrawRecord(const ThreadedIndexedDraw &
 			{
 				const bool allowWorld = !batch && sizeof(RenderMatrix4) <=
 					m_options.maxPacketBytes - m_current->bytes.size() - tailBytes;
-				shared = m_current->findDrawState(state, allowWorld, writeWorld);
+				shared = m_current->findDrawState(state, allowWorld, writeWorld, shadowIdentity);
 			}
 		}
 		const size_t skip = shared == NoDrawState ? 0 : sizeof(state);
@@ -1794,6 +1811,9 @@ RenderResult ThreadedRenderDevice::indexedDrawRecord(const ThreadedIndexedDraw &
 			m_current->recentDrawState[1] = m_current->recentDrawState[0];
 			m_current->recentDrawState[0] = command.dataOffset;
 		}
+		// Publish the proof only after this command owns its packet bytes.
+		// Every other indexed draw clears it, even on an unchanged offset.
+		m_current->recentShadowIdentity = shadowIdentity;
 		if (batch)
 		{
 			if (batch->device != this || batch->packetId != m_producerPacketId)

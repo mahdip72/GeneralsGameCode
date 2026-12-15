@@ -3657,7 +3657,7 @@ int TestCompactShadowVolumeCommand(HWND window)
 
 	struct Position { float x, y, z; };
 	const Position vertices[6] = {
-		{ 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 },
+		{ 0.0f, -0.8f, 0 }, { 0.15f, 0.8f, 0 }, { 0.3f, -0.8f, 0 },
 		{ -0.9f, -0.8f, 0 }, { -0.5f, 0.8f, 0 }, { -0.1f, -0.8f, 0 }
 	};
 	const unsigned short indices[6] = { 0, 0, 0, 0, 1, 2 };
@@ -3787,6 +3787,65 @@ int TestCompactShadowVolumeCommand(HWND window)
 		capture() && HasNativeCapturePixel(16, 32, 0, 255, 0),
 		"later ordinary draw uses the shadow command's retained buffers and base vertex");
 
+	// A/B/A uses the same non-world state but distinct worlds. The third
+	// draw uses the other triangle in the same buffers, so its visible pixel
+	// proves both its world override and its base-vertex suffix were retained.
+	const RenderMatrix4 worldA = world;
+	pipeline.textureFactor = 0xffff0000U;
+	TrackLegacyPipelineState(pipeline);
+	const bool sequenceBegan = begin();
+	auto drawShadow = [&](float x, int base) {
+		world.values[12] = x;
+		shadow.signedValue0 = base;
+		return sequenceBegan && owner.ExecuteGameRenderCommand(shadow) == RENDER_RESULT_OK &&
+			GetTrackedLegacyLogicalState(&tracked) &&
+			tracked.pipeline.vertexProgram == RENDER_LEGACY_VERTEX_FIXED_FUNCTION &&
+			tracked.pipeline.textureFactor == pipeline.textureFactor &&
+			std::memcmp(tracked.constants.world.values, world.values, sizeof(world.values)) == 0 &&
+			NativeW3DRecoveryTestAccess::HasShadowBindings(&owner, vb, ib, base);
+	};
+	const bool drawA = drawShadow(worldA.values[12], 3);
+	const bool drawB = drawShadow(worldA.values[12] + 1.0f, 3);
+	const bool drawAgainA = drawShadow(worldA.values[12], 0);
+	pipeline.textureFactor = 0xff00ff00U;
+	TrackLegacyPipelineState(pipeline);
+	const bool changed = drawShadow(worldA.values[12], 3);
+	const bool sequenceCaptured = sequenceBegan && capture();
+	result |= Check(drawA && drawB && drawAgainA && changed && sequenceCaptured &&
+		HasNativeCapturePixel(16, 32, 0, 255, 0) &&
+		HasNativeCapturePixel(48, 32, 0, 0, 255) &&
+		HasNativeCapturePixel(40, 32, 0, 0, 255),
+		"queued shadow A/B/A worlds, geometry suffix, changed pipeline and retained bindings");
+
+#ifdef _WIN64
+	// Simulate a producer-side nested command while an outer draw owns the
+	// snapshot. The nested command must use an owned value, not alter the lease.
+	{
+		LegacyShadowSnapshot outer;
+		const LegacyLogicalState *leased = outer.TryAcquire();
+		const LegacyLogicalState before = leased ? *leased : LegacyLogicalState();
+		const unsigned long long identity = leased ? LegacyShadowSnapshot::NonWorldIdentity(*leased) : 0;
+		world.values[12] = worldA.values[12] + 1.0f;
+		const bool nestedBegan = begin();
+		const RenderResult nested = nestedBegan ? owner.ExecuteGameRenderCommand(shadow) : RENDER_RESULT_FAILED;
+		const bool preserved = leased && identity != 0 &&
+			LegacyShadowSnapshot::NonWorldIdentity(*leased) == identity &&
+			rigid_instancing_detail::Equal(*leased, before) &&
+			std::memcmp(leased->constants.world.values, before.constants.world.values, sizeof(world.values)) == 0 &&
+			GetTrackedLegacyLogicalState(&tracked) &&
+			std::memcmp(tracked.constants.world.values, world.values, sizeof(world.values)) == 0 &&
+			NativeW3DRecoveryTestAccess::HasShadowBindings(&owner, vb, ib, 3);
+		const bool nestedCaptured = nestedBegan && capture();
+		result |= Check(nestedBegan && nested == RENDER_RESULT_OK && preserved && nestedCaptured &&
+			HasNativeCapturePixel(16, 32, 0, 0, 0) &&
+			HasNativeCapturePixel(48, 32, 0, 255, 0),
+			"nested shadow command owns its live world without modifying the outer lease");
+	}
+	world = worldA;
+	result |= Check(TrackLegacyTransform(LEGACY_TRANSFORM_WORLD, world.values),
+		"restore shadow world after the nested command");
+#endif
+
 	for (unsigned int invalid = 0; invalid != 5; ++invalid)
 	{
 		GameRenderCommand bad = shadow;
@@ -3828,6 +3887,15 @@ int TestCompactShadowVolumeCommand(HWND window)
 		tracked.pipeline.vertexProgram == RENDER_LEGACY_VERTEX_FIXED_FUNCTION &&
 		NativeW3DRecoveryTestAccess::HasShadowBindings(&owner, vb, ib, 0),
 		"closed frame rejects shadow draw after ordinary setter and barrier semantics");
+#ifdef _WIN64
+	{
+		LegacyShadowSnapshot afterFailure;
+		const LegacyLogicalState *leased = afterFailure.TryAcquire();
+		result |= Check(leased && LegacyShadowSnapshot::NonWorldIdentity(*leased) != 0 &&
+			std::memcmp(leased->constants.world.values, world.values, sizeof(world.values)) == 0,
+			"failed closed-frame shadow submission releases its snapshot lease");
+	}
+#endif
 	result |= Check(owner.Resources().Destroy(vb) && owner.Resources().Destroy(ib) &&
 		owner.Resources().Destroy(rigidVb), "shadow command fixture releases its buffers");
 	std::remove("D3D11RendererCapture.tga");
@@ -4324,10 +4392,14 @@ int main(int argc, char **argv)
 		std::strcmp(argv[1], "--copy-active-preflight-serial") == 0;
 	const bool copyParallel = argc == 2 &&
 		std::strcmp(argv[1], "--copy-active-preflight-parallel") == 0;
+	const bool shadowSerial = argc == 2 &&
+		std::strcmp(argv[1], "--shadow-volume-command-serial") == 0;
+	const bool shadowParallel = argc == 2 &&
+		std::strcmp(argv[1], "--shadow-volume-command-parallel") == 0;
 	// Startup policy is immutable after any execution owner starts. Run each
 	// production mode in its own process, before even the invalid-window probe.
-	if ((explicitSerial || explicitParallel || copySerial || copyParallel) &&
-		!rts::SetPipelineExecutionMode((explicitSerial || copySerial) ?
+	if ((explicitSerial || explicitParallel || copySerial || copyParallel || shadowSerial || shadowParallel) &&
+		!rts::SetPipelineExecutionMode((explicitSerial || copySerial || shadowSerial) ?
 			rts::PIPELINE_EXECUTION_SERIAL : rts::PIPELINE_EXECUTION_PARALLEL))
 		return 1;
 	int result = 0;
@@ -4376,7 +4448,8 @@ int main(int argc, char **argv)
 		DestroyWindow(window);
 		return immediateResult;
 	}
-	if (argc == 2 && std::strcmp(argv[1], "--shadow-volume-command") == 0)
+	if (shadowSerial || shadowParallel ||
+		(argc == 2 && std::strcmp(argv[1], "--shadow-volume-command") == 0))
 	{
 		const int shadowResult = TestCompactShadowVolumeCommand(window);
 		DestroyWindow(window);

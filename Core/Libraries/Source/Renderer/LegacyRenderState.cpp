@@ -2,6 +2,9 @@
 
 #include <math.h>
 #include <string.h>
+#ifdef _WIN64
+#include <type_traits>
+#endif
 
 class TextureBaseClass;
 class TextureClass;
@@ -12,7 +15,24 @@ namespace render
 {
 namespace
 {
-LegacyLogicalState g_trackedLogicalState;
+LegacyLogicalState g_liveState;
+const LegacyLogicalState &g_trackedLogicalState = g_liveState;
+#ifdef _WIN64
+LegacyLogicalState g_shadowSnapshot;
+bool g_shadowDirty = true;
+bool g_shadowInUse = false;
+unsigned long long g_shadowIdentity = 0;
+#endif
+
+// All writes except world and an identical vertex program invalidate reuse.
+// Never modify an outstanding snapshot, even during a reentrant reset.
+LegacyLogicalState &editTrackedState()
+{
+#ifdef _WIN64
+	g_shadowDirty = true;
+#endif
+	return g_liveState;
+}
 bool g_trackedPipelineStateValid = false;
 bool g_legacyStatePublicationFailed = false;
 TextureBaseClass *g_publishedRenderTextures[LEGACY_TEXTURE_STAGE_COUNT] = { 0 };
@@ -490,7 +510,7 @@ bool DecodeLegacyShaderBits(unsigned int shaderBits,
 
 void ResetTrackedLegacyState()
 {
-	g_trackedLogicalState = LegacyLogicalState();
+	editTrackedState() = LegacyLogicalState();
 	g_trackedPipelineStateValid = false;
 	g_legacyStatePublicationFailed = false;
 	for (unsigned int stage = 0; stage < LEGACY_TEXTURE_STAGE_COUNT; ++stage)
@@ -502,7 +522,7 @@ void ResetTrackedLegacyState()
 
 void SeedTrackedLegacyPipelineState()
 {
-	g_trackedLogicalState.pipeline = LegacyPipelineState();
+	editTrackedState().pipeline = LegacyPipelineState();
 	g_trackedPipelineStateValid = true;
 }
 
@@ -529,7 +549,7 @@ void mergeTrackedShaderFields(const LegacyPipelineState &decoded)
 	// LegacyPipelineState and replacing the whole tracked pipeline erases live
 	// lighting, material sources, texture factor, clipping, stencil, fill and
 	// depth-bias state.  The retail Set_Shader path never resets those values.
-	LegacyPipelineState &current = g_trackedLogicalState.pipeline;
+	LegacyPipelineState &current = editTrackedState().pipeline;
 	current.shaderBits = decoded.shaderBits;
 	// ShaderClass::Apply controls blend enable and, when blending is active,
 	// the source/destination factors.  It does not touch BLENDOP,
@@ -577,7 +597,7 @@ bool TryTrackNativeShaderBits(unsigned int shaderBits, bool frontCounterClockwis
 	}
 
 	mergeTrackedShaderFields(decoded);
-	LegacyPipelineState &current = g_trackedLogicalState.pipeline;
+	LegacyPipelineState &current = editTrackedState().pipeline;
 	// The legacy adapter publishes combiners separately after shader bits.
 	// Native ShaderClass delegates the whole operation here, including the
 	// primary/detail stages that must replace scene-specific shroud effects.
@@ -610,7 +630,7 @@ void TrackNativeFrontFaceIfValid(bool frontCounterClockwise)
 {
 	if (g_trackedPipelineStateValid)
 	{
-		g_trackedLogicalState.pipeline.rasterizer.frontCounterClockwise = frontCounterClockwise;
+		editTrackedState().pipeline.rasterizer.frontCounterClockwise = frontCounterClockwise;
 	}
 }
 #endif
@@ -622,7 +642,7 @@ void TrackLegacyPixelProgram(RenderLegacyPixelProgram program)
 	{
 		program = RENDER_LEGACY_PIXEL_FIXED_FUNCTION;
 	}
-	g_trackedLogicalState.pipeline.pixelProgram = program;
+	editTrackedState().pipeline.pixelProgram = program;
 	g_trackedPipelineStateValid = true;
 }
 
@@ -633,21 +653,25 @@ void TrackLegacyVertexProgram(RenderLegacyVertexProgram program)
 	{
 		program = RENDER_LEGACY_VERTEX_FIXED_FUNCTION;
 	}
-	g_trackedLogicalState.pipeline.vertexProgram = program;
+#ifdef _WIN64
+	if (g_trackedPipelineStateValid && g_trackedLogicalState.pipeline.vertexProgram == program)
+		return;
+#endif
+	editTrackedState().pipeline.vertexProgram = program;
 	g_trackedPipelineStateValid = true;
 }
 
 void TrackLegacyCullState(bool enabled, bool frontCounterClockwise)
 {
-	g_trackedLogicalState.pipeline.rasterizer.cullMode = enabled ?
+	editTrackedState().pipeline.rasterizer.cullMode = enabled ?
 		RENDER_CULL_BACK : RENDER_CULL_NONE;
-	g_trackedLogicalState.pipeline.rasterizer.frontCounterClockwise =
+	editTrackedState().pipeline.rasterizer.frontCounterClockwise =
 		frontCounterClockwise;
 }
 
 void TrackLegacyPipelineState(const LegacyPipelineState &state)
 {
-	g_trackedLogicalState.pipeline = state;
+	editTrackedState().pipeline = state;
 	g_trackedPipelineStateValid = true;
 }
 
@@ -701,19 +725,19 @@ bool TrackLegacyTransform(LegacyTransformSlot slot, const float *values)
 	RenderMatrix4 *target = 0;
 	if (slot == LEGACY_TRANSFORM_WORLD)
 	{
-		target = &g_trackedLogicalState.constants.world;
+		target = &g_liveState.constants.world;
 	}
 	else if (slot == LEGACY_TRANSFORM_VIEW)
 	{
-		target = &g_trackedLogicalState.constants.view;
+		target = &editTrackedState().constants.view;
 	}
 	else if (slot == LEGACY_TRANSFORM_PROJECTION)
 	{
-		target = &g_trackedLogicalState.constants.projection;
+		target = &editTrackedState().constants.projection;
 	}
 	else
 	{
-		target = &g_trackedLogicalState.constants.textureTransforms[
+		target = &editTrackedState().constants.textureTransforms[
 			static_cast<unsigned int>(slot) - LEGACY_TRANSFORM_TEXTURE0];
 	}
 	for (unsigned int index = 0; index < 16; ++index)
@@ -760,11 +784,10 @@ bool TrackLegacyVertexShaderConstants(unsigned int startRegister,
 	{
 		return false;
 	}
+	RenderFloat4 *registers = editTrackedState().constants.vertexShaderConstants;
 	for (unsigned int index = 0; index < registerCount; ++index)
 	{
-		RenderFloat4 &target =
-			g_trackedLogicalState.constants.vertexShaderConstants[
-				startRegister + index];
+		RenderFloat4 &target = registers[startRegister + index];
 		target.x = values[index * 4 + 0];
 		target.y = values[index * 4 + 1];
 		target.z = values[index * 4 + 2];
@@ -782,11 +805,10 @@ bool TrackLegacyPixelShaderConstants(unsigned int startRegister,
 	{
 		return false;
 	}
+	RenderFloat4 *registers = editTrackedState().constants.pixelShaderConstants;
 	for (unsigned int index = 0; index < registerCount; ++index)
 	{
-		RenderFloat4 &target =
-			g_trackedLogicalState.constants.pixelShaderConstants[
-				startRegister + index];
+		RenderFloat4 &target = registers[startRegister + index];
 		target.x = values[index * 4 + 0];
 		target.y = values[index * 4 + 1];
 		target.z = values[index * 4 + 2];
@@ -797,7 +819,7 @@ bool TrackLegacyPixelShaderConstants(unsigned int startRegister,
 
 void TrackLegacyMaterial(const LegacyMaterialState &material)
 {
-	g_trackedLogicalState.constants.material = material;
+	editTrackedState().constants.material = material;
 }
 
 void TrackValidatedLegacyVertexMaterial(const LegacyVertexMaterialState &material)
@@ -806,7 +828,7 @@ void TrackValidatedLegacyVertexMaterial(const LegacyVertexMaterialState &materia
 	// Seed only the pipeline. Constants and the publication latch survive.
 	if (!g_trackedPipelineStateValid)
 		SeedTrackedLegacyPipelineState();
-	LegacyPipelineState &pipeline = g_trackedLogicalState.pipeline;
+	LegacyPipelineState &pipeline = editTrackedState().pipeline;
 	pipeline.lightingEnable = material.lightingEnable;
 	pipeline.ambientMaterialSource =
 		material.ambientMaterialSource;
@@ -843,7 +865,7 @@ bool TrackLegacyLight(unsigned int index, const LegacyLightState &light)
 	{
 		return false;
 	}
-	g_trackedLogicalState.constants.lights[index] = light;
+	editTrackedState().constants.lights[index] = light;
 	return true;
 }
 
@@ -857,7 +879,7 @@ bool TrackLegacyTextureStage(unsigned int index,
 	{
 		return false;
 	}
-	g_trackedLogicalState.pipeline.textureStages[index] = textureStage;
+	editTrackedState().pipeline.textureStages[index] = textureStage;
 	return true;
 }
 
@@ -938,18 +960,18 @@ bool TrackLegacyTexturePresence(unsigned int index, bool present)
 	const unsigned int bit = 1U << index;
 	if (present)
 	{
-		g_trackedLogicalState.texturePresenceMask |= bit;
+		editTrackedState().texturePresenceMask |= bit;
 	}
 	else
 	{
-		g_trackedLogicalState.texturePresenceMask &= ~bit;
+		editTrackedState().texturePresenceMask &= ~bit;
 	}
 	return true;
 }
 
 void TrackLegacyFog(const LegacyFogConstants &fog)
 {
-	g_trackedLogicalState.constants.fog = fog;
+	editTrackedState().constants.fog = fog;
 }
 
 bool TrackLegacyClipPlane(unsigned int index, const float *plane)
@@ -958,7 +980,7 @@ bool TrackLegacyClipPlane(unsigned int index, const float *plane)
 	{
 		return false;
 	}
-	RenderFloat4 &target = g_trackedLogicalState.constants.clipPlanes[index];
+	RenderFloat4 &target = editTrackedState().constants.clipPlanes[index];
 	target.x = plane[0];
 	target.y = plane[1];
 	target.z = plane[2];
@@ -977,7 +999,7 @@ RenderFloat4 DecodeLegacyAmbientColor(unsigned int color)
 
 void TrackLegacyGlobalAmbient(const RenderFloat4 &ambient)
 {
-	g_trackedLogicalState.constants.globalAmbient = ambient;
+	editTrackedState().constants.globalAmbient = ambient;
 }
 
 bool GetTrackedLegacyLogicalState(LegacyLogicalState *state)
@@ -995,6 +1017,44 @@ LegacyLogicalState CaptureTrackedLegacyLogicalState(bool &valid)
 	valid = g_trackedPipelineStateValid;
 	return g_trackedLogicalState;
 }
+
+#ifdef _WIN64
+const LegacyLogicalState *LegacyShadowSnapshot::TryAcquire()
+{
+	if (g_shadowInUse || !g_trackedPipelineStateValid || g_legacyStatePublicationFailed)
+		return 0;
+	if (g_shadowDirty)
+	{
+		// Never reset the serial, even across recovery. Exhaustion falls back
+		// permanently to value capture rather than reusing an old identity.
+		if (g_shadowIdentity == ~0ULL)
+			return 0;
+		// The packet comparison includes padding in the logical state.
+		static_assert(std::is_trivially_copyable<LegacyLogicalState>::value,
+			"Shadow snapshots must preserve the complete draw state");
+		memcpy(&g_shadowSnapshot, &g_trackedLogicalState, sizeof(g_shadowSnapshot));
+		++g_shadowIdentity;
+		g_shadowDirty = false;
+	}
+	else
+		g_shadowSnapshot.constants.world = g_trackedLogicalState.constants.world;
+	acquired = g_shadowInUse = true;
+	return &g_shadowSnapshot;
+}
+
+LegacyShadowSnapshot::~LegacyShadowSnapshot()
+{
+	if (acquired)
+		g_shadowInUse = false;
+}
+
+unsigned long long LegacyShadowSnapshot::NonWorldIdentity(const LegacyLogicalState &state)
+{
+	// Only the exact, immutable, currently acquired object can supply a proof.
+	// A copied, sorted, instanced or independently supplied value cannot.
+	return &state == &g_shadowSnapshot && g_shadowInUse ? g_shadowIdentity : 0;
+}
+#endif
 
 bool IsLegacyTextureTransformCountValid(unsigned int count)
 {

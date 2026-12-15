@@ -519,6 +519,23 @@ bool GetTrackedLegacyLogicalState(LegacyLogicalState *state);
 // Return an owned snapshot even when invalid; callers must check valid before use.
 LegacyLogicalState CaptureTrackedLegacyLogicalState(bool &valid);
 
+#ifdef _WIN64
+// Synchronous producer only. A nested draw must use its own value snapshot.
+// No reference obtained here may outlive this scope or cross the queue.
+class LegacyShadowSnapshot
+{
+public:
+	LegacyShadowSnapshot() : acquired(false) {}
+	~LegacyShadowSnapshot();
+	LegacyShadowSnapshot(const LegacyShadowSnapshot &) = delete;
+	LegacyShadowSnapshot &operator=(const LegacyShadowSnapshot &) = delete;
+	const LegacyLogicalState *TryAcquire();
+	static unsigned long long NonWorldIdentity(const LegacyLogicalState &state);
+private:
+	bool acquired;
+};
+#endif
+
 // Shared contract helpers for the fixed-function texture-transform and
 // camera-space-normal paths.  These remain C++98-compatible and are also used
 // by the offscreen renderer contract tests.

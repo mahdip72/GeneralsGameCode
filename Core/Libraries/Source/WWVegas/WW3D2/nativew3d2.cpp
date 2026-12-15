@@ -2443,43 +2443,56 @@ rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand(
 			}
 			if (indexCount == 0U)
 				goto invalid_command;
-			bool stateValid = false;
-			const LegacyLogicalState state = CaptureTrackedLegacyLogicalState(stateValid);
-			if (!stateValid)
+			const auto submit = [&](const LegacyLogicalState &state) -> RenderResult
 			{
-				goto invalid_command;
+				NativeDrawPacket packet;
+				packet.vertexBuffer = m_gameVertexBuffer;
+				packet.indexBuffer = m_gameIndexBuffer;
+				packet.vertexStride = m_gameVertexStride;
+				packet.vertexOffset = m_gameVertexOffset;
+				packet.indexOffset = m_gameIndexOffset;
+				packet.indexFormat = m_gameIndexFormat;
+				packet.vertexFormat = m_gameVertexFormat;
+				packet.vertexLayout = m_gameVertexLayout;
+				packet.topology = command.type != GAME_RENDER_COMMAND_DRAW_STRIP ?
+					RENDER_PRIMITIVE_TRIANGLE_LIST : RENDER_PRIMITIVE_TRIANGLE_STRIP;
+				packet.texturePresenceMask = state.texturePresenceMask;
+				packet.vertexCount = command.value3;
+				packet.startVertex = command.value2;
+				packet.indexCount = indexCount;
+				packet.startIndex = command.value0;
+				packet.minimumVertexIndex = command.value2;
+				packet.baseVertex = m_gameIndexBaseVertex;
+				packet.indexed = true;
+				for (unsigned int stage = 0; stage < LEGACY_TEXTURE_STAGE_COUNT;
+					++stage)
+					packet.textures[stage] = m_gameTextures[stage];
+				NativeRigidDrawSink rigidSink(*this);
+				const GameRigidCaptureResult capture = m_rigidDrawBatch.Capture(
+					rigidSink, packet, state, m_rigidContextEpoch, m_rigidGeometry,
+					m_rigidCategory, m_rigidHintEnabled &&
+					m_renderer.SupportsRigidInstancing() && !m_sortedReplayActive &&
+					!m_sortedFlushFailed && !m_sortedContextRestoreFailed);
+				return capture == GAME_RIGID_PENDING_OWNED ?
+					RENDER_RESULT_OK : capture == GAME_RIGID_FAILED ?
+					m_rigidDrawBatch.Failure() : SubmitGamePacket(state, packet);
+			};
+			RenderResult result;
+#ifdef _WIN64
+			LegacyShadowSnapshot snapshot;
+			const LegacyLogicalState *shadow = command.type == GAME_RENDER_COMMAND_DRAW_SHADOW_VOLUME ?
+				snapshot.TryAcquire() : 0;
+			if (shadow)
+				result = submit(*shadow);
+			else
+#endif
+			{
+				bool stateValid = false;
+				const LegacyLogicalState state = CaptureTrackedLegacyLogicalState(stateValid);
+				if (!stateValid)
+					goto invalid_command;
+				result = submit(state);
 			}
-			NativeDrawPacket packet;
-			packet.vertexBuffer = m_gameVertexBuffer;
-			packet.indexBuffer = m_gameIndexBuffer;
-			packet.vertexStride = m_gameVertexStride;
-			packet.vertexOffset = m_gameVertexOffset;
-			packet.indexOffset = m_gameIndexOffset;
-			packet.indexFormat = m_gameIndexFormat;
-			packet.vertexFormat = m_gameVertexFormat;
-			packet.vertexLayout = m_gameVertexLayout;
-			packet.topology = command.type != GAME_RENDER_COMMAND_DRAW_STRIP ?
-				RENDER_PRIMITIVE_TRIANGLE_LIST : RENDER_PRIMITIVE_TRIANGLE_STRIP;
-			packet.texturePresenceMask = state.texturePresenceMask;
-			packet.vertexCount = command.value3;
-			packet.startVertex = command.value2;
-			packet.indexCount = indexCount;
-			packet.startIndex = command.value0;
-			packet.minimumVertexIndex = command.value2;
-			packet.baseVertex = m_gameIndexBaseVertex;
-			packet.indexed = true;
-			for (unsigned int stage = 0; stage < LEGACY_TEXTURE_STAGE_COUNT;
-				++stage)
-				packet.textures[stage] = m_gameTextures[stage];
-			NativeRigidDrawSink rigidSink(*this);
-			const GameRigidCaptureResult capture = m_rigidDrawBatch.Capture(
-				rigidSink, packet, state, m_rigidContextEpoch, m_rigidGeometry,
-				m_rigidCategory, m_rigidHintEnabled &&
-				m_renderer.SupportsRigidInstancing() && !m_sortedReplayActive &&
-				!m_sortedFlushFailed && !m_sortedContextRestoreFailed);
-			const RenderResult result = capture == GAME_RIGID_PENDING_OWNED ?
-				RENDER_RESULT_OK : capture == GAME_RIGID_FAILED ?
-				m_rigidDrawBatch.Failure() : SubmitGamePacket(state, packet);
 			if (result != RENDER_RESULT_OK)
 				RecordGameFailure(result, __FUNCTION__, __LINE__);
 			return result;

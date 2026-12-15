@@ -912,6 +912,121 @@ void PipelineTraceFollowsProductionWaitsAndShutdown()
 	}
 }
 
+void ShadowSnapshotLifetimeAndInvalidation()
+{
+	ResetTrackedLegacyState();
+	CHECK(!LegacyShadowSnapshot().TryAcquire());
+	SeedTrackedLegacyPipelineState();
+	unsigned long long identity = 0;
+	auto refresh = [&]() {
+		LegacyShadowSnapshot lease;
+		const LegacyLogicalState *state = lease.TryAcquire();
+		CHECK(state);
+		const auto next = LegacyShadowSnapshot::NonWorldIdentity(*state);
+		CHECK(next && next != identity);
+		identity = next;
+		return *state;
+	};
+	CHECK(refresh().texturePresenceMask == 0);
+	RenderMatrix4 world;
+	world.setIdentity();
+	world.values[12] = 19.0f;
+	CHECK(TrackLegacyTransform(LEGACY_TRANSFORM_WORLD, world.values));
+	TrackLegacyVertexProgram(RENDER_LEGACY_VERTEX_FIXED_FUNCTION);
+	CHECK(!TrackLegacyTexturePresence(LEGACY_TEXTURE_STAGE_COUNT, true));
+	CHECK(!TryTrackNativeShaderBits(~0U, true));
+	{
+		LegacyShadowSnapshot outer;
+		const LegacyLogicalState *held = outer.TryAcquire();
+		CHECK(held && LegacyShadowSnapshot::NonWorldIdentity(*held) == identity);
+		CHECK(held->constants.world.values[12] == 19.0f);
+		const LegacyLogicalState copy = *held;
+		CHECK(!LegacyShadowSnapshot::NonWorldIdentity(copy));
+
+		world.values[12] = 37.0f;
+		CHECK(TrackLegacyTransform(LEGACY_TRANSFORM_WORLD, world.values));
+		CHECK(TrackLegacyTexturePresence(2, true));
+		CHECK(!LegacyShadowSnapshot().TryAcquire());
+		bool valid = false;
+		const LegacyLogicalState nested = CaptureTrackedLegacyLogicalState(valid);
+		CHECK(valid && nested.constants.world.values[12] == 37.0f && nested.texturePresenceMask == 4);
+		CHECK(held->constants.world.values[12] == 19.0f && held->texturePresenceMask == 0);
+		MarkLegacyStatePublicationFailure();
+		CHECK(LegacyShadowSnapshot::NonWorldIdentity(*held) == identity);
+		ResetTrackedLegacyState();
+		SeedTrackedLegacyPipelineState();
+		CHECK(!LegacyShadowSnapshot().TryAcquire());
+		CHECK(held->constants.world.values[12] == 19.0f);
+		CHECK(LegacyShadowSnapshot::NonWorldIdentity(*held) == identity);
+	}
+	MarkLegacyStatePublicationFailure();
+	CHECK(!LegacyShadowSnapshot().TryAcquire());
+	ResetLegacyStatePublicationFailure();
+	CHECK(refresh().constants.world.values[12] == 0.0f);
+
+	// Reacquire after each edit so one dirty field cannot conceal a missed invalidation.
+	CHECK(TrackLegacyTexturePresence(1, true));
+	CHECK(refresh().texturePresenceMask == 2);
+	LegacyTextureStageState stage;
+	stage.textureCoordinateIndex = 3;
+	CHECK(TrackLegacyTextureStage(1, stage));
+	CHECK(refresh().pipeline.textureStages[1].textureCoordinateIndex == 3);
+	LegacyLightState light;
+	light.enabled = true;
+	CHECK(TrackLegacyLight(3, light));
+	CHECK(refresh().constants.lights[3].enabled);
+	const float values[] = { 2, 3, 4, 5 };
+	CHECK(TrackLegacyClipPlane(1, values));
+	CHECK(refresh().constants.clipPlanes[1].w == 5);
+	CHECK(TrackLegacyVertexShaderConstants(2, values, 1));
+	CHECK(refresh().constants.vertexShaderConstants[2].z == 4);
+	CHECK(TrackLegacyPixelShaderConstants(3, values, 1));
+	CHECK(refresh().constants.pixelShaderConstants[3].y == 3);
+	CHECK(TrackLegacyTransform(LEGACY_TRANSFORM_VIEW, world.values));
+	CHECK(refresh().constants.view.values[12] == 37.0f);
+	CHECK(TrackLegacyTransform(LEGACY_TRANSFORM_PROJECTION, world.values));
+	CHECK(refresh().constants.projection.values[12] == 37.0f);
+	CHECK(TrackLegacyTransform(LEGACY_TRANSFORM_TEXTURE1, world.values));
+	CHECK(refresh().constants.textureTransforms[1].values[12] == 37.0f);
+	LegacyMaterialState material;
+	material.specularPower = 7;
+	TrackLegacyMaterial(material);
+	CHECK(refresh().constants.material.specularPower == 7);
+	LegacyVertexMaterialState vertexMaterial;
+	vertexMaterial.lightingEnable = true;
+	TrackValidatedLegacyVertexMaterial(vertexMaterial);
+	CHECK(refresh().pipeline.lightingEnable);
+	LegacyFogConstants fog;
+	fog.enabled = true;
+	TrackLegacyFog(fog);
+	CHECK(refresh().constants.fog.enabled);
+	TrackLegacyGlobalAmbient(RenderFloat4(1, 2, 3, 4));
+	CHECK(refresh().constants.globalAmbient.z == 3);
+	TrackLegacyPixelProgram(RENDER_LEGACY_PIXEL_WATER_FLAT);
+	CHECK(refresh().pipeline.pixelProgram == RENDER_LEGACY_PIXEL_WATER_FLAT);
+	TrackLegacyVertexProgram(RENDER_LEGACY_VERTEX_TREES);
+	CHECK(refresh().pipeline.vertexProgram == RENDER_LEGACY_VERTEX_TREES);
+	TrackLegacyCullState(false, true);
+	CHECK(refresh().pipeline.rasterizer.cullMode == RENDER_CULL_NONE);
+	TrackNativeFrontFaceIfValid(false);
+	CHECK(!refresh().pipeline.rasterizer.frontCounterClockwise);
+	TrackLegacyShaderBits(1);
+	CHECK(refresh().pipeline.shaderBits == 1);
+	CHECK(TryTrackNativeShaderBits(2, true));
+	CHECK(refresh().pipeline.shaderBits == 2);
+	LegacyPipelineState pipeline;
+	pipeline.depthStencil.stencilPass = RENDER_STENCIL_INCREMENT;
+	TrackLegacyPipelineState(pipeline);
+	CHECK(refresh().pipeline.depthStencil.stencilPass == RENDER_STENCIL_INCREMENT);
+	TrackLegacyShaderBits(~0U);
+	CHECK(!LegacyShadowSnapshot().TryAcquire());
+	TrackLegacyVertexProgram(RENDER_LEGACY_VERTEX_FIXED_FUNCTION);
+	CHECK(refresh().pipeline.depthStencil.stencilPass == RENDER_STENCIL_INCREMENT);
+	SeedTrackedLegacyPipelineState();
+	CHECK(refresh().pipeline.depthStencil.stencilPass == RENDER_STENCIL_KEEP);
+	ResetTrackedLegacyState();
+}
+
 void RenderOwnerDiagnosticsFollowActualPacketExecution()
 {
 	CHECK(SetEnvironmentVariableA("RTS_FRAME_TIMING_DIR", NULL));
@@ -2035,6 +2150,105 @@ void CheckNativeSortedMapping(const LegacyLogicalState &actual, const LegacyLogi
 		CHECK(layout.elements[element].byteOffset == packet.vertexLayout.elements[element].byteOffset);
 	}
 }
+
+#ifdef _WIN64
+void NativeShadowSnapshotDecoding()
+{
+	for (unsigned int capacity : { 6U, 32U })
+	for (unsigned int serial = 0; serial != 2; ++serial)
+	for (unsigned int shadow = 0; shadow != 2; ++shadow)
+	{
+		Fixture f; ThreadedRenderOptions options; options.serial = serial != 0;
+		options.maxPacketCommands = capacity;
+		auto device = Device(f, options);
+		const size_t commandBytes = EmptyPacketBytes(device.get());
+		NativeW3DRenderer renderer;
+		CHECK(NativeW3DRecoveryTestAccess::Attach(renderer, device.get()) == RENDER_RESULT_OK);
+		NativeW3DResources resources;
+		CHECK(resources.Bind(&renderer) == RENDER_RESULT_OK);
+		NativeDrawPacket packet;
+		static const unsigned char vertices[32768] = {};
+		const unsigned short indices[] = { 0, 1, 2, 2, 1, 0 };
+		BufferDescriptor vb; vb.byteCount = sizeof(vertices); vb.stride = 16;
+		vb.binding = RENDER_BUFFER_VERTEX; vb.usage = RENDER_USAGE_DEFAULT;
+		BufferDescriptor ib; ib.byteCount = sizeof(indices); ib.binding = RENDER_BUFFER_INDEX;
+		CHECK(resources.CreateBuffer(vb, vertices, sizeof(vertices), &packet.vertexBuffer) == RENDER_RESULT_OK);
+		CHECK(resources.CreateBuffer(ib, indices, sizeof(indices), &packet.indexBuffer) == RENDER_RESULT_OK);
+		packet.indexed = true; packet.indexCount = packet.vertexCount = 3;
+		packet.vertexStride = packet.vertexLayout.stride = 16;
+		packet.vertexLayout.elementCount = 1;
+		packet.vertexLayout.elements[0].semantic = RENDER_VERTEX_SEMANTIC_POSITION;
+		packet.vertexLayout.elements[0].format = RENDER_VERTEX_DATA_FLOAT3;
+
+		ResetTrackedLegacyState();
+		LegacyPipelineState pipeline;
+		pipeline.depthStencil.stencilReference = 3;
+		TrackLegacyPipelineState(pipeline);
+		CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+		// Two in-frame uploads grow this packet before ThreadedDrawWriter
+		// checks for room for each full uncompressed scratch record.
+		auto context = device->immediateContext();
+		const size_t extra = 256;
+		CHECK(context->updateBuffer(packet.vertexBuffer, vertices, sizeof(vertices), 0) == RENDER_RESULT_OK);
+		CHECK(context->updateBuffer(packet.vertexBuffer, vertices, extra, 0) == RENDER_RESULT_OK);
+		const float worlds[] = { 0.0f, -0.0f, 0.0f, 7, 9, 11, -0.0f, 13 };
+		unsigned long long previous = 0;
+		for (unsigned int i = 0; i != 8; ++i)
+		{
+			RenderMatrix4 world; world.values[12] = worlds[i];
+			CHECK(TrackLegacyTransform(LEGACY_TRANSFORM_WORLD, world.values));
+			if (i == 4)
+			{
+				pipeline.depthStencil.stencilReference = 17;
+				TrackLegacyPipelineState(pipeline);
+			}
+			TrackLegacyVertexProgram(RENDER_LEGACY_VERTEX_FIXED_FUNCTION);
+			packet.startIndex = (i & 1U) * 3;
+			if (!shadow || i == 5)
+			{
+				LegacyLogicalState owned;
+				CHECK(GetTrackedLegacyLogicalState(&owned));
+				// Displace the most recent shadow state without changing the tracker.
+				if (i == 5) owned.pipeline.depthStencil.stencilReference = 31;
+				CHECK(renderer.Submit(resources, owned, packet) == RENDER_RESULT_OK);
+				continue;
+			}
+			LegacyShadowSnapshot lease;
+			const LegacyLogicalState *state = lease.TryAcquire();
+			CHECK(state);
+			const auto identity = LegacyShadowSnapshot::NonWorldIdentity(*state);
+			CHECK(identity && ((i == 0 || i == 4) ? identity != previous : identity == previous));
+			previous = identity;
+			CHECK(renderer.Submit(resources, *state, packet) == RENDER_RESULT_OK);
+		}
+		ResetTrackedLegacyState();
+		CHECK(renderer.EndFrame(true) == RENDER_RESULT_OK);
+		const auto completion = Complete(device.get());
+		CHECK(completion.presented && !completion.resourceFailure && !f.wrongThread);
+		CHECK(resources.PublishThreadedCompletion(completion.sequence, false) == RENDER_RESULT_OK);
+		CHECK(f.indexedExecutions.size() == 8);
+		for (unsigned int i = 0; i != 8; ++i)
+		{
+			const auto &draw = f.indexedExecutions[i];
+			CHECK(std::memcmp(&draw.state.constants.world.values[12], &worlds[i], sizeof(float)) == 0);
+			CHECK(draw.state.pipeline.depthStencil.stencilReference == (i < 4 ? 3U : i == 5 ? 31U : 17U));
+			CHECK(draw.first == (i & 1U) * 3 && draw.count == 3 && draw.layout.elementCount == 1);
+		}
+		// Six commands split after A/B/A. The upload packet stays the largest.
+		const size_t uploads = sizeof(vertices) + extra;
+		const size_t draws = capacity == 6 ? 3 : 8;
+		const size_t shared = capacity == 6 ? 2 : 5;
+		const size_t overrides = capacity == 6 ? 1 : 4;
+		ThreadedRenderMetrics metrics;
+		CHECK(GetThreadedRenderMetrics(device.get(), &metrics) && !metrics.rejectedPackets);
+		CHECK(metrics.peakPacketBytes == uploads + (3 + draws) * commandBytes +
+			draws * sizeof(ThreadedIndexedDraw) - shared * sizeof(LegacyLogicalState) +
+			overrides * sizeof(RenderMatrix4));
+		CHECK(resources.Shutdown() == RENDER_RESULT_OK);
+		CHECK(renderer.Shutdown() == RENDER_RESULT_OK);
+	}
+}
+#endif
 
 void NativeSortedCompactIntegrationAndPartialFailure()
 {
@@ -3795,6 +4009,7 @@ int main(int argc, char **argv)
 			return 0;
 		}
 #if defined(_WIN64)
+		ShadowSnapshotLifetimeAndInvalidation();
 		RenderOwnerDiagnosticsFollowActualPacketExecution();
 #endif
 		ProducerTextureBindingCachePreservesOrderedInvalidation();
@@ -3812,6 +4027,9 @@ int main(int argc, char **argv)
 		CompactIndexedDrawTextureTail();
 		CompactIndexedDrawAdmissionAndResourceFailure();
 #if defined(RTS_RENDERER_HAS_D3D11)
+#ifdef _WIN64
+		NativeShadowSnapshotDecoding();
+#endif
 		NativeSortedCompactIntegrationAndPartialFailure();
 #endif
 		SwapIntervalOwnerTransport();
