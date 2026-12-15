@@ -150,6 +150,7 @@ namespace render
 using ::rts::render::IsOffscreenBenchmarkCaptureRequested;
 using ::rts::render::IsOffscreenBenchmarkFlagSet;
 using ::rts::render::IsOffscreenBenchmarkRequested;
+using ::rts::render::IsValidOffscreenBenchmarkSelection;
 Bool GameRenderer_IsWindowed = TRUE;
 // The production renderer callback dispatches to this bounded native backend double.
 enum RenderBackend { RENDER_BACKEND_DX8, RENDER_BACKEND_D3D11 };
@@ -575,7 +576,7 @@ static void TestRenderedBattleBenchmarkActualDispatch()
 static const char *const profileVariable = "RTS_STAGE5_VALIDATION_PROFILE_ROOT";
 static const char *const menuCommand = "game -win -nologo -xres 1920 -yres 1080 -runAnimatedMenuBenchmark -renderer d3d11";
 
-static void CheckMenuRejectedBeforeGlobalData(const char *command, const char *message)
+static void CheckRejectedBeforeGlobalData(const char *command, const char *message)
 {
 	for (int pass = 0; pass < 2; ++pass)
 	{
@@ -601,9 +602,9 @@ static void TestMenuProfileBoundary(const char *parent)
 	delete TheWritableGlobalData;
 	TheWritableGlobalData = &s_globalData;
 
-	CheckMenuRejectedBeforeGlobalData(menuCommand, "missing menu profile fails before GlobalData");
+	CheckRejectedBeforeGlobalData(menuCommand, "missing menu profile fails before GlobalData");
 	Check(SetEnvironmentVariableA(profileVariable, "relative-profile") != 0, "set malformed profile");
-	CheckMenuRejectedBeforeGlobalData("\"game name.exe\" -win -nologo -renderer d3d11 -xres 1920 -yres 1080 -RUNANIMATEDMENUBENCHMARK",
+	CheckRejectedBeforeGlobalData("\"game name.exe\" -win -nologo -renderer d3d11 -xres 1920 -yres 1080 -RUNANIMATEDMENUBENCHMARK",
 		"malformed profile fails before GlobalData with a quoted executable and mixed-case flag");
 	SetEnvironmentVariableA(profileVariable, NULL);
 
@@ -650,7 +651,7 @@ static void TestMenuProfileBoundary(const char *parent)
 		delete TheWritableGlobalData;
 		TheWritableGlobalData = &s_globalData;
 #else
-		CheckMenuRejectedBeforeGlobalData(menuCommand, "Generals rejects even an isolated menu benchmark");
+		CheckRejectedBeforeGlobalData(menuCommand, "Generals rejects even an isolated menu benchmark");
 #endif
 		Check(!rts::animated_menu::IsBenchmarkDisplay(false, true, 1920, 1080) &&
 			!rts::animated_menu::IsBenchmarkDisplay(true, false, 1920, 1080) &&
@@ -674,7 +675,7 @@ static void TestMenuProfileBoundary(const char *parent)
 		for (unsigned i = 0; i < ARRAY_SIZE(invalidDisplays); ++i)
 		{
 			const std::string command = std::string("game -runAnimatedMenuBenchmark -nologo ") + invalidDisplays[i];
-			CheckMenuRejectedBeforeGlobalData(command.c_str(), invalidDisplays[i]);
+			CheckRejectedBeforeGlobalData(command.c_str(), invalidDisplays[i]);
 		}
 		Check(SetEnvironmentVariableA("GGC_BENCHMARK_OFFSCREEN", "1") != 0, "enable offscreen menu");
 #if RTS_ZEROHOUR
@@ -682,7 +683,7 @@ static void TestMenuProfileBoundary(const char *parent)
 		Check(RunFullCommandLine(&exitCode) && rts::animated_menu::ProcessOptions().requested,
 			"documented offscreen menu remains valid with an isolated profile");
 #else
-		CheckMenuRejectedBeforeGlobalData(menuCommand, "Generals rejects the isolated offscreen menu");
+		CheckRejectedBeforeGlobalData(menuCommand, "Generals rejects the isolated offscreen menu");
 #endif
 		Check(SetEnvironmentVariableA("GGC_BENCHMARK_OFFSCREEN", NULL) != 0, "clear offscreen menu");
 		const char *conflicts[] = { "-fullscreen", "-win", "-xres 1920", "-yres 1080", "-renderer d3d11",
@@ -692,9 +693,9 @@ static void TestMenuProfileBoundary(const char *parent)
 		{
 			const std::string before = std::string("game ") + conflicts[i] + " " + (menuCommand + strlen("game "));
 			const std::string after = std::string(menuCommand) + " " + conflicts[i];
-			CheckMenuRejectedBeforeGlobalData(before.c_str(),
+			CheckRejectedBeforeGlobalData(before.c_str(),
 				"preceding menu conflict fails before GlobalData with a valid profile");
-			CheckMenuRejectedBeforeGlobalData(after.c_str(),
+			CheckRejectedBeforeGlobalData(after.c_str(),
 				"following menu conflict fails before GlobalData with a valid profile");
 		}
 
@@ -712,7 +713,7 @@ static void TestMenuProfileBoundary(const char *parent)
 				Check(rts::validation::ReadProcessLocalProfileRoot(profile, sizeof(profile)) ==
 					rts::validation::PROCESS_LOCAL_PROFILE_ROOT_VALID,
 					"the redirected leaf alone passes historical profile validation");
-				CheckMenuRejectedBeforeGlobalData(menuCommand,
+				CheckRejectedBeforeGlobalData(menuCommand,
 					"junction ancestor fails before GlobalData despite a valid leaf");
 			}
 			Check(RemoveDirectoryA(alias.c_str()) != 0, "remove menu fixture alias");
@@ -725,10 +726,26 @@ static void TestMenuProfileBoundary(const char *parent)
 
 static void TestBenchmarkStartupGuards()
 {
+	// Debug logging can parse startup arguments before WinMain checks the environment.
+	// No benchmark token is needed to trigger these malformed process settings.
+	const struct { const char *name; const char *value; } invalid[] = {
+		{ "GGC_BENCHMARK_OFFSCREEN", "typo" },
+		{ "GGC_BENCHMARK_OFFSCREEN", "" },
+		{ "GGC_BENCHMARK_OFFSCREEN_CAPTURE", "1" },
+		{ "GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC", "1" },
+		{ "GGC_BENCHMARK_OFFSCREEN_CAPTURE_FRAME", "425" }
+	};
+	for (unsigned i = 0; i < ARRAY_SIZE(invalid); ++i)
+	{
+		Check(SetEnvironmentVariableA(invalid[i].name, invalid[i].value) != 0, "set invalid selection");
+		CheckRejectedBeforeGlobalData("game", "malformed selection reached GlobalData");
+		Check(SetEnvironmentVariableA(invalid[i].name, NULL) != 0, "clear invalid selection");
+	}
+
 	Int exitCode = 0;
 	Check(SetEnvironmentVariableA("GGC_BENCHMARK_OFFSCREEN", "1") != 0,
 		"enable the process-local offscreen parser guard");
-	CheckMenuRejectedBeforeGlobalData(
+	CheckRejectedBeforeGlobalData(
 		"game -win -nologo -runAnimatedMenuBenchmark -renderer d3d11 -xres 1920 -yres 1080",
 		"otherwise valid offscreen menu requires a profile before GlobalData");
 	for (int pass = 0; pass < 2; ++pass)

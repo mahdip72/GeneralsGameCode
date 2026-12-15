@@ -2155,6 +2155,14 @@ static const char *validateBenchmarkArguments(int argc, char *const *argv, bool 
 // The caller owns cmdLine for as long as argv points into it.
 static void prepareCommandLine(std::string &cmdLine, std::vector<char*> &argv)
 {
+	// Invalid or orphaned capture flags must fail even when the master flag
+	// is absent and debug startup reaches this parser before WinMain.
+	if (!rts::render::IsValidOffscreenBenchmarkSelection())
+	{
+		fprintf(stderr, "GGC_OFFSCREEN_BENCHMARK_FAIL reason=invalid_mode_selection\n");
+		fflush(stderr);
+		exit(2);
+	}
 	cmdLine = GetCommandLineA();
 	char *token = nextParam(&cmdLine[0], "\" ");
 	while (token != nullptr)
