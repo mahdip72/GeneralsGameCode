@@ -55,7 +55,9 @@ enum JobSystemTestPause
 	JOB_SYSTEM_TEST_PAUSE_HANDLE_COMPLETION_LOCK = 4096,
 	JOB_SYSTEM_TEST_PAUSE_BEFORE_BATCH_READY_RECHECK = 8192,
 	JOB_SYSTEM_TEST_PAUSE_READY_OWNERSHIP_RECHECK = 16384,
-	JOB_SYSTEM_TEST_PAUSE_AFTER_EXECUTION_RETIREMENT = 32768
+	JOB_SYSTEM_TEST_PAUSE_AFTER_EXECUTION_RETIREMENT = 32768,
+	JOB_SYSTEM_TEST_PAUSE_BEFORE_OWNER_WAIT_LOCK = 65536,
+	JOB_SYSTEM_TEST_PAUSE_OWNER_TIMED_WAIT = 131072
 };
 
 extern "C" void rts_job_system_set_test_fault(unsigned fault,
@@ -1888,6 +1890,62 @@ int testCompletionPublicationCannotPassWaitingPredicate(bool waitOnHandle)
 	return result;
 }
 
+int testOwnerObservesCompletionBeforeSleep()
+{
+	int result = 0;
+	rts::JobSystem &system = rts::JobSystem::instance();
+	rts::JobSystemConfig config;
+	config.workerCount = 1;
+	config.queueCapacity = 8;
+	config.scratchBytesPerWorker = 4096;
+	config.pinWorkers = false;
+	if (!system.start(config)) return check(false, "owner wait fixture starts");
+
+	for (unsigned i = 0; i < 2; ++i)
+	{
+		const bool waitOnHandle = i == 0;
+		rts::JobGroup group = system.createGroup();
+		Gate gate;
+		rts::Job *job = new GateJob(&gate);
+		rts::JobHandle handle = system.trySubmit(job, rts::JOB_PRIORITY_NORMAL, group);
+		if (!handle.isValid()) delete job;
+		const bool entered = handle.isValid() && gate.waitForEntry();
+		result |= check(entered, "worker takes the job before the owner waits");
+		if (entered)
+		{
+			const unsigned beforeLock = JOB_SYSTEM_TEST_PAUSE_BEFORE_OWNER_WAIT_LOCK;
+			const unsigned published = waitOnHandle ?
+				JOB_SYSTEM_TEST_PAUSE_AFTER_HANDLE_COMPLETION : JOB_SYSTEM_TEST_PAUSE_AFTER_GROUP_COMPLETION;
+			const unsigned timedWait = JOB_SYSTEM_TEST_PAUSE_OWNER_TIMED_WAIT;
+			rts_job_system_set_test_pause_mask(beforeLock | published | timedWait);
+			// Observe attempted sleeps without blocking inside the completion mutex.
+			rts_job_system_release_test_pause(timedWait);
+			bool ownerPaused = false;
+			bool notified = false;
+			std::thread controller([&]() {
+				ownerPaused = rts_job_system_wait_for_test_pause(beforeLock, 5000);
+				gate.open();
+				notified = rts_job_system_wait_for_test_pause(published, 5000);
+				rts_job_system_release_test_pause(published);
+				rts_job_system_release_test_pause(beforeLock);
+			});
+			const bool waited = waitOnHandle ? system.wait(handle) : system.wait(group);
+			controller.join();
+			const bool attemptedSleep = rts_job_system_wait_for_test_pause(timedWait, 0);
+			rts_job_system_set_test_pause_mask(0);
+			result |= check(ownerPaused && notified && waited && handle.succeeded(),
+				"worker notifies before the owner acquires the completion mutex");
+			result |= check(!attemptedSleep, waitOnHandle ?
+				"owner skips the timed wait for a completed handle" :
+				"owner skips the timed wait for a completed group");
+		}
+		gate.open();
+		if (handle.isValid()) system.wait(group);
+	}
+	system.shutdown();
+	return result;
+}
+
 int testHandleCompletionPublication()
 {
 	return testCompletionPublicationCannotPassWaitingPredicate(true);
@@ -2742,6 +2800,7 @@ int main(int argc, char **argv)
 #if defined(RTS_BUILD_CORE_EXTRAS)
 	result |= runTest("testHandleCompletionPublication", testHandleCompletionPublication);
 	result |= runTest("testGroupCompletionPublication", testGroupCompletionPublication);
+	result |= runTest("testOwnerObservesCompletionBeforeSleep", testOwnerObservesCompletionBeforeSleep);
 	result |= runTest("testBatchRecheckCannotRepublishRetiringExecution", testBatchRecheckCannotRepublishRetiringExecution);
 	result |= runTest("testFaultInjectionAndRecovery", testFaultInjectionAndRecovery);
 #endif

@@ -3177,11 +3177,21 @@ bool JobSystem::wait(const JobHandle &handle)
 			{
 				continue;
 			}
+#if defined(RTS_BUILD_CORE_EXTRAS)
+			pauseJobSystemTest(65536);
+#endif
 			std::unique_lock<std::mutex> lock(record->mutex);
 #if defined(RTS_BUILD_CORE_EXTRAS)
 			pauseJobSystemTest(1024);
 #endif
-			record->completed.wait_for(lock, std::chrono::milliseconds(1));
+			// The last job may have notified us while we were checking the queue.
+			if (!record->complete.load(std::memory_order_acquire))
+			{
+#if defined(RTS_BUILD_CORE_EXTRAS)
+				pauseJobSystemTest(131072);
+#endif
+				record->completed.wait_for(lock, std::chrono::milliseconds(1));
+			}
 		}
 		return true;
 	}
@@ -3214,8 +3224,18 @@ bool JobSystem::wait(const JobGroup &group)
 			{
 				continue;
 			}
+#if defined(RTS_BUILD_CORE_EXTRAS)
+			pauseJobSystemTest(65536);
+#endif
 			std::unique_lock<std::mutex> lock(record->mutex);
-			record->completed.wait_for(lock, std::chrono::milliseconds(1));
+			// The last job may have notified us while we were checking the queue.
+			if (record->pending.load(std::memory_order_acquire) != 0)
+			{
+#if defined(RTS_BUILD_CORE_EXTRAS)
+				pauseJobSystemTest(131072);
+#endif
+				record->completed.wait_for(lock, std::chrono::milliseconds(1));
+			}
 		}
 		return true;
 	}
