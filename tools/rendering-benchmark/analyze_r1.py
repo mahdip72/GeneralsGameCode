@@ -363,6 +363,31 @@ def rendered_battle_layout(records, profile, preflight):
         "evidence_scope":"producer_marker_declaration_only",
     }
 
+def rendered_battle_phase_fields(marker, *, named):
+    label="R2 phase marker" if named else "legacy phase marker"
+    prefix="RENDERED_BATTLE_BENCHMARK_PHASE "
+    values=strict_marker_fields(marker,label,prefix)
+    common={"phase","frame","tick","qpc","qpc_frequency"}
+    if named:
+        common.update(("profile_id","phase_contract"))
+    state={"alive0","alive1","attacking"}
+    phase_keys={
+        "warmup_begin":{"warmup_frames","measure_frames","logic_target_hz","render_pacing",
+                        "resolution","windowed","fps_source"},
+        "measurement_begin":state,
+        "measurement_stop":state|{"complete","warmup_frames","requested_measure_frames",
+                                  "actual_measure_frames","measured_attack_samples",
+                                  "measured_loss_samples","fps_source"},
+    }
+    phase=values.get("phase")
+    req(phase in phase_keys and marker["_line"].startswith(prefix+"phase="+phase+" "),
+        label+" has a missing or invalid phase prefix")
+    expected=common|phase_keys[phase]
+    if named and phase in ("warmup_begin","measurement_stop") and RIGID_METRIC_FIELDS.intersection(values):
+        expected.update(RIGID_METRIC_FIELDS)
+    req(set(values)==expected,label+" fields are duplicate, missing, or unknown")
+    return values
+
 def rendered_battle_rigid_metrics(warm, stop, begin):
     def marker_fields(marker):
         pairs=KV.findall(marker["_line"])
@@ -392,7 +417,8 @@ def rendered_battle_rigid_metrics(warm, stop, begin):
         counters={key:num(marker.get("rigid_"+key),label+" rigid "+key) for key in (
             "captured_draws","instanced_batches","instanced_instances","singleton_ordinary",
             "unsupported_fallbacks","ordinary_fallback_draws","rejected_draws")}
-        req(all(value>=0 for value in counters.values()),"rigid-draw metrics counters must be nonnegative")
+        req(all(0<=value<2**64 for value in counters.values()),
+            "rigid-draw metrics counters must be unsigned 64-bit integers")
         snapshots.append({"status":status,"logic_frame":frame,"counters":counters})
     available=all(snapshot["status"]==0 for snapshot in snapshots)
     first_logic_frame=snapshots[0]["logic_frame"]
@@ -713,19 +739,8 @@ def diagnostic(path, ready):
     req(begin.get("executable_sha256_observed")==ready["game"]["sha256"]==done.get("executable_sha256"),"source diagnostic executable identity differs")
     req(begin.get("source_sha256_supplied")==ready.get("snapshot_identity") and SHA.fullmatch(str(begin.get("source_sha256_supplied",""))),"source snapshot identity missing or mismatched")
     if profile:
-        phase_keys={
-            "warmup_begin":{"phase","frame","tick","qpc","qpc_frequency","warmup_frames","measure_frames","logic_target_hz","render_pacing","resolution","windowed","fps_source","profile_id","phase_contract"},
-            "measurement_begin":{"phase","frame","tick","qpc","qpc_frequency","alive0","alive1","attacking","profile_id","phase_contract"},
-            "measurement_stop":{"phase","frame","tick","qpc","qpc_frequency","complete","warmup_frames","requested_measure_frames","actual_measure_frames","measured_attack_samples","measured_loss_samples","alive0","alive1","attacking","fps_source","profile_id","phase_contract"},
-        }
-        for phase_name,marker in (("warmup_begin",warm),("measurement_begin",mb),("measurement_stop",ms)):
-            values=strict_marker_fields(marker,"R2 phase marker",
-                "RENDERED_BATTLE_BENCHMARK_PHASE ")
-            expected=phase_keys[phase_name]
-            actual=set(values)
-            allowed=(expected,expected|RIGID_METRIC_FIELDS) if phase_name in ("warmup_begin","measurement_stop") else (expected,)
-            req(actual in allowed,
-                "R2 phase marker fields are duplicate, missing, or unknown")
+        for marker in (warm,mb,ms):
+            rendered_battle_phase_fields(marker,named=True)
             req(marker.get("profile_id")==profile["profile_id"] and
                 marker.get("phase_contract")==profile["phase_contract"],
                 "R2 phase marker identity mismatch")

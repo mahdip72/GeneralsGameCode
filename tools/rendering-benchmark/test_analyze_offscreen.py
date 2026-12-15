@@ -763,6 +763,75 @@ class OffscreenAnalyzerTests(unittest.TestCase):
                 self.assertTrue(result["valid"], result.get("issues"))
                 self.assertEqual(result["phase"]["profile_id"], profile)
 
+    def test_battle_phase_fields_follow_native_grammar(self):
+        for profile in (None, "combined_arms_512"):
+            base = battle_lines(profile)
+            for phase, extra in (("warmup_begin", "complete=1"),
+                                 ("measurement_begin", "rigid_metrics_status=0"),
+                                 ("measurement_stop", "logic_target_hz=999999")):
+                prefix = "RENDERED_BATTLE_BENCHMARK_PHASE phase=" + phase + " "
+                index = next(i for i, line in enumerate(base) if line.startswith(prefix))
+                line = base[index]
+                for change in (line.rstrip() + " " + extra + "\n",
+                               line.rstrip() + " unknown=1\n",
+                               line.rstrip() + " tick=1\n",
+                               line.replace(prefix, prefix + "garbage "),
+                               line.replace(" phase=", "  phase="),
+                               line.replace("qpc_frequency=1000", 'qpc_frequency="1000"')):
+                    with self.subTest(profile=profile, phase=phase, change=change):
+                        lines = base.copy()
+                        lines[index] = change
+                        write_battle(self.battle, lines)
+                        with self.assertRaises(ValueError):
+                            self.analyze()
+
+    def test_battle_rigid_metrics_require_consistent_named_snapshots(self):
+        profile = "combined_arms_512"
+        base = battle_lines(profile)
+        write_battle(self.battle, base)
+        self.assertTrue(self.analyze()["valid"])
+
+        def snapshot(frame, draws):
+            return (f" rigid_metrics_schema={analyzer.r1.RIGID_METRICS_SCHEMA} rigid_metrics_status=0"
+                    f" rigid_logic_frame={frame} rigid_captured_draws={draws} rigid_instanced_batches=0"
+                    " rigid_instanced_instances=0 rigid_singleton_ordinary=0 rigid_unsupported_fallbacks=0"
+                    " rigid_ordinary_fallback_draws=0 rigid_rejected_draws=0")
+
+        warm, stop = snapshot(1, 10), snapshot(601, 20)
+
+        def with_metrics(lines):
+            return [line.rstrip() + (warm if " phase=warmup_begin " in line else
+                                     stop if " phase=measurement_stop " in line else "") + "\n"
+                    for line in lines]
+
+        complete = with_metrics(base)
+        write_battle(self.battle, complete)
+        self.assertTrue(self.analyze()["valid"])
+        # Preserve the native publication footer byte for byte.
+        original = self.battle.read_bytes()
+        changed = original.replace(b"rigid_metrics_status=0 rigid_logic_frame=601",
+                                   b"logic_target_hz=999999 rigid_logic_frame=601")
+        self.assertNotEqual(changed, original)
+        self.assertEqual(len(changed), len(original))
+        self.battle.write_bytes(changed)
+        with self.assertRaises(ValueError):
+            self.analyze()
+
+        for old, new in ((warm, ""), (stop, ""), (" rigid_rejected_draws=0", ""),
+                         ("rigid_metrics_status=0", "rigid_metrics_status=9"),
+                         ("rigid_logic_frame=601", "rigid_logic_frame=600"),
+                         ("rigid_captured_draws=20", "rigid_captured_draws=9"),
+                         ("rigid_captured_draws=20", f"rigid_captured_draws={2**64}")):
+            with self.subTest(old=old, new=new):
+                lines = [line.replace(old, new) for line in complete]
+                self.assertNotEqual(lines, complete)
+                write_battle(self.battle, lines)
+                with self.assertRaises(ValueError):
+                    self.analyze()
+        write_battle(self.battle, with_metrics(battle_lines()))
+        with self.assertRaises(ValueError):
+            self.analyze()
+
     def test_named_fortress_placement_matches_density_and_geometry(self):
         for profile in ("combined_arms_256", "combined_arms_512", "mechanized_256",
                         "infantry_line_256", "infantry_line_512"):

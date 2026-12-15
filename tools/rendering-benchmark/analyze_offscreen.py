@@ -283,6 +283,9 @@ def battle_phase(path, process_id):
         if short_name in WORKLOAD_MARKERS:
             # START includes a quoted map path with spaces.
             row = r1.strict_marker_fields({"_line": line}, short_name, marker + " ")
+        elif short_name == "BENCHMARK_PHASE":
+            require(not any(c in data for c in ("'", '"')), "unexpected quoted phase field")
+            row = r1.rendered_battle_phase_fields({"_line": line}, named=bool(markers["BENCHMARK_PROFILE"]))
         elif short_name in markers:
             row = marker_fields(data)
         else:
@@ -293,7 +296,9 @@ def battle_phase(path, process_id):
     phases = [row for _, row in markers["BENCHMARK_PHASE"]]
     require([row.get("phase") for row in phases] == ["warmup_begin", "measurement_begin", "measurement_stop"],
             "battle phase markers are incomplete or out of order")
-    warmup, _, end = phases
+    warmup, begin, end = phases
+    # Validate the optional paired snapshots without using them as timing evidence.
+    r1.rendered_battle_rigid_metrics(warmup, end, begin)
     warmup_index, begin_index, end_index = (index for index, _ in markers["BENCHMARK_PHASE"])
     warmup_frame, begin_frame, end_frame = (unsigned(row.get("frame"), "battle phase frame") for row in phases)
     require(begin_frame - warmup_frame == 150 and end_frame - begin_frame == 450,
