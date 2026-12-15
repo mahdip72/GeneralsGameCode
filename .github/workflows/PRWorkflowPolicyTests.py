@@ -327,9 +327,33 @@ class WorkflowMutationTests(unittest.TestCase):
             else:
                 step.update(change)
 
-        for change in (None, {'if': 'inputs.extras'}, {'if': False}, {'continue-on-error': True}):
+        for change in (None, {'if': 'inputs.extras'}, {'if': False}, {'continue-on-error': True},
+                       {'shell': 'cmd'}, {'working-directory': 'elsewhere'},
+                       {'env': {'RTS_STAGE5_VALIDATION_SCRATCH_ROOT': 'other'}},
+                       {'run': 'exit 0'}, {'run': None}):
             with self.subTest(change=change):
                 self.reject_reusable(change_scratch, 'validation scratch checks')
+
+    def test_validation_scratch_check_cannot_be_bypassed(self):
+        def change_check(workflow):
+            steps = workflow['jobs']['build']['steps']
+            step = next(s for s in steps
+                        if s.get('name') == 'Check the validation scratch directory before CTest')
+            if replacement is None:
+                steps.insert(steps.index(step) + 1, {'run': 'echo inserted'})
+            else:
+                self.assertIn(source, step['run'])
+                step['run'] = step['run'].replace(source, replacement)
+
+        for source, replacement in (
+            ('$scratchRoot =', 'exit 0\n$scratchRoot ='),
+            ('-not (Test-Path', '(Test-Path'),
+            ('::ReparsePoint', '::Normal'),
+            ('throw ', 'Write-Warning '),
+            ('', None),
+        ):
+            with self.subTest(replacement=replacement):
+                self.reject_reusable(change_check, 'validation scratch checks')
 
     def test_focused_ctest_execution_cannot_be_skipped(self):
         def change_execution(workflow):

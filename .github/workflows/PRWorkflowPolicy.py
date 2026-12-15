@@ -301,10 +301,27 @@ def validate_focused_ctest_gate(reusable):
             'configured CTest inventory gate must preserve the exact fail-closed command sequence')
     scratch = [(index, step) for index, step in enumerate(steps)
                if step.get('name') == 'Check the validation scratch directory before CTest']
-    require(len(scratch) == 1 and scratch[0][0] < gate_index and
-            scratch[0][1].get('if') == 'inputs.extras && inputs.validation_scratch' and
-            scratch[0][1].get('shell') == 'pwsh' and 'continue-on-error' not in scratch[0][1],
+    require(len(scratch) == 1 and scratch[0][0] + 1 == gate_index,
+            'validation scratch checks must immediately precede the inventory guard')
+    check = scratch[0][1]
+    require(set(check) == {'name', 'if', 'shell', 'run'} and
+            check['if'] == 'inputs.extras && inputs.validation_scratch' and check['shell'] == 'pwsh',
             'validation scratch checks must only run for lanes requesting scratch space')
+    expected_scratch = (
+        '$scratchRoot = $env:RTS_STAGE5_VALIDATION_SCRATCH_ROOT',
+        'if ([string]::IsNullOrWhiteSpace($scratchRoot) -or',
+        r"-not $scratchRoot.StartsWith('H:\', [StringComparison]::OrdinalIgnoreCase) -or",
+        '-not (Test-Path -LiteralPath $scratchRoot -PathType Container)) {',
+        'throw "Stage 5 validation scratch root is not an existing H: directory: $scratchRoot"',
+        '}',
+        '$scratchItem = Get-Item -LiteralPath $scratchRoot -Force',
+        'if (($scratchItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {',
+        'throw "Stage 5 validation scratch root is a reparse point: $scratchRoot"',
+        '}',
+    )
+    require(isinstance(check['run'], str) and
+            tuple(line.strip() for line in check['run'].splitlines() if line.strip()) == expected_scratch,
+            'validation scratch checks must reject missing or redirected directories')
     require(all(set(step) == {'name', 'if', 'shell', 'run'} for step in (gate, ctest_step)),
             'unexpected step settings can change focused CTest execution')
     require(ctest_step.get('if') == 'inputs.extras' and ctest_step.get('shell') == 'pwsh',
