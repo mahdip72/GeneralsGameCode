@@ -7,12 +7,18 @@ namespace rts
 {
 namespace render
 {
+// A single DX8 VB and DrawGameTriangles both carry a 16-bit vertex count.
+// Retain only complete maps. Larger maps use the ordinary streaming path.
+inline bool CanRetainNativeShoreline(int count)
+{
+	return count > 0 && count <= 65535 / 4;
+}
+
 // Four XYZNDUV2 vertices form exactly eleven SSE2 stores. The only nonzero
 // lanes are XYZ and U1. Keep the original float bits, including signed zero.
 // Neither the tile array nor the suballocated dynamic buffer requires alignment.
 template<class Vertex, class Tile>
-__forceinline void WriteNativeShorelineTile(Vertex *vertices, unsigned short *indices,
-	const Tile &tile, int base, bool flipped)
+__forceinline void WriteNativeShorelineVertices(Vertex *vertices, const Tile &tile)
 {
 	static_assert(sizeof(Vertex) == 44 && offsetof(Vertex, x) == 0 &&
 		offsetof(Vertex, y) == 4 && offsetof(Vertex, z) == 8 &&
@@ -43,7 +49,10 @@ __forceinline void WriteNativeShorelineTile(Vertex *vertices, unsigned short *in
 	_mm_storeu_si128(out + 8, _mm_andnot_si128(x, c));     //  - x3 y3 z3
 	_mm_storeu_si128(out + 9, _mm_setzero_si128());
 	_mm_storeu_si128(out + 10, t3);                        // u3  -  -  -
+}
 
+__forceinline void WriteNativeShorelineIndices(unsigned short *indices, int base, bool flipped)
+{
 	// 0,2,3,0,1,2 or 1,3,0,1,2,3 using the current terrain diagonal.
 	const int first = base + static_cast<int>(flipped);
 	indices[0] = static_cast<unsigned short>(first);
@@ -52,6 +61,14 @@ __forceinline void WriteNativeShorelineTile(Vertex *vertices, unsigned short *in
 	indices[3] = static_cast<unsigned short>(first);
 	indices[4] = static_cast<unsigned short>(first + 1);
 	indices[5] = static_cast<unsigned short>(first + 2);
+}
+
+template<class Vertex, class Tile>
+__forceinline void WriteNativeShorelineTile(Vertex *vertices, unsigned short *indices,
+	const Tile &tile, int base, bool flipped)
+{
+	WriteNativeShorelineVertices(vertices, tile);
+	WriteNativeShorelineIndices(indices, base, flipped);
 }
 }
 }

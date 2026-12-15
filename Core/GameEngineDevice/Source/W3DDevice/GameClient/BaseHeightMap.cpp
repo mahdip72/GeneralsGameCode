@@ -105,6 +105,10 @@ using rts::render::GAME_TRANSFORM_WORLD;
 #include "W3DDevice/GameClient/BaseHeightMap.h"
 #if defined(_M_X64) && !defined(_M_ARM64EC)
 #include "W3DDevice/GameClient/NativeShorelineTile.h"
+#include "Renderer/RendererDevice.h"
+#include "WW3D2/ww3d.h"
+#include <new>
+#include <optional>
 #endif
 
 #include "W3DDevice/GameClient/HeightMap.h"
@@ -165,6 +169,9 @@ inline Int IABS(Int x) {	if (x>=0) return x; return -x;};
 //=============================================================================
 Int BaseHeightMapRenderObjClass::freeMapResources()
 {
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+	releaseShoreVertices();
+#endif
 	m_scorches->freeBuffers();
 	m_staticScorches->freeBuffers();
 
@@ -653,6 +660,9 @@ void BaseHeightMapRenderObjClass::updateMacroTexture(AsciiString textureName)
 //=============================================================================
 void BaseHeightMapRenderObjClass::reset()
 {
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+	releaseShoreVertices();
+#endif
 	if (m_treeBuffer) {
 		m_treeBuffer->clearAllTrees();
 	}
@@ -1505,6 +1515,9 @@ void BaseHeightMapRenderObjClass::setShoreLineDetail()
 
 	//Find all shoreline tiles so they can get extra alpha blend
 	updateShorelineTiles(0,0,m_mapDX-1,m_mapDY-1,m_map);
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+	prepareShoreVertices();
+#endif
 }
 
 /** This is an extra pre-process of shoreline data to make it more efficient for runtime culling.  It is not
@@ -1513,8 +1526,9 @@ was previously called and inserted the tiles in the correctly sorted order.
 WARNING!!! Current version assumes we always sort the entire map!  So don't set parameters to partial updates! */
 void BaseHeightMapRenderObjClass::recordShoreLineSortInfos()
 {
-	if (TheGlobalData->m_isWorldBuilder || !m_shoreLineTilePositions || !m_map)
-		return;	//we must be in the builder so don't sort.
+	if (TheGlobalData->m_isWorldBuilder || !m_shoreLineTilePositions || !m_map ||
+		m_numShoreLineTiles <= 0)
+		return;
 
 	//Find how many sortinfos we need.
 	Int shoreLineSortInfosSize = m_map->getXExtent()-1;
@@ -1559,7 +1573,7 @@ void BaseHeightMapRenderObjClass::recordShoreLineSortInfos()
 			Int minY,maxY;
 			minY=maxY=m_shoreLineTilePositions[i].m_xy >> 16;
 
-			while ((m_shoreLineTilePositions[j].m_xy & 0xffff) == x && j < m_numShoreLineTiles)
+			while (j < m_numShoreLineTiles && (m_shoreLineTilePositions[j].m_xy & 0xffff) == x)
 			{	//keep track of highest y coordinate.
 				Int y = m_shoreLineTilePositions[j].m_xy >> 16;
 				if (y > maxY)
@@ -1592,7 +1606,7 @@ void BaseHeightMapRenderObjClass::recordShoreLineSortInfos()
 			Int minX,maxX;
 			minX=maxX=m_shoreLineTilePositions[i].m_xy & 0xffff;
 
-			while ((m_shoreLineTilePositions[j].m_xy >> 16) == y && j < m_numShoreLineTiles)
+			while (j < m_numShoreLineTiles && (m_shoreLineTilePositions[j].m_xy >> 16) == y)
 			{	//keep track of highest x coordinate.
 				Int x = m_shoreLineTilePositions[j].m_xy & 0xffff;
 				if (x > maxX)
@@ -1608,6 +1622,68 @@ void BaseHeightMapRenderObjClass::recordShoreLineSortInfos()
 		}
 	}
 }
+
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+void BaseHeightMapRenderObjClass::releaseShoreVertices()
+{
+	++m_shoreVertexRevision;
+	REF_PTR_RELEASE(m_shoreVertices);
+	m_shoreVertexMap = nullptr;
+}
+
+void BaseHeightMapRenderObjClass::prepareShoreVertices()
+{
+	// Optional allocation must not poison an active frame. Do not retain a
+	// pending in-frame publication or any slice of the dynamic vertex ring.
+	if (!m_map || !m_destAlphaTexture || !m_shoreLineSortInfos || !m_shoreLineTilePositions ||
+		TheGlobalData->m_headless || TheGlobalData->m_isWorldBuilder ||
+		!TheGlobalData->m_showSoftWaterEdge || TheWaterTransparency->m_transparentWaterDepth == 0 ||
+		!WW3D::Is_Initted() || WW3D::Is_Rendering() ||
+		!rts::render::CanRetainNativeShoreline(m_numShoreLineTiles))
+		return;
+
+	// Resource creation and upload can service recovery. Publish only for the
+	// exact map revision whose records were used to fill this buffer.
+	const unsigned int revision = m_shoreVertexRevision;
+	const WorldHeightMap *map = m_map;
+	const Int tiles = m_numShoreLineTiles;
+	const auto current = [&]() {
+		return revision == m_shoreVertexRevision && map == m_map &&
+			tiles == m_numShoreLineTiles && !m_shoreVertices;
+	};
+	const unsigned short count = static_cast<unsigned short>(4 * tiles);
+	DX8VertexBufferClass *candidate = nullptr;
+	try
+	{
+		candidate = NEW_REF(DX8VertexBufferClass,
+			(dynamic_fvf_type, count, DX8VertexBufferClass::USAGE_DEFAULT));
+		if (candidate && current() && candidate->Is_Valid() &&
+			candidate->FVF_Info().Get_FVF_Size() == sizeof(VertexFormatXYZNDUV2))
+		{
+			void *bytes = nullptr;
+			if (candidate->Lock_Buffer_For_Full_Overwrite(0,
+				count * sizeof(VertexFormatXYZNDUV2), 0, &bytes) && bytes)
+			{
+				auto *vertices = static_cast<VertexFormatXYZNDUV2 *>(bytes);
+				for (Int i = 0; i < tiles; ++i)
+					rts::render::WriteNativeShorelineVertices(vertices + 4 * i,
+						m_shoreLineTilePositions[i]);
+				if (candidate->Unlock_Buffer() && current())
+				{
+					m_shoreVertices = candidate;
+					m_shoreVertexMap = map;
+					return;
+				}
+			}
+		}
+	}
+	catch (const std::bad_alloc &)
+	{
+		// The original streaming path requires no additional persistent buffer.
+	}
+	REF_PTR_RELEASE(candidate);
+}
+#endif
 
 void BaseHeightMapRenderObjClass::updateShorelineTile(Int i, Int j, Int border, WorldHeightMap *pMap)
 {
@@ -1638,6 +1714,10 @@ void BaseHeightMapRenderObjClass::updateShorelineTile(Int i, Int j, Int border, 
 		(waterZ1 - terrainZ1) < transparentDepth || (waterZ2 - terrainZ2) < transparentDepth
 		|| (waterZ3 - terrainZ3) < transparentDepth)
 	{	//add tile to set that needs shoreline blending.
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+		if (m_shoreVertices)
+			releaseShoreVertices(); // Also cover direct single-tile appends.
+#endif
 		if (m_numShoreLineTiles >= m_shoreLineTilePositionsSize)
 		{	//no more room to store extra blend tiles so enlarge the buffer.
 			shoreLineTileInfo *tempPositions=NEW shoreLineTileInfo[m_shoreLineTilePositionsSize+512];
@@ -1667,6 +1747,10 @@ void BaseHeightMapRenderObjClass::updateShorelineTile(Int i, Int j, Int border, 
 water.*/
 void BaseHeightMapRenderObjClass::updateShorelineTiles(Int minX, Int minY, Int maxX, Int maxY, WorldHeightMap *pMap)
 {
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+	// Removal, compaction and depth changes can all preserve pointer and count.
+	releaseShoreVertices();
+#endif
 	Int border = pMap->getBorderSizeInline();
 
 	//Clamp region to valid terrain tiles
@@ -1693,7 +1777,8 @@ void BaseHeightMapRenderObjClass::updateShorelineTiles(Int minX, Int minY, Int m
 		if (x >= minX && x < maxX &&
 			y >= minY && y < maxY)
 		{	//this tile is inside region being updated so remove it by shifting tile array
-			memcpy(m_shoreLineTilePositions+j,m_shoreLineTilePositions+j+1,(m_numShoreLineTiles-1-j)*sizeof(shoreLineTileInfo));
+			memmove(m_shoreLineTilePositions + j, m_shoreLineTilePositions + j + 1,
+				(m_numShoreLineTiles - 1 - j) * sizeof(shoreLineTileInfo));
 			m_numShoreLineTiles--;
 			j--;	//look at current tile again since it was removed.
 		}
@@ -1802,6 +1887,10 @@ shaders, and materials.*/
 Int BaseHeightMapRenderObjClass::initHeightData(Int x, Int y, WorldHeightMap *pMap, RefRenderObjListIterator *pLightsIteratork, Bool updateExtraPassTiles)
 {
 
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+	if (updateExtraPassTiles || m_map != pMap)
+		releaseShoreVertices();
+#endif
 	REF_PTR_SET(m_map, pMap);	//update our heightmap pointer in case it changed since last call.
 
 	if (m_shroud)
@@ -1882,6 +1971,13 @@ Int BaseHeightMapRenderObjClass::initHeightData(Int x, Int y, WorldHeightMap *pM
 
 		m_shaderClass = detailOpaqueShader;	//		ShaderClass::_PresetOpaqueShader;
 	}
+
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+	// Initial texture setup above can call freeMapResources. Publish only
+	// once the final resources and full CPU shoreline records are in place.
+	if (updateExtraPassTiles && data && pMap == m_map)
+		prepareShoreVertices();
+#endif
 
 	return 0;
 }
@@ -2517,23 +2613,61 @@ void BaseHeightMapRenderObjClass::renderShoreLinesSorted(CameraClass *pCamera)
 	rts::render::SetGameRenderState(GAME_RENDER_STATE_COLOR_WRITE_MASK,GAME_COLOR_WRITE_ALPHA);
 	rts::render::SetGameTextureStageState(0,  GAME_TEXTURE_STAGE_COORDINATE_INDEX, 0);
 
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+	// A reset can revoke a previously successful upload. Validate the complete
+	// range once, before the first batch. Fall back before emitting any indices.
+	rts::render::GpuHandle validated;
+	if (m_shoreVertices && (m_shoreVertexMap != m_map ||
+		!rts::render::CanRetainNativeShoreline(m_numShoreLineTiles) ||
+		m_shoreVertices->Get_Vertex_Count() != m_numShoreLineTiles * 4 ||
+		!m_shoreVertices->Acquire_Native_Vertex_Buffer(sizeof(VertexFormatXYZNDUV2),
+			0, 0, m_numShoreLineTiles * 4, &validated)))
+		releaseShoreVertices();
+	const bool retained = m_shoreVertices != nullptr;
+	const unsigned int shoreRevision = m_shoreVertexRevision;
+#endif
+
 	Bool isDone=FALSE;
 	Int lastRenderedTile=0;
 
 	while (!isDone)
 	{
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+		std::optional<DynamicVBAccessClass> vb_access;
+		if (!retained)
+			vb_access.emplace(GAME_BUFFER_TYPE_DYNAMIC_IMMEDIATE, dynamic_fvf_type,
+				DEFAULT_MAX_BATCH_SHORELINE_TILES * 4);
+#else
 		DynamicVBAccessClass vb_access(GAME_BUFFER_TYPE_DYNAMIC_IMMEDIATE,dynamic_fvf_type,DEFAULT_MAX_BATCH_SHORELINE_TILES*4);
+#endif
 		DynamicIBAccessClass ib_access(GAME_BUFFER_TYPE_DYNAMIC_IMMEDIATE,DEFAULT_MAX_BATCH_SHORELINE_TILES*6);
 
 		{	//Need to put this in another code block so vb/ib gets automatically locked/unlocked by destructors
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+			std::optional<DynamicVBAccessClass::WriteLockClass> lock;
+			VertexFormatXYZNDUV2 *vb = nullptr;
+			if (vb_access)
+			{
+				lock.emplace(&*vb_access);
+				vb = lock->Get_Formatted_Vertex_Array();
+				if (!vb)
+					break;
+			}
+#else
 			DynamicVBAccessClass::WriteLockClass lock(&vb_access);
 			VertexFormatXYZNDUV2 *vb= lock.Get_Formatted_Vertex_Array();
+#endif
 			DynamicIBAccessClass::WriteLockClass lockib(&ib_access);
 			UnsignedShort *ib=lockib.Get_Index_Array();
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+			if (!ib)
+				break;
+#else
 			if (!ib || !vb)
 			{	rts::render::SetGameRenderState(GAME_RENDER_STATE_COLOR_WRITE_MASK,GAME_COLOR_WRITE_BLUE|GAME_COLOR_WRITE_GREEN|GAME_COLOR_WRITE_RED);
 				return;
 			}
+#endif
 
 			//Loop over visible terrain and extract all the tiles that need shoreline blend
 			if (m_shoreLineSortInfosXMajor)	//map is wider than taller.
@@ -2577,9 +2711,16 @@ void BaseHeightMapRenderObjClass::renderShoreLinesSorted(CameraClass *pCamera)
 						}
 
 #if defined(_M_X64) && !defined(_M_ARM64EC)
-						rts::render::WriteNativeShorelineTile(vb, ib, *shoreInfo, vertexCount,
-							m_map->getQuickFlipState(x,tileY));
-						vb += 4;
+						const bool flipped = m_map->getQuickFlipState(x,tileY) != 0;
+						if (retained)
+							rts::render::WriteNativeShorelineIndices(ib,
+								4 * (sortInfo->tileStartIndex + k), flipped);
+						else
+						{
+							rts::render::WriteNativeShorelineTile(vb, ib, *shoreInfo,
+								vertexCount, flipped);
+							vb += 4;
+						}
 #else
 						vb->x = shoreInfo->verts[0];
 						vb->y = shoreInfo->verts[1];
@@ -2704,9 +2845,16 @@ flushVertexBuffer0:
 						}
 
 #if defined(_M_X64) && !defined(_M_ARM64EC)
-						rts::render::WriteNativeShorelineTile(vb, ib, *shoreInfo, vertexCount,
-							m_map->getQuickFlipState(tileX,y));
-						vb += 4;
+						const bool flipped = m_map->getQuickFlipState(tileX,y) != 0;
+						if (retained)
+							rts::render::WriteNativeShorelineIndices(ib,
+								4 * (sortInfo->tileStartIndex + k), flipped);
+						else
+						{
+							rts::render::WriteNativeShorelineTile(vb, ib, *shoreInfo,
+								vertexCount, flipped);
+							vb += 4;
+						}
 #else
 						vb->x = shoreInfo->verts[0];
 						vb->y = shoreInfo->verts[1];
@@ -2790,13 +2938,40 @@ flushVertexBuffer1:
 				drawStartY = y;	//record how far we've moved so far
 				isDone = y >= drawEdgeY;
 			}
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+			if (!lockib.Commit() || (lock && !lock->Commit()))
+				break;
+#endif
 		}
 
 		if (indexCount > 0 && vertexCount > 0)
 		{
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+			if (!rts::render::SetGameIndexBuffer(ib_access, 0))
+				break;
+			if (retained)
+			{
+				// Owner commands can service device recovery. Never continue with a
+				// release or replacement while admitting either bind.
+				if (shoreRevision != m_shoreVertexRevision || !m_shoreVertices ||
+					!rts::render::SetGameVertexBufferChecked(m_shoreVertices) ||
+					shoreRevision != m_shoreVertexRevision)
+					break;
+
+				rts::render::DrawGameTriangles(0, indexCount / 3, 0,
+					m_shoreVertices->Get_Vertex_Count());
+			}
+			else
+			{
+				if (!rts::render::SetGameVertexBuffer(*vb_access))
+					break;
+				rts::render::DrawGameTriangles(0, indexCount / 3, 0, vertexCount);
+			}
+#else
 			rts::render::SetGameIndexBuffer(ib_access,0);
 			rts::render::SetGameVertexBuffer(vb_access);
 			rts::render::DrawGameTriangles(	0,indexCount/3, 0,	vertexCount);	//draw a quad, 2 triangles, 4 verts
+#endif
 			m_numVisibleShoreLineTiles += indexCount/6;
 		}
 

@@ -22,6 +22,48 @@ struct Tile
 	float t0, t1, t2, t3;
 };
 
+bool CheckRetained()
+{
+	using namespace rts::render;
+	if (CanRetainNativeShoreline(-1) || CanRetainNativeShoreline(0) ||
+		!CanRetainNativeShoreline(1) || !CanRetainNativeShoreline(16383) ||
+		CanRetainNativeShoreline(16384) || CanRetainNativeShoreline(0x7fffffff))
+		return false;
+
+	// Sparse selections cross two 512-tile boundaries in either orientation.
+	// Flip every diagonal on a second pass without regenerating any vertices.
+	static Vertex resident[16383 * 4];
+	static Tile source[16383];
+	for (int i = 0; i < 16383; ++i)
+	{
+		for (int j = 0; j < 12; ++j)
+			source[i].verts[j] = float(i * 12 + j);
+		source[i].t2 = -float(i);
+		WriteNativeShorelineVertices(resident + i * 4, source[i]);
+	}
+	for (int axis = 0; axis < 2; ++axis)
+		for (int pass = 0; pass < 2; ++pass)
+			for (int ordinal = 0; ordinal < 1025; ++ordinal)
+			{
+				const int major = ordinal / 41;
+				const int minor = ordinal % 41;
+				const int x = axis ? major : minor;
+				const int y = axis ? minor : major;
+				const int record = ordinal == 1024 ? 16382 : major * 600 + minor * 7;
+				const int local = 4 * (ordinal % 512);
+				const bool flipped = ((x + 2 * y + pass) & 1) != 0;
+				Vertex streamed[4];
+				unsigned short dense[6], sparse[6];
+				WriteNativeShorelineTile(streamed, dense, source[record], local, flipped);
+				WriteNativeShorelineIndices(sparse, record * 4, flipped);
+				for (int j = 0; j < 6; ++j)
+					if (sparse[j] >= 16383 * 4 ||
+						memcmp(&streamed[dense[j] - local], &resident[sparse[j]], sizeof(Vertex)))
+						return false;
+			}
+	return true;
+}
+
 bool CheckTile(int offset, int base, bool flipped, unsigned &seed)
 {
 	// Vary both source and destination mod 16. Guard the whole output, since
@@ -69,6 +111,11 @@ bool CheckTile(int offset, int base, bool flipped, unsigned &seed)
 
 int main()
 {
+	if (!CheckRetained())
+	{
+		fprintf(stderr, "Retained shoreline selection mismatch\n");
+		return 1;
+	}
 	unsigned seed = 0x2b8a9735u;
 	for (int offset = 0; offset < 4; ++offset)
 		for (int base = 0; base < 512 * 4; base += 4)

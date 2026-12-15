@@ -1487,6 +1487,45 @@ int TestSortedFacadeAndStrip(HWND window)
 	finish(true);
 	staticVB->Release_Ref();
 	staticIB->Release_Ref();
+
+	// Shorelines retain a whole map's vertices and stream absolute R16 indices.
+	// A wrong IB offset or a rebased index selects the offscreen prefix.
+	{
+		DX8VertexBufferClass *retained = new DX8VertexBufferClass(
+			GAME_VERTEX_XYZNDUV2, 6, DX8VertexBufferClass::USAGE_DEFAULT);
+		void *bytes = nullptr;
+		bool uploaded = retained && retained->Is_Valid() &&
+			retained->Lock_Buffer_For_Full_Overwrite(0, sizeof(vertices), 0, &bytes) && bytes;
+		if (uploaded)
+		{
+			std::memcpy(bytes, vertices, sizeof(vertices));
+			uploaded = retained->Unlock_Buffer();
+		}
+		result |= Check(uploaded, "retained shoreline vertex upload succeeds");
+		begin();
+		const unsigned short visible[3] = { 3, 4, 5 };
+		for (unsigned int slice = 0; slice < 2; ++slice)
+		{
+			DynamicIBAccessClass ib(GAME_BUFFER_TYPE_DYNAMIC_IMMEDIATE, 3);
+			DynamicIBAccessClass::WriteLockClass lock(&ib);
+			if (lock.Get_Index_Array())
+				std::memcpy(lock.Get_Index_Array(), slice ? visible : indices, sizeof(indices));
+			const bool committed = lock.Commit();
+			result |= Check(committed, "shoreline index slice commits");
+			if (slice == 0) continue;
+
+			result |= Check(ib.Get_Index_Buffer_Offset() != 0,
+				"visible shoreline indices occupy a nonzero stream offset");
+			const bool bound = uploaded && committed && SetGameIndexBuffer(ib, 0) &&
+				SetGameVertexBufferChecked(retained);
+			result |= Check(bound, "immediate indices bind with a retained shoreline vertex buffer");
+			if (bound)
+				DrawGameTriangles(0, 1, 0, retained->Get_Vertex_Count());
+		}
+		finish(true);
+		if (retained) retained->Release_Ref();
+	}
+
 	for (unsigned int allocation = 0; allocation < 2; ++allocation)
 	{
 		DynamicVBAccessClass vb(BUFFER_TYPE_DYNAMIC_SORTING, GAME_VERTEX_XYZNDUV2, 6);

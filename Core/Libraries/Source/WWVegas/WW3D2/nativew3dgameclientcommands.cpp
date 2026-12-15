@@ -659,13 +659,18 @@ void SetGamePixelShaderConstant(int reg, const void *data, int count)
 
 void SetGameVertexBuffer(const VertexBufferClass *buffer, unsigned int stream)
 {
+	(void)SetGameVertexBufferChecked(buffer, stream);
+}
+
+bool SetGameVertexBufferChecked(const VertexBufferClass *buffer, unsigned int stream)
+{
 	NativeGameRenderOwnerScope scope;
 	IGameRenderClientNativeOwner *owner = scope.Get();
 	if (!IsOperationalOwner(owner))
 	{
 		if (owner != 0)
 			owner->RecordGameFailure(RENDER_RESULT_INVALID_ARGUMENT);
-		return;
+		return false;
 	}
 	GameRenderCommand command;
 	InitializeCommand(&command, GAME_RENDER_COMMAND_SET_VERTEX_BUFFER);
@@ -673,9 +678,9 @@ void SetGameVertexBuffer(const VertexBufferClass *buffer, unsigned int stream)
 	{
 		owner->RecordGameFailure(stream != 0U ?
 			RENDER_RESULT_UNSUPPORTED : RENDER_RESULT_INVALID_ARGUMENT);
-		return;
+		return false;
 	}
-	(void)SubmitCommand(owner, command);
+	return SubmitCommand(owner, command) == RENDER_RESULT_OK;
 }
 
 bool SetGameVertexBuffer(const DynamicVBAccessClass &buffer)

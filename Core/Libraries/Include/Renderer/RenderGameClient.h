@@ -412,6 +412,10 @@ void SetGameTextureBumpEnvironment(unsigned int stage, float matrix00,
 
 void SetGameVertexBuffer(const VertexBufferClass *buffer, unsigned int stream = 0);
 bool SetGameVertexBuffer(const DynamicVBAccessClass &buffer);
+#if defined(_WIN64)
+// Return whether the static binding was admitted. A rejected bind must not draw.
+bool SetGameVertexBufferChecked(const VertexBufferClass *buffer, unsigned int stream = 0);
+#endif
 void SetGameIndexBuffer(const IndexBufferClass *buffer,
 	unsigned short indexBaseOffset);
 bool SetGameIndexBuffer(const DynamicIBAccessClass &buffer,
