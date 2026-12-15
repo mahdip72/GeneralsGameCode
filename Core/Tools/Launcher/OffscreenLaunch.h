@@ -60,6 +60,25 @@ inline int StartAndWait(const std::wstring &game, const std::wstring &directory,
     return finished ? static_cast<int>(status) : 3;
 }
 
+namespace detail
+{
+inline bool GamePathRoundTrips(const std::wstring &game, UINT codePage)
+{
+    if (game.size() >= MAX_PATH) return false;
+
+    // WinMain resets the working directory from its narrow module path.
+    // Match the default conversion (including UTF-8 ACP) and reject any
+    // substitution or best-fit mapping that changes a UTF-16 code unit.
+    char encoded[MAX_PATH];
+    const int bytes = WideCharToMultiByte(codePage, 0, game.c_str(), -1, encoded, MAX_PATH, nullptr, nullptr);
+    if (!bytes) return false;
+    wchar_t decoded[MAX_PATH];
+    const int units = MultiByteToWideChar(codePage, 0, encoded, bytes, decoded, MAX_PATH);
+    return units == static_cast<int>(game.size()) + 1 &&
+        std::char_traits<wchar_t>::compare(decoded, game.c_str(), game.size() + 1) == 0;
+}
+} // namespace detail
+
 inline bool ResolvePaths(std::wstring &configPath, const std::string &target,
     std::wstring &directory, std::wstring &game)
 {
@@ -69,10 +88,9 @@ inline bool ResolvePaths(std::wstring &configPath, const std::string &target,
     if (slash == std::wstring::npos || dot == std::wstring::npos || dot <= slash) return false;
     directory = configPath.substr(0, slash + 1);
     configPath.replace(dot, std::wstring::npos, L".lcf");
+    if (configPath.size() >= MAX_PATH || target.size() >= MAX_PATH - directory.size()) return false;
     game = directory + std::wstring(target.begin(), target.end());
-    // Game startup also reads its own path into an ANSI MAX_PATH buffer.
-    const int bytes = WideCharToMultiByte(CP_ACP, 0, game.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    return configPath.size() < MAX_PATH && game.size() < MAX_PATH && bytes > 0 && bytes <= MAX_PATH;
+    return detail::GamePathRoundTrips(game, CP_ACP);
 }
 
 inline int Run(const std::string &target, const char *arguments)

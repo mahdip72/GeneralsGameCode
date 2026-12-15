@@ -236,6 +236,30 @@ bool TestOffscreenLauncher()
     ok &= Expect(!ResolvePaths(config, target, directory, game),
         "a fitting launcher path cannot excuse a truncated child path");
 
+    config = L"X:\\Bad\xd800\\launcher.exe";
+    ok &= Expect(!ResolvePaths(config, target, directory, game),
+        "a lone surrogate must not survive the game module path check");
+
+    // Exercise both encodings regardless of the machine's current ACP.
+    using offscreen_launcher::detail::GamePathRoundTrips;
+    constexpr UINT western = 1252;
+    ok &= Expect(GamePathRoundTrips(L"X:\\Caf\u00e9\\g.exe", western),
+        "a lossless non-ASCII game path must be accepted");
+    ok &= Expect(!GamePathRoundTrips(L"X:\\Game\uff21\\g.exe", western) &&
+        !GamePathRoundTrips(L"X:\\Game\u4e2d\\g.exe", western),
+        "best-fit and default-character mappings must not redirect game startup");
+    ok &= Expect(GamePathRoundTrips(L"X:\\Game\u4e2d\U0001f600\\g.exe", CP_UTF8),
+        "UTF-8 must preserve a representable path including a surrogate pair");
+
+    std::wstring boundary = L"X:\\Caf\u00e9\\g.exe";
+    // The accented letter costs one extra UTF-8 byte. Reserve one more for NUL.
+    boundary.insert(3, MAX_PATH - 2 - boundary.size(), L'x');
+    ok &= Expect(GamePathRoundTrips(boundary, CP_UTF8),
+        "the last available byte may hold the game path terminator");
+    boundary.insert(3, 1, L'x');
+    ok &= Expect(!GamePathRoundTrips(boundary, CP_UTF8),
+        "a fitting wide path must fail if the encoded terminator would overflow");
+
     // A second generated LCF points back at this executable in its output directory.
     ok &= Expect(Run(RTS_OFFSCREEN_GAME_NAME, "--offscreen-child   \"0\"") == 0 &&
         Run(RTS_OFFSCREEN_GAME_NAME, "--offscreen-child   \"7\"") == 7 &&
