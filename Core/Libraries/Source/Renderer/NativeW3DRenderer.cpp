@@ -518,9 +518,9 @@ RenderResult NativeW3DRenderer::SubmitInstancedInternal(
 	if (result == RENDER_RESULT_OK)
 		result = context->setVertexBuffer(packet.vertexBuffer,
 			packet.vertexStride, packet.vertexOffset);
-	for (unsigned int stage = 0; result == RENDER_RESULT_OK &&
-		stage < LEGACY_TEXTURE_STAGE_COUNT; ++stage)
-		result = context->setTexture(stage, packet.textures[stage]);
+	for (unsigned int textureStage = 0; result == RENDER_RESULT_OK &&
+		textureStage < LEGACY_TEXTURE_STAGE_COUNT; ++textureStage)
+		result = context->setTexture(textureStage, packet.textures[textureStage]);
 	if (result == RENDER_RESULT_OK)
 		result = context->setPrimitiveTopology(packet.topology);
 	if (result == RENDER_RESULT_OK)

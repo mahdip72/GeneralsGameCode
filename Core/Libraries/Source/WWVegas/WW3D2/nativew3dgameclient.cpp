@@ -476,7 +476,7 @@ namespace rts
 namespace render
 {
 
-#if defined(RTS_RENDERER_HAS_D3D11)
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11)
 void PublishGamePendingDraws()
 {
 	NativeGameRenderOwnerScope scope(NativeGameRenderOwnerScope::TryOwner);

@@ -182,19 +182,19 @@ inline bool Equal(const LegacyFixedFunctionConstants &a, const LegacyFixedFuncti
 {
 	if (!Equal(a.view, b.view)) return false;
 	if (!Equal(a.projection, b.projection)) return false;
-	for (unsigned int i = 0; i < LEGACY_TEXTURE_STAGE_COUNT; ++i)
-		if (!Equal(a.textureTransforms[i], b.textureTransforms[i])) return false;
+	for (unsigned int stage = 0; stage < LEGACY_TEXTURE_STAGE_COUNT; ++stage)
+		if (!Equal(a.textureTransforms[stage], b.textureTransforms[stage])) return false;
 	if (!Equal(a.material, b.material)) return false;
-	for (unsigned int i = 0; i < LEGACY_LIGHT_COUNT; ++i)
-		if (!Equal(a.lights[i], b.lights[i])) return false;
+	for (unsigned int light = 0; light < LEGACY_LIGHT_COUNT; ++light)
+		if (!Equal(a.lights[light], b.lights[light])) return false;
 	if (!Equal(a.fog, b.fog)) return false;
 	if (!Equal(a.globalAmbient, b.globalAmbient)) return false;
-	for (unsigned int i = 0; i < LEGACY_CLIP_PLANE_COUNT; ++i)
-		if (!Equal(a.clipPlanes[i], b.clipPlanes[i])) return false;
-	for (unsigned int i = 0; i < LEGACY_VERTEX_CONSTANT_COUNT; ++i)
-		if (!Equal(a.vertexShaderConstants[i], b.vertexShaderConstants[i])) return false;
-	for (unsigned int i = 0; i < LEGACY_PIXEL_CONSTANT_COUNT; ++i)
-		if (!Equal(a.pixelShaderConstants[i], b.pixelShaderConstants[i])) return false;
+	for (unsigned int plane = 0; plane < LEGACY_CLIP_PLANE_COUNT; ++plane)
+		if (!Equal(a.clipPlanes[plane], b.clipPlanes[plane])) return false;
+	for (unsigned int vertexConstant = 0; vertexConstant < LEGACY_VERTEX_CONSTANT_COUNT; ++vertexConstant)
+		if (!Equal(a.vertexShaderConstants[vertexConstant], b.vertexShaderConstants[vertexConstant])) return false;
+	for (unsigned int pixelConstant = 0; pixelConstant < LEGACY_PIXEL_CONSTANT_COUNT; ++pixelConstant)
+		if (!Equal(a.pixelShaderConstants[pixelConstant], b.pixelShaderConstants[pixelConstant])) return false;
 	return true;
 }
 inline bool Equal(const LegacyLogicalState &a, const LegacyLogicalState &b)
@@ -291,8 +291,8 @@ inline bool RigidInstancingWorldValid(const RenderMatrix4 &world,
 		if (!(world.values[i] <= FLT_MAX && world.values[i] >= -FLT_MAX))
 			return false;
 	if (!BuildLegacyInverseTransposeNormalMatrix(world, normal)) return false;
-	for (unsigned int i = 0; i < 12; ++i)
-		if (!(normal[i] <= FLT_MAX && normal[i] >= -FLT_MAX)) return false;
+	for (unsigned int component = 0; component < 12; ++component)
+		if (!(normal[component] <= FLT_MAX && normal[component] >= -FLT_MAX)) return false;
 	return true;
 }
 

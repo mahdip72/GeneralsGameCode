@@ -40,7 +40,7 @@ public:
 		AdmissionDiagnostics()
 		{
 			for (unsigned int i = 0; i < 7; ++i) rejected[i] = 0;
-			for (unsigned int i = 0; i < 3; ++i) declarations[i] = 0;
+			for (unsigned int declaration = 0; declaration < 3; ++declaration) declarations[declaration] = 0;
 			accepted[0] = accepted[1] = 0;
 		}
 		static void Increment(uint64_t &value)

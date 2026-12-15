@@ -4406,14 +4406,14 @@ static RenderedBattlePlacementArcResult RejectRenderedBattlePlacementRootArcInco
 	storage.starts = static_cast<Int *>(malloc(static_cast<size_t>(unitCount + 1) * sizeof(Int)));
 	if (!storage.starts) return RB_PLACEMENT_ARC_INVALID;
 	Int arcCount = 0;
-	for (Int unit = 0; unit < unitCount; ++unit)
+	for (Int source = 0; source < unitCount; ++source)
 	{
 		if (!ChargeRenderedBattlePlacementArcStep(operationBudget, stats)) return RB_PLACEMENT_ARC_BUDGET_EXHAUSTED;
-		storage.starts[unit] = arcCount;
+		storage.starts[source] = arcCount;
 		for (Int other = 0; other < unitCount; ++other)
 		{
 			if (!ChargeRenderedBattlePlacementArcStep(operationBudget, stats)) return RB_PLACEMENT_ARC_BUDGET_EXHAUSTED;
-			if (interacts[unit * unitCount + other]) ++arcCount;
+			if (interacts[source * unitCount + other]) ++arcCount;
 		}
 	}
 	if (!ChargeRenderedBattlePlacementArcStep(operationBudget, stats)) return RB_PLACEMENT_ARC_BUDGET_EXHAUSTED;
@@ -4443,10 +4443,10 @@ static RenderedBattlePlacementArcResult RejectRenderedBattlePlacementRootArcInco
 			if (!interacts[unit * unitCount + other]) continue;
 			if (!ChargeRenderedBattlePlacementArcStep(operationBudget, stats)) return RB_PLACEMENT_ARC_BUDGET_EXHAUSTED;
 			storage.neighbors[arc] = other;
-			for (Int trial = 0; trial < trials; ++trial)
+			for (Int row = 0; row < trials; ++row)
 			{
 				if (!ChargeRenderedBattlePlacementArcStep(operationBudget, stats)) return RB_PLACEMENT_ARC_BUDGET_EXHAUSTED;
-				storage.supports[arc * trials + trial] = 0;
+				storage.supports[arc * trials + row] = 0;
 			}
 			// Both directed rows are computed independently with the exact helper.
 			// Inactive values never become support bits; no partial table is used.
@@ -4465,14 +4465,14 @@ static RenderedBattlePlacementArcResult RejectRenderedBattlePlacementRootArcInco
 		}
 	}
 	Int head = 0, tail = 0, pending = 0;
-	for (Int unit = 0; unit < unitCount; ++unit)
+	for (Int queuedUnit = 0; queuedUnit < unitCount; ++queuedUnit)
 	{
 		if (!ChargeRenderedBattlePlacementArcStep(operationBudget, stats)) return RB_PLACEMENT_ARC_BUDGET_EXHAUSTED;
-		storage.masks[unit] = domainMasks[unit];
+		storage.masks[queuedUnit] = domainMasks[queuedUnit];
 		if (!ChargeRenderedBattlePlacementArcStep(operationBudget, stats)) return RB_PLACEMENT_ARC_BUDGET_EXHAUSTED;
-		storage.queued[unit] = 0;
+		storage.queued[queuedUnit] = 0;
 		if (!ChargeRenderedBattlePlacementArcStep(operationBudget, stats)) return RB_PLACEMENT_ARC_BUDGET_EXHAUSTED;
-		storage.queue[tail] = unit; storage.queued[unit] = 1; ++pending;
+		storage.queue[tail] = queuedUnit; storage.queued[queuedUnit] = 1; ++pending;
 		if (++tail == unitCount) tail = 0;
 	}
 	while (pending)
@@ -4497,10 +4497,10 @@ static RenderedBattlePlacementArcResult RejectRenderedBattlePlacementRootArcInco
 				}
 		}
 		if (changed)
-			for (Int arc = storage.starts[unit]; arc < storage.starts[unit + 1]; ++arc)
+			for (Int neighborArc = storage.starts[unit]; neighborArc < storage.starts[unit + 1]; ++neighborArc)
 			{
 				if (!ChargeRenderedBattlePlacementArcStep(operationBudget, stats)) return RB_PLACEMENT_ARC_BUDGET_EXHAUSTED;
-				const Int other = storage.neighbors[arc];
+				const Int other = storage.neighbors[neighborArc];
 				if (storage.queued[other]) continue;
 				if (!ChargeRenderedBattlePlacementArcStep(operationBudget, stats)) return RB_PLACEMENT_ARC_BUDGET_EXHAUSTED;
 				if (pending >= unitCount) return RB_PLACEMENT_ARC_INVALID;
@@ -4570,16 +4570,16 @@ RenderedBattleBenchmarkPlacementResult SolveRenderedBattleBenchmarkPlacement(
 					if (point.y > box.maxY) box.maxY = point.y;
 				}
 		}
-		for (Int unit = 0; unit < unitCount; ++unit)
-			for (Int other = 0; other < unit; ++other)
+		for (Int pairUnit = 0; pairUnit < unitCount; ++pairUnit)
+			for (Int other = 0; other < pairUnit; ++other)
 			{
 				if (stats->operations >= operationBudget) return RB_BENCHMARK_PLACEMENT_BUDGET_EXHAUSTED;
 				++stats->operations;
-				const RenderedBattlePlacementDomainBounds &a = bounds[unit], &b = bounds[other];
-				const double separation = static_cast<double>(radii[unit]) + radii[other] + 3.0;
+				const RenderedBattlePlacementDomainBounds &a = bounds[pairUnit], &b = bounds[other];
+				const double separation = static_cast<double>(radii[pairUnit]) + radii[other] + 3.0;
 				const Bool safe = b.minX - a.maxX >= separation || a.minX - b.maxX >= separation ||
 					b.minY - a.maxY >= separation || a.minY - b.maxY >= separation;
-				interacts[unit * unitCount + other] = interacts[other * unitCount + unit] = safe ? 0 : 1;
+				interacts[pairUnit * unitCount + other] = interacts[other * unitCount + pairUnit] = safe ? 0 : 1;
 			}
 		const RenderedBattlePlacementArcResult arcResult = RejectRenderedBattlePlacementRootArcInconsistency(
 			unitCount, domains, radii, domainMasks, &interacts[0], operationBudget, stats);
@@ -4593,9 +4593,9 @@ RenderedBattleBenchmarkPlacementResult SolveRenderedBattleBenchmarkPlacement(
 		std::vector<UnsignedInt> masks((unitCount + 1) * unitCount);
 		Int selected[8 * RENDERED_BATTLE_BENCHMARK_UNITS_PER_PLAYER];
 		Int picked[8 * RENDERED_BATTLE_BENCHMARK_UNITS_PER_PLAYER];
-		for (Int unit = 0; unit < unitCount; ++unit)
+		for (Int initial = 0; initial < unitCount; ++initial)
 		{
-			masks[unit] = domainMasks[unit]; selected[unit] = picked[unit] = -1;
+			masks[initial] = domainMasks[initial]; selected[initial] = picked[initial] = -1;
 		}
 		Int depth = 0;
 		while (depth >= 0)
@@ -4946,13 +4946,13 @@ void RecordRenderedBattleSolverFailureDomain(const Coord3D &center,
 	// Preflight all five records before emitting any: fixed shard prefix and
 	// payload widths make the aggregate size exact, including newline bytes.
 	Int shardPrefixBytes[4], totalBytes = contextBytes;
-	for (Int shard = 0; shard < 4; ++shard)
+	for (Int prefix = 0; prefix < 4; ++prefix)
 	{
-		shardPrefixBytes[shard] = _snprintf(line, sizeof(line),
-			"RENDERED_BATTLE_SOLVER_DOMAIN_SHARD schema=1 shard=%d first_unit=%d count=128 data=", shard, shard * 128);
-		if (shardPrefixBytes[shard] < 0 || shardPrefixBytes[shard] + 128 * 27 + 1 >= 4096)
+		shardPrefixBytes[prefix] = _snprintf(line, sizeof(line),
+			"RENDERED_BATTLE_SOLVER_DOMAIN_SHARD schema=1 shard=%d first_unit=%d count=128 data=", prefix, prefix * 128);
+		if (shardPrefixBytes[prefix] < 0 || shardPrefixBytes[prefix] + 128 * 27 + 1 >= 4096)
 		{ s_renderedBattle.solverTraceBytes = 0; s_renderedBattle.solverTraceUnavailable = "snapshot_format_unavailable"; return; }
-		totalBytes += shardPrefixBytes[shard] + 128 * 27 + 1;
+		totalBytes += shardPrefixBytes[prefix] + 128 * 27 + 1;
 	}
 	if (contextBytes <= 0 || contextBytes >= static_cast<Int>(sizeof(context)) ||
 		static_cast<UnsignedInt>(totalBytes) >= 20480)

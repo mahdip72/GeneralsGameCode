@@ -2131,10 +2131,10 @@ static const char *validateOffscreenBenchmarkArguments(int argc, char *const *ar
 	// records. It is incompatible even with the separate offscreen diagnostic.
 	char value[2];
 	const char *visualOptions[] = { "RTS_RENDER_VISUAL_CAPTURE_SAMPLES", "RTS_RENDERED_BATTLE_VISUAL_CAPTURE" };
-	for (unsigned int i = 0; i < sizeof(visualOptions) / sizeof(visualOptions[0]); ++i)
+	for (unsigned int visualIndex = 0; visualIndex < sizeof(visualOptions) / sizeof(visualOptions[0]); ++visualIndex)
 	{
 		SetLastError(ERROR_SUCCESS);
-		if (GetEnvironmentVariableA(visualOptions[i], value, sizeof(value)) != 0 ||
+		if (GetEnvironmentVariableA(visualOptions[visualIndex], value, sizeof(value)) != 0 ||
 			GetLastError() != ERROR_ENVVAR_NOT_FOUND) return "visual_capture_conflict";
 	}
 	char profileRoot[MAX_PATH];

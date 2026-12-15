@@ -2,6 +2,9 @@
 
 // Explicit process-local opt-ins for the invisible rendered benchmarks.
 #include <windows.h>
+#if defined(_MSC_VER) && _MSC_VER < 1300
+#include <Utility/interlocked_adapter.h>
+#endif
 
 namespace rts { namespace render {
 

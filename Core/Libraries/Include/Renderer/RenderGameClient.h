@@ -574,7 +574,7 @@ RenderResult SetGameGamma(float gamma, float brightness, float contrast,
 // ordering it needs.
 void SetGameRenderCamera(void *camera);
 void FlushGameRenderMeshes();
-#if defined(RTS_RENDERER_HAS_D3D11)
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11)
 void PublishGamePendingDraws();
 #else
 inline void PublishGamePendingDraws() {}
