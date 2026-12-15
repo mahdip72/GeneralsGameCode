@@ -1949,16 +1949,16 @@ public:
 			m_swapInterval, 0);
 		detail::EndPresentTiming(m_gpuTiming, m_presentTiming, cpuPresentStart, presentResult,
 			m_swapInterval, 0, m_width, m_height);
-#if defined(_WIN64)
-		if (BenchmarkFrames().active) BenchmarkFrames().completed(presentResult == S_OK);
-#endif
-		if (FAILED(presentResult))
+		HRESULT finalResult = presentResult;
+		if (SUCCEEDED(presentResult))
 		{
-			return TranslateResult(presentResult);
+			finalResult = m_device->GetDeviceRemovedReason();
+			if (FAILED(finalResult)) m_gpuTiming.failPresentation(finalResult);
 		}
-		const HRESULT deviceResult = m_device->GetDeviceRemovedReason();
-		if (FAILED(deviceResult)) m_gpuTiming.failPresentation(deviceResult);
-		return TranslateResult(deviceResult);
+#if defined(_WIN64)
+		if (BenchmarkFrames().active) BenchmarkFrames().completedPresent(presentResult, finalResult);
+#endif
+		return TranslateResult(finalResult);
 	}
 
 	virtual RenderResult setSwapInterval(unsigned int interval)

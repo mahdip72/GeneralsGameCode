@@ -88,9 +88,16 @@ int ClockModesAndOutcomes()
 	State state; Gpu gpu; Present present; gpu.enable(); gpu.attach(Driver(&state));
 	present.enable(Driver(&state), 1, 2, 3); present.attachDevice();
 	gpu.begin(GpuTimingFrameInfo());
-	present.beginFrame(); ActualPresent(gpu, present, 0); gpu.failPresentation(-1);
-	result |= Check(gpu.record(0).presentResult == -1 && present.record(0).result == 0,
+	present.beginFrame(); ActualPresent(gpu, present, S_OK); gpu.failPresentation(DXGI_ERROR_DEVICE_REMOVED);
+	result |= Check(gpu.record(0).presentResult == DXGI_ERROR_DEVICE_REMOVED && present.record(0).result == S_OK,
 		"post-call device failure cannot rewrite raw native Present result");
+#if defined(_WIN64)
+	rts::render::BenchmarkFrameIntegrity removed;
+	removed.admitted(true);
+	removed.completedPresent(present.record(0).result, gpu.record(0).presentResult);
+	result |= Check(removed.terminal == 1 && removed.successful == 0 && !removed.valid(),
+		"device removal after S_OK terminates the frame without qualifying the benchmark");
+#endif
 	present.beginFrame(); ActualPresent(gpu, present, DXGI_STATUS_OCCLUDED);
 	present.beginFrame(); ActualPresent(gpu, present, -1);
 	result |= Check(present.record(0).result == 0 && present.record(1).result == DXGI_STATUS_OCCLUDED &&
@@ -536,14 +543,19 @@ int main()
 	result |= Check(!frames.valid(), "empty frame stream rejected");
 	frames.admitted(true);
 	result |= Check(!frames.valid(), "missing terminal frame rejected");
-	frames.completed(true);
+	frames.completedPresent(S_OK, S_OK);
 	result |= Check(frames.valid(), "matched terminal frame accepted");
 	++frames.failedBegins;
 	result |= Check(!frames.valid(), "failed display begin rejected");
 	--frames.failedBegins;
 	frames.admitted(true);
-	frames.completed(false);
+	frames.completedPresent(E_FAIL, E_FAIL);
 	result |= Check(!frames.valid(), "failed presentation rejected");
+	frames = rts::render::BenchmarkFrameIntegrity();
+	frames.admitted(true);
+	frames.completedPresent(DXGI_STATUS_OCCLUDED, S_OK);
+	result |= Check(frames.terminal == 1 && frames.successful == 0 && !frames.valid(),
+		"an occluded Present cannot qualify on a healthy device");
 	frames = rts::render::BenchmarkFrameIntegrity();
 	frames.admitted(false);
 	frames.completed(true);

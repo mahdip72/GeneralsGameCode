@@ -59,6 +59,10 @@ struct BenchmarkFrameIntegrity
 		++terminal;
 		if (ok) ++successful;
 	}
+	void completedPresent(HRESULT presentResult, HRESULT finalResult)
+	{
+		completed(presentResult == S_OK && finalResult == S_OK);
+	}
 	bool valid() const
 	{
 		return requested != 0 && !failedBegins && requested == submitted &&
