@@ -119,6 +119,14 @@ def battle_phases(profile=None):
     return lines
 
 
+def battle_phases_with_tick_origin(origin):
+    lines = battle_phases()
+    for tick in (35001, 25001, 15001, 5001, 1):
+        old, new = f"tick={tick} ", f"tick={(origin + tick - 1) & 0xffffffff} "
+        lines = [line.replace(old, new) for line in lines]
+    return lines
+
+
 def battle_lines(profile=None, phases=None):
     phases = battle_phases(profile) if phases is None else list(phases)
     arena = profile == "mechanized_512"
@@ -580,6 +588,106 @@ class OffscreenAnalyzerTests(unittest.TestCase):
                 lines[index] = lines[index].replace(f"tick={tick} ", f"tick={tick - 2} ")
         write_battle(self.battle, battle_lines(phases=lines))
         self.assertTrue(self.analyze()["valid"])
+
+    def test_battle_rejects_phase_qpc_only_changes_across_tick_origins_and_wrap(self):
+        # These retain the original sample/tick records and footer values. The
+        # shorter measured windows are fully covered by valid timing events.
+        changes = ((0, 16000, 13000), (0, 16000, 19000),
+                   (3, 21000, 18000), (3, 21000, 24000),
+                   (8, 51000, 48000), (8, 51000, 54000))
+        for origin in (1, 3000000000, 0xffffffff - 19999):
+            original = battle_phases_with_tick_origin(origin)
+            write_battle(self.battle, battle_lines(phases=original))
+            self.assertTrue(self.analyze()["valid"])
+            footer = self.battle.read_bytes().splitlines()[-1]
+            for index, old, new in changes:
+                with self.subTest(origin=origin, index=index, new=new):
+                    lines = list(original)
+                    before, after = f"qpc={old} ", f"qpc={new} "
+                    self.assertIn(before, lines[index])
+                    lines[index] = lines[index].replace(before, after)
+                    write_battle(self.battle, battle_lines(phases=lines))
+                    self.assertEqual(self.battle.read_bytes().splitlines()[-1], footer)
+                    with self.assertRaisesRegex(ValueError, "battle phase QPC/tick elapsed mismatch"):
+                        self.analyze()
+
+    def test_battle_phase_clock_delays_are_bounded_in_either_direction(self):
+        for index, qpc in ((0, 16000), (3, 21000), (8, 51000)):
+            for delta in (-101, -100, -16, 16, 100, 101):
+                with self.subTest(index=index, delta=delta):
+                    lines = battle_phases()
+                    lines[index] = lines[index].replace(f"qpc={qpc} ", f"qpc={qpc + delta} ")
+                    write_battle(self.battle, battle_lines(phases=lines))
+                    if abs(delta) <= 100:
+                        # The tick is sampled before QPC, but relative boundary
+                        # delays may differ in either direction.
+                        self.assertTrue(self.analyze()["valid"])
+                    else:
+                        with self.assertRaisesRegex(ValueError, "battle phase QPC/tick elapsed mismatch"):
+                            self.analyze()
+
+    def test_battle_rejects_common_phase_shift_against_final_submission(self):
+        # Recorded submissions still cover the entire shifted interval.
+        pairs = [(t, t + 10) for t in range(BEGIN - 3000, STOP + 1, 250)]
+        self.write_rows(timing_rows(pairs))
+        for shift in (0, 500, 501, 3000):
+            with self.subTest(shift=shift):
+                lines = battle_phases()
+                for index, qpc in ((0, 16000), (3, 21000), (8, 51000)):
+                    lines[index] = lines[index].replace(f"qpc={qpc} ", f"qpc={qpc - shift} ")
+                write_battle(self.battle, battle_lines(phases=lines))
+                result = self.analyze()
+                self.assertTrue(result["frame_integrity"]["valid"])
+                self.assertEqual(result["submission"]["count"], 120)
+                self.assertEqual(result["valid"], shift <= 500)
+                if shift > 500:
+                    self.assertIn("past the stop marker", result["pacing_issues"][0])
+
+    def test_menu_continues_submitting_after_stop(self):
+        self.write_rows(timing_rows([(t, t + 10) for t in range(BEGIN, STOP + 1001, 250)]))
+        self.assertTrue(self.analyze(self.menu)["valid"])
+
+    def test_battle_phase_clock_checks_full_span_independently(self):
+        # Each adjacent interval differs by 60 ms, but the full span differs
+        # by 120 ms; checking only adjacent pairs would accept it.
+        lines = battle_phases()
+        lines[0] = lines[0].replace("qpc=16000 ", "qpc=15940 ")
+        lines[8] = lines[8].replace("qpc=51000 ", "qpc=51060 ")
+        write_battle(self.battle, battle_lines(phases=lines))
+        with self.assertRaisesRegex(ValueError, "warmup_begin to measurement_stop"):
+            self.analyze()
+
+    def test_battle_phase_clock_tolerance_uses_frequency_without_rounding(self):
+        lines = battle_phases()
+        for index, old, new in ((0, 16000, 320), (3, 21000, 420), (8, 51000, 1020)):
+            lines[index] = (lines[index].replace(f"qpc={old} ", f"qpc={new} ")
+                                         .replace("qpc_frequency=1000 ", "qpc_frequency=20 "))
+        lines[3] = lines[3].replace("qpc=420 ", "qpc=422 ")  # exactly 100 ms
+        write_battle(self.battle, battle_lines(phases=lines))
+        analyzer.read_phase(self.battle)
+        lines[3] = lines[3].replace("qpc=422 ", "qpc=423 ")  # 150 ms
+        write_battle(self.battle, battle_lines(phases=lines))
+        with self.assertRaisesRegex(ValueError, "battle phase QPC/tick elapsed mismatch"):
+            analyzer.read_phase(self.battle)
+
+    def test_battle_elapsed_clock_check_does_not_assume_nominal_logic_fps(self):
+        lines = battle_phases("combined_arms_512")
+        replacements = (
+            ("tick=35001 ", "tick=70001 "), ("tick=25001 ", "tick=50001 "),
+            ("tick=15001 ", "tick=30001 "), ("tick=5001 ", "tick=10001 "),
+            ("elapsed_ms=35000 ", "elapsed_ms=70000 "), ("elapsed_ms=25000 ", "elapsed_ms=50000 "),
+            ("elapsed_ms=15000 ", "elapsed_ms=30000 "), ("elapsed_ms=5000 ", "elapsed_ms=10000 "),
+            ("qpc=21000 ", "qpc=26000 "), ("qpc=51000 ", "qpc=86000 "),
+        )
+        for old, new in replacements:
+            lines = [line.replace(old, new) for line in lines]
+        write_battle(self.battle, battle_lines("combined_arms_512", phases=lines))
+        pairs = [(tick, tick + 10) for tick in range(26000, 86000, 250)] + [(86000, 86010)]
+        self.write_rows(timing_rows(pairs))
+        result = self.analyze()
+        self.assertTrue(result["valid"], result.get("issues"))
+        self.assertEqual(result["phase"]["duration_seconds"], 60)
+        self.assertEqual(result["submission"]["frames_per_second"], 4)
 
     def test_battle_frames_are_relative_to_the_staged_frame(self):
         lines = battle_phases()

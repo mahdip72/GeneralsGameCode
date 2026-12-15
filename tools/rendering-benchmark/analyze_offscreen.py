@@ -38,6 +38,9 @@ WORKLOAD_MARKERS = (
     "DIAGNOSTIC_ROSTER",
 )
 GAP_LIMIT_MS = 500
+# Includes GetTickCount quantization and work between its read and the phase QPC.
+# Larger disagreements make the elapsed measurement interval ambiguous.
+BATTLE_QPC_TICK_TOLERANCE_MS = 100
 FRAME_INTEGRITY_HEADER = "pid,mode,requested,submitted,failed_begins,terminal,successful".split(",")
 
 
@@ -334,8 +337,22 @@ def battle_phase(path, process_id):
     require_fields(staged[0][1], {"created": total}, "battle staged marker")
     require_fields(complete[0][1], {"created": total}, "battle completion record")
     battle_samples(markers, total)
-    return phase_result("battle", process_id, phases, "qpc", profile_id=profile,
-                        workload=workload, measured_logic_frames=450)
+    phase = phase_result("battle", process_id, phases, "qpc", profile_id=profile,
+                         workload=workload, measured_logic_frames=450)
+    # The producer reads each DWORD tick before its QPC; a roster walk and
+    # diagnostic work may intervene. Compare elapsed times, not clock epochs,
+    # using a bounded allowance for that work and GetTickCount resolution.
+    ticks = [unsigned(row.get("tick"), "battle phase tick") for row in phases]
+    clocks = [phase[key] for key in ("warmup_begin_qpc", "begin_qpc", "stop_qpc")]
+    names = ("warmup_begin", "measurement_begin", "measurement_stop")
+    frequency = phase["cpu_qpc_frequency"]
+    for first, last in ((0, 1), (1, 2), (0, 2)):
+        tick_ms = (ticks[last] - ticks[first]) & 0xffffffff
+        difference = abs((clocks[last] - clocks[first]) * 1000 - tick_ms * frequency)
+        require(difference <= BATTLE_QPC_TICK_TOLERANCE_MS * frequency,
+                f"battle phase QPC/tick elapsed mismatch: {names[first]} to {names[last]} "
+                f"exceeds {BATTLE_QPC_TICK_TOLERANCE_MS} ms")
+    return phase
 
 
 def menu_phase(path, process_id):
@@ -483,6 +500,12 @@ def analyze(timing_path, phase_path, integrity_path=None):
         integrity_path = phase_path.with_name(f"RenderFrameIntegrity-{process_id}.csv")
     integrity = frame_integrity(integrity_path, process_id, len(events))
     pacing_issues = []
+    # The battle requests shutdown at the stop marker. Allow in-flight
+    # submissions, and use the final submission to bound a uniform shift
+    # in all three phase clocks. Menus deliberately keep rendering longer.
+    if (phase["scene"] == "battle" and
+            (events[-1][0] - phase["stop_qpc"]) * 1000 > GAP_LIMIT_MS * frequency):
+        pacing_issues.append(f"submission: battle ran more than {GAP_LIMIT_MS} ms past the stop marker")
     submission = summarize("submission", (event[0] for event in events), phase, pacing_issues)
     completion = summarize("gpu_completion_observation", (event[1] for event in events), phase, pacing_issues)
     return {
