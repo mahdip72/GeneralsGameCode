@@ -228,24 +228,51 @@ int StrictOffscreenOptIn()
 {
 	const wchar_t *name = L"GGC_BENCHMARK_OFFSCREEN";
 	const wchar_t *capture = L"GGC_BENCHMARK_OFFSCREEN_CAPTURE";
-	Environment environment(name), captureEnvironment(capture);
-	int result = Check(!rts::render::IsOffscreenBenchmarkRequested(), "missing opt-in keeps regular mode");
-	result |= Check(SetEnvironmentVariableW(capture, L"1") &&
-		!rts::render::IsOffscreenBenchmarkCaptureRequested(), "capture alone cannot activate any offscreen mode");
-	const wchar_t *invalid[] = { L"", L"0", L"true", L"01", L"1 ", L" 1", L"11" };
+	const wchar_t *logic = L"GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC";
+	const wchar_t *frame = L"GGC_BENCHMARK_OFFSCREEN_CAPTURE_FRAME";
+	using rts::render::IsValidOffscreenBenchmarkSelection;
+	int result = 0;
+	const wchar_t *disabled[] = { nullptr, L"0" };
+	for (const wchar_t *mode : disabled)
+	{
+		Environment environment(name), captureEnvironment(capture), logicEnvironment(logic), frameEnvironment(frame);
+		result |= Check((!mode || SetEnvironmentVariableW(name, mode)) &&
+			!rts::render::IsOffscreenBenchmarkRequested() && IsValidOffscreenBenchmarkSelection(),
+			"ordinary startup accepts a missing or disabled master flag");
+		result |= Check(SetEnvironmentVariableW(capture, L"1") &&
+			!rts::render::IsOffscreenBenchmarkCaptureRequested() && !IsValidOffscreenBenchmarkSelection(),
+			"capture alone cannot activate offscreen mode or start a visible run");
+		result |= Check(SetEnvironmentVariableW(frame, L"425") && !IsValidOffscreenBenchmarkSelection(),
+			"capture with a selected frame still requires offscreen mode");
+		result |= Check(SetEnvironmentVariableW(capture, 0) && !IsValidOffscreenBenchmarkSelection() &&
+			SetEnvironmentVariableW(frame, L"") && !IsValidOffscreenBenchmarkSelection(),
+			"any capture frame requires offscreen mode");
+		result |= Check(SetEnvironmentVariableW(frame, 0) && SetEnvironmentVariableW(logic, L"1") &&
+			!IsValidOffscreenBenchmarkSelection(), "logic capture alone cannot start a visible run");
+		result |= Check(SetEnvironmentVariableW(logic, L"01") && !IsValidOffscreenBenchmarkSelection(),
+			"invalid logic capture cannot start a visible run");
+		result |= Check(SetEnvironmentVariableW(logic, L"0") && IsValidOffscreenBenchmarkSelection(),
+			"disabled logic capture permits ordinary startup");
+		result |= Check(SetEnvironmentVariableW(capture, L"01") && !IsValidOffscreenBenchmarkSelection(),
+			"invalid capture cannot start a visible run");
+		result |= Check(SetEnvironmentVariableW(capture, L"0") && IsValidOffscreenBenchmarkSelection() &&
+			SetEnvironmentVariableW(logic, 0) && IsValidOffscreenBenchmarkSelection(),
+			"explicitly disabled capture flags permit ordinary startup");
+	}
+	Environment environment(name), captureEnvironment(capture), logicEnvironment(logic), frameEnvironment(frame);
+	const wchar_t *invalid[] = { L"", L"true", L"01", L"1 ", L" 1", L"11" };
 	for (const wchar_t *value : invalid)
 	{
 		result |= Check(SetEnvironmentVariableW(name, value) && !rts::render::IsOffscreenBenchmarkRequested(),
 			"offscreen requires the exact value 1");
-		result |= Check(rts::render::IsValidOffscreenBenchmarkSelection() == (wcscmp(value, L"0") == 0),
-			"an invalid mode must fail before opening a window");
+		result |= Check(!IsValidOffscreenBenchmarkSelection(), "an invalid mode must fail before opening a window");
 	}
 	result |= Check(SetEnvironmentVariableW(name, L"1") && rts::render::IsOffscreenBenchmarkRequested() &&
+		IsValidOffscreenBenchmarkSelection(), "offscreen timing needs only the master flag");
+	result |= Check(SetEnvironmentVariableW(logic, L"1") && !IsValidOffscreenBenchmarkSelection() &&
+		SetEnvironmentVariableW(logic, 0), "logic capture requires an enabled capture");
+	result |= Check(SetEnvironmentVariableW(capture, L"1") &&
 		rts::render::IsOffscreenBenchmarkCaptureRequested(), "two exact opt-ins enable the diagnostic capture lane");
-	const wchar_t *logic = L"GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC";
-	const wchar_t *frame = L"GGC_BENCHMARK_OFFSCREEN_CAPTURE_FRAME";
-	Environment logicEnvironment(logic), frameEnvironment(frame);
-	using rts::render::IsValidOffscreenBenchmarkSelection;
 	result |= Check(!IsValidOffscreenBenchmarkSelection(), "capture requires a selected frame");
 	result |= Check(SetEnvironmentVariableW(frame, L"425") && IsValidOffscreenBenchmarkSelection() &&
 		SetEnvironmentVariableW(logic, L"1") && IsValidOffscreenBenchmarkSelection(),
@@ -257,10 +284,7 @@ int StrictOffscreenOptIn()
 	result |= Check(SetEnvironmentVariableW(frame, 0) && IsValidOffscreenBenchmarkSelection() &&
 		SetEnvironmentVariableW(capture, L"01") && !IsValidOffscreenBenchmarkSelection(),
 		"malformed capture cannot silently select a timing run");
-	result |= Check(SetEnvironmentVariableW(name, L"1 ") && !IsValidOffscreenBenchmarkSelection() &&
-		SetEnvironmentVariableW(name, L"0") && IsValidOffscreenBenchmarkSelection() &&
-		SetEnvironmentVariableW(name, L"1"), "distinguish malformed opt-in from explicit opt-out");
-	return result | Check(SetEnvironmentVariableW(capture, L"0") &&
+	return result | Check(SetEnvironmentVariableW(capture, L"0") && IsValidOffscreenBenchmarkSelection() &&
 		rts::render::IsOffscreenBenchmarkRequested() && !rts::render::IsOffscreenBenchmarkCaptureRequested(),
 		"regular offscreen measurement requires no capture opt-in");
 }

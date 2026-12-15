@@ -36,11 +36,12 @@ inline bool IsValidOffscreenBenchmarkFlag(const wchar_t *name)
 
 inline bool IsValidOffscreenBenchmarkSelection()
 {
-	if (!IsValidOffscreenBenchmarkFlag(L"GGC_BENCHMARK_OFFSCREEN")) return false;
-	if (!IsOffscreenBenchmarkRequested()) return true;
-	if (!IsValidOffscreenBenchmarkFlag(L"GGC_BENCHMARK_OFFSCREEN_CAPTURE") ||
+	if (!IsValidOffscreenBenchmarkFlag(L"GGC_BENCHMARK_OFFSCREEN") ||
+		!IsValidOffscreenBenchmarkFlag(L"GGC_BENCHMARK_OFFSCREEN_CAPTURE") ||
 		!IsValidOffscreenBenchmarkFlag(L"GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC")) return false;
-	const bool capture = IsOffscreenBenchmarkCaptureRequested();
+	// Check the raw capture flag so a missing master cannot turn a capture into a visible run.
+	const bool capture = IsOffscreenBenchmarkFlagSet(L"GGC_BENCHMARK_OFFSCREEN_CAPTURE");
+	if (capture && !IsOffscreenBenchmarkRequested()) return false;
 	if (!capture && IsOffscreenBenchmarkFlagSet(L"GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC")) return false;
 	// Full ordinal and overflow validation stays in OffscreenBenchmarkCapture.
 	SetLastError(ERROR_SUCCESS);
