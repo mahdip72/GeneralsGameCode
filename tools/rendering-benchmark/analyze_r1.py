@@ -576,20 +576,7 @@ def controller(root, multipage_proof=None):
     failure_evidence=native_render_failure_evidence(root,ex)
     return ready, {"source_commit":ready["source_commit"].lower(),"snapshot_identity":ready["snapshot_identity"].upper(),"source_options_sha256":ready["source_options_sha256"].upper(),"test_options_sha256":ready["test_options_sha256"].upper(),"game_sha256":game["sha256"].upper(),"launcher_sha256":launcher["sha256"].upper(),"controller_script_sha256":str(controller_sha).upper() if controller_sha else None,"telemetry":ready["telemetry"],"telemetry_channels":ready.get("telemetry_channels"),"controller_script_path":controller_path,"shadow_experiment":shadow_settings,"shadow_multipage_arena":multipage_request,"shadow_multipage_evidence":multipage_evidence,"shadow_diagnostics_path":shadow_path,"settings":settings,"affinity":ready.get("affinity"),"captured_affinity":captured_affinity,"launcher_configuration":launcher_configuration,"native_render_failure_evidence":failure_evidence}
 
-def diagnostic(path, ready):
-    req(path.suffix==".txt" and not path.with_suffix(".txt.pending").exists(),"diagnostic is unpublished or has pending sibling")
-    try: lines=[x.strip() for x in path.read_text(encoding="utf-8-sig").splitlines() if x.strip()]
-    except OSError as e: raise Reject("cannot read diagnostic: "+str(e))
-    req(not any("RENDERED_BATTLE_VISUAL_CAPTURE_ONLY" in line for line in lines),"visual-only capture is ineligible for numerical analysis")
-    rec=[]
-    for line in lines:
-        d=fields(line); d["_line"]=line; rec.append(d)
-    profile_lines=[line for line in lines if line.startswith("RENDERED_BATTLE_BENCHMARK_PROFILE")]
-    req(len(profile_lines)<=1 and (not profile_lines or
-        profile_lines[0].startswith("RENDERED_BATTLE_BENCHMARK_PROFILE ")),
-        "duplicate or malformed R2 profile identity marker")
-    profile=rendered_battle_profile(one(rec,"RENDERED_BATTLE_BENCHMARK_PROFILE ")) if profile_lines else None
-    begin=one(rec,"RENDERED_BATTLE_DIAGNOSTIC_BEGIN "); start=one(rec,"RENDERED_BATTLE_DIAGNOSTIC_START "); staged=one(rec,"RENDERED_BATTLE_DIAGNOSTIC_STAGED ")
+def rendered_battle_map(begin, start, pre, profile):
     begin_map_fields=strict_marker_fields(
         begin,"diagnostic BEGIN map identity","RENDERED_BATTLE_DIAGNOSTIC_BEGIN ",
         required_keys={"map"})
@@ -597,10 +584,9 @@ def diagnostic(path, ready):
         start,"diagnostic START map identity","RENDERED_BATTLE_DIAGNOSTIC_START ",
         required_keys={"map"})
     seed=num(begin.get("seed"),"diagnostic seed")
-    req(seed==637808953 and seed==requested_fixture_seed(ready),"diagnostic seed differs from the required requested fixture seed")
+    req(seed==637808953,"diagnostic seed differs from the required requested fixture seed")
     req(num(start.get("seed"),"START seed")==seed,"START seed differs from BEGIN/requested fixture seed")
     start_map=start_map_fields.get("map")
-    pre=one(rec,"RENDERED_BATTLE_DIAGNOSTIC_PREFLIGHT_SUMMARY "); warm=one(rec,"RENDERED_BATTLE_BENCHMARK_PHASE phase=warmup_begin ")
     begin_map=begin_map_fields.get("map")
     is_me512=profile is not None and profile["profile_id"]=="mechanized_512"
     if is_me512:
@@ -617,6 +603,64 @@ def diagnostic(path, ready):
              start_map.replace("/","\\").casefold()==FORTRESS_MAP_START_PATH_NORMALIZED),
             "START map differs from the Fortress Avalanche fixture")
         req(pre.get("map_crc") and pre.get("map_size"),"map identity missing")
+    return seed
+
+def rendered_battle_rosters(rec, profile):
+    expected_units=profile["total_units"] if profile else 512
+    expected_units_per_player=profile["units_per_player"] if profile else 64
+    rosters=[r for r in rec if r["_line"].startswith("RENDERED_BATTLE_DIAGNOSTIC_ROSTER ")]
+    req(len(rosters)==8,"expected eight roster lines")
+    if profile:
+        for marker in rosters:
+            keys=[key for key,_ in KV.findall(marker["_line"])]
+            req(len(keys)==len(set(keys)) and set(keys)==
+                {"slot","faction","team","count","templates","profile_id","roster_contract","unit_type_sequence","ids"},
+                "R2 roster marker fields are duplicate, missing, or unknown")
+            req(marker.get("profile_id")==profile["profile_id"] and
+                marker.get("roster_contract")==profile["roster_contract"],
+                "R2 roster marker identity mismatch")
+            req(marker.get("unit_type_sequence")==profile["unit_type_sequence"],
+                "R2 roster unit sequence differs from its immutable profile contract")
+        for prefix in ("RENDERED_BATTLE_BENCHMARK_GEOMETRY_PASS ",
+            "RENDERED_BATTLE_BENCHMARK_PLANNER_SUMMARY "):
+            marker=one(rec,prefix)
+            req(marker.get("profile_id")==profile["profile_id"] and
+                marker.get("roster_contract")==profile["roster_contract"],
+                "R2 placement marker identity mismatch")
+    else:
+        for marker in rosters:
+            req(not any(key in marker for key in ("profile_id","roster_contract","phase_contract")),
+                "profile identity fields appear without an R2 profile marker")
+    sig=[]; allids=[]
+    factions=("FactionAmerica","FactionChina","FactionGLA","FactionAmerica")
+    for slot,r in enumerate(sorted(rosters,key=lambda x:num(x.get("slot"),"roster slot"))):
+        req(num(r.get("slot"),"roster slot")==slot and r.get("faction")==factions[slot%4] and num(r.get("team"),"team")==int(slot>=4) and num(r.get("count"),"count")==expected_units_per_player,"roster slot differs from the declared workload profile")
+        ids=[num(x,"object ID") for x in r.get("ids","").split(",") if x]
+        req(len(ids)==expected_units_per_player and len(set(ids))==expected_units_per_player,"roster object IDs incomplete or duplicated"); allids.extend(ids)
+        expected_counts=profile["template_counts"] if profile else (8,8,24,24)
+        expected_templates=",".join(name+":"+str(count) for name,count in zip(ROSTER_TEMPLATES[0 if slot%4==3 else slot%4],expected_counts))
+        req(r.get("templates")==expected_templates,"roster template mix differs from its immutable profile contract")
+        sig.append({k:r.get(k) for k in ("slot","faction","team","count","templates")})
+    req(len(set(allids))==expected_units,"roster does not contain the declared number of unique objects")
+    return sig
+
+def diagnostic(path, ready):
+    req(path.suffix==".txt" and not path.with_suffix(".txt.pending").exists(),"diagnostic is unpublished or has pending sibling")
+    try: lines=[x.strip() for x in path.read_text(encoding="utf-8-sig").splitlines() if x.strip()]
+    except OSError as e: raise Reject("cannot read diagnostic: "+str(e))
+    req(not any("RENDERED_BATTLE_VISUAL_CAPTURE_ONLY" in line for line in lines),"visual-only capture is ineligible for numerical analysis")
+    rec=[]
+    for line in lines:
+        d=fields(line); d["_line"]=line; rec.append(d)
+    profile_lines=[line for line in lines if line.startswith("RENDERED_BATTLE_BENCHMARK_PROFILE")]
+    req(len(profile_lines)<=1 and (not profile_lines or
+        profile_lines[0].startswith("RENDERED_BATTLE_BENCHMARK_PROFILE ")),
+        "duplicate or malformed R2 profile identity marker")
+    profile=rendered_battle_profile(one(rec,"RENDERED_BATTLE_BENCHMARK_PROFILE ")) if profile_lines else None
+    begin=one(rec,"RENDERED_BATTLE_DIAGNOSTIC_BEGIN "); start=one(rec,"RENDERED_BATTLE_DIAGNOSTIC_START "); staged=one(rec,"RENDERED_BATTLE_DIAGNOSTIC_STAGED ")
+    pre=one(rec,"RENDERED_BATTLE_DIAGNOSTIC_PREFLIGHT_SUMMARY "); warm=one(rec,"RENDERED_BATTLE_BENCHMARK_PHASE phase=warmup_begin ")
+    seed=rendered_battle_map(begin,start,pre,profile)
+    req(seed==requested_fixture_seed(ready),"diagnostic seed differs from the required requested fixture seed")
     layout_contract=rendered_battle_layout(rec,profile,pre)
     mb=one(rec,"RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_begin "); ms=one(rec,"RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_stop ")
     done=one(rec,"RENDERED_BATTLE_DIAGNOSTIC_COMPLETE "); footer=one(rec,"RENDERED_BATTLE_DIAGNOSTIC_REPORT_WRITE ")
@@ -625,7 +669,6 @@ def diagnostic(path, ready):
     req(num(footer.get("records"),"footer.records")==records,"diagnostic record footer count mismatch")
     req(done.get("reason")=="frame_cap" and done.get("terminal_sample")=="fresh_cap_sample","fixture did not end at the normal frame cap")
     expected_units=profile["total_units"] if profile else 512
-    expected_units_per_player=profile["units_per_player"] if profile else 64
     req(num(done.get("created"),"created")==num(staged.get("created"),"staged.created")==expected_units,
         "fixture created-unit count differs from its profile")
     req(num(done.get("engine_exit_code"),"engine_exit_code")==num(done.get("diagnostic_exit_code"),"diagnostic_exit_code")==0,"diagnostic/game exit failed")
@@ -634,8 +677,6 @@ def diagnostic(path, ready):
     req(num(warm.get("warmup_frames"),"warmup_frames")==150 and num(warm.get("measure_frames"),"measure_frames")==450 and num(ms.get("complete"),"complete")==1 and num(ms.get("actual_measure_frames"),"actual_measure_frames")==450 and num(ms.get("measured_attack_samples"),"measured_attack_samples")>0,"fixture phases or measured combat incomplete")
     req(begin.get("executable_sha256_observed")==ready["game"]["sha256"]==done.get("executable_sha256"),"source diagnostic executable identity differs")
     req(begin.get("source_sha256_supplied")==ready.get("snapshot_identity") and SHA.fullmatch(str(begin.get("source_sha256_supplied",""))),"source snapshot identity missing or mismatched")
-    rosters=[r for r in rec if r["_line"].startswith("RENDERED_BATTLE_DIAGNOSTIC_ROSTER ")]
-    req(len(rosters)==8,"expected eight roster lines")
     if profile:
         phase_keys={
             "warmup_begin":{"phase","frame","tick","qpc","qpc_frequency","warmup_frames","measure_frames","logic_target_hz","render_pacing","resolution","windowed","fps_source","profile_id","phase_contract"},
@@ -660,40 +701,14 @@ def diagnostic(path, ready):
             "R2 stop requested measure frames differ from the fixed phase contract")
         req(ms.get("fps_source")=="present_trace",
             "R2 stop FPS source differs from the fixed Present-trace contract")
-        for marker in rosters:
-            keys=[key for key,_ in KV.findall(marker["_line"])]
-            req(len(keys)==len(set(keys)) and set(keys)==
-                {"slot","faction","team","count","templates","profile_id","roster_contract","unit_type_sequence","ids"},
-                "R2 roster marker fields are duplicate, missing, or unknown")
-            req(marker.get("profile_id")==profile["profile_id"] and
-                marker.get("roster_contract")==profile["roster_contract"],
-                "R2 roster marker identity mismatch")
-            req(marker.get("unit_type_sequence")==profile["unit_type_sequence"],
-                "R2 roster unit sequence differs from its immutable profile contract")
-        for prefix in ("RENDERED_BATTLE_BENCHMARK_GEOMETRY_PASS ",
-            "RENDERED_BATTLE_BENCHMARK_PLANNER_SUMMARY "):
-            marker=one(rec,prefix)
-            req(marker.get("profile_id")==profile["profile_id"] and
-                marker.get("roster_contract")==profile["roster_contract"],
-                "R2 placement marker identity mismatch")
     else:
-        for marker in rosters+[warm,mb,ms]:
+        for marker in [warm,mb,ms]:
             req(not any(key in marker for key in ("profile_id","roster_contract","phase_contract")),
                 "profile identity fields appear without an R2 profile marker")
     render_admission_metrics=rendered_battle_rigid_metrics(warm,ms,mb)
     req(profile is not None or render_admission_metrics is None,
         "rigid-draw metrics require an explicit R2 profile")
-    sig=[]; allids=[]
-    factions=("FactionAmerica","FactionChina","FactionGLA","FactionAmerica")
-    for slot,r in enumerate(sorted(rosters,key=lambda x:num(x.get("slot"),"roster slot"))):
-        req(num(r.get("slot"),"roster slot")==slot and r.get("faction")==factions[slot%4] and num(r.get("team"),"team")==int(slot>=4) and num(r.get("count"),"count")==expected_units_per_player,"roster slot differs from the declared workload profile")
-        ids=[num(x,"object ID") for x in r.get("ids","").split(",") if x]
-        req(len(ids)==expected_units_per_player and len(set(ids))==expected_units_per_player,"roster object IDs incomplete or duplicated"); allids.extend(ids)
-        expected_counts=profile["template_counts"] if profile else (8,8,24,24)
-        expected_templates=",".join(name+":"+str(count) for name,count in zip(ROSTER_TEMPLATES[0 if slot%4==3 else slot%4],expected_counts))
-        req(r.get("templates")==expected_templates,"roster template mix differs from its immutable profile contract")
-        sig.append({k:r.get(k) for k in ("slot","faction","team","count","templates")})
-    req(len(set(allids))==expected_units,"roster does not contain the declared number of unique objects")
+    sig=rendered_battle_rosters(rec,profile)
     freq=num(warm.get("qpc_frequency"),"warmup frequency"); qb=num(mb.get("qpc"),"measurement begin QPC"); qe=num(ms.get("qpc"),"measurement stop QPC")
     f0=num(warm.get("frame"),"warmup frame"); fb=num(mb.get("frame"),"measurement begin frame"); fe=num(ms.get("frame"),"measurement stop frame")
     req(freq>0 and qb>0 and qe>qb and num(mb.get("qpc_frequency"),"begin frequency")==freq and num(ms.get("qpc_frequency"),"stop frequency")==freq,"phase QPC clocks invalid")

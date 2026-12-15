@@ -3,6 +3,7 @@
 
 import argparse
 import csv
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -30,14 +31,20 @@ MENU_HEADER = (
 ).split(",")
 CAPACITY = 32768
 MAX_PENDING_FRAMES = 3
-BATTLE_PROFILE_IDS = {
-    "combined_arms_256", "combined_arms_512", "mechanized_256", "mechanized_512",
-    "infantry_line_256", "infantry_line_512",
-}
-BATTLE_PROFILE_SCHEMA = "ggc.r2.rendered-battle-profile.v1"
-BATTLE_PHASE_CONTRACT = "ggc.r2.rendered-battle.phase.normal30hz-150-450-1080p.v1"
+SCOPE = "timing_and_frame_integrity_only"
+WORKLOAD_MARKERS = (
+    "DIAGNOSTIC_BEGIN", "DIAGNOSTIC_START", "DIAGNOSTIC_PREFLIGHT_SUMMARY",
+    "BENCHMARK_LAYOUT", "BENCHMARK_GEOMETRY_PASS", "BENCHMARK_PLANNER_SUMMARY",
+    "DIAGNOSTIC_ROSTER",
+)
 GAP_LIMIT_MS = 500
 FRAME_INTEGRITY_HEADER = "pid,mode,requested,submitted,failed_begins,terminal,successful".split(",")
+
+
+# Resolve the sibling even when this script is loaded by path from another directory.
+_spec = importlib.util.spec_from_file_location("analyze_r1", Path(__file__).resolve().with_name("analyze_r1.py"))
+r1 = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(r1)
 
 
 def require(condition, message):
@@ -147,6 +154,52 @@ def marker_fields(line):
     return fields
 
 
+def battle_workload(markers, warmup_index, profile_id, staged, complete):
+    # Reuse the native fixture contracts without invoking Present or controller qualification.
+    setup = sorted(item for name in WORKLOAD_MARKERS for item in markers[name])
+    records = [row for _, row in setup]
+    begin = r1.one(records, "RENDERED_BATTLE_DIAGNOSTIC_BEGIN ")
+    start = r1.one(records, "RENDERED_BATTLE_DIAGNOSTIC_START ")
+    pre = r1.one(records, "RENDERED_BATTLE_DIAGNOSTIC_PREFLIGHT_SUMMARY ")
+    begin_index = markers["DIAGNOSTIC_BEGIN"][0][0]
+    start_index = markers["DIAGNOSTIC_START"][0][0]
+    pre_index = markers["DIAGNOSTIC_PREFLIGHT_SUMMARY"][0][0]
+    require(begin_index < start_index < pre_index and setup[-1][0] < warmup_index,
+            "battle workload markers are out of order")
+    profile = None
+    if profile_id:
+        profile_index, marker = markers["BENCHMARK_PROFILE"][0]
+        require(begin_index < profile_index < start_index, "battle profile marker is out of order")
+        require(not any(c in marker["_line"] for c in ("'", '"')), "unexpected quoted profile field")
+        profile = r1.rendered_battle_profile(marker)
+        require(profile["profile_id"] == profile_id, "battle profile differs from the phase markers")
+    seed = r1.rendered_battle_map(begin, start, pre, profile)
+    require(start["map"] != r1.FORTRESS_MAP_BEGIN_TOKEN, "battle start requires the native relative map path")
+    require_fields(start, {
+        "expected_players": 8, "expected_ai": 7, "expected_teams": "4v4",
+        "pacing": "render_uncapped_logic30",
+    }, "battle start marker")
+    require_fields(pre, {"in_game": 1, "loading": 0, "loaded_identity_valid": 1}, "battle preflight")
+    crc = pre.get("map_crc", "").upper()
+    size = unsigned(pre.get("map_size"), "map_size")
+    require(re.fullmatch(r"[0-9A-F]{8}", crc) and size > 0, "invalid battle map identity")
+    require_fields(staged, {"seed": seed, "map_size": size}, "battle staged marker")
+    require(staged.get("map_crc", "").upper() == crc, "battle staged map CRC differs from preflight")
+    require_fields(complete, {"seed": seed}, "battle completion record")
+    r1.rendered_battle_layout(records, profile, pre)
+    r1.rendered_battle_rosters(records, profile)
+    for slot, (index, roster) in enumerate(markers["DIAGNOSTIC_ROSTER"]):
+        require(pre_index < index and roster["slot"] == str(slot), "battle roster is out of order")
+        require(all(0 < unsigned(value, "object ID") <= 0xffffffff for value in roster["ids"].split(",")),
+                "battle roster object IDs must be positive unsigned 32-bit integers")
+    if not profile:
+        for row in records + [phase for _, phase in markers["BENCHMARK_PHASE"]]:
+            require(not {"profile_id", "roster_contract", "phase_contract", "unit_type_sequence"} & row.keys(),
+                    "named workload identity appears in a legacy battle")
+    return {"seed": seed, "map": start["map"], "map_crc": crc, "map_size": size,
+            "total_units": profile["total_units"] if profile else 512}
+
+
 def battle_phase(path, process_id):
     require_published(path, ".txt")
     with path.open("rb") as stream:
@@ -161,18 +214,28 @@ def battle_phase(path, process_id):
     }, "battle report footer")
 
     markers = {
+        **{name: [] for name in WORKLOAD_MARKERS},
         "BENCHMARK_PHASE": [], "BENCHMARK_PROFILE": [], "DIAGNOSTIC_STAGED": [],
         "DIAGNOSTIC_SAMPLE": [], "DIAGNOSTIC_STOP": [], "DIAGNOSTIC_COMPLETE": [],
     }
     for index, raw in enumerate(records[:-1]):
-        marker, _, data = raw.decode("utf-8").strip().partition(" ")
+        line = raw.decode("utf-8").strip()
+        marker, _, data = line.partition(" ")
         require(marker.startswith("RENDERED_BATTLE_") and "_FAIL" not in marker,
                 "battle report contains a failure or an unexpected marker")
         require(marker != "RENDERED_BATTLE_VISUAL_CAPTURE_ONLY", "battle report is visual capture only")
         require(marker != footer_name, "duplicate battle report publication footer")
         short_name = marker.removeprefix("RENDERED_BATTLE_")
-        if short_name in markers:
-            markers[short_name].append((index, marker_fields(data)))
+        require(re.fullmatch(r"[A-Z0-9_]+", short_name), "invalid battle marker name")
+        if short_name in WORKLOAD_MARKERS:
+            # START includes a quoted map path with spaces.
+            row = r1.strict_marker_fields({"_line": line}, short_name, marker + " ")
+        elif short_name in markers:
+            row = marker_fields(data)
+        else:
+            continue
+        require("_line" not in row, "reserved battle marker field")
+        markers[short_name].append((index, {**row, "_line": line}))
 
     phases = [row for _, row in markers["BENCHMARK_PHASE"]]
     require([row.get("phase") for row in phases] == ["warmup_begin", "measurement_begin", "measurement_stop"],
@@ -226,26 +289,18 @@ def battle_phase(path, process_id):
     }, "battle terminal sample")
 
     profile = warmup.get("profile_id")
-    contract = BATTLE_PHASE_CONTRACT if profile else None
+    contract = r1.R2_PHASE_CONTRACT if profile else None
     require(all(row.get("profile_id") == profile and row.get("phase_contract") == contract for row in phases),
             "battle phase markers mix profile identities or use an unknown phase contract")
     profile_markers = markers["BENCHMARK_PROFILE"]
-    if profile:
-        require(profile in BATTLE_PROFILE_IDS and len(profile_markers) == 1 and profile_markers[0][0] < warmup_index,
-                "battle report has no matching named profile marker")
-        total = int(profile.rsplit("_", 1)[1])
-        require_fields(profile_markers[0][1], {
-            "roster_contract": "ggc.r2.rendered-battle.roster." + profile.replace("_", "-") + ".v1",
-            "units_per_player": total // 8, "total_units": total,
-            "schema": BATTLE_PROFILE_SCHEMA, "id": profile, "phase_contract": contract,
-        }, "battle profile marker")
-    else:
-        require(not profile_markers, "battle profile marker appears without named phase markers")
-        total = 512
+    require(len(profile_markers) == (1 if profile else 0), "battle profile marker count differs from phases")
+    workload = battle_workload(markers, warmup_index, profile, staged[0][1], complete[0][1])
+    total = workload["total_units"]
     require_fields(staged[0][1], {"created": total}, "battle staged marker")
     require_fields(complete[0][1], {"created": total}, "battle completion record")
     require(sum(alive.values()) <= total, "terminal unit count exceeds the staged roster")
-    return phase_result("battle", process_id, phases, "qpc", profile_id=profile, measured_logic_frames=450)
+    return phase_result("battle", process_id, phases, "qpc", profile_id=profile,
+                        workload=workload, measured_logic_frames=450)
 
 
 def menu_phase(path, process_id):
@@ -315,7 +370,10 @@ def read_phase(path):
         return menu_phase(path, unsigned(menu[1], "menu process ID"))
     battle = re.fullmatch(r"RenderedBattleDiagnostic-([1-9][0-9]*)-.+\.txt", path.name)
     require(battle, "expected the original menu marker or battle report filename with game PID")
-    return battle_phase(path, unsigned(battle[1], "battle process ID"))
+    try:
+        return battle_phase(path, unsigned(battle[1], "battle process ID"))
+    except r1.Reject as error:
+        raise ValueError(str(error)) from error
 
 
 def frame_integrity(path, process_id, exported_frames):
@@ -393,7 +451,7 @@ def analyze(timing_path, phase_path, integrity_path=None):
     submission = summarize("submission", (event[0] for event in events), phase, pacing_issues)
     completion = summarize("gpu_completion_observation", (event[1] for event in events), phase, pacing_issues)
     return {
-        "schema": SCHEMA, "valid": integrity["valid"] and not pacing_issues,
+        "schema": SCHEMA, "scope": SCOPE, "valid": integrity["valid"] and not pacing_issues,
         "issues": pacing_issues + [f"frame integrity: {issue}" for issue in integrity["issues"]],
         "mode": "offscreen_hardware", "native_present": False, "resolution": [1920, 1080],
         "phase": phase, "owner": owner, "capture_counters": footer,
@@ -411,7 +469,7 @@ def main(argv=None):
     try:
         result = analyze(args.timing_csv, args.phase_log, args.integrity_csv)
     except (OSError, ValueError, csv.Error) as error:
-        result = {"schema": SCHEMA, "valid": False, "issues": [str(error)]}
+        result = {"schema": SCHEMA, "scope": SCOPE, "valid": False, "issues": [str(error)]}
     print(json.dumps(result, indent=2, allow_nan=False))
     return 0 if result["valid"] else 1
 

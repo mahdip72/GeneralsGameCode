@@ -74,7 +74,7 @@ def write_integrity(path, count, **overrides):
         writer.writerow(row)
 
 
-def battle_lines(profile=None):
+def battle_phases(profile=None):
     lines = [
         "RENDERED_BATTLE_BENCHMARK_PHASE phase=warmup_begin frame=1 tick=1 qpc=1000 qpc_frequency=1000 warmup_frames=150 measure_frames=450 logic_target_hz=30 render_pacing=uncapped resolution=1920x1080 windowed=1 fps_source=present_trace\n",
         "RENDERED_BATTLE_DIAGNOSTIC_STAGED seed=637808953 frame=1 tick=1 created=512 camera=(0.0,0.0,0.0) yaw=default pitch=default zoom=1 scripted_camera=stopped camera_lock=none local_reveal_radius=700 frame_cap=601 wall_cap_ms=120000 map_crc=12345678 map_size=1000\n",
@@ -100,7 +100,50 @@ def battle_lines(profile=None):
                 lines[index] = line
             if line.startswith("RENDERED_BATTLE_BENCHMARK_PHASE "):
                 lines[index] = line.rstrip("\n") + f" profile_id={profile} phase_contract={contract}\n"
+    if profile == "mechanized_512":
+        lines = [line.replace("map_crc=12345678 map_size=1000", "map_crc=B5AAEB44 map_size=3021429")
+                 for line in lines]
     return lines
+
+
+def battle_lines(profile=None, phases=None):
+    phases = battle_phases(profile) if phases is None else list(phases)
+    arena = profile == "mechanized_512"
+    token = "R2_Mechanized_Arena" if arena else "Fortress_Avalanche"
+    name = token.replace("_", " ")
+    lines = [f"RENDERED_BATTLE_DIAGNOSTIC_BEGIN seed=637808953 map={token}\n"]
+    if phases and phases[0].startswith("RENDERED_BATTLE_BENCHMARK_PROFILE "):
+        lines.append(phases.pop(0))
+    lines.append(f'RENDERED_BATTLE_DIAGNOSTIC_START seed=637808953 map="Maps\\{name}\\{name}.map" '
+                 "expected_players=8 expected_ai=7 expected_teams=4v4 pacing=render_uncapped_logic30\n")
+    contract = analyzer.r1.R2_PROFILE_CONTRACTS[profile or "combined_arms_512"]
+    units = contract["units_per_player"]
+    identity = f"profile_id={profile} roster_contract={contract['roster_contract']}"
+    preflight = "map_crc=12345678 map_size=1000"
+    if arena:
+        layout = " ".join(f"{key}={value}" for key, value in analyzer.r1.ME512_LAYOUT_EXPECTED.items())
+        lines.append(f"RENDERED_BATTLE_BENCHMARK_LAYOUT {layout}\n")
+        preflight = ("map_crc=B5AAEB44 map_size=3021429 placement_schema=9 "
+                     "search_schema=mechanized512_rect16x4_refined10_mapwide100x104_local9_mrv_v9 "
+                     "grid_inset_x=790 grid_inset_y=322 formation_x=746 formation_y=278 "
+                     "height_limit=8 path_diameter_cells=4")
+    if profile:
+        lines.append("RENDERED_BATTLE_BENCHMARK_GEOMETRY_PASS vehicle_radius=18.028 infantry_radius=10.000 "
+                     f"nominal_units={8 * units} nominal_pairs={8 * units * (8 * units - 1) // 2} "
+                     f"grid_step=42 band_step=148 formation_x=746 formation_y=278 {identity}\n")
+    lines.append("RENDERED_BATTLE_DIAGNOSTIC_PREFLIGHT_SUMMARY in_game=1 loading=0 "
+                 f"loaded_identity_valid=1 {preflight}\n")
+    if profile:
+        lines.append(f"RENDERED_BATTLE_BENCHMARK_PLANNER_SUMMARY {identity}\n")
+    factions = ("FactionAmerica", "FactionChina", "FactionGLA", "FactionAmerica")
+    for slot in range(8):
+        names = analyzer.r1.ROSTER_TEMPLATES[(slot % 4) % 3]
+        templates = ",".join(f"{n}:{c}" for n, c in zip(names, contract["template_counts"]))
+        ids = ",".join(str(slot * units + i + 1) for i in range(units))
+        details = f" {identity} unit_type_sequence={contract['unit_type_sequence']}" if profile else ""
+        lines.append(f"RENDERED_BATTLE_DIAGNOSTIC_ROSTER slot={slot} faction={factions[slot % 4]} "
+                     f"team={slot // 4} count={units} templates={templates}{details} ids={ids}\n")
+    return lines + phases
 
 
 def write_battle(path, lines=None, *, record_delta=0, byte_delta=0):
@@ -158,6 +201,9 @@ class OffscreenAnalyzerTests(unittest.TestCase):
     def test_battle_metrics_use_each_timestamp_and_half_open_window(self):
         result = self.analyze()
         self.assertTrue(result["valid"], result.get("issues"))
+        self.assertEqual(result["scope"], "timing_and_frame_integrity_only")
+        self.assertEqual(result["phase"]["workload"]["seed"], 637808953)
+        self.assertEqual(result["phase"]["workload"]["total_units"], 512)
         self.assertEqual(result["phase"]["scene"], "battle")
         self.assertEqual(result["phase"]["begin_qpc"], BEGIN)
         self.assertEqual(result["phase"]["stop_qpc"], STOP)
@@ -342,7 +388,7 @@ class OffscreenAnalyzerTests(unittest.TestCase):
                      "different_frequency", "wrong_begin_frame", "wrong_stop_frame", "incomplete",
                      "no_attacks", "stop_reason", "engine_exit", "terminal_sample", "records", "bytes"):
             with self.subTest(case=case):
-                lines = battle_lines()
+                lines = battle_phases()
                 if case == "missing_begin": del lines[2]
                 elif case == "duplicate_begin": lines.insert(3, lines[2])
                 elif case == "out_of_order": lines[2], lines[4] = lines[4], lines[2]
@@ -355,7 +401,7 @@ class OffscreenAnalyzerTests(unittest.TestCase):
                 elif case == "stop_reason": lines[5] = lines[5].replace("reason=frame_cap", "reason=wall_cap")
                 elif case == "engine_exit": lines[6] = lines[6].replace("engine_exit_code=0", "engine_exit_code=1")
                 elif case == "terminal_sample": lines[6] = lines[6].replace("terminal_sample=fresh_cap_sample", "terminal_sample=unavailable_teardown_last_sparse")
-                write_battle(self.battle, lines, record_delta=int(case == "records"), byte_delta=int(case == "bytes"))
+                write_battle(self.battle, battle_lines(phases=lines), record_delta=int(case == "records"), byte_delta=int(case == "bytes"))
                 with self.assertRaises(ValueError):
                     self.analyze()
 
@@ -370,9 +416,9 @@ class OffscreenAnalyzerTests(unittest.TestCase):
                      (4, "actual_measure_frames=450", "actual_measure_frames=449"))
         for index, old, new in mutations:
             with self.subTest(field=old):
-                lines = battle_lines()
+                lines = battle_phases()
                 lines[index] = lines[index].replace(old, new)
-                write_battle(self.battle, lines)
+                write_battle(self.battle, battle_lines(phases=lines))
                 with self.assertRaises(ValueError):
                     self.analyze()
 
@@ -432,7 +478,7 @@ class OffscreenAnalyzerTests(unittest.TestCase):
                      "missing_sample", "duplicate_sample", "sample_frame", "sample_tick",
                      "sample_camera", "stop_tick", "stop_complete_order", "record_after_complete"):
             with self.subTest(case=case):
-                lines = battle_lines()
+                lines = battle_phases()
                 if case == "missing_staged": del lines[1]
                 elif case == "duplicate_staged": lines.insert(2, lines[1])
                 elif case == "staged_after_begin": lines[1], lines[2] = lines[2], lines[1]
@@ -445,17 +491,17 @@ class OffscreenAnalyzerTests(unittest.TestCase):
                 elif case == "stop_tick": lines[5] = lines[5].replace("tick=3", "tick=4")
                 elif case == "stop_complete_order": lines[5], lines[6] = lines[6], lines[5]
                 else: lines.append("RENDERED_BATTLE_DIAGNOSTIC_SAMPLE frame=700 tick=4 camera=combat\n")
-                write_battle(self.battle, lines)
+                write_battle(self.battle, battle_lines(phases=lines))
                 with self.assertRaises(ValueError):
                     self.analyze()
 
     def test_battle_frames_are_relative_to_the_staged_frame(self):
-        lines = battle_lines()
+        lines = battle_phases()
         for index, line in enumerate(lines):
             lines[index] = (line.replace("frame=601 ", "frame=701 ")
                                 .replace("frame=151 ", "frame=251 ")
                                 .replace("frame=1 ", "frame=101 "))
-        write_battle(self.battle, lines)
+        write_battle(self.battle, battle_lines(phases=lines))
         self.assertTrue(self.analyze()["valid"])
 
     def test_all_six_named_profiles_match_the_native_phase_contract(self):
@@ -467,6 +513,82 @@ class OffscreenAnalyzerTests(unittest.TestCase):
                 self.assertTrue(result["valid"], result.get("issues"))
                 self.assertEqual(result["phase"]["profile_id"], profile)
 
+    def test_battle_setup_records_must_be_unique_complete_and_before_warmup(self):
+        for name in ("DIAGNOSTIC_BEGIN", "DIAGNOSTIC_START", "DIAGNOSTIC_PREFLIGHT_SUMMARY",
+                     "DIAGNOSTIC_ROSTER", "BENCHMARK_LAYOUT", "BENCHMARK_GEOMETRY_PASS",
+                     "BENCHMARK_PLANNER_SUMMARY"):
+            for change in ("missing", "duplicate", "late"):
+                with self.subTest(marker=name, change=change):
+                    lines = battle_lines("mechanized_512")
+                    index = next(i for i, line in enumerate(lines) if line.startswith("RENDERED_BATTLE_" + name + " "))
+                    if change == "missing":
+                        del lines[index]
+                    elif change == "duplicate":
+                        lines.insert(index, lines[index])
+                    else:
+                        lines.insert(-1, lines.pop(index))
+                    write_battle(self.battle, lines)
+                    with self.assertRaises(ValueError):
+                        self.analyze()
+
+    def test_seed_map_and_loaded_identity_must_match(self):
+        for marker, old, new in (
+            *((name, "seed=637808953", "seed=42") for name in ("BEGIN", "START", "STAGED", "COMPLETE")),
+            ("BEGIN", "map=Fortress_Avalanche", "map=Other"),
+            ("START", "Fortress Avalanche.map", "Other.map"),
+            ("START", r'map="Maps\Fortress Avalanche\Fortress Avalanche.map"', "map=Fortress_Avalanche"),
+            ("START", "expected_teams=4v4", "expected_teams=8"),
+            ("START", "expected_ai=7", "seed=637808953 expected_ai=7"),
+            ("START", 'map="Maps', 'map="Other" trailing="Maps'),
+            ("PREFLIGHT_SUMMARY", "loaded_identity_valid=1", "loaded_identity_valid=0"),
+            ("PREFLIGHT_SUMMARY", "map_crc=12345678", "map_crc=DEADBEEF"),
+            ("STAGED", "map_size=1000", "map_size=1001"),
+        ):
+            with self.subTest(marker=marker, change=new):
+                lines = battle_lines()
+                index = next(i for i, line in enumerate(lines) if line.startswith("RENDERED_BATTLE_DIAGNOSTIC_" + marker + " "))
+                self.assertIn(old, lines[index])
+                lines[index] = lines[index].replace(old, new)
+                write_battle(self.battle, lines)
+                with self.assertRaises(ValueError):
+                    self.analyze()
+        for profile, old, new in (
+            (None, "637808953", "42"), (None, "12345678", "xyz"),
+            ("mechanized_512", "map_crc=B5AAEB44", ""),
+            ("mechanized_512", "B5AAEB44", "12345678"),
+            ("mechanized_512", "3021429", "3021428"),
+            ("mechanized_512", "R2_Mechanized_Arena", "Fortress_Avalanche"),
+            ("mechanized_512", "layout_schema=2", "layout_schema=1"),
+        ):
+            with self.subTest(profile=profile, old=old):
+                lines = battle_lines(profile)
+                self.assertIn(old, "".join(lines))
+                write_battle(self.battle, [line.replace(old, new) for line in lines])
+                with self.assertRaises(ValueError):
+                    self.analyze()
+
+    def test_roster_slots_templates_contract_and_unique_object_ids(self):
+        for profile in (None, "combined_arms_512"):
+            for old, new in (
+                ("slot=0", "slot=1"), ("slot=0", "slot=0 slot=0"), ("team=0", "team=1"),
+                ("count=64", "count=63"), ("FactionAmerica", "FactionChina"),
+                ("AmericaTankCrusader:8", "AmericaTankCrusader:9"),
+                ("ids=1,", "ids="), ("ids=1,", "ids=2,"), ("ids=1,", "ids=65,"),
+                ("ids=1,", "ids=0,"), ("ids=1,", "ids=1,,"), ("ids=1,", "ids=4294967296,"),
+                (" ids=", " profile_id=mechanized_512 ids="),
+                *((("unit_type_sequence=0123", "unit_type_sequence=1023"),
+                   ("roster.combined-arms", "roster.mechanized"),
+                   ("profile_id=combined_arms", "profile_id=mechanized")) if profile else ()),
+            ):
+                with self.subTest(profile=profile, change=new):
+                    lines = battle_lines(profile)
+                    index = next(i for i, line in enumerate(lines) if "ROSTER slot=0 " in line)
+                    self.assertIn(old, lines[index])
+                    lines[index] = lines[index].replace(old, new)
+                    write_battle(self.battle, lines)
+                    with self.assertRaises(ValueError):
+                        self.analyze()
+
     def test_profile_roster_and_terminal_state_must_agree(self):
         for index, old, new in (
             (0, "roster.mechanized-256", "roster.combined-arms-256"),
@@ -475,10 +597,10 @@ class OffscreenAnalyzerTests(unittest.TestCase):
             (4, "attacking=10", "attacking=0"), (6, "alive1=125", "alive1=124"),
         ):
             with self.subTest(index=index, field=old):
-                lines = battle_lines("mechanized_256")
+                lines = battle_phases("mechanized_256")
                 self.assertIn(old, lines[index])
                 lines[index] = lines[index].replace(old, new)
-                write_battle(self.battle, lines)
+                write_battle(self.battle, battle_lines("mechanized_256", phases=lines))
                 with self.assertRaises(ValueError):
                     self.analyze()
 
@@ -497,7 +619,7 @@ class OffscreenAnalyzerTests(unittest.TestCase):
                      "unknown_profile", "marker_contract", "phase_contract", "missing_phase_identity",
                      "mixed_phase_identity", "orphan_identity"):
             with self.subTest(case=case):
-                lines = battle_lines("combined_arms_256")
+                lines = battle_phases("combined_arms_256")
                 if case == "missing_profile": del lines[0]
                 elif case == "duplicate_profile": lines.insert(1, lines[0])
                 elif case == "profile_after_warmup": lines[0], lines[1] = lines[1], lines[0]
@@ -509,9 +631,9 @@ class OffscreenAnalyzerTests(unittest.TestCase):
                 elif case == "missing_phase_identity": lines[3] = lines[3].replace(" profile_id=combined_arms_256", "")
                 elif case == "mixed_phase_identity": lines[3] = lines[3].replace("profile_id=combined_arms_256", "profile_id=mechanized_256")
                 else:
-                    lines = battle_lines()
+                    lines = battle_phases()
                     lines[0] = lines[0].rstrip("\n") + " profile_id=combined_arms_256\n"
-                write_battle(self.battle, lines)
+                write_battle(self.battle, battle_lines("combined_arms_256", phases=lines))
                 with self.assertRaises(ValueError):
                     self.analyze()
 
@@ -710,6 +832,7 @@ class OffscreenAnalyzerTests(unittest.TestCase):
         bad = run(self.timing, self.root / "missing.txt")
         self.assertEqual(bad.returncode, 1, bad.stderr)
         self.assertFalse(json.loads(bad.stdout)["valid"])
+        self.assertEqual(json.loads(bad.stdout)["scope"], "timing_and_frame_integrity_only")
         self.assertEqual(run().returncode, 2)
         self.assertEqual(run(self.timing, self.battle, self.menu).returncode, 2)
 
