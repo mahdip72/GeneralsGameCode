@@ -23,6 +23,10 @@ struct NativeW3DBufferOwnerTestAccess
 	{
 		return owner.m_stagingCapacity;
 	}
+	static size_t WrittenEnd(const NativeW3DBufferOwner &owner)
+	{
+		return owner.m_authoritativeWrittenEnd;
+	}
 	static unsigned char *StagingData(NativeW3DBufferOwner &owner)
 	{
 		return owner.m_staging;
@@ -755,6 +759,7 @@ int RunFullOverwriteLockContract(FakeRenderDevice &device,
 		void *bytes = nullptr;
 		unsigned char zero[16] = {};
 		result |= Check(owner.Create(descriptor) == RENDER_RESULT_OK &&
+			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 0 &&
 			owner.LockForFullOverwrite(0, 4, RENDER_BUFFER_UPDATE_DISCARD,
 				&bytes) == RENDER_RESULT_OK && bytes != nullptr &&
 			std::memcmp(NativeW3DBufferOwnerTestAccess::AuthoritativeData(owner),
@@ -777,6 +782,35 @@ int RunFullOverwriteLockContract(FakeRenderDevice &device,
 			owner.AcquireIndexRange(RENDER_FORMAT_R16_UINT, 0, 2, 1, &rejected)) ==
 				RENDER_RESULT_INVALID_ARGUMENT && !rejected.isValid(),
 			"full-overwrite first discard cannot authorize untouched bytes");
+
+		// Write a disjoint range, then a lower one. A later discard must
+		// clear through the highest write, even if the last write is shorter.
+		result |= Check(owner.Lock(8, 4, RENDER_BUFFER_UPDATE_NO_OVERWRITE,
+			&bytes) == RENDER_RESULT_OK && bytes && std::memcmp(bytes, zero, 4) == 0 &&
+			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 4,
+			"append into a known zero suffix clears reused staging");
+		if (bytes) Fill(bytes, 4, 0xA3);
+		result |= Check(owner.Unlock() == RENDER_RESULT_OK &&
+			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 12,
+			"a disjoint append extends the written prefix bound");
+		result |= Check(owner.Lock(0, 4, RENDER_BUFFER_UPDATE_PRESERVE,
+			&bytes) == RENDER_RESULT_OK && bytes &&
+			static_cast<unsigned char *>(bytes)[0] == 0x09,
+			"a lower preserve reloads its exact authoritative range");
+		if (bytes) Fill(bytes, 4, 0x46);
+		result |= Check(owner.Unlock() == RENDER_RESULT_OK &&
+			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 12,
+			"a shorter write cannot lower the written prefix bound");
+		result |= Check(owner.Lock(0, 4, RENDER_BUFFER_UPDATE_DISCARD,
+			&bytes) == RENDER_RESULT_OK && bytes && std::memcmp(bytes, zero, 4) == 0 &&
+			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 0 &&
+			std::memcmp(NativeW3DBufferOwnerTestAccess::AuthoritativeData(owner),
+				zero, sizeof(zero)) == 0,
+			"partial discard clears both the prefix and distant writes");
+		if (bytes) Fill(bytes, 4, 0x31);
+		result |= Check(owner.Unlock() == RENDER_RESULT_OK &&
+			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 4,
+			"discard publication starts a fresh prefix bound");
 
 		result |= Check(owner.LockForFullOverwrite(0, 0,
 			RENDER_BUFFER_UPDATE_PRESERVE, &bytes) == RENDER_RESULT_OK,
@@ -883,16 +917,17 @@ int RunFullOverwriteLockContract(FakeRenderDevice &device,
 			"default tail lock remains publishable after opt-in discard");
 
 		device.FailUpdate(true);
-		result |= Check(owner.LockForFullOverwrite(4, 4,
+		result |= Check(owner.LockForFullOverwrite(12, 4,
 			RENDER_BUFFER_UPDATE_NO_OVERWRITE, &bytes) == RENDER_RESULT_OK,
 			"full-overwrite obtains a bounded failure-injection span");
 		Fill(bytes, 4, 0x55);
 		result |= Check(owner.Unlock() == RENDER_RESULT_FAILED &&
 			owner.HasFailedMutation() && !owner.IsLocked() &&
+			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 12 &&
 			(binding == RENDER_BUFFER_VERTEX ? owner.AcquireVertexBinding(&rejected) :
 				owner.AcquireIndexBinding(&rejected)) == RENDER_RESULT_FAILED &&
 			!rejected.isValid() &&
-			owner.LockForFullOverwrite(4, 4, RENDER_BUFFER_UPDATE_NO_OVERWRITE,
+			owner.LockForFullOverwrite(12, 4, RENDER_BUFFER_UPDATE_NO_OVERWRITE,
 				&rejectedBytes) == RENDER_RESULT_FAILED && rejectedBytes == nullptr &&
 			owner.LockForFullOverwrite(0, 16, RENDER_BUFFER_UPDATE_PRESERVE,
 				&rejectedBytes) == RENDER_RESULT_FAILED && rejectedBytes == nullptr,
@@ -920,6 +955,7 @@ int RunFullOverwriteLockContract(FakeRenderDevice &device,
 			resources.DescribeBuffer(recovered, &description) == RENDER_RESULT_OK &&
 			description.authority == NATIVE_W3D_CONTENT_CPU &&
 			!owner.HasFailedMutation() && owner.Reset() == RENDER_RESULT_OK &&
+			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 0 &&
 			NativeW3DBufferOwnerTestAccess::StagingCapacity(owner) == 0,
 			"full-overwrite recovery publishes all bytes on a new generation and reset frees staging");
 	}

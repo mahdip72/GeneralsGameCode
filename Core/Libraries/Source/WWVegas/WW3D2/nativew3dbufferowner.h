@@ -81,6 +81,9 @@ private:
 	// owner-local: no renderer resource or API object crosses this boundary.
 	unsigned char *m_authoritative;
 	size_t m_authoritativeBytes;
+	// Bytes from here to the end of the private image are physically zero.
+	// This bounds CPU clearing only. It never grants draw-range authority.
+	size_t m_authoritativeWrittenEnd;
 	unsigned char *m_staging;
 	size_t m_stagingCapacity;
 	size_t m_lockOffset;
