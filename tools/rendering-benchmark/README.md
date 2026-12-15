@@ -133,6 +133,8 @@ The default remains the original 512-unit fixture and emits its original marker 
 
 Named R2 profiles have a bounded 180-second fixture wall budget so slower machines can complete all 600 simulation advances at maximum graphics. The 150 warm-up and 450 measured advances, 30 Hz logic target, uncapped rendering, and acceptance requirements remain unchanged. The legacy default benchmark retains its 45-second budget; visual capture and the ordinary diagnostic retain their 120-second budgets. A wall-limit exit is still an incomplete measurement and must never be counted as acceptance.
 
+For named R2 windowed runs, the Present analyzer checks the same elapsed times as the offscreen battle analyzer. The performance counter and 32-bit millisecond ticks must agree within 100 ms for warmup, measurement and the full run. Both clocks must show at least 4.9, 14.9 and 19.9 seconds respectively. The full tick interval must stay below 180 seconds, including when the tick counter wraps. Legacy windowed reports keep their existing checks.
+
 Template indices are fixed per faction: `0=tank`, `1=vehicle`, `2=infantry-A`, `3=infantry-B`. Slots retain the America, China, GLA, America sequence repeated; slots 0–3 are team 0 and slots 4–7 are team 1. Per-slot `templates=` markers name all four faction-specific templates and their exact counts, including zeroes. `unit_type_sequence=` records the ordered type index for each created unit, so order is part of the frozen roster identity.
 
 | Profile ID | Total units | Per-slot counts `0,1,2,3` | Ordered unit-type sequence per slot | Roster contract |

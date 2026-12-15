@@ -38,13 +38,6 @@ WORKLOAD_MARKERS = (
     "DIAGNOSTIC_ROSTER",
 )
 GAP_LIMIT_MS = 500
-# Includes GetTickCount quantization and work between its read and the phase QPC.
-# Larger disagreements make the elapsed measurement interval ambiguous.
-BATTLE_QPC_TICK_TOLERANCE_MS = 100
-# GameEngine can carry a partial logic step and credit one capped update
-# spanning a marker. Allow two 30 Hz steps plus a third for clock granularity
-# and rounding, once per interval. Stalls can only increase the duration.
-BATTLE_LOGIC_TOLERANCE_MS = 100
 FRAME_INTEGRITY_HEADER = "pid,mode,requested,submitted,failed_begins,terminal,successful".split(",")
 
 
@@ -194,7 +187,7 @@ def battle_workload(markers, warmup_index, profile_id, staged, complete):
     reveal = r1.ME512_LAYOUT_EXPECTED["reveal_radius"] if profile_id == "mechanized_512" else 700
     require_fields(staged, {
         "seed": seed, "map_size": size, "local_reveal_radius": reveal,
-        "frame_cap": 600, "wall_cap_ms": 180000 if profile else 45000,
+        "frame_cap": 600, "wall_cap_ms": r1.R2_BATTLE_WALL_CAP_MS if profile else 45000,
     }, "battle staged marker")
     require(staged.get("map_crc", "").upper() == crc, "battle staged map CRC differs from preflight")
     require_fields(complete, {"seed": seed}, "battle completion record")
@@ -348,26 +341,10 @@ def battle_phase(path, process_id):
     battle_samples(markers, total)
     phase = phase_result("battle", process_id, phases, "qpc", profile_id=profile,
                          workload=workload, measured_logic_frames=450)
-    # The producer reads each DWORD tick before its QPC; a roster walk and
-    # diagnostic work may intervene. Compare elapsed times, not clock epochs,
-    # using a bounded allowance for that work and GetTickCount resolution.
     frames = (warmup_frame, begin_frame, end_frame)
     ticks = [unsigned(row.get("tick"), "battle phase tick") for row in phases]
     clocks = [phase[key] for key in ("warmup_begin_qpc", "begin_qpc", "stop_qpc")]
-    names = ("warmup_begin", "measurement_begin", "measurement_stop")
-    frequency = phase["cpu_qpc_frequency"]
-    for first, last in ((0, 1), (1, 2), (0, 2)):
-        tick_ms = (ticks[last] - ticks[first]) & 0xffffffff
-        elapsed_qpc = clocks[last] - clocks[first]
-        difference = abs(elapsed_qpc * 1000 - tick_ms * frequency)
-        require(difference <= BATTLE_QPC_TICK_TOLERANCE_MS * frequency,
-                f"battle phase QPC/tick elapsed mismatch: {names[first]} to {names[last]} "
-                f"exceeds {BATTLE_QPC_TICK_TOLERANCE_MS} ms")
-        advances = frames[last] - frames[first]
-        minimum_ms = advances * 1000 // 30 - BATTLE_LOGIC_TOLERANCE_MS
-        require(tick_ms >= minimum_ms and elapsed_qpc * 1000 >= minimum_ms * frequency,
-                f"battle phase faster than 30 Hz: {names[first]} to {names[last]} "
-                f"requires at least {minimum_ms} ms on both clocks")
+    r1.rendered_battle_phase_clocks(frames, ticks, clocks, phase["cpu_qpc_frequency"], require=require)
     return phase
 
 

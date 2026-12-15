@@ -20,6 +20,14 @@ ROSTER_TEMPLATES = (
 )
 R2_PROFILE_SCHEMA = "ggc.r2.rendered-battle-profile.v1"
 R2_PHASE_CONTRACT = "ggc.r2.rendered-battle.phase.normal30hz-150-450-1080p.v1"
+R2_BATTLE_WALL_CAP_MS = 180000
+# Includes GetTickCount quantization and work between its read and the phase QPC.
+# Larger disagreements make the elapsed measurement interval ambiguous.
+BATTLE_QPC_TICK_TOLERANCE_MS = 100
+# GameEngine can carry a partial logic step and credit one capped update
+# spanning a marker. Allow two 30 Hz steps plus a third for clock granularity
+# and rounding, once per interval. Stalls can only increase the duration.
+BATTLE_LOGIC_TOLERANCE_MS = 100
 RIGID_METRICS_SCHEMA = "ggc.r2.rendered-battle-rigid-draw-metrics.v1"
 RIGID_METRIC_FIELDS = {
     "rigid_metrics_schema", "rigid_metrics_status", "rigid_logic_frame", "rigid_captured_draws",
@@ -387,6 +395,25 @@ def rendered_battle_phase_fields(marker, *, named):
         expected.update(RIGID_METRIC_FIELDS)
     req(set(values)==expected,label+" fields are duplicate, missing, or unknown")
     return values
+
+def rendered_battle_phase_clocks(frames, ticks, clocks, frequency, *, require=req):
+    # The producer reads each DWORD tick before its QPC; a roster walk and
+    # diagnostic work may intervene. Compare elapsed times, not clock epochs,
+    # using a bounded allowance for that work and GetTickCount resolution.
+    require(all(0 <= tick <= 0xffffffff for tick in ticks), "battle phase tick exceeds DWORD range")
+    names = ("warmup_begin", "measurement_begin", "measurement_stop")
+    for first, last in ((0, 1), (1, 2), (0, 2)):
+        tick_ms = (ticks[last] - ticks[first]) & 0xffffffff
+        elapsed_qpc = clocks[last] - clocks[first]
+        difference = abs(elapsed_qpc * 1000 - tick_ms * frequency)
+        require(difference <= BATTLE_QPC_TICK_TOLERANCE_MS * frequency,
+                f"battle phase QPC/tick elapsed mismatch: {names[first]} to {names[last]} "
+                f"exceeds {BATTLE_QPC_TICK_TOLERANCE_MS} ms")
+        advances = frames[last] - frames[first]
+        minimum_ms = advances * 1000 // 30 - BATTLE_LOGIC_TOLERANCE_MS
+        require(tick_ms >= minimum_ms and elapsed_qpc * 1000 >= minimum_ms * frequency,
+                f"battle phase faster than 30 Hz: {names[first]} to {names[last]} "
+                f"requires at least {minimum_ms} ms on both clocks")
 
 def rendered_battle_rigid_metrics(warm, stop, begin):
     def marker_fields(marker):
@@ -763,10 +790,14 @@ def diagnostic(path, ready):
     freq=num(warm.get("qpc_frequency"),"warmup frequency"); qb=num(mb.get("qpc"),"measurement begin QPC"); qe=num(ms.get("qpc"),"measurement stop QPC")
     f0=num(warm.get("frame"),"warmup frame"); fb=num(mb.get("frame"),"measurement begin frame"); fe=num(ms.get("frame"),"measurement stop frame")
     req(freq>0 and qb>0 and qe>qb and num(mb.get("qpc_frequency"),"begin frequency")==freq and num(ms.get("qpc_frequency"),"stop frequency")==freq,"phase QPC clocks invalid")
+    req(fb-f0==150 and fe-fb==450 and num(staged.get("frame"),"staged frame")==f0,"frame markers do not delimit exact 150+450 workload")
     if profile:
         qw=num(warm.get("qpc"),"R2 warmup QPC")
         req(qw>0 and qw<qb,"R2 warmup QPC must be positive and precede measurement begin")
-    req(fb-f0==150 and fe-fb==450 and num(staged.get("frame"),"staged frame")==f0,"frame markers do not delimit exact 150+450 workload")
+        ticks = [num(marker.get("tick"), "R2 phase tick") for marker in (warm, mb, ms)]
+        rendered_battle_phase_clocks((f0, fb, fe), ticks, (qw, qb, qe), freq)
+        req(((ticks[2] - ticks[0]) & 0xffffffff) < R2_BATTLE_WALL_CAP_MS,
+            "R2 frame cap completion reached the battle wall cap")
     cam=rendered_battle_camera(staged)
     state={k:num(mb.get(k),"begin."+k) for k in ("alive0","alive1","attacking")}
     state["stop"]={k:num(ms.get(k),"stop."+k) for k in ("alive0","alive1","attacking")}

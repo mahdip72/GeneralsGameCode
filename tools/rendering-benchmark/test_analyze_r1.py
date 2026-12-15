@@ -254,8 +254,8 @@ class VisualCaptureTests(unittest.TestCase):
                  f"RENDERED_BATTLE_BENCHMARK_GEOMETRY_PASS profile_id={profile_id} roster_contract={roster_contract}",
                  f"RENDERED_BATTLE_BENCHMARK_PLANNER_SUMMARY profile_id={profile_id} roster_contract={roster_contract}",
                  f"RENDERED_BATTLE_BENCHMARK_PHASE phase=warmup_begin frame=1 tick=10 qpc=1000 qpc_frequency=1000 warmup_frames=150 measure_frames=450 logic_target_hz=30 render_pacing=uncapped resolution=1920x1080 windowed=1 fps_source=present_trace profile_id={profile_id} phase_contract={phase_contract}",
-                 f"RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_begin frame=151 tick=20 qpc=10000 qpc_frequency=1000 alive0={alive} alive1={alive} attacking={total} profile_id={profile_id} phase_contract={phase_contract}",
-                 f"RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_stop frame=601 tick=30 qpc=14000 qpc_frequency=1000 complete=1 warmup_frames=150 requested_measure_frames=450 actual_measure_frames=450 measured_attack_samples=450 measured_loss_samples=0 alive0={alive} alive1={alive} attacking={total} fps_source=present_trace profile_id={profile_id} phase_contract={phase_contract}"]
+                 f"RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_begin frame=151 tick=5010 qpc=6000 qpc_frequency=1000 alive0={alive} alive1={alive} attacking={total} profile_id={profile_id} phase_contract={phase_contract}",
+                 f"RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_stop frame=601 tick=20010 qpc=21000 qpc_frequency=1000 complete=1 warmup_frames=150 requested_measure_frames=450 actual_measure_frames=450 measured_attack_samples=450 measured_loss_samples=0 alive0={alive} alive1={alive} attacking={total} fps_source=present_trace profile_id={profile_id} phase_contract={phase_contract}"]
         if profile_id == "mechanized_512":
             lines[0] = lines[0].replace("map=Fortress_Avalanche", "map=R2_Mechanized_Arena")
             lines[2] = lines[2].replace(
@@ -325,6 +325,7 @@ class VisualCaptureTests(unittest.TestCase):
         self.assertEqual(fixture["seed"], 637808953)
         self.assertEqual(fixture["phase"]["warmup_frames"], 150)
         self.assertEqual(fixture["phase"]["measured_frames"], 450)
+        self.assertEqual(fixture["phase"]["seconds"], 4.0)  # Legacy clock behavior remains unchanged.
         self.assertIsNone(fixture["render_admission_metrics"])
 
     def test_all_six_named_r2_profiles_accept_their_frozen_roster_and_phase_contracts(self):
@@ -349,8 +350,8 @@ class VisualCaptureTests(unittest.TestCase):
                 self.assertEqual(fixture["profile_contract"]["unit_type_sequence"], sequence)
                 self.assertEqual(len(fixture["roster"]), 8)
                 self.assertEqual(fixture["profile_contract"]["phase_contract"], r1.R2_PHASE_CONTRACT)
-                self.assertEqual(fixture["phase"], {"qpc_frequency": 1000, "begin": 10000,
-                    "stop": 14000, "seconds": 4.0, "warmup_frames": 150, "measured_frames": 450})
+                self.assertEqual(fixture["phase"], {"qpc_frequency": 1000, "begin": 6000,
+                    "stop": 21000, "seconds": 15.0, "warmup_frames": 150, "measured_frames": 450})
 
     def test_profile_map_matrix_selects_r2_arena_only_for_me512(self):
         profile_cases = [(None, list(self.legacy_lines))]
@@ -776,9 +777,77 @@ class VisualCaptureTests(unittest.TestCase):
         self.reject_named_phase_field("measurement_stop", "fps_source", "logic_update", "R2 stop FPS source")
 
     def test_named_profile_warmup_qpc_requires_positive_canonical_order(self):
-        for value in ("999999", "14000", "10000", "0", "-1", "01000", "1000.5", "+1000"):
+        for value in ("999999", "21000", "6000", "0", "-1", "01000", "1000.5", "+1000"):
             with self.subTest(value=value):
                 self.reject_named_phase_field("warmup_begin", "qpc", value, "R2 warmup QPC")
+
+    def check_named_phase_clocks(self, ticks, qpcs, error=None, frequency=1000):
+        self.lines = self.profile_fixture("combined_arms_256")
+        phases = ("warmup_begin", "measurement_begin", "measurement_stop")
+        for phase, tick, qpc in zip(phases, ticks, qpcs):
+            index = next(i for i, line in enumerate(self.lines)
+                         if line.startswith("RENDERED_BATTLE_BENCHMARK_PHASE phase=" + phase + " "))
+            fields = self.lines[index].split()
+            for key, value in (("tick", tick), ("qpc", qpc), ("qpc_frequency", frequency)):
+                self.assertEqual(sum(field.startswith(key + "=") for field in fields), 1)
+                fields = [key + "=" + str(value) if field.startswith(key + "=") else field
+                          for field in fields]
+            self.lines[index] = " ".join(fields)
+        self.write()
+        if error:
+            with self.assertRaisesRegex(r1.Reject, error):
+                r1.diagnostic(self.path, self.ready)
+        else:
+            r1.diagnostic(self.path, self.ready)
+
+    def test_named_r2_rejects_450_steps_in_four_seconds(self):
+        self.check_named_phase_clocks((10, 5010, 9010), (1000, 6000, 10000), "faster than 30 Hz")
+
+    def test_named_r2_logic_minimum_checks_both_clocks_for_every_span(self):
+        # Isolate each minimum. Shorten only one clock by 1 ms or one 10 kHz tick.
+        for span, warmup_ms, total_ms in (("warmup", 4900, 20000),
+                                          ("measurement", 5100, 20000),
+                                          ("full", 4950, 19900)):
+            with self.subTest(span=span):
+                ticks = [10, 10 + warmup_ms, 10 + total_ms]
+                qpcs = [10000, 10000 + warmup_ms * 10, 10000 + total_ms * 10]
+                self.check_named_phase_clocks(ticks, qpcs, frequency=10000)
+                index = 1 if span == "warmup" else 2
+                for clock in (ticks, qpcs):
+                    clock[index] -= 1
+                    self.check_named_phase_clocks(ticks, qpcs, "faster than 30 Hz", frequency=10000)
+                    clock[index] += 1
+
+    def test_named_r2_clock_agreement_checks_every_span_without_rounding(self):
+        ticks = (10, 6010, 22010)
+        mismatch = "QPC/tick elapsed mismatch"
+        # Each adjacent interval can agree within 60 ms while the total differs by 120 ms.
+        self.check_named_phase_clocks(ticks, (1000, 7060, 23120), mismatch)
+        for index in range(3):
+            for delta in (-1001, -1000, 1000, 1001):
+                with self.subTest(index=index, delta=delta):
+                    qpcs = [10000, 70000, 230000]
+                    qpcs[index] += delta
+                    error = mismatch if abs(delta) > 1000 else None
+                    self.check_named_phase_clocks(ticks, qpcs, error, frequency=10000)
+
+    def test_named_r2_phase_ticks_allow_wrap_but_reject_out_of_range_aliases(self):
+        origin = (1 << 32) - 1000
+        ticks = [(origin + offset) & 0xffffffff for offset in (0, 5000, 20000)]
+        qpcs = (1000, 6000, 21000)
+        self.check_named_phase_clocks(ticks, qpcs)
+        for index in range(3):
+            with self.subTest(index=index):
+                alias = ticks.copy()
+                alias[index] += 1 << 32
+                self.check_named_phase_clocks(alias, qpcs, "DWORD range")
+
+    def test_named_r2_combined_wall_cap_uses_wrapping_ticks(self):
+        for origin in (10, (1 << 32) - 10000):
+            for total_ms, error in ((179999, None), (180000, "wall cap")):
+                with self.subTest(origin=origin, total_ms=total_ms):
+                    ticks = tuple((origin + offset) & 0xffffffff for offset in (0, 5000, total_ms))
+                    self.check_named_phase_clocks(ticks, (1000, 6000, 1000 + total_ms), error)
 
     def test_optional_rigid_draw_metrics_are_separate_from_workload_and_fps_evidence(self):
         self.lines = self.profile_fixture("combined_arms_256")
