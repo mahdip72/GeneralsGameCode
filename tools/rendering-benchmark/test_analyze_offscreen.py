@@ -482,6 +482,37 @@ class OffscreenAnalyzerTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.analyze(self.menu)
 
+    def test_menu_rejects_excess_logic_progress_in_either_phase(self):
+        for warmup, measured in ((800, 900), (600, 1200), (616, 900), (600, 916)):
+            with self.subTest(warmup=warmup, measured=measured):
+                rows = menu_rows()
+                rows[1]["logic_frame"] = rows[2]["logic_frame"] = 1 + warmup
+                rows[3]["logic_frame"] = 1 + warmup + measured
+                write_csv(self.menu, MENU_HEADER, rows)
+                with self.assertRaisesRegex(ValueError, "exceeds the 30 Hz limit"):
+                    self.analyze(self.menu)
+
+    def test_menu_logic_progress_uses_observed_interval(self):
+        # Half a second of lateness extends warmup and shortens measurement.
+        rows = menu_rows()
+        for row in rows[1:3]:
+            row["observed_qpc"] += FREQUENCY // 2
+            row["logic_frame"] = 631
+        rows[3]["logic_frame"] = 1531
+        write_csv(self.menu, MENU_HEADER, rows)
+        self.assertTrue(self.analyze(self.menu)["valid"])
+        rows[3]["logic_frame"] += 1
+        write_csv(self.menu, MENU_HEADER, rows)
+        with self.assertRaisesRegex(ValueError, "exceeds the 30 Hz limit"):
+            self.analyze(self.menu)
+
+    def test_menu_accepts_slower_logic_progress(self):
+        rows = menu_rows()
+        rows[1]["logic_frame"] = rows[2]["logic_frame"] = 448
+        rows[3]["logic_frame"] = 1134
+        write_csv(self.menu, MENU_HEADER, rows)
+        self.assertTrue(self.analyze(self.menu)["valid"])
+
     def test_menu_observation_half_second_boundary_is_valid(self):
         rows = menu_rows()
         rows[1]["observed_qpc"] += 500
