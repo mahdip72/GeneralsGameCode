@@ -155,6 +155,11 @@ struct TestOptions
 	TestOptions() : backgroundStartup(false), visualCaptureOnly(false),
 		visualSamples(false), benchmarkRequested(false),
 		benchmarkProfile(BENCHMARK_PROFILE_LEGACY_512) { profileRoot[0] = '\0'; }
+
+	bool isIsolatedNamedBenchmark() const
+	{
+		return benchmarkRequested && IsExplicitBenchmarkProfile(benchmarkProfile) && profileRoot[0] != '\0';
+	}
 };
 
 // Shared by the startup parser, both title bootstraps, and the fixture. These

@@ -325,11 +325,20 @@ int main(int argc, char **argv)
 		CHECK(rts::rendered_battle::ConfigureTestOptions(8, request, true, &error, true));
 		const rts::rendered_battle::TestOptions &options = rts::rendered_battle::ProcessTestOptions();
 		CHECK(options.benchmarkRequested && options.benchmarkProfile == profiles[nativeIndex]);
+		CHECK(options.isIsolatedNamedBenchmark());
 		CHECK(!options.backgroundStartup && !options.visualCaptureOnly && !options.visualSamples);
 		const size_t rootLength = strlen(argv[1]);
 		CHECK(strncmp(options.profileRoot, argv[1], rootLength) == 0 &&
 			options.profileRoot[rootLength] == '\\' && options.profileRoot[rootLength + 1] == '\0');
 	}
+	SetEnvironmentVariableA("RTS_RENDERED_BATTLE_BACKGROUND_STARTUP", "1");
+	SetEnvironmentVariableA("RTS_RENDERED_BATTLE_PROFILE", "combined_arms_512");
+	CHECK(rts::rendered_battle::ConfigureTestOptions(8, request, true, &error, true));
+	CHECK(rts::rendered_battle::ProcessTestOptions().isIsolatedNamedBenchmark());
+	SetEnvironmentVariableA("RTS_RENDERED_BATTLE_PROFILE", NULL);
+	CHECK(rts::rendered_battle::ConfigureTestOptions(8, request, true, &error, true));
+	CHECK(!rts::rendered_battle::ProcessTestOptions().isIsolatedNamedBenchmark());
+	SetEnvironmentVariableA("RTS_RENDERED_BATTLE_BACKGROUND_STARTUP", NULL);
 	// Legacy/default, ordinary play and non-native profile selection retain
 	// their existing behavior and do not require a local profile root.
 	SetEnvironmentVariableA("RTS_STAGE5_VALIDATION_PROFILE_ROOT", NULL);
@@ -340,6 +349,7 @@ int main(int argc, char **argv)
 		rts::rendered_battle::BENCHMARK_PROFILE_LEGACY_512);
 	SetEnvironmentVariableA("RTS_RENDERED_BATTLE_PROFILE", "mechanized_512");
 	CHECK(rts::rendered_battle::ConfigureTestOptions(2, ordinary, true, &error, true));
+	CHECK(!rts::rendered_battle::ProcessTestOptions().isIsolatedNamedBenchmark());
 	CHECK(!rts::rendered_battle::ProcessTestOptions().benchmarkRequested);
 	CHECK(rts::rendered_battle::ProcessTestOptions().benchmarkProfile ==
 		rts::rendered_battle::BENCHMARK_PROFILE_LEGACY_512);

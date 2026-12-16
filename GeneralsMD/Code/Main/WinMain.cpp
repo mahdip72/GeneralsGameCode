@@ -603,29 +603,31 @@ LRESULT CALLBACK WndProc( HWND hWnd, UINT message,
 			case WM_RBUTTONDOWN:
 			case WM_RBUTTONUP:
 			case WM_RBUTTONDBLCLK:
-			{
-				if( TheWin32Mouse )
-					TheWin32Mouse->addWin32Event( message, wParam, lParam, TheMessageTime );
-
-				return 0;
-			}
-
-			//-------------------------------------------------------------------------
 			case 0x020A: // WM_MOUSEWHEEL
 			{
-				if( TheWin32Mouse == nullptr )
+				if (TheWin32Mouse == nullptr)
 					return 0;
 
-				long x = (long) LOWORD(lParam);
-				long y = (long) HIWORD(lParam);
-				RECT rect;
-
-				// ignore when outside of client area
-				GetWindowRect( ApplicationHWnd, &rect );
-				if( x < rect.left || x > rect.right || y < rect.top || y > rect.bottom )
+#if defined(_WIN64)
+				// A nonactivating window can receive clicks and wheel events.
+				// Keep commands and zoom out of the automated battle, even during load.
+				if (TheGlobalData && TheGlobalData->m_windowed &&
+					TheGlobalData->m_commandLineData.isRenderedBattleBenchmark() &&
+					rts::rendered_battle::ProcessTestOptions().isIsolatedNamedBenchmark() &&
+					rts::render::RequestedRenderBackend() == rts::render::RENDER_BACKEND_D3D11)
 					return 0;
+#endif
+				if (message == 0x020A)
+				{
+					const long x = (long) LOWORD(lParam);
+					const long y = (long) HIWORD(lParam);
+					RECT rect;
+					GetWindowRect(ApplicationHWnd, &rect);
+					if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom)
+						return 0;
+				}
 
-				TheWin32Mouse->addWin32Event( message, wParam, lParam, TheMessageTime );
+				TheWin32Mouse->addWin32Event(message, wParam, lParam, TheMessageTime);
 				return 0;
 			}
 

@@ -76,6 +76,8 @@ $game.WaitForExit()
 $game | Select-Object Id, ExitCode
 ```
 
+Named, isolated x64 D3D11 battle windows ignore mouse buttons and wheel input. This prevents accidental player commands and zoom changes when a background window receives input. Cursor rendering, mouse motion and window close handling stay active. Keep the whole replay and verify its command stream against the reference. Exclude runs with unexpected player commands even if the final checksum matches. Camera records can repeat between logic updates.
+
 After exit code 0, retain the published `offscreen-frame-timing-*.csv` from the timing directory and the matching native phase and frame integrity files from the isolated profile. The menu writes `AnimatedMenuBenchmark-markers-<PID>.csv`, the battle writes `RenderedBattleDiagnostic-<PID>-<nonce>.txt`, and both write `RenderFrameIntegrity-<PID>.csv`. Keep the original filenames and process-exit evidence. Analyze from the repository root. By default the analyzer looks for the integrity receipt beside the phase file.
 
 ```powershell
