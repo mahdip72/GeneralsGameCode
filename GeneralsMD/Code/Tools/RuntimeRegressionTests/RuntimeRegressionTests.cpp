@@ -5190,6 +5190,22 @@ static Bool CloseSkirmishAITestReplayUsingProbe(void *nativeHandle, void *contex
 	return closed && !probe->fail;
 }
 
+#if defined(_WIN64)
+struct SkirmishAITestReplayReopenProbe
+{
+	Int calls, failures;
+	DWORD error;
+	Bool expectSuccess;
+};
+
+static DWORD ProbeSkirmishAITestReplayReopen(void *context)
+{
+	SkirmishAITestReplayReopenProbe *probe =
+		static_cast<SkirmishAITestReplayReopenProbe *>(context);
+	return ++probe->calls <= probe->failures ? probe->error : ERROR_SUCCESS;
+}
+#endif
+
 static void TestSkirmishAITestReplayRetentionCommitPolicy()
 {
 	char currentDirectory[SKIRMISH_AI_TEST_RECEIPT_PATH_LENGTH];
@@ -5333,6 +5349,40 @@ static void TestSkirmishAITestReplayRetentionCommitPolicy()
 	CHECK(SkirmishAITestReplayFileExists(sourcePath));
 	CHECK(!SkirmishAITestReplayFileExists(destinationPath));
 	CHECK(!SkirmishAITestReplayFileExists(temporaryPath));
+
+#if defined(_WIN64)
+	SkirmishAITestReplayReopenProbe probes[] = {
+		{ 0, 8, ERROR_SHARING_VIOLATION, FALSE },
+		{ 0, 1, ERROR_ACCESS_DENIED, FALSE },
+		{ 0, 1, ERROR_SHARING_VIOLATION, TRUE }
+	};
+	for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); ++i)
+	{
+		SkirmishAITestReplayCommitProbe commit = { 0, 0, FALSE, ERROR_SUCCESS, FALSE, nullptr };
+		strcpy(digest, "unchanged");
+		const Bool retained = SkirmishAITestDetail::RetainSkirmishAITestReplayAtomically(
+			sourcePath, destinationPath, digest, CommitSkirmishAITestReplayUsingProbe,
+			&commit, nullptr, nullptr, ProbeSkirmishAITestReplayReopen, &probes[i]);
+		CHECK(commit.callCount == 1);
+		CHECK(SkirmishAITestReplayFileExists(sourcePath));
+		CHECK(!SkirmishAITestReplayFileExists(temporaryPath));
+		if (probes[i].expectSuccess)
+		{
+			CHECK(retained);
+			CHECK(probes[i].calls >= 2 && probes[i].calls <= 8);
+			CHECK(strcmp(digest,
+				"8742EBC99881266FF5BADEDD521E1CD24066EAD2E88A9D544C3C1F466AE534DA") == 0);
+			CHECK(SkirmishAITestReplayFileHasContents(destinationPath, "replay-fixture"));
+		}
+		else
+		{
+			CHECK(!retained);
+			CHECK(probes[i].calls == probes[i].failures);
+			CHECK(strcmp(digest, "unchanged") == 0);
+			CHECK(!SkirmishAITestReplayFileExists(destinationPath));
+		}
+	}
+#endif
 	remove(sourcePath);
 	remove(destinationPath);
 	remove(temporaryPath);
@@ -5408,11 +5458,17 @@ static void TestSkirmishAITestReceiptContract()
 	const char *fixture = "replay-fixture";
 	CHECK(fwrite(fixture, 1, strlen(fixture), source) == strlen(fixture));
 	CHECK(fclose(source) == 0);
-	char digest[SKIRMISH_AI_TEST_RECEIPT_SHA256_LENGTH + 1];
-	CHECK(RetainSkirmishAITestReplayAtomically(sourcePath, destinationPath, digest));
-	CHECK(strcmp(digest,
-		"8742EBC99881266FF5BADEDD521E1CD24066EAD2E88A9D544C3C1F466AE534DA") == 0);
-	CHECK(!RetainSkirmishAITestReplayAtomically(sourcePath, destinationPath, digest));
+	char digest[SKIRMISH_AI_TEST_RECEIPT_SHA256_LENGTH + 1] = "unchanged";
+	const Bool retained = RetainSkirmishAITestReplayAtomically(sourcePath, destinationPath, digest);
+	CHECK(retained);
+	if (retained)
+	{
+		CHECK(strcmp(digest,
+			"8742EBC99881266FF5BADEDD521E1CD24066EAD2E88A9D544C3C1F466AE534DA") == 0);
+		CHECK(!RetainSkirmishAITestReplayAtomically(sourcePath, destinationPath, digest));
+	}
+	else
+		CHECK(strcmp(digest, "unchanged") == 0);
 	remove(sourcePath);
 	remove(destinationPath);
 }

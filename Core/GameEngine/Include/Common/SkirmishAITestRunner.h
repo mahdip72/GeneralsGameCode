@@ -325,19 +325,23 @@ Bool IsSkirmishAITestPracticalControllerScenario(SkirmishAITestScenario scenario
 Bool IsValidSkirmishAITestPracticalControllerPlan(
 	const SkirmishAITestPlan &plan);
 
-// Narrow per-invocation seams for retention commit/final-close policy tests.
+// Narrow per-invocation seams for retention policy tests.
 // Production callers use the ordinary three-argument wrapper below.
 namespace SkirmishAITestDetail
 {
 typedef Bool (*ReplayCommitCallback)(
 	const char *temporaryPath, const char *destinationPath, void *context);
 typedef Bool (*ReplayFinalHandleCloseCallback)(void *nativeHandle, void *context);
+// Return a Win32 error to simulate failure. Zero always requires a real reopen.
+typedef unsigned long (*ReplayReopenErrorCallback)(void *context);
 Bool RetainSkirmishAITestReplayAtomically(
 	const char *sourcePath, const char *destinationPath,
 	char sha256[SKIRMISH_AI_TEST_RECEIPT_SHA256_LENGTH + 1],
 	ReplayCommitCallback commitCallback, void *context,
 	ReplayFinalHandleCloseCallback finalCloseCallback = 0,
-	void *finalCloseContext = 0);
+	void *finalCloseContext = 0,
+	ReplayReopenErrorCallback reopenErrorCallback = 0,
+	void *reopenContext = 0);
 }
 
 Bool SetSkirmishAITestExecutableHashInput(const char *sha256);

@@ -1029,6 +1029,30 @@ Bool SameSkirmishAITestReplayIdentity(const SkirmishAITestReplayIdentity &left,
 		left.low == right.low && left.size == right.size;
 }
 
+HANDLE ReopenSkirmishAITestReplay(HANDLE bridge,
+	SkirmishAITestDetail::ReplayReopenErrorCallback errorCallback, void *context)
+{
+	// Retry only the lock on this same object. Never repeat the rename.
+	const UnsignedInt maxAttempts = 8;
+	for (UnsignedInt attempt = 0; attempt < maxAttempts; ++attempt)
+	{
+		DWORD error = errorCallback != nullptr ? errorCallback(context) : ERROR_SUCCESS;
+		if (error == ERROR_SUCCESS)
+		{
+			HANDLE locked = ReOpenFile(bridge, GENERIC_READ | DELETE,
+				FILE_SHARE_READ | FILE_SHARE_DELETE,
+				FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN);
+			if (locked != INVALID_HANDLE_VALUE)
+				return locked;
+			error = GetLastError();
+		}
+		if (error != ERROR_SHARING_VIOLATION || attempt + 1 >= maxAttempts)
+			break;
+		Sleep(10);
+	}
+	return INVALID_HANDLE_VALUE;
+}
+
 void DeleteSkirmishAITestReplayHandle(HANDLE handle)
 {
 	if (handle == INVALID_HANDLE_VALUE || handle == nullptr) return;
@@ -1075,7 +1099,9 @@ Bool RetainSkirmishAITestReplayAtomicallyInternal(const char *sourcePath,
 	SkirmishAITestDetail::ReplayCommitCallback commitCallback,
 	void *commitContext,
 	SkirmishAITestDetail::ReplayFinalHandleCloseCallback finalCloseCallback,
-	void *finalCloseContext)
+	void *finalCloseContext,
+	SkirmishAITestDetail::ReplayReopenErrorCallback reopenErrorCallback,
+	void *reopenContext)
 {
 	if (sourcePath == nullptr || destinationPath == nullptr || sha256 == nullptr ||
 		!HasBoundedString(sourcePath, SKIRMISH_AI_TEST_RECEIPT_PATH_LENGTH) ||
@@ -1164,6 +1190,7 @@ Bool RetainSkirmishAITestReplayAtomicallyInternal(const char *sourcePath,
 		destinationPath, committedIdentity) ||
 		!SameSkirmishAITestReplayIdentity(writtenIdentity, committedIdentity))) success = FALSE;
 	HANDLE sharedDestination = INVALID_HANDLE_VALUE;
+	Bool sharedMatchesCommit = FALSE;
 	if (success && committed)
 	{
 		// The writer remains live while this exact-identity bridge is admitted.
@@ -1174,9 +1201,10 @@ Bool RetainSkirmishAITestReplayAtomicallyInternal(const char *sourcePath,
 			FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT |
 			FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
 		SkirmishAITestReplayIdentity sharedIdentity = {};
-		if (sharedDestination == INVALID_HANDLE_VALUE ||
-			!QuerySkirmishAITestReplayIdentity(sharedDestination, destinationPath, sharedIdentity) ||
-			!SameSkirmishAITestReplayIdentity(committedIdentity, sharedIdentity)) success = FALSE;
+		sharedMatchesCommit = sharedDestination != INVALID_HANDLE_VALUE &&
+			QuerySkirmishAITestReplayIdentity(sharedDestination, destinationPath, sharedIdentity) &&
+			SameSkirmishAITestReplayIdentity(committedIdentity, sharedIdentity);
+		if (!sharedMatchesCommit) success = FALSE;
 	}
 	if (!success || !committed) DeleteSkirmishAITestReplayHandle(temporary);
 	if (!CloseHandle(temporary)) success = FALSE;
@@ -1189,9 +1217,8 @@ Bool RetainSkirmishAITestReplayAtomicallyInternal(const char *sourcePath,
 		// cleanup twin survives the checked final close. Rename sharing is required
 		// for exact-handle cleanup; the repeated canonical-path checks reject any
 		// displacement or pathname substitution before acceptance.
-		lockedDestination = ReOpenFile(sharedDestination, GENERIC_READ | DELETE,
-			FILE_SHARE_READ | FILE_SHARE_DELETE,
-			FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN);
+		lockedDestination = ReopenSkirmishAITestReplay(sharedDestination,
+			reopenErrorCallback, reopenContext);
 		SkirmishAITestReplayIdentity lockedIdentity = {}, closedLockedIdentity = {};
 		char lockedDigest[SKIRMISH_AI_TEST_RECEIPT_SHA256_LENGTH + 1] = {};
 		lockedMatchesCommit = lockedDestination != INVALID_HANDLE_VALUE &&
@@ -1210,7 +1237,7 @@ Bool RetainSkirmishAITestReplayAtomicallyInternal(const char *sourcePath,
 	if ((!success || !committed) && cleanupDestination == INVALID_HANDLE_VALUE)
 	{
 		if (lockedMatchesCommit) DeleteSkirmishAITestReplayHandle(lockedDestination);
-		else DeleteSkirmishAITestReplayHandle(sharedDestination);
+		else if (sharedMatchesCommit) DeleteSkirmishAITestReplayHandle(sharedDestination);
 	}
 	if (sharedDestination != INVALID_HANDLE_VALUE && !CloseHandle(sharedDestination)) success = FALSE;
 	if (lockedDestination != INVALID_HANDLE_VALUE)
@@ -1230,6 +1257,8 @@ Bool RetainSkirmishAITestReplayAtomicallyInternal(const char *sourcePath,
 #else
 	(void)finalCloseCallback;
 	(void)finalCloseContext;
+	(void)reopenErrorCallback;
+	(void)reopenContext;
 	FILE *existingTemporary = fopen(temporaryPath, "rb");
 	if (existingTemporary != nullptr)
 	{
@@ -1449,15 +1478,12 @@ Bool RetainSkirmishAITestReplayAtomically(const char *sourcePath,
 	const char *destinationPath,
 	char sha256[SKIRMISH_AI_TEST_RECEIPT_SHA256_LENGTH + 1],
 	ReplayCommitCallback commitCallback, void *commitContext,
-	ReplayFinalHandleCloseCallback finalCloseCallback, void *finalCloseContext)
+	ReplayFinalHandleCloseCallback finalCloseCallback, void *finalCloseContext,
+	ReplayReopenErrorCallback reopenErrorCallback, void *reopenContext)
 {
-	if (commitCallback == nullptr)
-		return RetainSkirmishAITestReplayAtomicallyInternal(sourcePath,
-			destinationPath, sha256, nullptr, nullptr,
-			finalCloseCallback, finalCloseContext);
 	return RetainSkirmishAITestReplayAtomicallyInternal(sourcePath,
 		destinationPath, sha256, commitCallback, commitContext,
-		finalCloseCallback, finalCloseContext);
+		finalCloseCallback, finalCloseContext, reopenErrorCallback, reopenContext);
 }
 }
 
