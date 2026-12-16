@@ -357,12 +357,15 @@ def menu_phase(path, process_id):
     frames = [unsigned(row["logic_frame"], "logic_frame") for row in rows]
     require(frames[0] < frames[1] == frames[2] < frames[3],
             "menu logic did not advance across phases")
-    # Each normal logic update consumes one 30 Hz step. A carried step,
-    # pacer samples crossing a marker and float rounding can add a small
-    # amount of credit. Stalls can reduce the count without invalidating it.
-    for first, last in ((0, 1), (2, 3)):
-        elapsed = observed[last] - observed[first]
-        require(frames[last] - frames[first] <= elapsed * 30 // frequency + 15,
+    # Logic consumes the previous pacer sample. The last sample used must
+    # precede the first observation crossing the scheduled deadline. Allow
+    # one carried step, one pending sample and one sample crossing the start.
+    # Float error over the 32,768 frame capture is less than 0.01 step.
+    for first, last, deadline in ((0, 1, begin), (2, 3, stop), (0, 3, stop)):
+        ticks = deadline - observed[first]
+        hundredths = ticks * 30 * 100 // frequency
+        maximum = 3 + (hundredths + 1) // 100
+        require(frames[last] - frames[first] <= maximum,
                 "menu logic progress exceeds the 30 Hz limit")
     return phase
 

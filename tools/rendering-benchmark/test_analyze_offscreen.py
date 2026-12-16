@@ -482,44 +482,44 @@ class OffscreenAnalyzerTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.analyze(self.menu)
 
-    def test_menu_rejects_excess_logic_progress_in_either_phase(self):
-        for warmup, measured in ((800, 900), (600, 1200), (616, 900), (600, 916)):
+    def test_menu_logic_limits(self):
+        # Warmup, measurement and the entire capture each get the same boundary allowance.
+        for warmup, measured, valid in (
+                (603, 900, True), (604, 899, False),
+                (600, 903, True), (599, 904, False),
+                (602, 901, True), (602, 902, False),
+                (800, 900, False), (600, 1200, False),
+                (447, 686, True)):
             with self.subTest(warmup=warmup, measured=measured):
                 rows = menu_rows()
                 rows[1]["logic_frame"] = rows[2]["logic_frame"] = 1 + warmup
                 rows[3]["logic_frame"] = 1 + warmup + measured
                 write_csv(self.menu, MENU_HEADER, rows)
-                with self.assertRaisesRegex(ValueError, "exceeds the 30 Hz limit"):
-                    self.analyze(self.menu)
+                if valid:
+                    self.assertTrue(self.analyze(self.menu)["valid"])
+                else:
+                    with self.assertRaisesRegex(ValueError, "exceeds the 30 Hz limit"):
+                        self.analyze(self.menu)
 
-    def test_menu_logic_progress_uses_observed_interval(self):
-        # Half a second of lateness extends warmup and shortens measurement.
-        rows = menu_rows()
-        for row in rows[1:3]:
-            row["observed_qpc"] += FREQUENCY // 2
-            row["logic_frame"] = 631
-        rows[3]["logic_frame"] = 1531
-        write_csv(self.menu, MENU_HEADER, rows)
-        self.assertTrue(self.analyze(self.menu)["valid"])
-        rows[3]["logic_frame"] += 1
-        write_csv(self.menu, MENU_HEADER, rows)
-        with self.assertRaisesRegex(ValueError, "exceeds the 30 Hz limit"):
-            self.analyze(self.menu)
-
-    def test_menu_accepts_slower_logic_progress(self):
-        rows = menu_rows()
-        rows[1]["logic_frame"] = rows[2]["logic_frame"] = 448
-        rows[3]["logic_frame"] = 1134
-        write_csv(self.menu, MENU_HEADER, rows)
-        self.assertTrue(self.analyze(self.menu)["valid"])
-
-    def test_menu_observation_half_second_boundary_is_valid(self):
-        rows = menu_rows()
-        rows[1]["observed_qpc"] += 500
-        rows[2]["observed_qpc"] += 500
-        rows[3]["observed_qpc"] += 500
-        write_csv(self.menu, MENU_HEADER, rows)
-        self.assertTrue(self.analyze(self.menu)["valid"])
+    def test_menu_logic_progress_uses_observed_start_and_scheduled_end(self):
+        # A late start shortens the interval. Neither late observation earns extra steps.
+        # At 67 ms late, 897.99 steps round up within the 0.01 step precision allowance.
+        for delay, warmup, measured, valid in (
+                (500, 603, 888, True), (500, 604, 887, False), (500, 602, 889, False),
+                (67, 600, 901, True), (68, 600, 901, False)):
+            with self.subTest(delay=delay, warmup=warmup, measured=measured):
+                rows = menu_rows()
+                for row in rows[1:3]:
+                    row["observed_qpc"] += delay
+                    row["logic_frame"] = 1 + warmup
+                rows[3]["observed_qpc"] += FREQUENCY // 2
+                rows[3]["logic_frame"] = 1 + warmup + measured
+                write_csv(self.menu, MENU_HEADER, rows)
+                if valid:
+                    self.assertTrue(self.analyze(self.menu)["valid"])
+                else:
+                    with self.assertRaisesRegex(ValueError, "exceeds the 30 Hz limit"):
+                        self.analyze(self.menu)
 
     def test_phase_basename_pid_must_match_timing_owner(self):
         wrong_battle = self.root / "RenderedBattleDiagnostic-43-run.txt"
