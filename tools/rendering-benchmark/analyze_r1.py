@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """R1 rendered-battle Present analyzer; Python standard library only."""
-import argparse, csv, hashlib, json, math, re, statistics, stat, sys
+import argparse, csv, hashlib, io, json, math, re, statistics, stat, sys
 from datetime import datetime
 from pathlib import Path
 
@@ -18,6 +18,58 @@ ROSTER_TEMPLATES = (
     ("ChinaTankBattleMaster", "ChinaTankGattling", "ChinaInfantryRedguard", "ChinaInfantryTankHunter"),
     ("GLATankScorpion", "GLAVehicleTechnical", "GLAInfantryRebel", "GLAInfantryTunnelDefender"),
 )
+R2_PROFILE_SCHEMA = "ggc.r2.rendered-battle-profile.v1"
+R2_PHASE_CONTRACT = "ggc.r2.rendered-battle.phase.normal30hz-150-450-1080p.v1"
+R2_BATTLE_WALL_CAP_MS = 180000
+# Includes GetTickCount quantization and work between its read and the phase QPC.
+# Larger disagreements make the elapsed measurement interval ambiguous.
+BATTLE_QPC_TICK_TOLERANCE_MS = 100
+# GameEngine can carry a partial logic step and credit one capped update
+# spanning a marker. Allow two 30 Hz steps plus a third for clock granularity
+# and rounding, once per interval. Stalls can only increase the duration.
+BATTLE_LOGIC_TOLERANCE_MS = 100
+RIGID_METRICS_SCHEMA = "ggc.r2.rendered-battle-rigid-draw-metrics.v1"
+RIGID_METRIC_FIELDS = {
+    "rigid_metrics_schema", "rigid_metrics_status", "rigid_logic_frame", "rigid_captured_draws",
+    "rigid_instanced_batches", "rigid_instanced_instances",
+    "rigid_singleton_ordinary", "rigid_unsupported_fallbacks",
+    "rigid_ordinary_fallback_draws", "rigid_rejected_draws",
+}
+R2_PROFILE_CONTRACTS = {
+    "combined_arms_256": {"roster_contract":"ggc.r2.rendered-battle.roster.combined-arms-256.v1", "units_per_player":32, "template_counts":(4,4,12,12), "unit_type_sequence":"00001111222222222222333333333333"},
+    "combined_arms_512": {"roster_contract":"ggc.r2.rendered-battle.roster.combined-arms-512.v1", "units_per_player":64, "template_counts":(8,8,24,24), "unit_type_sequence":"0123"*8+"23"*16},
+    "mechanized_256": {"roster_contract":"ggc.r2.rendered-battle.roster.mechanized-256.v1", "units_per_player":32, "template_counts":(16,16,0,0), "unit_type_sequence":"0"*16+"1"*16},
+    "mechanized_512": {"roster_contract":"ggc.r2.rendered-battle.roster.mechanized-512.v1", "units_per_player":64, "template_counts":(32,32,0,0), "unit_type_sequence":"0"*32+"1"*32},
+    "infantry_line_256": {"roster_contract":"ggc.r2.rendered-battle.roster.infantry-line-256.v1", "units_per_player":32, "template_counts":(0,0,16,16), "unit_type_sequence":"2"*16+"3"*16},
+    "infantry_line_512": {"roster_contract":"ggc.r2.rendered-battle.roster.infantry-line-512.v1", "units_per_player":64, "template_counts":(0,0,32,32), "unit_type_sequence":"2"*32+"3"*32},
+}
+ME512_LAYOUT_MARKER_PREFIX = "RENDERED_BATTLE_BENCHMARK_LAYOUT "
+ME512_MAP_CONTRACT = "ggc.r2.rendered-battle.map.mechanized-512.r2-arena.v1"
+ME512_WORKLOAD_CONTRACT = "ggc.r2.rendered-battle.workload.mechanized-512.rect16x4.r2-arena.v4"
+ME512_MAP_BEGIN_TOKEN = "R2_Mechanized_Arena"
+ME512_MAP_START_PATH = r"Maps\R2 Mechanized Arena\R2 Mechanized Arena.map"
+ME512_MAP_START_PATH_NORMALIZED = r"maps\r2 mechanized arena\r2 mechanized arena.map"
+ME512_MAP_CACHE_CRC = "B5AAEB44"
+ME512_MAP_SIZE_BYTES = 3021429
+ME512_MAP_PAYLOAD_SHA256 = "D2A2FD87763C92BECA4CB081BC6DF57EF5918CB63626452C70CBC8BE6DB8444A"
+ME512_MAP_ARCHIVE_SHA256 = "63474BA13A64E098B74EA4C509686E0353EC08D41C83AF01EC6559D2208DD528"
+FORTRESS_MAP_BEGIN_TOKEN = "Fortress_Avalanche"
+FORTRESS_MAP_START_PATH_NORMALIZED = r"maps\fortress avalanche\fortress avalanche.map"
+ME512_LAYOUT_EXPECTED = {
+    "layout_schema":"2",
+    "layout_contract":"ggc.r2.rendered-battle.layout.mechanized-512.rect16x4.v2",
+    "workload_contract":ME512_WORKLOAD_CONTRACT,
+    "map_contract":ME512_MAP_CONTRACT,
+    "profile_id":"mechanized_512",
+    "placement_schema":"9",
+    "columns":"16", "rows":"4", "grid_step":"42", "stagger":"21",
+    "row_step":"37", "band_step":"148", "formation_x":"746",
+    "formation_y":"278", "inset_x":"790", "inset_y":"322",
+    "reveal_radius":"850", "goal_x_offsets":"-95,95",
+    "goal_y_offsets":"-222,-74,74,222", "pair_clearance":"3",
+    "footprint_padding":"1", "height_limit":"8", "path_diameter_cells":"4",
+}
+ME512_SEARCH_SCHEMA = "mechanized512_rect16x4_refined10_mapwide100x104_local9_mrv_v9"
 
 class Reject(Exception): pass
 
@@ -78,6 +130,117 @@ def qualification_exclusion(root):
     req(isinstance(reason,str) and bool(reason.strip()),"qualification exclusion marker requires a nonempty reason")
     return marker
 
+# Shared native CSV checks. Offscreen analysis keeps reporting pacing when
+# the integrity receipt is invalid, so receipt errors are returned as data.
+FRAME_INTEGRITY_HEADER = "pid,mode,requested,submitted,failed_begins,terminal,successful".split(",")
+
+def native_require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def unsigned(value, label):
+    native_require(re.fullmatch(r"0|[1-9][0-9]{0,19}", value or ""), f"invalid integer for {label}")
+    number = int(value)
+    native_require(number < 2**64, f"integer out of range for {label}")
+    return number
+
+
+def require_published(path, suffix):
+    native_require(path.suffix == suffix and not path.with_name(path.name + ".pending").exists(),
+                   f"expected published {suffix} evidence without a pending sibling")
+
+
+def csv_rows(path, header, limit):
+    require_published(path, ".csv")
+    with path.open("rb") as raw:
+        native_require(raw.seek(0, 2) > 0, f"empty CSV {path.name}")
+        raw.seek(-1, 2)
+        native_require(raw.read(1) == b"\n", f"unterminated CSV {path.name}")
+        raw.seek(0)
+        rows = csv.reader(io.TextIOWrapper(raw, encoding="utf-8", newline=""), strict=True)
+        native_require(next(rows, None) == header, f"unexpected CSV schema in {path.name}")
+        for index, row in enumerate(rows, 2):
+            native_require(index <= limit + 1, f"too many rows in {path.name}")
+            native_require(len(row) == len(header), f"invalid CSV width on line {index} in {path.name}")
+            yield row
+
+
+def frame_integrity(path, process_id, exported_frames, *, mode="offscreen"):
+    try:
+        rows = list(csv_rows(path, FRAME_INTEGRITY_HEADER, 1))
+        native_require(len(rows) == 1, "frame integrity CSV must contain exactly one receipt row")
+        receipt = {
+            name: value if name == "mode" else unsigned(value, f"frame integrity {name}")
+            for name, value in zip(FRAME_INTEGRITY_HEADER, rows[0])
+        }
+    except (OSError, ValueError, csv.Error) as error:
+        return {"valid": False, "issues": [str(error)], "receipt": None}
+
+    issues = []
+    if receipt["pid"] != process_id or receipt["mode"] != mode:
+        issues.append(f"receipt must identify {mode} game PID {process_id}")
+    if receipt["failed_begins"]:
+        issues.append(f"receipt reports {receipt['failed_begins']} failed frame begins")
+    for name in ("requested", "submitted", "terminal", "successful"):
+        if receipt[name] != exported_frames:
+            issues.append(f"receipt {name} count {receipt[name]} differs from {exported_frames} exported frames")
+    return {"valid": not issues, "issues": issues, "receipt": receipt}
+
+
+def windowed_frame_integrity(profile, pid, counters):
+    files = list(profile.glob("RenderFrameIntegrity-*.csv"))
+    req(not list(profile.glob("RenderFrameIntegrity-*.csv.pending")),
+        "frame integrity receipt is unpublished")
+    if not files:
+        # Named R2 profiles predate integrity reporting. A v1 controller
+        # cannot establish whether the executable had that capability.
+        return {"status": "coverage_unknown"}
+    path = profile / f"RenderFrameIntegrity-{pid}.csv"
+    req(files == [path], "frame integrity requires exactly one receipt for the game PID")
+    metadata = path.lstat()
+    req(stat.S_ISREG(metadata.st_mode) and not (getattr(metadata, "st_file_attributes", 0) & 0x400),
+        "frame integrity receipt must be an ordinary non-reparse file")
+    result = frame_integrity(path, pid, counters["calls"], mode="windowed")
+    req(result["valid"], "frame integrity: " + "; ".join(result["issues"]))
+    req(counters["s_ok"] == counters["calls"],
+        "frame integrity receipt contradicts non-S_OK Present results")
+    return {"status": "verified", "receipt": result["receipt"]}
+
+
+def native_render_failure_evidence(root, receipt):
+    enabled=receipt.get("failure_trace_enabled")
+    req(enabled is None or type(enabled) is bool,"native render failure trace enabled flag must be boolean")
+    unknown={"enabled":enabled,"status":"coverage_unknown",
+             "limitation":"Legacy controller did not enable the native failure trace; absence of rendering failures is not established."}
+    path=root/"native-render-failure.txt"
+    if enabled is True:
+        req(receipt.get("failure_trace_variable")=="RTS_RENDER_FAILURE_TRACE",
+            "enabled native render failure trace must bind the producer variable")
+        value=receipt.get("failure_trace_path")
+        req(isinstance(value,str) and bool(value),"enabled native render failure trace requires a recorded path")
+        recorded=Path(value)
+        req(recorded.is_absolute() and recorded==path,
+            "native render failure trace path must be the exact run-local native-render-failure.txt")
+    try: metadata=path.lstat()
+    except FileNotFoundError:
+        if enabled is not True: return unknown
+        return {"enabled":True,"path":str(path),"status":"absent",
+                "limitation":"Healthy opt-in writes no trace; absence does not independently prove the producer could write it."}
+    except OSError as e: raise Reject("cannot inspect native render failure trace: "+str(e))
+    req(stat.S_ISREG(metadata.st_mode) and not (getattr(metadata,"st_file_attributes",0)&0x400),
+        "native render failure trace must be an ordinary non-reparse file")
+    limit=1024*1024
+    req(metadata.st_size<=limit,"native render failure trace exceeds the 1 MiB safety limit")
+    try:
+        with path.open("rb") as stream: contents=stream.read(limit+1)
+    except OSError as e: raise Reject("cannot read native render failure trace: "+str(e))
+    req(len(contents)<=limit,"native render failure trace exceeds the 1 MiB safety limit")
+    req(not contents,"nonempty native render failure trace excludes qualification")
+    if enabled is not True: return unknown
+    return {"enabled":True,"path":str(path),"status":"empty",
+            "limitation":"No native failure was recorded; an empty trace does not independently prove complete rendering-failure coverage."}
+
 def digest(path):
     h = hashlib.sha256()
     try:
@@ -117,7 +280,19 @@ def one(records, prefix):
     a=[r for r in records if r["_line"].startswith(prefix)]
     req(len(a)==1, "expected one diagnostic marker: " + prefix); return a[0]
 
-def sparse_sample(r, frame):
+def rendered_battle_camera(staged):
+    # The placement search selects the center, so retain its coordinates for comparison.
+    camera=staged.get("camera","")
+    req(re.fullmatch(r"\(-?[0-9]+(?:\.[0-9]+)?(?:,-?[0-9]+(?:\.[0-9]+)?){2}\)",camera),
+        "fixed combat camera requires an XYZ position")
+    for coordinate in camera[1:-1].split(","):
+        finite_num(coordinate,"combat camera coordinate")
+    req(staged.get("yaw")=="default" and staged.get("pitch")=="default" and
+        staged.get("zoom")=="1" and staged.get("scripted_camera")=="stopped" and
+        staged.get("camera_lock")=="none","fixed combat camera identity invalid")
+    return camera
+
+def sparse_sample(r, frame, total=None):
     sample={"frame":frame}
     for k in ("alive0","alive1","attacking"):
         value=num(r.get(k),"sample."+k)
@@ -127,7 +302,277 @@ def sparse_sample(r, frame):
         sample[k]=finite_num(r.get(k),"sample."+k)
     req(r.get("camera")=="combat","sample.camera must be combat")
     sample["camera"]="combat"
+    if total is not None:
+        req(max(sample["alive0"], sample["alive1"]) <= total // 2 and
+            sample["attacking"] <= sample["alive0"] + sample["alive1"],
+            "battle sample exceeds the staged team or live unit count")
     return sample
+
+def reconcile_measured_samples(begin, end, rows):
+    # Compact reports can omit sample timing. When present, the native
+    # boundary samples and phase markers come from the same sampling calls.
+    keys = ["alive0", "alive1", "attacking"]
+    if any("tick" in row or "elapsed_ms" in row for row in rows):
+        keys.append("tick")
+    for phase, row in ((begin, rows[0]), (end, rows[-1])):
+        for key in keys:
+            req(phase.get(key) == row.get(key), "battle phase sample mismatch: " + key)
+    # Native measured losses use the first measured sample, not initial staging.
+    alive = [int(row["alive0"]) + int(row["alive1"]) for row in rows]
+    attacks = sum(int(row["attacking"]) > 0 for row in rows)
+    losses = sum(count < alive[0] for count in alive)
+    req(end.get("measured_attack_samples") == str(attacks) and
+        end.get("measured_loss_samples") == str(losses),
+        "battle stop marker contradicts measured attack or loss samples")
+
+def rendered_battle_profile(marker):
+    expected_keys={"schema","id","roster_contract","phase_contract","units_per_player","total_units"}
+    value=strict_marker_fields(marker,"R2 profile identity",
+        "RENDERED_BATTLE_BENCHMARK_PROFILE ",expected_keys=expected_keys)
+    req(value.get("schema")==R2_PROFILE_SCHEMA,"R2 profile schema mismatch")
+    profile_id=value.get("id")
+    contract=R2_PROFILE_CONTRACTS.get(profile_id)
+    req(contract is not None,"unknown R2 rendered-battle profile")
+    units_per_player=contract["units_per_player"]
+    total_units=8*units_per_player
+    req(value.get("roster_contract")==contract["roster_contract"],"R2 roster contract identity mismatch")
+    req(value.get("phase_contract")==R2_PHASE_CONTRACT,"R2 phase contract identity mismatch")
+    req(num(value.get("units_per_player"),"R2 units_per_player")==units_per_player and
+        num(value.get("total_units"),"R2 total_units")==total_units,
+        "R2 profile density identity mismatch")
+    return {"schema":R2_PROFILE_SCHEMA,"profile_id":profile_id,
+            "roster_contract":contract["roster_contract"],"phase_contract":R2_PHASE_CONTRACT,
+            "units_per_player":units_per_player,"total_units":total_units,
+            "template_counts":contract["template_counts"],
+            "unit_type_sequence":contract["unit_type_sequence"]}
+
+def strict_marker_fields(marker, label, prefix, expected_keys=None, required_keys=None):
+    line=marker["_line"]
+    pairs=list(KV.finditer(line))
+    req(bool(pairs),label+" has no fields")
+    req(line.startswith(prefix) and pairs[0].start()==len(prefix),
+        label+" has a malformed marker prefix")
+    cursor=len(prefix)
+    for index,pair in enumerate(pairs):
+        gap=line[cursor:pair.start()]
+        if index==0:
+            req(not gap,label+" has text before its first field")
+        else:
+            req(bool(gap) and gap.isspace(),label+" fields are not whitespace-separated")
+        raw_value=pair.group(2)
+        if raw_value.startswith(('"',"'")):
+            quote=raw_value[0]
+            well_formed=(len(raw_value)>=2 and raw_value[-1]==quote and
+                         raw_value.count(quote)==2)
+        else:
+            well_formed='"' not in raw_value and "'" not in raw_value
+        req(well_formed,label+" contains an unmatched or malformed quoted value")
+        cursor=pair.end()
+    req(not line[cursor:].strip(),label+" contains a malformed or unparsed suffix")
+    keys=[pair.group(1) for pair in pairs]
+    req(len(keys)==len(set(keys)),label+" contains duplicate fields")
+    if expected_keys is not None:
+        req(set(keys)==set(expected_keys),label+" fields are missing or unknown")
+    if required_keys is not None:
+        req(set(required_keys).issubset(keys),label+" is missing required fields")
+    return fields(marker["_line"])
+
+def check_placement_fields(values, label, expected):
+    # Compact named reports omit some native placement details.
+    for key,value in expected.items():
+        if key in values:
+            req(values[key]==str(value),label+" contradicts the profile: "+key)
+
+def rendered_battle_layout(records, profile, preflight):
+    layout_lines=[r for r in records if r["_line"].startswith("RENDERED_BATTLE_BENCHMARK_LAYOUT")]
+    is_me512=profile is not None and profile["profile_id"]=="mechanized_512"
+    if not is_me512:
+        req(not layout_lines,"ME512 layout marker appears without the mechanized_512 profile")
+        if profile:
+            pv=strict_marker_fields(preflight,"R2 Fortress preflight",
+                                    "RENDERED_BATTLE_DIAGNOSTIC_PREFLIGHT_SUMMARY ")
+            check_placement_fields(pv,"R2 Fortress preflight",{
+                "placement_schema":6,"grid_inset_x":503,"grid_inset_y":460,
+                "formation_x":459,"formation_y":416,"height_limit":8,"path_diameter_cells":4,
+                "local_trials":9,"max_valid_units":profile["total_units"]})
+            if "search_schema" in pv:
+                req(pv["search_schema"] in ("named_profile_geometry_cached_local9_mrv_v6",
+                                            "dense512_grid52_band208_cached_local9_mrv_v6"),
+                    "R2 Fortress preflight search schema mismatch")
+        return None
+    req(len(layout_lines)==1 and layout_lines[0]["_line"].startswith(ME512_LAYOUT_MARKER_PREFIX),
+        "mechanized_512 requires exactly one well-formed v2 layout marker")
+    marker=layout_lines[0]
+    values=strict_marker_fields(marker,"ME512 v2 layout marker",
+                                ME512_LAYOUT_MARKER_PREFIX,set(ME512_LAYOUT_EXPECTED))
+    for key,expected in ME512_LAYOUT_EXPECTED.items():
+        req(values.get(key)==expected,"ME512 v2 layout marker mismatch: "+key)
+
+    geometry=one(records,"RENDERED_BATTLE_BENCHMARK_GEOMETRY_PASS ")
+    geometry_keys={"vehicle_radius","infantry_radius","nominal_units","nominal_pairs",
+                   "grid_step","band_step","formation_x","formation_y","profile_id",
+                   "roster_contract"}
+    gv=strict_marker_fields(geometry,"ME512 v2 geometry marker",
+                            "RENDERED_BATTLE_BENCHMARK_GEOMETRY_PASS ",geometry_keys)
+    req(gv.get("profile_id")=="mechanized_512" and
+        gv.get("roster_contract")==R2_PROFILE_CONTRACTS["mechanized_512"]["roster_contract"],
+        "ME512 v2 geometry marker identity mismatch")
+    for key in ("grid_step","band_step","formation_x","formation_y"):
+        req(num(gv.get(key),"ME512 geometry."+key)==int(ME512_LAYOUT_EXPECTED[key]),
+            "ME512 geometry/layout marker contradiction: "+key)
+    req(num(gv.get("nominal_units"),"ME512 geometry.nominal_units")==512 and
+        num(gv.get("nominal_pairs"),"ME512 geometry.nominal_pairs")==130816,
+        "ME512 geometry marker density mismatch")
+
+    preflight_keys={"placement_schema","search_schema","grid_inset_x","grid_inset_y",
+                    "formation_x","formation_y","height_limit","path_diameter_cells",
+                    "map_crc","map_size"}
+    pv=strict_marker_fields(preflight,"ME512 v2 preflight marker",
+                            "RENDERED_BATTLE_DIAGNOSTIC_PREFLIGHT_SUMMARY ",
+                            required_keys=preflight_keys)
+    check_placement_fields(pv,"ME512 preflight",{"local_trials":9,"max_valid_units":profile["total_units"]})
+    preflight_expected={"placement_schema":"9","search_schema":ME512_SEARCH_SCHEMA,
+                        "grid_inset_x":"790","grid_inset_y":"322",
+                        "formation_x":"746","formation_y":"278",
+                        "height_limit":"8","path_diameter_cells":"4"}
+    for key,expected in preflight_expected.items():
+        req(pv.get(key)==expected,"ME512 v2 preflight/layout marker contradiction: "+key)
+    req(isinstance(pv.get("map_crc"),str) and
+        pv["map_crc"].upper()==ME512_MAP_CACHE_CRC,
+        "ME512 preflight MapCache CRC mismatch")
+    req(num(pv.get("map_size"),"ME512 preflight map_size")==ME512_MAP_SIZE_BYTES,
+        "ME512 preflight map size mismatch")
+    return {
+        "profile_id":"mechanized_512",
+        "layout_schema":2,
+        "layout_contract":ME512_LAYOUT_EXPECTED["layout_contract"],
+        "workload_contract":ME512_LAYOUT_EXPECTED["workload_contract"],
+        "map_contract":ME512_MAP_CONTRACT,
+        "map_asset_contract":{
+            "begin_token":ME512_MAP_BEGIN_TOKEN,
+            "start_path":ME512_MAP_START_PATH,
+            "map_cache_crc":ME512_MAP_CACHE_CRC,
+            "map_size_bytes":ME512_MAP_SIZE_BYTES,
+            "payload_sha256_expected":ME512_MAP_PAYLOAD_SHA256,
+            "archive_sha256_expected":ME512_MAP_ARCHIVE_SHA256,
+            "evidence_scope":"expected fixture asset metadata; payload/archive hashes are not runtime-observed",
+        },
+        "placement_schema":9,
+        "search_schema":ME512_SEARCH_SCHEMA,
+        "geometry":{
+            "columns":16,"rows":4,"grid_step":42,"stagger":21,"row_step":37,
+            "band_step":148,"formation_x":746,"formation_y":278,
+            "inset_x":790,"inset_y":322,"reveal_radius":850,
+        },
+        "goal_offsets":{"x":[-95,95],"y":[-222,-74,74,222]},
+        "declared_constraints":{"pair_clearance":3,"footprint_padding":1,
+                                "height_limit":8,"path_diameter_cells":4},
+        "evidence_scope":"producer_marker_declaration_only",
+    }
+
+def rendered_battle_phase_fields(marker, *, named):
+    label="R2 phase marker" if named else "legacy phase marker"
+    prefix="RENDERED_BATTLE_BENCHMARK_PHASE "
+    values=strict_marker_fields(marker,label,prefix)
+    common={"phase","frame","tick","qpc","qpc_frequency"}
+    if named:
+        common.update(("profile_id","phase_contract"))
+    state={"alive0","alive1","attacking"}
+    phase_keys={
+        "warmup_begin":{"warmup_frames","measure_frames","logic_target_hz","render_pacing",
+                        "resolution","windowed","fps_source"},
+        "measurement_begin":state,
+        "measurement_stop":state|{"complete","warmup_frames","requested_measure_frames",
+                                  "actual_measure_frames","measured_attack_samples",
+                                  "measured_loss_samples","fps_source"},
+    }
+    phase=values.get("phase")
+    req(phase in phase_keys and marker["_line"].startswith(prefix+"phase="+phase+" "),
+        label+" has a missing or invalid phase prefix")
+    expected=common|phase_keys[phase]
+    if named and phase in ("warmup_begin","measurement_stop") and RIGID_METRIC_FIELDS.intersection(values):
+        expected.update(RIGID_METRIC_FIELDS)
+    req(set(values)==expected,label+" fields are duplicate, missing, or unknown")
+    return values
+
+def rendered_battle_phase_clocks(frames, ticks, clocks, frequency, *, require=req):
+    # The producer reads each DWORD tick before its QPC; a roster walk and
+    # diagnostic work may intervene. Compare elapsed times, not clock epochs,
+    # using a bounded allowance for that work and GetTickCount resolution.
+    require(all(0 <= tick <= 0xffffffff for tick in ticks), "battle phase tick exceeds DWORD range")
+    names = ("warmup_begin", "measurement_begin", "measurement_stop")
+    for first, last in ((0, 1), (1, 2), (0, 2)):
+        tick_ms = (ticks[last] - ticks[first]) & 0xffffffff
+        elapsed_qpc = clocks[last] - clocks[first]
+        difference = abs(elapsed_qpc * 1000 - tick_ms * frequency)
+        require(difference <= BATTLE_QPC_TICK_TOLERANCE_MS * frequency,
+                f"battle phase QPC/tick elapsed mismatch: {names[first]} to {names[last]} "
+                f"exceeds {BATTLE_QPC_TICK_TOLERANCE_MS} ms")
+        advances = frames[last] - frames[first]
+        minimum_ms = advances * 1000 // 30 - BATTLE_LOGIC_TOLERANCE_MS
+        require(tick_ms >= minimum_ms and elapsed_qpc * 1000 >= minimum_ms * frequency,
+                f"battle phase faster than 30 Hz: {names[first]} to {names[last]} "
+                f"requires at least {minimum_ms} ms on both clocks")
+
+def rendered_battle_rigid_metrics(warm, stop, begin):
+    def marker_fields(marker):
+        pairs=KV.findall(marker["_line"])
+        keys=[key for key,_ in pairs]
+        req(len(keys)==len(set(keys)),"rigid-draw metrics marker contains duplicate fields")
+        rigid_keys={key for key in keys if key.startswith("rigid_")}
+        req(rigid_keys.issubset(RIGID_METRIC_FIELDS),"rigid-draw metrics marker contains unknown fields")
+        return rigid_keys
+    warm_fields=marker_fields(warm)
+    stop_fields=marker_fields(stop)
+    begin_fields=marker_fields(begin)
+    req(not begin_fields,"rigid-draw metrics are only valid at warmup start and phase end")
+    req(bool(warm_fields)==bool(stop_fields),"rigid-draw metrics receipt is missing one phase snapshot")
+    if not warm_fields:
+        return None
+    req(warm_fields==RIGID_METRIC_FIELDS and stop_fields==RIGID_METRIC_FIELDS,
+        "rigid-draw metrics snapshot is incomplete")
+    snapshots=[]
+    for marker,label in ((warm,"warmup_begin"),(stop,"measurement_stop")):
+        req(marker.get("rigid_metrics_schema")==RIGID_METRICS_SCHEMA,
+            label+" rigid metrics schema mismatch")
+        status=num(marker.get("rigid_metrics_status"),label+" rigid metrics status")
+        frame=num(marker.get("rigid_logic_frame"),label+" rigid metrics logic frame")
+        req(0<=status<=5,"rigid-draw metrics status is unknown")
+        req(frame==num(marker.get("frame"),label+" frame"),
+            "rigid-draw metrics logic frame differs from its phase marker")
+        counters={key:num(marker.get("rigid_"+key),label+" rigid "+key) for key in (
+            "captured_draws","instanced_batches","instanced_instances","singleton_ordinary",
+            "unsupported_fallbacks","ordinary_fallback_draws","rejected_draws")}
+        req(all(0<=value<2**64 for value in counters.values()),
+            "rigid-draw metrics counters must be unsigned 64-bit integers")
+        snapshots.append({"status":status,"logic_frame":frame,"counters":counters})
+    available=all(snapshot["status"]==0 for snapshot in snapshots)
+    first_logic_frame=snapshots[0]["logic_frame"]
+    last_logic_frame=snapshots[1]["logic_frame"]
+    elapsed_logic_frames=last_logic_frame-first_logic_frame
+    req(elapsed_logic_frames==600,
+        "rigid-draw metrics snapshots must span all 150 warm-up and 450 measured logic frames")
+    delta=None
+    if available:
+        req(all(snapshots[1]["counters"][key]>=snapshots[0]["counters"][key]
+                for key in snapshots[0]["counters"]),
+            "cumulative rigid-draw metrics decreased between snapshots")
+        delta={key:snapshots[1]["counters"][key]-snapshots[0]["counters"][key]
+               for key in snapshots[0]["counters"]}
+    return {"schema":RIGID_METRICS_SCHEMA,
+            "available":available,
+            "status":{"warmup_begin":snapshots[0]["status"],
+                      "measurement_stop":snapshots[1]["status"]},
+            "logic_frames":{"warmup_begin":snapshots[0]["logic_frame"],
+                            "measurement_stop":snapshots[1]["logic_frame"]},
+            "counter_delta_scope":{"first_logic_frame":first_logic_frame,
+                                    "last_logic_frame":last_logic_frame,
+                                    "elapsed_logic_frames":elapsed_logic_frames,
+                                    "warmup_frames":150,"measured_frames":450},
+            "cumulative_counters":{"warmup_begin":snapshots[0]["counters"],
+                                    "measurement_stop":snapshots[1]["counters"]},
+            "warmup_plus_measurement_delta":delta,
+            "interpretation":"native render-path admission and route-attempt counters across the full 150-frame warm-up plus 450-frame measured span; not GPU completion or FPS qualification"}
 
 def shadow_experiment(ready, root):
     raw=ready.get("shadow_experiment")
@@ -268,7 +713,7 @@ def controller(root, multipage_proof=None):
     req(ready.get("status")=="ready" and ex.get("status")=="normal_exit", "ready/exit status is not successful")
     end=obj(ex.get("exit"),"exit")
     req(end.get("normal_exit") is True and end.get("forced_termination") is False and end.get("error") is None,"forced or abnormal game/launcher exit")
-    for k in ("run","runtime","scene","telemetry","telemetry_channels","controller_script_sha256","controller_script_path","shadow_experiment","source_commit","snapshot_identity","source_options_sha256","test_options_sha256","expected_executable_sha256","expected_launcher_sha256","requested_settings","arguments","launcher_configuration","affinity"):
+    for k in ("run","runtime","scene","telemetry","telemetry_channels","controller_script_sha256","controller_script_path","shadow_experiment","source_commit","snapshot_identity","source_options_sha256","test_options_sha256","expected_executable_sha256","expected_launcher_sha256","requested_settings","arguments","launcher_configuration","affinity","failure_trace_enabled","failure_trace_path","failure_trace_variable"):
         req(canon(ready.get(k))==canon(ex.get(k)), "ready/exit mismatch: "+k)
     launcher_configuration=verified_launcher_configuration(ready)
     req(ready.get("scene")=="Benchmark" and ready.get("telemetry") in ("minimalPresent","presentGpu","detailed"),"wrong scene or Present telemetry disabled")
@@ -307,7 +752,84 @@ def controller(root, multipage_proof=None):
     requested_fixture_seed(ready)
     settings=obj(ready.get("requested_settings"),"requested_settings")
     req(settings.get("Resolution")=="1920 1080" and settings.get("AntiAliasing")=="8" and settings.get("TextureFilter")=="Anisotropic" and settings.get("AnisotropyLevel")=="16","declared graphics settings differ from benchmark profile")
-    return ready, {"source_commit":ready["source_commit"].lower(),"snapshot_identity":ready["snapshot_identity"].upper(),"source_options_sha256":ready["source_options_sha256"].upper(),"test_options_sha256":ready["test_options_sha256"].upper(),"game_sha256":game["sha256"].upper(),"launcher_sha256":launcher["sha256"].upper(),"controller_script_sha256":str(controller_sha).upper() if controller_sha else None,"telemetry":ready["telemetry"],"telemetry_channels":ready.get("telemetry_channels"),"controller_script_path":controller_path,"shadow_experiment":shadow_settings,"shadow_multipage_arena":multipage_request,"shadow_multipage_evidence":multipage_evidence,"shadow_diagnostics_path":shadow_path,"settings":settings,"affinity":ready.get("affinity"),"captured_affinity":captured_affinity,"launcher_configuration":launcher_configuration}
+    failure_evidence=native_render_failure_evidence(root,ex)
+    return ready, {"source_commit":ready["source_commit"].lower(),"snapshot_identity":ready["snapshot_identity"].upper(),"source_options_sha256":ready["source_options_sha256"].upper(),"test_options_sha256":ready["test_options_sha256"].upper(),"game_sha256":game["sha256"].upper(),"launcher_sha256":launcher["sha256"].upper(),"controller_script_sha256":str(controller_sha).upper() if controller_sha else None,"telemetry":ready["telemetry"],"telemetry_channels":ready.get("telemetry_channels"),"controller_script_path":controller_path,"shadow_experiment":shadow_settings,"shadow_multipage_arena":multipage_request,"shadow_multipage_evidence":multipage_evidence,"shadow_diagnostics_path":shadow_path,"settings":settings,"affinity":ready.get("affinity"),"captured_affinity":captured_affinity,"launcher_configuration":launcher_configuration,"native_render_failure_evidence":failure_evidence}
+
+def rendered_battle_map(begin, start, pre, profile):
+    begin_map_fields=strict_marker_fields(
+        begin,"diagnostic BEGIN map identity","RENDERED_BATTLE_DIAGNOSTIC_BEGIN ",
+        required_keys={"map"})
+    start_map_fields=strict_marker_fields(
+        start,"diagnostic START map identity","RENDERED_BATTLE_DIAGNOSTIC_START ",
+        required_keys={"map"})
+    seed=num(begin.get("seed"),"diagnostic seed")
+    req(seed==637808953,"diagnostic seed differs from the required requested fixture seed")
+    req(num(start.get("seed"),"START seed")==seed,"START seed differs from BEGIN/requested fixture seed")
+    start_map=start_map_fields.get("map")
+    begin_map=begin_map_fields.get("map")
+    is_me512=profile is not None and profile["profile_id"]=="mechanized_512"
+    if is_me512:
+        req(begin_map==ME512_MAP_BEGIN_TOKEN,
+            "ME512 BEGIN map token differs from the selected R2 Mechanized Arena fixture")
+        req(isinstance(start_map,str) and
+            start_map.replace("/","\\").casefold()==ME512_MAP_START_PATH_NORMALIZED,
+            "ME512 START map differs from the selected R2 Mechanized Arena relative path")
+    else:
+        req(begin_map==FORTRESS_MAP_BEGIN_TOKEN,
+            "BEGIN map token differs from the Fortress Avalanche fixture")
+        req(isinstance(start_map,str) and
+            (start_map==FORTRESS_MAP_BEGIN_TOKEN or
+             start_map.replace("/","\\").casefold()==FORTRESS_MAP_START_PATH_NORMALIZED),
+            "START map differs from the Fortress Avalanche fixture")
+        req(pre.get("map_crc") and pre.get("map_size"),"map identity missing")
+    return seed
+
+def rendered_battle_rosters(rec, profile):
+    expected_units=profile["total_units"] if profile else 512
+    expected_units_per_player=profile["units_per_player"] if profile else 64
+    rosters=[r for r in rec if r["_line"].startswith("RENDERED_BATTLE_DIAGNOSTIC_ROSTER ")]
+    req(len(rosters)==8,"expected eight roster lines")
+    if profile:
+        for marker in rosters:
+            values=strict_marker_fields(marker,"R2 roster marker",
+                "RENDERED_BATTLE_DIAGNOSTIC_ROSTER ",
+                expected_keys={"slot","faction","team","count","templates","profile_id","roster_contract","unit_type_sequence","ids"})
+            req(values.get("profile_id")==profile["profile_id"] and
+                values.get("roster_contract")==profile["roster_contract"],
+                "R2 roster marker identity mismatch")
+            req(values.get("unit_type_sequence")==profile["unit_type_sequence"],
+                "R2 roster unit sequence differs from its immutable profile contract")
+        # ME512 geometry already requires the full versioned layout above.
+        geometry={}
+        if profile["profile_id"]!="mechanized_512":
+            geometry={
+                "nominal_units":expected_units,"nominal_pairs":expected_units*(expected_units-1)//2,
+                "grid_step":52,"band_step":208,"formation_x":459,"formation_y":416}
+        for prefix,expected in (
+            ("RENDERED_BATTLE_BENCHMARK_GEOMETRY_PASS ",geometry),
+            ("RENDERED_BATTLE_BENCHMARK_PLANNER_SUMMARY ",{"domain_trials_per_arena":9*expected_units}),
+        ):
+            marker=strict_marker_fields(one(rec,prefix),"R2 placement marker",prefix)
+            req(marker.get("profile_id")==profile["profile_id"] and
+                marker.get("roster_contract")==profile["roster_contract"],
+                "R2 placement marker identity mismatch")
+            check_placement_fields(marker,prefix.strip(),expected)
+    else:
+        for marker in rosters:
+            req(not any(key in marker for key in ("profile_id","roster_contract","phase_contract")),
+                "profile identity fields appear without an R2 profile marker")
+    sig=[]; allids=[]
+    factions=("FactionAmerica","FactionChina","FactionGLA","FactionAmerica")
+    for slot,r in enumerate(sorted(rosters,key=lambda x:num(x.get("slot"),"roster slot"))):
+        req(num(r.get("slot"),"roster slot")==slot and r.get("faction")==factions[slot%4] and num(r.get("team"),"team")==int(slot>=4) and num(r.get("count"),"count")==expected_units_per_player,"roster slot differs from the declared workload profile")
+        ids=[num(x,"object ID") for x in r.get("ids","").split(",") if x]
+        req(len(ids)==expected_units_per_player and len(set(ids))==expected_units_per_player,"roster object IDs incomplete or duplicated"); allids.extend(ids)
+        expected_counts=profile["template_counts"] if profile else (8,8,24,24)
+        expected_templates=",".join(name+":"+str(count) for name,count in zip(ROSTER_TEMPLATES[0 if slot%4==3 else slot%4],expected_counts))
+        req(r.get("templates")==expected_templates,"roster template mix differs from its immutable profile contract")
+        sig.append({k:r.get(k) for k in ("slot","faction","team","count","templates")})
+    req(len(set(allids))==expected_units,"roster does not contain the declared number of unique objects")
+    return sig
 
 def diagnostic(path, ready):
     req(path.suffix==".txt" and not path.with_suffix(".txt.pending").exists(),"diagnostic is unpublished or has pending sibling")
@@ -317,55 +839,83 @@ def diagnostic(path, ready):
     rec=[]
     for line in lines:
         d=fields(line); d["_line"]=line; rec.append(d)
+    profile_lines=[line for line in lines if line.startswith("RENDERED_BATTLE_BENCHMARK_PROFILE")]
+    req(len(profile_lines)<=1 and (not profile_lines or
+        profile_lines[0].startswith("RENDERED_BATTLE_BENCHMARK_PROFILE ")),
+        "duplicate or malformed R2 profile identity marker")
+    profile=rendered_battle_profile(one(rec,"RENDERED_BATTLE_BENCHMARK_PROFILE ")) if profile_lines else None
     begin=one(rec,"RENDERED_BATTLE_DIAGNOSTIC_BEGIN "); start=one(rec,"RENDERED_BATTLE_DIAGNOSTIC_START "); staged=one(rec,"RENDERED_BATTLE_DIAGNOSTIC_STAGED ")
-    seed=num(begin.get("seed"),"diagnostic seed")
-    req(seed==637808953 and seed==requested_fixture_seed(ready),"diagnostic seed differs from the required requested fixture seed")
-    req(num(start.get("seed"),"START seed")==seed,"START seed differs from BEGIN/requested fixture seed")
-    start_map=start.get("map")
-    req(isinstance(start_map,str) and (start_map=="Fortress_Avalanche" or start_map.replace("/","\\").casefold()=="maps\\fortress avalanche\\fortress avalanche.map"),"START map differs from the required Fortress Avalanche fixture")
     pre=one(rec,"RENDERED_BATTLE_DIAGNOSTIC_PREFLIGHT_SUMMARY "); warm=one(rec,"RENDERED_BATTLE_BENCHMARK_PHASE phase=warmup_begin ")
+    seed=rendered_battle_map(begin,start,pre,profile)
+    req(seed==requested_fixture_seed(ready),"diagnostic seed differs from the required requested fixture seed")
+    layout_contract=rendered_battle_layout(rec,profile,pre)
     mb=one(rec,"RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_begin "); ms=one(rec,"RENDERED_BATTLE_BENCHMARK_PHASE phase=measurement_stop ")
     done=one(rec,"RENDERED_BATTLE_DIAGNOSTIC_COMPLETE "); footer=one(rec,"RENDERED_BATTLE_DIAGNOSTIC_REPORT_WRITE ")
     req(footer.get("status")=="complete" and footer.get("buffer_failed")=="0","diagnostic report footer failed")
     records=sum(x.startswith("RENDERED_BATTLE_") and not x.startswith("RENDERED_BATTLE_DIAGNOSTIC_REPORT_WRITE ") for x in lines)
     req(num(footer.get("records"),"footer.records")==records,"diagnostic record footer count mismatch")
     req(done.get("reason")=="frame_cap" and done.get("terminal_sample")=="fresh_cap_sample","fixture did not end at the normal frame cap")
-    req(num(done.get("created"),"created")==num(staged.get("created"),"staged.created")==512,"fixture did not create 512 units")
+    expected_units=profile["total_units"] if profile else 512
+    req(num(done.get("created"),"created")==num(staged.get("created"),"staged.created")==expected_units,
+        "fixture created-unit count differs from its profile")
     req(num(done.get("engine_exit_code"),"engine_exit_code")==num(done.get("diagnostic_exit_code"),"diagnostic_exit_code")==0,"diagnostic/game exit failed")
     req(start.get("expected_players")=="8" and start.get("expected_ai")=="7" and start.get("expected_teams")=="4v4" and start.get("pacing")=="render_uncapped_logic30","fixture player or pacing identity mismatch")
     req(warm.get("fps_source")=="present_trace" and warm.get("render_pacing")=="uncapped" and warm.get("resolution")=="1920x1080" and warm.get("windowed")=="1","unexpected benchmark mode")
     req(num(warm.get("warmup_frames"),"warmup_frames")==150 and num(warm.get("measure_frames"),"measure_frames")==450 and num(ms.get("complete"),"complete")==1 and num(ms.get("actual_measure_frames"),"actual_measure_frames")==450 and num(ms.get("measured_attack_samples"),"measured_attack_samples")>0,"fixture phases or measured combat incomplete")
     req(begin.get("executable_sha256_observed")==ready["game"]["sha256"]==done.get("executable_sha256"),"source diagnostic executable identity differs")
     req(begin.get("source_sha256_supplied")==ready.get("snapshot_identity") and SHA.fullmatch(str(begin.get("source_sha256_supplied",""))),"source snapshot identity missing or mismatched")
-    req(begin.get("map")=="Fortress_Avalanche" and pre.get("map_crc") and pre.get("map_size"),"map identity missing")
-    rosters=[r for r in rec if r["_line"].startswith("RENDERED_BATTLE_DIAGNOSTIC_ROSTER ")]
-    req(len(rosters)==8,"expected eight roster lines")
-    sig=[]; allids=[]
-    factions=("FactionAmerica","FactionChina","FactionGLA","FactionAmerica")
-    for slot,r in enumerate(sorted(rosters,key=lambda x:num(x.get("slot"),"roster slot"))):
-        req(num(r.get("slot"),"roster slot")==slot and r.get("faction")==factions[slot%4] and num(r.get("team"),"team")==int(slot>=4) and num(r.get("count"),"count")==64,"roster slot differs from 512-unit fixture")
-        ids=[num(x,"object ID") for x in r.get("ids","").split(",") if x]
-        req(len(ids)==64 and len(set(ids))==64,"roster object IDs incomplete or duplicated"); allids.extend(ids)
-        expected_templates=",".join(name+":"+str(count) for name,count in zip(ROSTER_TEMPLATES[0 if slot%4==3 else slot%4],(8,8,24,24)))
-        req(r.get("templates")==expected_templates,"roster template mix differs from fixed R1 fixture")
-        sig.append({k:r.get(k) for k in ("slot","faction","team","count","templates")})
-    req(len(set(allids))==512,"roster does not contain 512 unique objects")
+    if profile:
+        for marker in (warm,mb,ms):
+            rendered_battle_phase_fields(marker,named=True)
+            req(marker.get("profile_id")==profile["profile_id"] and
+                marker.get("phase_contract")==profile["phase_contract"],
+                "R2 phase marker identity mismatch")
+        req(num(warm.get("logic_target_hz"),"R2 warmup logic target")==30,
+            "R2 warmup logic target differs from the fixed 30Hz phase contract")
+        req(num(ms.get("warmup_frames"),"R2 stop warmup_frames")==150,
+            "R2 stop warmup frames differ from the fixed phase contract")
+        req(num(ms.get("requested_measure_frames"),"R2 stop requested_measure_frames")==450,
+            "R2 stop requested measure frames differ from the fixed phase contract")
+        req(ms.get("fps_source")=="present_trace",
+            "R2 stop FPS source differs from the fixed Present-trace contract")
+    else:
+        for marker in [warm,mb,ms]:
+            req(not any(key in marker for key in ("profile_id","roster_contract","phase_contract")),
+                "profile identity fields appear without an R2 profile marker")
+    render_admission_metrics=rendered_battle_rigid_metrics(warm,ms,mb)
+    req(profile is not None or render_admission_metrics is None,
+        "rigid-draw metrics require an explicit R2 profile")
+    sig=rendered_battle_rosters(rec,profile)
     freq=num(warm.get("qpc_frequency"),"warmup frequency"); qb=num(mb.get("qpc"),"measurement begin QPC"); qe=num(ms.get("qpc"),"measurement stop QPC")
     f0=num(warm.get("frame"),"warmup frame"); fb=num(mb.get("frame"),"measurement begin frame"); fe=num(ms.get("frame"),"measurement stop frame")
     req(freq>0 and qb>0 and qe>qb and num(mb.get("qpc_frequency"),"begin frequency")==freq and num(ms.get("qpc_frequency"),"stop frequency")==freq,"phase QPC clocks invalid")
     req(fb-f0==150 and fe-fb==450 and num(staged.get("frame"),"staged frame")==f0,"frame markers do not delimit exact 150+450 workload")
-    cam=staged.get("camera"); req(cam and staged.get("yaw")=="default" and staged.get("pitch")=="default" and staged.get("zoom")=="1" and staged.get("scripted_camera")=="stopped" and staged.get("camera_lock")=="none","fixed combat camera identity invalid")
+    if profile:
+        qw=num(warm.get("qpc"),"R2 warmup QPC")
+        req(qw>0 and qw<qb,"R2 warmup QPC must be positive and precede measurement begin")
+        ticks = [num(marker.get("tick"), "R2 phase tick") for marker in (warm, mb, ms)]
+        rendered_battle_phase_clocks((f0, fb, fe), ticks, (qw, qb, qe), freq)
+        req(((ticks[2] - ticks[0]) & 0xffffffff) < R2_BATTLE_WALL_CAP_MS,
+            "R2 frame cap completion reached the battle wall cap")
+    cam=rendered_battle_camera(staged)
     state={k:num(mb.get(k),"begin."+k) for k in ("alive0","alive1","attacking")}
     state["stop"]={k:num(ms.get(k),"stop."+k) for k in ("alive0","alive1","attacking")}
     state["measured_attack_samples"]=num(ms.get("measured_attack_samples"),"measured attack samples")
     sample_rows=[r for r in rec if r["_line"].startswith("RENDERED_BATTLE_DIAGNOSTIC_SAMPLE ")]
     expected=(fb,fb+150,fb+300,fe); sparse=[]
+    if profile:
+        sample_rows = [strict_marker_fields(row, "R2 sample", "RENDERED_BATTLE_DIAGNOSTIC_SAMPLE ")
+                       for row in sample_rows]
+        frames = tuple(num(row.get("frame"), "sample.frame") for row in sample_rows)
+        req(frames in (expected, (f0,) + expected), "unexpected R2 sample frames or order")
     for frame in expected:
         found=[r for r in sample_rows if num(r.get("frame"),"sample.frame")==frame]
         req(len(found)==1,"missing/duplicate measured state sample at frame "+str(frame))
-        sparse.append(sparse_sample(found[0],frame))
+        sparse.append(sparse_sample(found[0],frame,expected_units if profile else None))
+    if profile:
+        reconcile_measured_samples(mb, ms, sample_rows[-4:])
     state["sparse_samples"]=sparse
-    return {"seed":num(begin["seed"],"seed"),"map":start.get("map"),"map_crc":pre["map_crc"].upper(),"map_size":num(pre["map_size"],"map size"),"camera":cam,"roster":sig,"state":state,"phase":{"qpc_frequency":freq,"begin":qb,"stop":qe,"seconds":(qe-qb)/freq,"warmup_frames":150,"measured_frames":450}}
+    return {"seed":num(begin["seed"],"seed"),"map":start.get("map"),"map_crc":pre["map_crc"].upper(),"map_size":num(pre["map_size"],"map size"),"camera":cam,"roster":sig,"state":state,"profile_contract":({k:profile[k] for k in ("schema","profile_id","roster_contract","phase_contract","units_per_player","total_units","template_counts","unit_type_sequence")} if profile else None),"layout_contract":layout_contract,"render_admission_metrics":render_admission_metrics,"phase":{"qpc_frequency":freq,"begin":qb,"stop":qe,"seconds":(qe-qb)/freq,"warmup_frames":150,"measured_frames":450}}
 
 def pct(xs,p):
     if not xs:return None
@@ -390,7 +940,7 @@ def present(path, phase, ready, edge_ms=500.0, long_ms=500.0):
     for i,r in enumerate(ev,1):
         start=num(r["present_start_qpc"],"Present start"); end=num(r["present_end_qpc"],"Present end"); f=num(r["cpu_qpc_frequency"],"Present frequency"); hr=num(r["present_hresult"],"Present HRESULT")
         req(num(r["present_ordinal"],"Present ordinal")==i and start>0 and end>=start and f==freq,"Present event ordinal/QPC invalid")
-        req(start>prev[0] and end>prev[1],"Present ticks are nonmonotonic"); prev=(start,end)
+        req(start>prev[0] and end>prev[1],"Present ticks are nonmonotonic"); req(start>=prev[1],"Present intervals overlap"); prev=(start,end)
         status=r["status"]; req((hr==0 and status=="s_ok") or (hr>0 and status in ("positive","occluded")) or (hr<0 and status=="failed"),"Present status/HRESULT mismatch")
         frame={"owner_session":num(r["owner_session"],"Present session"),"process_id":num(r["process_id"],"Present PID"),"device_epoch":num(r["device_epoch"],"Present device epoch"),"backend_frame_ordinal":num(r["backend_frame_ordinal"],"Present backend frame ordinal"),"present_ordinal":num(r["present_ordinal"],"Present ordinal"),"present_start_qpc":start,"present_end_qpc":end,"cpu_qpc_frequency":f,"present_hresult":hr,"width":num(r["width"],"Present width"),"height":num(r["height"],"Present height")}
         qpc_index.setdefault((start,end,f),[]).append(frame)
@@ -592,6 +1142,8 @@ def analyze(directory, edge_ms=500.0, long_ms=500.0, multipage_proof=None):
     req(not list((root/"present").glob("present-frame-timing-*.csv.pending")),"run contains an unpublished Present .pending file")
     req(len(ds)==len(ps)==1,"need exactly one diagnostic and one published Present CSV")
     fixture=diagnostic(ds[0],ready); fps,reasons=present(ps[0],fixture["phase"],ready,edge_ms,long_ms)
+    if fixture["profile_contract"] is not None:
+        identity["frame_integrity"] = windowed_frame_integrity(profile, ready["game"]["pid"], fps["counters"])
     present_index=fps.pop("_present_index")
     quality={"status":"not_measured","reason":"effective quality is not established by this telemetry mode"}
     if ready["telemetry"]=="presentGpu":
@@ -610,8 +1162,8 @@ def analyze(directory, edge_ms=500.0, long_ms=500.0, multipage_proof=None):
     else:
         window,window_reasons=window_evidence(load(wp),ready,fixture["phase"]); reasons.extend(window_reasons)
     identity.update(game_pid=ready["game"]["pid"],game_started_utc=ready["game"]["started_utc"],window_mode=window["mode"] if window else None,present_swap_interval=fps["swap_interval"],measurement_run_identity=measurement_run_identity({"present":fps,"phase":fixture["phase"]}))
-    workload={k:fixture[k] for k in ("seed","map","map_crc","map_size","camera","roster","state")}; workload["phase_shape"]={"warmup_frames":150,"measured_frames":450}
-    return {"schema":"ggc.r1-present-analysis.v1","run_directory":str(root),"qualified":not reasons,"qualification_failures":reasons,"identity":identity,"experiment_settings":{"shadow":identity["shadow_experiment"]},"experiment_paths":{"shadow_diagnostics":identity["shadow_diagnostics_path"]},"workload_identity":workload,"phase":fixture["phase"],"present":fps,"window_observations":window,"effective_quality_evidence":quality,"notes":["FPS is successful native Present completion count divided by exact measurement QPC duration.","Present completion is not scanout evidence. `presentGpu` verifies effective 1920x1080 resolution, 8x MSAA resolve, and native hardware adapter identity from sampled frame records; it does not record effective anisotropic filtering or driver name/version.","GPU query records are a bounded subset; quality evidence is accepted when at least one successful measured-phase GPU row joins uniquely to Present. Timestamp-query coverage is reported separately and does not need to equal the Present row count.","Shadow upload/reuse options are recorded as experiment settings and are not effective-quality evidence.","`minimalPresent` and the existing `detailed` analysis remain effective-quality unmeasured. A `minimalPresent` comparison establishes data comparability for descriptive FPS only; stage status remains not_evaluated."]}
+    workload={k:fixture[k] for k in ("seed","map","map_crc","map_size","camera","roster","state","profile_contract","layout_contract")}; workload["phase_shape"]={"warmup_frames":150,"measured_frames":450}
+    return {"schema":"ggc.r1-present-analysis.v1","run_directory":str(root),"qualified":not reasons,"qualification_failures":reasons,"identity":identity,"experiment_settings":{"shadow":identity["shadow_experiment"]},"experiment_paths":{"shadow_diagnostics":identity["shadow_diagnostics_path"]},"workload_identity":workload,"phase":fixture["phase"],"present":fps,"render_admission_metrics":fixture["render_admission_metrics"],"window_observations":window,"effective_quality_evidence":quality,"notes":["FPS is successful native Present completion count divided by exact measurement QPC duration.","Present completion is not scanout evidence. `presentGpu` verifies effective 1920x1080 resolution, 8x MSAA resolve, and native hardware adapter identity from sampled frame records; it does not record effective anisotropic filtering or driver name/version.","GPU query records are a bounded subset; quality evidence is accepted when at least one successful measured-phase GPU row joins uniquely to Present. Timestamp-query coverage is reported separately and does not need to equal the Present row count.","Optional rigid-draw counters are reported as native render-path admission statistics; they are not GPU completion evidence and do not affect FPS qualification.","Shadow upload/reuse options are recorded as experiment settings and are not effective-quality evidence.","`minimalPresent` and the existing `detailed` analysis remain effective-quality unmeasured. A `minimalPresent` comparison establishes data comparability for descriptive FPS only; stage status remains not_evaluated."]}
 
 def comparison_result(data_comparable, **details):
     return {"schema":"ggc.r1-comparison.v1","data_comparable":data_comparable,"stage_accepted":False,"stage_status":"not_evaluated","accepted":data_comparable,"accepted_deprecated":True,"compatibility_note":"accepted is a deprecated alias for data_comparable; it never means stage approval.","comparison_note":"Comparability permits descriptive FPS summaries only; a positive delta is not a stage-approved performance gain.",**details}
@@ -705,7 +1257,7 @@ def comparison(baseline,candidate,edge_ms,long_ms,multipage_proofs=None):
     if runs[0]["identity"].get("telemetry")=="presentGpu":
         for key in ("gpu_adapter_identity","effective_quality_contract"):
             same(runs,key,"presentGpu "+key)
-    for key in ("seed","map","map_crc","map_size","camera","roster","state"):
+    for key in ("seed","map","map_crc","map_size","camera","roster","state","profile_contract","layout_contract"):
         first=runs[0]["workload_identity"].get(key)
         for r in runs[1:]:
             if canon(r["workload_identity"].get(key))!=canon(first):reject.append({"run":r["run_directory"],"reasons":["fixture "+key+" mismatch"]})

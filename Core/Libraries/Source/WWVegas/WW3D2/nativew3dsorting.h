@@ -39,7 +39,15 @@ struct NativeSortedPass
 // the complete batch before submitting each state group.
 struct NativeSortedDraw
 {
-	LegacyLogicalState state;
+	// The caller owns the immutable state for the entire synchronous sink
+	// call. Queued backend commands must take their own copy before returning.
+	explicit NativeSortedDraw(const LegacyLogicalState &sourceState) : state(sourceState) {}
+	NativeSortedDraw(const LegacyLogicalState &sourceState, const NativeDrawPacket &sourcePacket)
+		: state(sourceState), packet(sourcePacket) {}
+	NativeSortedDraw(const LegacyLogicalState &&) = delete;
+	NativeSortedDraw(const LegacyLogicalState &&, const NativeDrawPacket &) = delete;
+
+	const LegacyLogicalState &state;
 	NativeDrawPacket packet;
 };
 
@@ -95,6 +103,12 @@ public:
 		size_t vertexBytes, const void *indexData, size_t indexBytes,
 		const GameBoundingSphere *boundingSphere,
 		const NativeSortedPass *pass = 0, bool awaitMatchingBegin = false);
+	// Transfer the caller's existing pass pins on successful admission.
+	RenderResult Queue(const LegacyLogicalState &state,
+		const NativeDrawPacket &packet, const void *vertexData,
+		size_t vertexBytes, const void *indexData, size_t indexBytes,
+		const GameBoundingSphere *boundingSphere, NativeSortedPass &&pass,
+		bool awaitMatchingBegin);
 	// Native no-frame admissions keep their captured bytes/state/viewport, but
 	// cannot draw before a successful Begin for this exact output. Activation
 	// commits only after target/viewport/clear admission succeeds. Generic Queue
@@ -118,6 +132,12 @@ public:
 	struct Impl;
 
 private:
+	RenderResult QueueInternal(const LegacyLogicalState &state,
+		const NativeDrawPacket &packet, const void *vertexData,
+		size_t vertexBytes, const void *indexData, size_t indexBytes,
+		const GameBoundingSphere *boundingSphere, const NativeSortedPass *pass,
+		bool awaitMatchingBegin, NativeSortedPass *ownedPass);
+
 	Impl *m_impl;
 };
 

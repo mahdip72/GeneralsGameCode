@@ -109,6 +109,9 @@ public:
 	TextureFilterClass(MipCountType mip_level_count=MIP_LEVELS_1);
 
 	void Apply(unsigned int stage);
+#if defined(_WIN64)
+	bool Matches_Billboard_Sampler(unsigned int maximumMipLevel) const;
+#endif
 
 	// Filter and MIPmap settings:
 	FilterType Get_Min_Filter() const { return TextureMinFilter; }

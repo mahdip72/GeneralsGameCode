@@ -68,6 +68,7 @@
 #include "WW3D2/mesh.h"
 #include "WW3D2/meshmdl.h"
 #include "Common/BitFlagsIO.h"
+#include "Lib/RenderAssetTiming.h"
 
 
 //-------------------------------------------------------------------------------------------------
@@ -346,6 +347,7 @@ W3DAnimationInfo& W3DAnimationInfo::operator=(const W3DAnimationInfo &r)
 // note that this now returns an ADDREFED handle, which must be released by the caller!
 HAnimClass* W3DAnimationInfo::getAnimHandle() const
 {
+	rts::render_asset_timing::Scope timing("animation-lookup", m_name.str());
 #ifdef RETAIN_ANIM_HANDLES
 	if (m_handle == nullptr)
 	{
@@ -621,7 +623,10 @@ void ModelConditionInfo::validateCachedBones(RenderObjClass* robj, Real scale) c
 			return;
 		}
 
-		robj = W3DDisplay::m_assetManager->Create_Render_Obj(m_modelName.str(), scale, 0);
+		{
+			rts::render_asset_timing::Scope timing("model-bone-create", m_modelName.str());
+			robj = W3DDisplay::m_assetManager->Create_Render_Obj(m_modelName.str(), scale, 0);
+		}
 		DEBUG_ASSERTCRASH(robj, ("*** ASSET ERROR: Model %s not found!",m_modelName.str()));
 		if (!robj)
 		{
@@ -2988,6 +2993,8 @@ void W3DModelDraw::setModelState(const ModelConditionInfo* newState)
 		}
 	}
 
+	rts::render_asset_timing::Scope stateTiming("model-state", newState->m_modelName.str());
+
 	// get this here, before we change anything... we'll need it to pass to adjustAnimation (srj)
 	Real prevAnimFraction = getCurrentAnimFraction();
 
@@ -3028,6 +3035,7 @@ void W3DModelDraw::setModelState(const ModelConditionInfo* newState)
 		}
 		else
 		{
+			rts::render_asset_timing::Scope createTiming("model-create", newState->m_modelName.str());
 			m_renderObject = W3DDisplay::m_assetManager->Create_Render_Obj(newState->m_modelName.str(), draw->getScale(), m_hexColor);
 			DEBUG_ASSERTCRASH(m_renderObject, ("*** ASSET ERROR: Model %s not found!",newState->m_modelName.str()));
 		}

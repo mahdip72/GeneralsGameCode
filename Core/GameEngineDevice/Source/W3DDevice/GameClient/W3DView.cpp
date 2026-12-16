@@ -49,6 +49,7 @@
 #include "Common/ThingTemplate.h"
 #include "Common/ThingSort.h"
 #include "Common/PerfTimer.h"
+#include "Lib/RenderAssetTiming.h"
 #include "Common/PlayerList.h"
 #include "Common/Player.h"
 
@@ -1373,6 +1374,8 @@ void W3DView::stepView()
 void W3DView::update()
 {
 	//USE_PERF_TIMER(W3DView_updateView)
+	rts::render_asset_timing::ViewFrame assetFrame(TheGameLogic ? TheGameLogic->getFrame() : 0);
+	rts::render_asset_timing::Scope updateTiming("view-update");
 	Bool didScriptedMovement = false;
 #ifdef LOG_FRAME_TIMES
 	__int64 curTime64,freq64;
@@ -1390,6 +1393,7 @@ void W3DView::update()
 
 	if (TheTerrainRenderObject && TheTerrainRenderObject->doesNeedFullUpdate())
 	{
+		rts::render_asset_timing::Scope terrainTiming("view-terrain-full-update");
 		updateTerrain();
 	}
 
@@ -1699,6 +1703,7 @@ void W3DView::update()
 
 	// render all of the visible Drawables
 	/// @todo this needs to use a real region partition or something
+	rts::render_asset_timing::Scope drawableTiming("view-visible-drawables");
 	TheGameClient->iterateDrawablesInRegion( &axisAlignedRegion, drawDrawable, nullptr );
 }
 
@@ -3876,17 +3881,12 @@ void W3DView::updateTerrain()
 
 	if (getDesiredTerrainDrawSize(drawSize))
 	{
+		rts::render_asset_timing::Scope resizeTiming("terrain-set-draw-size");
 		TheTerrainRenderObject->setTerrainDrawSize(drawSize.x, drawSize.y);
 	}
 
-	RefRenderObjListIterator *it = W3DDisplay::m_3DScene->createLightsIterator();
-
+	RefRenderObjListIterator it(W3DDisplay::m_3DScene->getLightList());
 	const Vector3 cameraPivot(m_pos.x, m_pos.y, m_pos.z);
-	TheTerrainRenderObject->updateCenter(m_3DCamera, &cameraPivot, it);
-
-	if (it)
-	{
-		W3DDisplay::m_3DScene->destroyLightsIterator(it);
-		it = nullptr;
-	}
+	rts::render_asset_timing::Scope centerTiming("terrain-update-center");
+	TheTerrainRenderObject->updateCenter(m_3DCamera, &cameraPivot, &it);
 }

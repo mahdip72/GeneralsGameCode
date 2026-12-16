@@ -117,11 +117,13 @@ foreach($pattern in @('^bool IsOperationalOwner\(','^void InitializeCommand\(',
 $ownerPath='Core/Libraries/Source/WWVegas/WW3D2/nativew3d2.cpp'
 $owner=Read-Source $ownerPath
 $helpers+=Extract-Method $owner '^bool CheckedGameSizeMultiply\(' $ownerPath
+$helpers+=Extract-Method $owner '^bool IsFiniteGameFloat\(' $ownerPath
 Put-Generated 'command-helpers.inc' $helpers
 $facade=''
 foreach($pattern in @('^RenderResult DrawGameSortedIndexedTrianglesUP\(',
     '^RenderResult DrawGamePrimitiveUP\(',
     '^void SetGameTransform\(GameRenderTransformSlot slot, const Matrix4x4 &',
+    '^bool GetGameTransformChecked\(GameRenderTransformSlot slot, Matrix4x4 \*',
     '^void GetGameTransform\(GameRenderTransformSlot slot, Matrix4x4 \*')) {
     $facade+=Extract-Method $commands $pattern $commandsPath
 }
@@ -130,7 +132,7 @@ $case=Extract-Case $owner 'GAME_RENDER_COMMAND_DRAW_SORTED_INDEXED_TRIANGLES_UP'
 # The wrapper is a modeled admission/owner carrier, not the NativeW3D2 ABI.
 Put-Generated 'owner-sorted.inc' ("RenderResult FixtureOwner::ExecuteSortedCase(const GameRenderCommand &command)`n{`n switch(command.type) {`n"+
     $case+"default: break;`n}`ninvalid_command:`n RecordGameFailure(RENDER_RESULT_INVALID_ARGUMENT);`n return RENDER_RESULT_INVALID_ARGUMENT;`n}`n")
-if($receipts.Count -ne 18){throw "Unexpected extraction coverage: $($receipts.Count) fragments"}
+if($receipts.Count -ne 20){throw "Unexpected extraction coverage: $($receipts.Count) fragments"}
 Put-Generated 'extraction-receipt.json' ([ordered]@{schema='native-linegroup-actual-source-v1';
     source_root=$SourceRoot;linegroup_source_root=$LineGroupSourceRoot;fragments=$receipts.ToArray()}|ConvertTo-Json -Depth 6)
 Write-Output "Extracted $($receipts.Count) actual source fragments"

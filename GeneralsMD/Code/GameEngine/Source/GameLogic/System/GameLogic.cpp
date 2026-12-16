@@ -35,6 +35,8 @@
 #include "Common/CRCDebug.h"
 #include "Common/DeterministicCrcLiveVerifier.h"
 #include "Common/FramePacer.h"
+#include "Lib/FrameTimingDiagnostics.h"
+#include "Lib/ProducerCpuPhaseDiagnostics.h"
 #include "Common/GameAudio.h"
 #include "Common/GameEngine.h"
 #include "Common/GameThreadOwnership.h"
@@ -3477,12 +3479,49 @@ void GameLogic::processDestroyList()
 		UpdateModulePtr sleepyUpdatesForThisObject[MAX_SUO];
 		Int numSUO = 0;
 
-		for (std::vector<UpdateModulePtr>::iterator it2 = m_sleepyUpdates.begin(); it2 != m_sleepyUpdates.end(); ++it2)
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS) && !defined(ALLOW_NONSLEEPY_UPDATES)
+		// Registration and load both enumerate this object's behavior modules.
+		// Recover the original heap scan order before any erase moves a module.
+		Bool scanHeap = FALSE;
+		for (BehaviorModule** b = currentObject->getBehaviorModules(); *b; ++b)
 		{
-			UpdateModulePtr u = *it2;
-			if (u->friend_getObject() == currentObject && numSUO < MAX_SUO)
+			UpdateModulePtr u = static_cast<UpdateModulePtr>((*b)->getUpdate());
+			if (!u)
+				continue;
+			const Int index = u->friend_getIndexInLogic();
+			if (numSUO == MAX_SUO || index < 0 ||
+				static_cast<size_t>(index) >= m_sleepyUpdates.size() ||
+				m_sleepyUpdates[index] != u || u->friend_getObject() != currentObject)
 			{
-				sleepyUpdatesForThisObject[numSUO++] = u;
+				scanHeap = TRUE;
+				break;
+			}
+
+			Int pos = numSUO;
+			while (pos > 0 && sleepyUpdatesForThisObject[pos-1]->friend_getIndexInLogic() > index)
+			{
+				sleepyUpdatesForThisObject[pos] = sleepyUpdatesForThisObject[pos-1];
+				--pos;
+			}
+			if (pos > 0 && sleepyUpdatesForThisObject[pos-1] == u)
+			{
+				scanHeap = TRUE;
+				break;
+			}
+			sleepyUpdatesForThisObject[pos] = u;
+			++numSUO;
+		}
+		if (scanHeap)
+#endif
+		{
+			numSUO = 0;
+			for (std::vector<UpdateModulePtr>::iterator it2 = m_sleepyUpdates.begin(); it2 != m_sleepyUpdates.end(); ++it2)
+			{
+				UpdateModulePtr u = *it2;
+				if (u->friend_getObject() == currentObject && numSUO < MAX_SUO)
+				{
+					sleepyUpdatesForThisObject[numSUO++] = u;
+				}
 			}
 		}
 
@@ -3831,6 +3870,35 @@ Int GameLogic::rebalanceChildSleepyUpdate(Int i)
 
 	DEBUG_ASSERTCRASH(i >= 0 && i < m_sleepyUpdates.size(), ("bad sleepy idx"));
 
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+	// Promote children along the original swap path. Only the final slot
+	// needs the displaced module and its index. Ties still choose the left
+	// child and a tie with the displaced module still ends the descent.
+	const Int size = static_cast<Int>(m_sleepyUpdates.size());
+	// remakeSleepyUpdate starts at size / 2, including zero for an empty heap.
+	if (i >= size / 2)
+		return i;
+	const Int start = i;
+	UpdateModulePtr moving = m_sleepyUpdates[i];
+	const UnsignedInt priority = moving->friend_getPriority();
+	while (i < size / 2)
+	{
+		Int child = 2 * i + 1;
+		UpdateModulePtr best = m_sleepyUpdates[child];
+		if (child + 1 < size && isLowerPriority(best, m_sleepyUpdates[child + 1]))
+			best = m_sleepyUpdates[++child];
+		if (priority <= best->friend_getPriority())
+			break;
+		m_sleepyUpdates[i] = best;
+		best->friend_setIndexInLogic(i);
+		i = child;
+	}
+	if (i != start)
+	{
+		m_sleepyUpdates[i] = moving;
+		moving->friend_setIndexInLogic(i);
+	}
+#else
 // this function gets the brunt of the work (we frequently
 // balance down, not up), so this one is hand-unrolled for
 // max efficiency. I have left the pristine non-unrolled
@@ -3902,6 +3970,7 @@ Int GameLogic::rebalanceChildSleepyUpdate(Int i)
 		i = child;
 		child = ((i)<<1)+1;
   }
+#endif
 #endif
 	return i;
 }
@@ -4936,6 +5005,8 @@ bool GameLogic::commitStage5PhaseGraphPhase( unsigned phaseId,
 // ------------------------------------------------------------------------------------------------
 Bool GameLogic::runOwnerIntakePhase( UnsignedInt &now )
 {
+	rts::frame_timing::Scope frameTiming(rts::frame_timing::LogicOwnerIntake);
+	rts::producer_cpu::Scope producerCpuPhase(rts::producer_cpu::LogicOwnerIntake);
 	validateStage5Owner("Stage5 owner-intake phase requires the attached game thread.");
 	USE_PERF_TIMER(GameLogic_update_owner_intake)
 	PROFILER_SECTION_NAME("Simulation.OwnerIntake");
@@ -5059,6 +5130,8 @@ Bool GameLogic::runOwnerIntakePhase( UnsignedInt &now )
 // ------------------------------------------------------------------------------------------------
 void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 {
+	rts::frame_timing::Scope frameTiming(rts::frame_timing::LogicMutableIsland);
+	rts::producer_cpu::Scope producerCpuPhase(rts::producer_cpu::LogicMutableIsland);
 	validateStage5Owner("Stage5 legacy mutable-island phase requires the attached game thread.");
 	USE_PERF_TIMER(GameLogic_update_legacy_mutable_island)
 	PROFILER_SECTION_NAME("Simulation.LegacyMutableIsland");
@@ -5314,6 +5387,8 @@ void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 // ------------------------------------------------------------------------------------------------
 void GameLogic::runSpatialPhase()
 {
+	rts::frame_timing::Scope frameTiming(rts::frame_timing::LogicSpatial);
+	rts::producer_cpu::Scope producerCpuPhase(rts::producer_cpu::LogicSpatial);
 	validateStage5Owner("Stage5 spatial phase requires the attached game thread.");
 	USE_PERF_TIMER(GameLogic_update_spatial)
 	PROFILER_SECTION_NAME("Simulation.Spatial");
@@ -5622,6 +5697,8 @@ static Bool runPreparedDisabledStatusSweep( GameLogic *logic
 // ------------------------------------------------------------------------------------------------
 void GameLogic::runOwnerTailPhase()
 {
+	rts::frame_timing::Scope frameTiming(rts::frame_timing::LogicOwnerTail);
+	rts::producer_cpu::Scope producerCpuPhase(rts::producer_cpu::LogicOwnerTail);
 	validateStage5Owner("Stage5 owner-tail phase requires the attached game thread.");
 	USE_PERF_TIMER(GameLogic_update_owner_tail)
 	PROFILER_SECTION_NAME("Simulation.OwnerTail");
@@ -5661,6 +5738,8 @@ void GameLogic::runOwnerTailPhase()
 // ------------------------------------------------------------------------------------------------
 void GameLogic::runVerificationAndPublicationPhase()
 {
+	rts::frame_timing::Scope frameTiming(rts::frame_timing::LogicVerificationPublication);
+	rts::producer_cpu::Scope producerCpuPhase(rts::producer_cpu::LogicVerificationPublication);
 	validateStage5Owner("Stage5 verification/publication phase requires the attached game thread.");
 	USE_PERF_TIMER(GameLogic_update_verification_publication)
 	PROFILER_SECTION_NAME("Simulation.VerificationPublication");

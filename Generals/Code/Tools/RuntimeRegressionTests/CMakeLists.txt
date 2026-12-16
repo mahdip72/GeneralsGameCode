@@ -155,6 +155,7 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND WIN32 AND NOT IS_VS6_BUILD)
     )
     target_include_directories(g_native_render_target_texture_tests PRIVATE
         "${CMAKE_SOURCE_DIR}/Core/Libraries/Source/WWVegas/WW3D2"
+        "${CMAKE_SOURCE_DIR}/Generals/Code/Libraries/Source/WWVegas"
     )
     target_link_libraries(g_native_render_target_texture_tests PRIVATE
         core_wwstub

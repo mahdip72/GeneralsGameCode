@@ -9,12 +9,13 @@ namespace rts
 namespace render
 {
 // This interface is native-only. The unwrapped device remains the legacy
-// reference. A serial packet mode retains owner affinity but disables overlap.
+// reference. Serial packet mode retains owner affinity, skips early publication,
+// and waits for each submitted frame to complete.
 struct ThreadedRenderOptions
 {
 	ThreadedRenderOptions();
 	bool serial;
-	unsigned int maxFramesInFlight; // 2 or 3, including the producer's packet.
+	unsigned int maxFramesInFlight; // 2 or 3 packet slots, including the producer's packet.
 	size_t maxPacketBytes; // Owned payload bound; allocated lazily and reused.
 	unsigned int maxPacketCommands; // Separate fixed-size command-storage bound.
 	unsigned int resourceCapacity;
@@ -82,7 +83,52 @@ struct ThreadedIndexedDraw
 RenderResult SubmitThreadedIndexedDraw(IRenderDevice *device,
 	const ThreadedIndexedDraw &draw);
 
-// endFrame records teardown; present seals a visible packet. Non-visible
+// Only the native facade can fill these bindings. It must submit immediately
+// without yielding or calling the application between Prepare and Submit.
+class ThreadedDrawWriter
+{
+	friend class NativeW3DRenderer;
+	explicit ThreadedDrawWriter(IRenderDevice *queue);
+	ThreadedIndexedDraw *Prepare() const;
+	RenderResult Submit(const LegacyLogicalState &state) const;
+	ThreadedRenderDevice *const device;
+};
+
+// Producer scratch for one synchronous NativeSortedDraw array. The caller
+// guarantees that all referenced states stay immutable until the batch ends.
+// Source addresses never enter a command, a packet or the render owner.
+class ThreadedSortedDrawBatch
+{
+public:
+	ThreadedSortedDrawBatch() : device(0), packetId(0), sources(), offsets() {}
+	ThreadedSortedDrawBatch(const ThreadedSortedDrawBatch &) = delete;
+	ThreadedSortedDrawBatch &operator=(const ThreadedSortedDrawBatch &) = delete;
+
+private:
+	friend class NativeW3DRenderer;
+	friend class ThreadedRenderDevice;
+	RenderResult Submit(IRenderDevice *queue, const LegacyLogicalState &state);
+	ThreadedIndexedDraw scratch; // Only the layout/bindings suffix is used.
+	const ThreadedRenderDevice *device;
+	uint64_t packetId;
+	const LegacyLogicalState *sources[2];
+	size_t offsets[2];
+};
+
+// One complete owned batch. No caller matrices, game objects or materials are
+// retained after admission; resource handles keep the existing FIFO lifetime.
+struct ThreadedIndexedInstancedDraw
+{
+	ThreadedIndexedInstancedDraw();
+	explicit ThreadedIndexedInstancedDraw(const LegacyLogicalState &initialState);
+	ThreadedIndexedDraw shared;
+	RenderMatrix4 worlds[RENDER_RIGID_INSTANCE_MAX];
+	unsigned int instanceCount;
+};
+RenderResult SubmitThreadedIndexedInstancedDraw(IRenderDevice *device,
+	const ThreadedIndexedInstancedDraw &draw);
+
+// endFrame records teardown and present submits a visible frame. Non-visible
 // render-to-texture frames MUST be sealed explicitly with presentFrame=false.
 // A successful enqueue is NOT execution success. Poll every accepted frame's
 // completion on the producer and publish cache/capture outcomes there. The
@@ -101,8 +147,9 @@ bool PollThreadedRenderCompletion(IRenderDevice *device,
 // idle fence. Readback supplies its own GPU synchronization. Drain also flushes
 // pending resource commands, but never implicitly presents an open frame.
 RenderResult DrainThreadedRenderDevice(IRenderDevice *device);
-// Complete resource commands in the current packet and report their own
-// execution result. Earlier frame failures remain available through Drain.
+// Complete resource commands recorded since the last explicit control or
+// frame submission and report their execution result across packet splits.
+// Earlier frame failures remain available through Drain.
 RenderResult FenceThreadedRenderResourceMutation(IRenderDevice *device);
 // Roll back one unpublished logical resource transaction. The render owner
 // destroys any native allocation first; only then is the producer handle
@@ -113,9 +160,9 @@ RenderResult RollbackThreadedRenderResource(IRenderDevice *device,
 bool GetThreadedRenderMetrics(const IRenderDevice *device,
 	ThreadedRenderMetrics *metrics);
 
-// Cancel the current recording only (already accepted packets still complete).
-// Necessary lifecycle/resource commands are retained and executed in FIFO order;
-// drawing/presentation is suppressed and a failed completion is published.
+// Cancel the current recording. Published prefixes remain in the FIFO. Pending
+// lifecycle/resource commands are retained, pending draws and presentation are
+// suppressed, and a failed completion is published.
 RenderResult CancelThreadedRenderFrame(IRenderDevice *device,
 	RenderResult reason = RENDER_RESULT_FAILED);
 }

@@ -25,6 +25,10 @@
 
 #include "winblows.h"
 
+#if defined(_WIN64) && RTS_ZEROHOUR
+#include "Renderer/OffscreenBenchmark.h"
+#include "OffscreenLaunch.h"
+#endif
 
 HINSTANCE Global_instance;
 LPSTR     Global_commandline;
@@ -37,6 +41,20 @@ int       Global_commandshow;
 int PASCAL WinMain( HINSTANCE instance, HINSTANCE, char *command_line, int command_show)
 {
     //////MSG         msg;
+
+#if defined(_WIN64) && RTS_ZEROHOUR
+    // Route before tokenization, debug logging, window creation or patch handling.
+    if (!rts::render::IsValidOffscreenBenchmarkSelection())
+        return 2;
+    if (rts::render::IsOffscreenBenchmarkRequested())
+    {
+#ifdef RTS_OFFSCREEN_GAME_NAME
+        return offscreen_launcher::Run(RTS_OFFSCREEN_GAME_NAME, command_line);
+#else
+        return 2; // No Zero Hour product target in this build.
+#endif
+    }
+#endif
 
     Global_instance = instance;
     Global_commandline = command_line;

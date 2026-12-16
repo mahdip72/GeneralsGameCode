@@ -1807,6 +1807,23 @@ int testLegacyShaderBitDecoder()
 {
 	int result = 0;
 	rts::render::LegacyPipelineState state;
+	for (unsigned int stage = 0; stage < rts::render::LEGACY_TEXTURE_STAGE_COUNT; ++stage)
+	{
+		state.textureStages[stage].textureCoordinateIndex = 99;
+		state.textureStages[stage].sampler.maximumAnisotropy = 8;
+		state.textureStages[stage].bumpEnvironmentMatrix11 = -1.0f;
+	}
+	const rts::render::LegacyPipelineState fresh;
+	for (unsigned int stage = 0; stage < rts::render::LEGACY_TEXTURE_STAGE_COUNT; ++stage)
+	{
+		const rts::render::LegacyTextureStageState &entry = fresh.textureStages[stage];
+		result |= check(entry.textureCoordinateIndex == stage &&
+			entry.sampler.maximumAnisotropy == 1 && entry.bumpEnvironmentMatrix11 == 1.0f &&
+			entry.colorOperation == (stage ? rts::render::RENDER_TEXTURE_OP_DISABLE :
+				rts::render::RENDER_TEXTURE_OP_MODULATE) &&
+			entry.alphaOperation == entry.colorOperation,
+			"each legacy pipeline owns independent initialized stages and samplers");
+	}
 	result |= check(!rts::render::DecodeLegacyShaderBits(0, 0),
 		"legacy shader decoder rejects a null destination");
 
@@ -6635,6 +6652,49 @@ int testD3D11HeadlessDevice()
 			device->immediateContext()->endFrame() ==
 				rts::render::RENDER_RESULT_OK,
 			"D3D11 binds a cube SRV through the disjoint reflection register path");
+
+		// Inspect the native SRV slots after same-dimension replacements and
+		// switches. A persistent second stage must survive every transition.
+		rts::render::TextureDescriptor flatDescriptor = cubeDescriptor;
+		flatDescriptor.dimension = rts::render::RENDER_TEXTURE_2D;
+		flatDescriptor.arrayCount = 1;
+		rts::render::GpuHandle views[4];
+		views[0] = cubeTexture;
+		const bool createdViews =
+			device->createTexture(cubeDescriptor, cubeData, 6, &views[1]) == rts::render::RENDER_RESULT_OK &&
+			device->createTexture(flatDescriptor, cubeData, 1, &views[2]) == rts::render::RENDER_RESULT_OK &&
+			device->createTexture(flatDescriptor, cubeData + 1, 1, &views[3]) == rts::render::RENDER_RESULT_OK;
+		rts::render::IRenderContext *bindings = device->immediateContext();
+		const bool bindingFrame = createdViews && bindings->beginFrame() == rts::render::RENDER_RESULT_OK;
+		result |= check(bindingFrame, "D3D11 starts a texture replacement frame");
+		if (bindingFrame)
+		{
+			result |= check(bindings->setTexture(1, views[2]) == rts::render::RENDER_RESULT_OK,
+				"D3D11 binds the persistent second texture stage");
+			const unsigned int order[] = { 2, 3, 0, 1, 3, 2, 4, 1, 0, 4 };
+			for (unsigned int step = 0; step < sizeof(order) / sizeof(order[0]); ++step)
+			{
+				const unsigned int active = order[step];
+				const rts::render::GpuHandle next = active < 4 ? views[active] : rts::render::GpuHandle();
+				result |= check(bindings->setTexture(0, next) == rts::render::RENDER_RESULT_OK,
+					"D3D11 admits each texture replacement");
+				for (unsigned int view = 0; view < 4; ++view)
+				{
+					bool bound = false;
+					result |= check(device->getDebugTextureBinding(views[view], 0, &bound) ==
+						rts::render::RENDER_RESULT_OK && bound == (view == active),
+						"D3D11 binds only the selected 2D or cube view");
+				}
+				bool retained = false;
+				result |= check(device->getDebugTextureBinding(views[2], 1, &retained) ==
+					rts::render::RENDER_RESULT_OK && retained, "D3D11 preserves stage one");
+			}
+			result |= check(bindings->endFrame() == rts::render::RENDER_RESULT_OK,
+				"D3D11 ends the texture replacement frame");
+		}
+		for (unsigned int view = 1; view < 4; ++view)
+			if (views[view].isValid())
+				result |= check(device->destroyResource(views[view]), "D3D11 releases replacement textures");
 	}
 	result |= check(device->destroyResource(cubeTexture),
 		"D3D11 releases the tested cube-map resource");

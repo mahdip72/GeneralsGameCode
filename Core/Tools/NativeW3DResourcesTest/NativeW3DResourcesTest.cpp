@@ -2,6 +2,9 @@
 #include "Renderer/NativeW3DResources.h"
 #include "Renderer/ThreadedRenderDevice.h"
 #include "nativew3dbufferowner.h"
+#include "nativew3dbuffercompat.h"
+#include "dx8indexbuffer.h"
+#include "dx8vertexbuffer.h"
 #include "nativew3dtextureowner.h"
 #include "nativew3d2.h"
 
@@ -9,7 +12,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <limits>
+#include <memory>
+#include <thread>
 #include <new>
 #include <vector>
 #include <windows.h>
@@ -45,7 +51,7 @@ struct FakeRenderControl
 		failRefreshOnCall(0),
 		failCopy(0), failCopyResult(RENDER_RESULT_FAILED),
 		createCalls(0), updateCalls(0), refreshCalls(0),
-		copyCalls(0), refreshPixelSequence(0), passMode(false),
+		copyCalls(0), copyObservedDraws(0), refreshObservedDraws(0), refreshPixelSequence(0), passMode(false), rigidMode(false),
 		failDraw(0), failDrawOnCall(0), drawCalls(0),
 		failTargetOnCall(0), targetCalls(0), failClearOnCall(0), clearCalls(0), presentCalls(0),
 		failViewportOnCall(0), viewportCalls(0), endCalls(0), reflectionColorCreates(0) {}
@@ -61,12 +67,16 @@ struct FakeRenderControl
 	volatile long updateCalls;
 	volatile long refreshCalls;
 	volatile long copyCalls;
+	volatile long copyObservedDraws;
+	volatile long refreshObservedDraws;
 	volatile long refreshPixelSequence;
 	// Enabled before a mock owner is started; observations are read only after
 	// its exact completion/drain. Existing fixtures retain their strict mock.
 	bool passMode;
+	bool rigidMode;
 	volatile long failDraw;
 	volatile long failDrawOnCall;
+	RenderResult failDrawResult = RENDER_RESULT_FAILED;
 	volatile long drawCalls;
 	volatile long failTargetOnCall;
 	volatile long targetCalls;
@@ -82,6 +92,7 @@ struct FakeRenderControl
 	GpuHandle reflectionColor;
 	std::vector<PassDrawObservation> draws;
 	std::vector<PassDrawObservation> clears;
+	size_t drawsBeforeClear = 0;
 };
 
 bool IsSet(volatile long *value)
@@ -116,6 +127,7 @@ public:
 			const long call = InterlockedIncrement(&m_control->clearCalls);
 			if (call == ReadCount(&m_control->failClearOnCall))
 				return RENDER_RESULT_FAILED;
+			m_control->drawsBeforeClear = m_control->draws.size();
 			m_control->clears.push_back(Observation());
 		}
 		return m_frameOpen ? RENDER_RESULT_OK : RENDER_RESULT_INVALID_ARGUMENT;
@@ -189,7 +201,7 @@ public:
 		{
 			const long call = InterlockedIncrement(&m_control->drawCalls);
 			if (IsSet(&m_control->failDraw) || call == ReadCount(&m_control->failDrawOnCall))
-				return RENDER_RESULT_FAILED;
+				return m_control->failDrawResult;
 			m_control->draws.push_back(Observation());
 		}
 		return m_frameOpen ? RENDER_RESULT_OK : RENDER_RESULT_INVALID_ARGUMENT;
@@ -233,13 +245,16 @@ class FakeRenderDevice : public IRenderDevice
 {
 public:
 	explicit FakeRenderDevice(bool operational = true,
-		FakeRenderControl *control = 0) : m_handles(16), m_resources(16),
+		FakeRenderControl *control = 0, unsigned int capacity = 16) :
+		m_handles(capacity), m_resources(capacity),
 		m_context(this, control), m_operational(operational), m_failDestroy(false),
 		m_destroyCount(0),
 		m_refreshCount(0), m_control(control) {}
 
 	RenderBackend backend() const override { return RENDER_BACKEND_D3D11; }
 	bool isOperational() const override { return m_operational; }
+	bool supportsRigidInstancing() const override
+	{ return m_control != 0 && m_control->rigidMode; }
 	RenderResult initialize(const RenderDeviceParameters &) override
 	{
 		if (m_operational)
@@ -350,6 +365,7 @@ public:
 		{
 			const long invocation =
 				InterlockedIncrement(&m_control->refreshCalls);
+			InterlockedExchange(&m_control->refreshObservedDraws, ReadCount(&m_control->drawCalls));
 			if (IsSet(&m_control->failRefresh) ||
 				invocation == ReadCount(&m_control->failRefreshOnCall))
 			{
@@ -384,6 +400,7 @@ public:
 		if (m_control != 0)
 		{
 			InterlockedIncrement(&m_control->copyCalls);
+			InterlockedExchange(&m_control->copyObservedDraws, ReadCount(&m_control->drawCalls));
 			if (IsSet(&m_control->failCopy))
 			{
 				return static_cast<RenderResult>(ReadCount(&m_control->failCopyResult));
@@ -406,6 +423,8 @@ public:
 		return RENDER_RESULT_OK;
 	}
 
+	GpuHandle lastDestroyed;
+	long drawsAtDestroy = 0;
 	bool destroyResource(GpuHandle handle) override
 	{
 		if (m_failDestroy)
@@ -418,6 +437,8 @@ public:
 			return false;
 		}
 		*resource = FakeResource();
+		lastDestroyed = handle;
+		drawsAtDestroy = m_control ? ReadCount(&m_control->drawCalls) : 0;
 		++m_destroyCount;
 		return true;
 	}
@@ -722,8 +743,32 @@ int TestResourceLookupHints()
 		"backend slot reuse advances the generation without moving table slot");
 	if (reusedCreated)
 	{
-		result |= Check(resources.IsValid(reused),
-			"stale cached generation falls back to the newly published resource");
+		const unsigned int different = 13;
+		NativeW3DBufferDescription description;
+		result |= Check(!resources.IsValid(misaligned) &&
+			resources.DescribeBuffer(misaligned, &description) ==
+				RENDER_RESULT_INVALID_ARGUMENT &&
+			resources.UpdateBuffer(misaligned, &different, sizeof(different), 0,
+				RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_INVALID_ARGUMENT &&
+			!resources.Destroy(misaligned) && resources.IsValid(reused) &&
+			device.BufferEquals(reused, &value, sizeof(value)),
+			"stale generation cannot inspect, mutate or destroy the replacement");
+		GpuHandle gaps[6];
+		for (unsigned int i = 0; i < 6; ++i)
+			result |= Check(device.createBuffer(descriptor, &value,
+				sizeof(value), &gaps[i]) == RENDER_RESULT_OK,
+				"reserve sparse out-of-band backend indices");
+		GpuHandle sparse;
+		result |= Check(resources.CreateBuffer(descriptor, &different,
+			sizeof(different), &sparse) == RENDER_RESULT_OK &&
+			sparse.index() == 8 && resources.IsValid(sparse) &&
+			!resources.IsValid(gaps[5]) && resources.IsValid(reused) &&
+			resources.Destroy(sparse) && !resources.IsValid(sparse) &&
+			device.BufferEquals(reused, &value, sizeof(value)),
+			"backend indices outside the table use exact fallback lookup");
+		for (unsigned int i = 0; i < 6; ++i)
+			result |= Check(device.destroyResource(gaps[i]),
+				"release sparse out-of-band backend indices");
 		result |= Check(resources.Destroy(reused),
 			"reused generation remains destructible");
 	}
@@ -882,7 +927,8 @@ RenderResult EndHiddenPass(NativeW3D2 &product, RenderResult first = RENDER_RESU
 	return product.ExecuteGameRenderCommand(command);
 }
 
-RenderResult QueuePassTriangle(NativeW3D2 &product, unsigned int stateBits, float z)
+RenderResult QueuePassTriangle(NativeW3D2 &product, unsigned int stateBits, float z,
+	GpuHandle sampled = GpuHandle())
 {
 	struct Vertex { float x, y, z; unsigned int color; };
 	const Vertex vertices[] = { { 0, 0, z, 0xffffffffU },
@@ -890,6 +936,7 @@ RenderResult QueuePassTriangle(NativeW3D2 &product, unsigned int stateBits, floa
 	const unsigned short indices[] = { 0, 1, 2 };
 	LegacyLogicalState state;
 	state.pipeline.shaderBits = stateBits;
+	state.texturePresenceMask = sampled.isValid() ? 1 : 0;
 	NativeDrawPacket packet;
 	packet.vertexStride = sizeof(Vertex);
 	packet.vertexLayout.stride = sizeof(Vertex);
@@ -901,6 +948,8 @@ RenderResult QueuePassTriangle(NativeW3D2 &product, unsigned int stateBits, floa
 	packet.vertexLayout.elements[1].byteOffset = sizeof(float) * 3;
 	packet.vertexCount = packet.indexCount = 3;
 	packet.indexed = true;
+	packet.textures[0] = sampled;
+	packet.texturePresenceMask = state.texturePresenceMask;
 	return product.QueueGameSortedTriangles(state, packet, vertices, sizeof(vertices),
 		indices, sizeof(indices), 0);
 }
@@ -1182,9 +1231,936 @@ int TestDeferredNativePassAdmissionsCpu()
 	return result;
 }
 
+// Use the public Native2 capture route, not a stand-in batch. One captured
+// instance intentionally takes the ordinary backend fallback at cleanup.
+RenderResult QueueBarrierRigidTriangle(NativeW3D2 &product, GpuHandle *vertex,
+	GpuHandle *index)
+{
+	const float vertices[24] = {};
+	const unsigned short indices[3] = { 0, 1, 2 };
+	BufferDescriptor descriptor;
+	descriptor.byteCount = sizeof(vertices); descriptor.stride = 32;
+	descriptor.binding = RENDER_BUFFER_VERTEX; descriptor.usage = RENDER_USAGE_IMMUTABLE;
+	// The retirement fixture can supply a facade-owned vertex buffer.
+	RenderResult result = vertex->isValid() ? RENDER_RESULT_OK :
+		product.Resources().CreateBuffer(descriptor, vertices, sizeof(vertices), vertex);
+	if (result != RENDER_RESULT_OK) return result;
+	descriptor.byteCount = sizeof(indices); descriptor.stride = sizeof(unsigned short);
+	descriptor.binding = RENDER_BUFFER_INDEX;
+	result = product.Resources().CreateBuffer(descriptor, indices, sizeof(indices), index);
+	if (result != RENDER_RESULT_OK) return result;
+	GameRenderCommand command = {};
+	// Direct sorted admission carries its own state and does not seed the
+	// public command facade's tracked pipeline. Prepare that public state before
+	// DRAW_TRIANGLES so this fixture exercises actual owned rigid capture.
+	command.type = GAME_RENDER_COMMAND_APPLY_RENDER_STATE_CHANGES;
+	result = product.ExecuteGameRenderCommand(command);
+	if (result != RENDER_RESULT_OK) return result;
+	command = GameRenderCommand();
+	command.type = GAME_RENDER_COMMAND_SET_VERTEX_BUFFER;
+	command.resource0.index = vertex->index(); command.resource0.generation = vertex->generation();
+	command.value0 = 0x112; command.value1 = 32; // XYZ + NORMAL + TEX1
+	result = product.ExecuteGameRenderCommand(command);
+	if (result != RENDER_RESULT_OK) return result;
+	command = GameRenderCommand(); command.type = GAME_RENDER_COMMAND_SET_INDEX_BUFFER;
+	command.resource0.index = index->index(); command.resource0.generation = index->generation();
+	command.value0 = RENDER_FORMAT_R16_UINT;
+	result = product.ExecuteGameRenderCommand(command);
+	if (result != RENDER_RESULT_OK) return result;
+	result = product.BeginGameRigidDrawScope(vertex, index);
+	if (result != RENDER_RESULT_OK) return result;
+	command = GameRenderCommand(); command.type = GAME_RENDER_COMMAND_DRAW_TRIANGLES;
+	command.value1 = 1; command.value3 = 3;
+	result = product.ExecuteGameRenderCommand(command);
+	product.EndGameRigidDrawScope();
+	GameRigidDrawMetrics metrics;
+	if (result == RENDER_RESULT_OK &&
+		(product.GetGameRigidDrawMetrics(&metrics) != RENDER_RESULT_OK || metrics.capturedDraws != 1))
+		return RENDER_RESULT_FAILED;
+	return result;
+}
+
+// Never join a blocked destructor until the pin has been released. The old
+// gate inversion now produces a bounded failure instead of hanging the suite.
+template<class Cleanup>
+bool CompleteWhileOwnerPinned(Cleanup cleanup)
+{
+	std::promise<void> done;
+	std::future<void> completion = done.get_future();
+	std::thread worker;
+	bool finished;
+	{
+		NativeGameRenderOwnerScope pin;
+		worker = std::thread([&]() {
+			cleanup();
+			done.set_value();
+		});
+		finished = completion.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+	}
+	worker.join();
+	return finished;
+}
+
+int TestRigidBatchOwnerCpu()
+{
+	int result = 0;
+	enum Boundary { Begin, Display, Replace };
+	for (Boundary boundary : { Begin, Display, Replace })
+	{
+		ResetTrackedLegacyState();
+		FakeRenderControl control;
+		control.passMode = control.rigidMode = true;
+		FakeRenderDevice device(true, &control);
+		IRenderContext *context = device.immediateContext();
+		NativeW3D2 product;
+		if (product.AttachBackend(&device, context) != RENDER_RESULT_OK)
+			return result | Check(false, "rigid boundary fixture attaches the owner");
+
+		GpuHandle vertex, index;
+		InterlockedExchange(&control.failDrawOnCall, 1);
+		const bool queued = BeginPassFrame(product, false) == RENDER_RESULT_OK &&
+			QueueBarrierRigidTriangle(product, &vertex, &index) == RENDER_RESULT_OK;
+		// Close the raw frame without consuming the aggregate's failure latch.
+		// The next *owner* boundary can now retire that latch.
+		const RenderResult flushed = product.FlushGameRigidDraws();
+		const RenderResult ended = product.Renderer().EndFrame(false);
+		const bool latched = queued && flushed == RENDER_RESULT_FAILED &&
+			ended == RENDER_RESULT_FAILED && !product.Renderer().IsFrameOpen() &&
+			product.FlushGameRigidDraws() == RENDER_RESULT_FAILED;
+		result |= Check(latched, "closed frame retains a failed singleton draw");
+		if (latched)
+		{
+			RenderResult rejected = RENDER_RESULT_OK;
+			std::thread worker([&]() {
+				if (boundary == Begin) rejected = BeginPassFrame(product, false);
+				else if (boundary == Display) rejected = product.BeginGameDisplayIteration();
+				else rejected = product.ReplaceBackendContext(context);
+			});
+			worker.join();
+			result |= Check(rejected == RENDER_RESULT_INVALID_ARGUMENT,
+				"foreign frame or context change is rejected");
+			result |= Check(product.FlushGameRigidDraws() == RENDER_RESULT_FAILED,
+				boundary == Begin ? "foreign Begin preserves the rigid failure" :
+				boundary == Display ? "foreign display preserves the rigid failure" :
+				"foreign context replacement preserves the rigid failure");
+			result |= Check(product.BeginGameDisplayIteration() == RENDER_RESULT_OK &&
+				product.FlushGameRigidDraws() == RENDER_RESULT_OK &&
+				ReadCount(&control.drawCalls) == 1 && ReadCount(&control.presentCalls) == 0,
+				"owner retires the failure without replay or presentation");
+		}
+		if (vertex.isValid()) result |= Check(product.Resources().Destroy(vertex), "release boundary vertex");
+		if (index.isValid()) result |= Check(product.Resources().Destroy(index), "release boundary index");
+		result |= Check(product.Shutdown() == RENDER_RESULT_OK && device.LiveCount() == 0,
+			"rigid boundary fixture releases its resources");
+	}
+	ResetTrackedLegacyState();
+	return result;
+}
+
+int TestRigidUnlockFailureCpu()
+{
+	// Use the synchronous backend so the draw fails inside the first Unlock.
+	ResetTrackedLegacyState();
+	FakeRenderControl control;
+	control.passMode = control.rigidMode = true;
+	FakeRenderDevice device(true, &control);
+	NativeW3D2 product;
+	if (product.AttachBackend(&device, device.immediateContext()) != RENDER_RESULT_OK)
+		return Check(false, "rigid unlock fixture attaches the game owner");
+
+	DX8VertexBufferClass *vb = NEW_REF(DX8VertexBufferClass,(
+		DX8_FVF_XYZ, 3, DX8VertexBufferClass::USAGE_DYNAMIC));
+	DX8IndexBufferClass *ib = NEW_REF(DX8IndexBufferClass,(3, DX8IndexBufferClass::USAGE_DYNAMIC));
+	GpuHandle oldVertex, oldIndex, drawVertex, drawIndex;
+	void *vertexBytes = 0, *indexBytes = 0;
+	int result = Check(vb && ib && vb->Acquire_Native_Vertex_Buffer(&oldVertex) &&
+		ib->Acquire_Native_Index_Buffer(&oldIndex) && BeginPassFrame(product, false) == RENDER_RESULT_OK &&
+		vb->Lock_Buffer(0, 0, NATIVE_BUFFER_LOCK_DISCARD, &vertexBytes) && vertexBytes &&
+		ib->Lock_Buffer(0, 0, 0, &indexBytes) && indexBytes,
+		"dynamic vertex and index buffers hold simultaneous locks");
+	if (result == 0)
+	{
+		std::memset(vertexBytes, 0x31, 9 * sizeof(float));
+		std::memset(indexBytes, 0x42, 3 * sizeof(unsigned short));
+		// Capture uses independent geometry while both staging spans are live.
+		result |= Check(QueueBarrierRigidTriangle(product, &drawVertex, &drawIndex) == RENDER_RESULT_OK &&
+			ReadCount(&control.drawCalls) == 0, "rigid draw waits for the unlock barrier");
+		InterlockedExchange(&control.failDrawOnCall, 1);
+		const bool vertexPublished = vb->Unlock_Buffer();
+		const bool indexPublished = ib->Unlock_Buffer();
+		result |= Check(!vertexPublished && !indexPublished && !vb->Is_Valid() && !ib->Is_Valid() &&
+			ReadCount(&control.drawCalls) == 1 && ReadCount(&control.updateCalls) == 0,
+			"fresh and latched rigid failures both abort publication without replay");
+		result |= Check(ResetGameRenderFrameResources(true) == RENDER_RESULT_FAILED &&
+			product.FlushGameSortedTriangles() == RENDER_RESULT_FAILED,
+			"an open frame cannot reset away the rigid failure");
+		GameRenderCommand end = {};
+		end.type = GAME_RENDER_COMMAND_END_RENDER;
+		end.value0 = 1;
+		result |= Check(product.ExecuteGameRenderCommand(end) == RENDER_RESULT_FAILED &&
+			!product.Renderer().IsFrameOpen() && ReadCount(&control.endCalls) == 1 &&
+			ReadCount(&control.presentCalls) == 0, "failed End closes once without presenting");
+		GameRenderCommand invalidate = {};
+		invalidate.type = GAME_RENDER_COMMAND_INVALIDATE_RENDER_STATE_CACHE;
+		result |= Check(product.ExecuteGameRenderCommand(invalidate) == RENDER_RESULT_OK,
+			"WW3D can invalidate the state cache after reporting the failed frame");
+
+		// WW3D::Begin_Render runs TextureLoader::Update before the allocator reset.
+		NativeW3DTextureOwner texture;
+		NativeW3DTextureCandidate candidate;
+		TextureDescriptor descriptor;
+		descriptor.width = descriptor.height = 4;
+		descriptor.format = RENDER_FORMAT_R8G8B8A8_UNORM;
+		descriptor.binding = RENDER_TEXTURE_SHADER_RESOURCE;
+		descriptor.usage = RENDER_USAGE_DEFAULT;
+		unsigned char pixels[64] = {};
+		TextureSubresourceData data;
+		data.data = pixels; data.rowPitch = 16; data.slicePitch = sizeof(pixels);
+		result |= Check(texture.CreateCandidate(descriptor, &data, 1, &candidate) == RENDER_RESULT_OK &&
+			texture.PublishCandidate(&candidate, 0) == RENDER_RESULT_OK,
+			"the next texture load can publish before the display boundary");
+		result |= Check(ResetGameRenderFrameResources(true) == RENDER_RESULT_OK &&
+			product.BeginGameDisplayIteration() == RENDER_RESULT_OK &&
+			BeginPassFrame(product, false) == RENDER_RESULT_OK, "next frame resets before display admission");
+
+		const auto recover = [](auto *buffer) {
+			void *bytes = 0;
+			return !buffer->Lock_Buffer(0, 0, 0, &bytes) && !bytes &&
+				buffer->Lock_Buffer(0, 0, NATIVE_BUFFER_LOCK_DISCARD, &bytes) && bytes &&
+				buffer->Unlock_Buffer() && buffer->Is_Valid();
+		};
+		GpuHandle newVertex, newIndex;
+		result |= Check(recover(vb) && vb->Acquire_Native_Vertex_Buffer(12, 0, 0, 3, &newVertex) &&
+			newVertex != oldVertex, "vertex unlock failure rejects preserve and recovers by discard");
+		result |= Check(recover(ib) && ib->Acquire_Native_Index_Buffer(0, 0, 3, &newIndex) &&
+			newIndex != oldIndex, "index unlock failure rejects preserve and recovers by discard");
+		result |= Check(ReadCount(&control.drawCalls) == 1 && ReadCount(&control.updateCalls) == 2,
+			"only the two replacement uploads reach the backend");
+		GameRenderCommand draw = {};
+		draw.type = GAME_RENDER_COMMAND_DRAW_TRIANGLES;
+		draw.value1 = 1; draw.value3 = 3;
+		const RenderResult drawn = product.ExecuteGameRenderCommand(draw);
+		const RenderResult ended = product.ExecuteGameRenderCommand(end);
+		result |= Check(drawn == RENDER_RESULT_OK && ended == RENDER_RESULT_OK &&
+			ReadCount(&control.drawCalls) == 2 && control.draws.size() == 1 &&
+			ReadCount(&control.presentCalls) == 1, "only the new draw completes and presents");
+	}
+	REF_PTR_RELEASE(vb);
+	REF_PTR_RELEASE(ib);
+	if (drawVertex.isValid()) result |= Check(product.Resources().Destroy(drawVertex), "release rigid vertex");
+	if (drawIndex.isValid()) result |= Check(product.Resources().Destroy(drawIndex), "release rigid index");
+	result |= Check(product.Shutdown() == RENDER_RESULT_OK && device.LiveCount() == 0,
+		"rigid unlock recovery leaves no live buffers");
+	ResetTrackedLegacyState();
+	return result;
+}
+
+int TestLastFrameTicketShutdown()
+{
+	int result = 0;
+	for (bool keepLive : { false, true })
+	{
+		FakeRenderDevice device;
+		NativeW3D2 product;
+		if (product.AttachBackend(&device, device.immediateContext()) != RENDER_RESULT_OK)
+			return result | Check(false, "shutdown ticket fixture attaches the backend");
+		BufferDescriptor descriptor;
+		descriptor.byteCount = 96;
+		descriptor.stride = 32;
+		descriptor.binding = RENDER_BUFFER_VERTEX;
+		descriptor.usage = RENDER_USAGE_DEFAULT;
+		std::unique_ptr<NativeW3DBufferOwner> queued(new NativeW3DBufferOwner);
+		std::unique_ptr<NativeW3DBufferOwner> live(new NativeW3DBufferOwner);
+		GpuHandle transferred, retained;
+		result |= Check(queued->Create(descriptor) == RENDER_RESULT_OK &&
+			queued->AcquireVertexBinding(&transferred) == RENDER_RESULT_OK &&
+			(!keepLive || (live->Create(descriptor) == RENDER_RESULT_OK &&
+				live->AcquireVertexBinding(&retained) == RENDER_RESULT_OK)),
+			"shutdown fixture owns each distinct ticket");
+		result |= Check(CompleteWhileOwnerPinned([&]() { queued.reset(); }) &&
+			product.Renderer().PendingCleanup() == 1 && device.DestroyCount() == 0,
+			"ticket arrives without another frame or explicit cleanup drain");
+		const RenderResult shutdown = product.Shutdown();
+		result |= Check(shutdown == (keepLive ? RENDER_RESULT_FAILED : RENDER_RESULT_OK) &&
+			device.DestroyCount() == 1 && device.lastDestroyed == transferred &&
+			product.Renderer().PendingCleanup() == 0,
+			"shutdown drains the accepted ticket but never consumes an external one");
+		if (keepLive)
+		{
+			result |= Check(product.Resources().IsValid(retained) && device.LiveCount() == 1,
+				"live ticket keeps its exact backend resource after shutdown refusal");
+			live.reset();
+			result |= Check(product.Shutdown() == RENDER_RESULT_OK &&
+				device.DestroyCount() == 2 && device.lastDestroyed == retained,
+				"shutdown retry succeeds after the remaining owner releases its ticket");
+		}
+		result |= Check(device.LiveCount() == 0 && device.isOperational(),
+			"borrowed shutdown preserves the backend without leaking handles");
+	}
+	return result;
+}
+
+int TestPinnedResourceRetirementCpu()
+{
+	const int shutdownResult = TestLastFrameTicketShutdown();
+	int result = shutdownResult | Check(CompleteWhileOwnerPinned([]() {
+		NativeW3DTextureCandidate emptyCandidate;
+		NativeW3DTextureOwner emptyTexture;
+		NativeW3DBufferOwner emptyBuffer;
+	}), "empty facades can die while a command holds the owner pin");
+
+	enum Resource { Candidate, Publication, VertexBuffer };
+	for (Resource kind : { Candidate, Publication, VertexBuffer })
+	for (bool foreign : { false, true })
+	{
+		// Each fresh aggregate starts with empty texture handles. SET_TEXTURE
+		// also updates a process-wide presence mask, which pipeline seeding
+		// alone does not clear between these independent fixtures.
+		ResetTrackedLegacyState();
+		FakeRenderControl control;
+		control.passMode = control.rigidMode = true;
+		FakeRenderDevice device(true, &control);
+		NativeW3D2 product;
+		if (product.AttachBackend(&device, device.immediateContext()) != RENDER_RESULT_OK)
+			return result | Check(false, "retirement fixture attaches a synchronous backend");
+
+		std::unique_ptr<NativeW3DBufferOwner> buffer;
+		std::unique_ptr<NativeW3DTextureCandidate> candidate;
+		std::unique_ptr<NativeW3DTextureOwner> texture;
+		GpuHandle vertex, index, watched;
+		if (kind == VertexBuffer)
+		{
+			buffer.reset(new NativeW3DBufferOwner);
+			BufferDescriptor descriptor;
+			descriptor.byteCount = 3 * 32;
+			descriptor.stride = 32;
+			descriptor.binding = RENDER_BUFFER_VERTEX;
+			descriptor.usage = RENDER_USAGE_DEFAULT;
+			result |= Check(buffer->Create(descriptor) == RENDER_RESULT_OK &&
+				buffer->AcquireVertexBinding(&vertex) == RENDER_RESULT_OK,
+				"capture uses the initialized ticket-owned vertex buffer");
+			watched = vertex;
+		}
+		else
+		{
+			texture.reset(new NativeW3DTextureOwner);
+			candidate.reset(new NativeW3DTextureCandidate);
+			TextureDescriptor descriptor;
+			descriptor.width = descriptor.height = 4;
+			descriptor.format = RENDER_FORMAT_R8G8B8A8_UNORM;
+			descriptor.binding = RENDER_TEXTURE_SHADER_RESOURCE;
+			descriptor.usage = RENDER_USAGE_DEFAULT;
+			unsigned char pixels[64] = {};
+			TextureSubresourceData data;
+			data.data = pixels; data.rowPitch = 16; data.slicePitch = sizeof(pixels);
+			result |= Check(texture->CreateCandidate(descriptor, &data, 1,
+				candidate.get()) == RENDER_RESULT_OK, "retirement owns a typed candidate");
+			watched = candidate->Handle().resource;
+			if (kind == Publication)
+				result |= Check(texture->PublishCandidate(candidate.get(), 0) == RENDER_RESULT_OK,
+					"retirement transfers the exact ticket to a publication");
+		}
+
+		result |= Check(BeginPassFrame(product, false) == RENDER_RESULT_OK,
+			"retirement opens the actual game frame");
+		if (kind != VertexBuffer)
+		{
+			GameRenderCommand bind = {};
+			bind.type = GAME_RENDER_COMMAND_SET_TEXTURE;
+			bind.resource0.index = watched.index();
+			bind.resource0.generation = watched.generation();
+			result |= Check(product.ExecuteGameRenderCommand(bind) == RENDER_RESULT_OK,
+				"pending draw samples the ticket-owned texture");
+		}
+		result |= Check(QueueBarrierRigidTriangle(product, &vertex, &index) == RENDER_RESULT_OK &&
+			ReadCount(&control.drawCalls) == 0 && product.Resources().IsValid(watched),
+			"one accepted rigid draw is still pending when destruction starts");
+		LegacyLogicalState tracked;
+		result |= Check(GetTrackedLegacyLogicalState(&tracked) &&
+			tracked.texturePresenceMask == (kind == VertexBuffer ? 0U : 1U),
+			"tracked texture presence agrees with this fixture's stage-zero binding");
+		const unsigned int before = device.DestroyCount();
+		const auto retire = [&]() {
+			if (kind == VertexBuffer) buffer.reset();
+			else if (kind == Publication) texture.reset();
+			else candidate.reset();
+		};
+		if (foreign)
+		{
+			result |= Check(CompleteWhileOwnerPinned(retire) &&
+				product.Renderer().PendingCleanup() == 1 && product.Resources().IsValid(watched) &&
+				device.DestroyCount() == before && ReadCount(&control.drawCalls) == 0,
+				"foreign destructor transfers exactly one ticket without waiting or rendering");
+			unsigned int drained = 0;
+			result |= Check(product.DrainResourceCleanup(0, &drained) == RENDER_RESULT_OK &&
+				drained == 1, "owner drains the transferred ticket after its draw barrier");
+		}
+		else
+		{
+			// Exercise the blocking producer barrier under a foreign query pin.
+			// A try-lock shortcut would skip submission and retire a live input.
+			std::promise<void> pinned;
+			std::future<void> ready = pinned.get_future();
+			std::thread query([&]() {
+				NativeGameRenderOwnerScope pin;
+				pinned.set_value();
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			});
+			result |= Check(ready.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+				"foreign query pins the published game owner");
+			retire();
+			query.join();
+		}
+		result |= Check(device.DestroyCount() == before + 1 && device.lastDestroyed == watched &&
+			device.drawsAtDestroy == 1 && ReadCount(&control.drawCalls) == 1 &&
+			!product.Resources().IsValid(watched) && product.Renderer().PendingCleanup() == 0,
+			"the pending draw executes before exact synchronous or queued retirement");
+		// A failed submission must not short-circuit the remaining teardown.
+		const RenderResult ended = EndHiddenPass(product);
+		const bool vertexReleased = kind == VertexBuffer || product.Resources().Destroy(vertex);
+		const bool indexReleased = product.Resources().Destroy(index);
+		const RenderResult shutdown = product.Shutdown();
+		result |= Check(ended == RENDER_RESULT_OK && vertexReleased && indexReleased &&
+			shutdown == RENDER_RESULT_OK && device.LiveCount() == 0 &&
+			ReadCount(&control.drawCalls) == 1,
+			"retirement leaves no stranded ticket or duplicate submission");
+	}
+	ResetTrackedLegacyState();
+	return result;
+}
+
+int TestClosedFrameTextureBarriersCpu()
+{
+	int result = 0;
+	for (unsigned int mode = 0; mode < 3; ++mode)
+	for (unsigned int fault = 0; fault < 3; ++fault)
+	{
+		// Borrowed draws execute synchronously; only threaded End has a deferred failure.
+		if (mode == 0 && fault == 1) continue;
+		FakeRenderControl control; control.passMode = true;
+		ThreadedRenderOptions options; options.serial = mode == 1;
+		IRenderDevice *device = mode == 0 ? new FakeRenderDevice(false, &control) :
+			CreateThreadedRenderDevice(CreateThreadedFakeRenderDevice, &control, options);
+		if (!device) return result | Check(false, "closed barrier mock allocation");
+		RenderDeviceParameters parameters;
+		parameters.backend = RENDER_BACKEND_D3D11;
+		parameters.window = reinterpret_cast<void *>(1); parameters.width = parameters.height = 4;
+		if (device->initialize(parameters) != RENDER_RESULT_OK)
+		{ delete device; return result | Check(false, "closed barrier mock initialization"); }
+		ScopedPassDevice deviceLifetime(device);
+		NativeW3D2 product;
+		result |= Check(product.AttachBackend(device, device->immediateContext()) == RENDER_RESULT_OK,
+			"closed barrier attaches actual Native2 owner");
+		NativeW3DTextureOwner texture;
+		TextureDescriptor descriptor; descriptor.width = descriptor.height = 4;
+		descriptor.format = RENDER_FORMAT_R8G8B8A8_UNORM;
+		descriptor.binding = RENDER_TEXTURE_SHADER_RESOURCE; descriptor.usage = RENDER_USAGE_DEFAULT;
+		unsigned char pixels[64] = {};
+		TextureSubresourceData data; data.data = pixels; data.rowPitch = 16; data.slicePitch = sizeof(pixels);
+		NativeW3DTextureCandidate candidate; NativeW3DTextureHandle handle;
+		result |= Check(texture.CreateCandidate(descriptor, &data, 1, &candidate) == RENDER_RESULT_OK &&
+			texture.PublishCandidate(&candidate, 0) == RENDER_RESULT_OK &&
+			texture.AcquireForSampling(&handle, 0) == RENDER_RESULT_OK &&
+			BeginPassFrame(product, false) == RENDER_RESULT_OK,
+			"closed barrier creates owned texture before pending frame work");
+		NativeW3DTextureDescription before, after;
+		result |= Check(product.Resources().DescribeTexture(handle.resource, &before) == RENDER_RESULT_OK,
+			"closed barrier snapshots exact authority");
+		if (fault == 1) InterlockedExchange(&control.failDraw, 1);
+		const RenderResult queued = QueuePassTriangle(product, 601, 1, handle.resource);
+		const RenderResult flushed = product.FlushGameSortedTriangles();
+		const RenderResult ended = product.Renderer().EndFrame(false);
+		// Serial submit waits for its owner and returns the failed draw result;
+		// parallel submit admits the frame and leaves that result for the drain.
+		const RenderResult sealed = ended == RENDER_RESULT_OK ?
+			product.Renderer().FinalizeEndedFrame(false) : ended;
+		const RenderResult expectedSeal = mode == 1 && fault == 1 ? RENDER_RESULT_FAILED : RENDER_RESULT_OK;
+		if (queued != RENDER_RESULT_OK || flushed != RENDER_RESULT_OK || ended != RENDER_RESULT_OK || sealed != expectedSeal)
+			std::fprintf(stderr, "CLOSED_TEXTURE_SETUP mode=%u fault=%u queue=%d flush=%d end=%d seal=%d expected_seal=%d\n",
+				mode, fault, queued, flushed, ended, sealed, expectedSeal);
+		result |= Check(queued == RENDER_RESULT_OK && flushed == RENDER_RESULT_OK && ended == RENDER_RESULT_OK &&
+			sealed == expectedSeal && !product.Renderer().IsFrameOpen(),
+			"frame ends and seals with the exact serial/parallel failure contract");
+		if (fault == 2)
+			result |= Check(QueuePassTriangle(product, 602, 2) == RENDER_RESULT_OK,
+				"closed barrier preserves unactivated next-frame sorted admission");
+		pixels[0] = 99;
+		const RenderResult operation = texture.RefreshCpuContent(descriptor, &data, 1);
+		if (fault == 0)
+			result |= Check(operation == RENDER_RESULT_OK && ReadCount(&control.drawCalls) == 1 &&
+				ReadCount(&control.refreshCalls) == 1 && ReadCount(&control.refreshObservedDraws) == 1,
+				"closed healthy refresh waits for the previous draw before backend mutation in every lane");
+		else
+		{
+			// Pending sorted admission rejects without execution. Explicitly drain
+			// only after that operation, so all backend observations are synchronized.
+			if (fault == 2 && mode != 0)
+				result |= Check(product.Renderer().DrainThreaded() == RENDER_RESULT_OK,
+					"pending admission observation fences only previously ended frame");
+			result |= Check(operation == (fault == 1 ? RENDER_RESULT_FAILED : RENDER_RESULT_INVALID_ARGUMENT) &&
+				ReadCount(&control.drawCalls) == 1 && ReadCount(&control.refreshCalls) == 0 &&
+				product.Resources().DescribeTexture(handle.resource, &after) == RENDER_RESULT_OK &&
+				after.authority == before.authority && after.authorityEpoch == before.authorityEpoch,
+				"closed failed draw or inactive sorted admission forbids CPU mutation and preserves authority");
+			if (fault == 2)
+				result |= Check(BeginPassFrame(product, false) == RENDER_RESULT_OK &&
+					product.FlushGameSortedTriangles() == RENDER_RESULT_OK && EndHiddenPass(product) == RENDER_RESULT_OK &&
+					ReadCount(&control.drawCalls) == 2 && control.draws.back().shaderBits == 602,
+					"closed admission remains owned and activates exactly once at matching healthy Begin");
+		}
+		InterlockedExchange(&control.failDraw, 0);
+		if (fault == 1)
+		{
+			// A command-only draw failure is scoped to its ended owner frame. The
+			// next ordinary Begin resets that frame result; no recovery/rebind API
+			// or producer failure reset is needed for a still-operational device.
+			const RenderResult resumedBegin = BeginPassFrame(product, false);
+			const RenderResult resumedQueue = resumedBegin == RENDER_RESULT_OK ?
+				QueuePassTriangle(product, 603, 3, handle.resource) : resumedBegin;
+			const RenderResult refreshed = resumedQueue == RENDER_RESULT_OK ?
+				texture.RefreshCpuContent(descriptor, &data, 1) : resumedQueue;
+			// Refresh admits OP_REFRESH_TEXTURE asynchronously in this open CPU
+			// texture frame. Fence device work before inspecting backend counters.
+			const RenderResult refreshedFence = refreshed == RENDER_RESULT_OK ?
+				DrainThreadedRenderDevice(device) : refreshed;
+			if (resumedBegin != RENDER_RESULT_OK || resumedQueue != RENDER_RESULT_OK ||
+				refreshed != RENDER_RESULT_OK || refreshedFence != RENDER_RESULT_OK ||
+				ReadCount(&control.drawCalls) != 2 || ReadCount(&control.refreshCalls) != 1)
+				std::fprintf(stderr, "CLOSED_TEXTURE_RESUME mode=%u begin=%d queue=%d refresh=%d fence=%d draws=%ld refreshes=%ld observed=%ld\n",
+					mode, resumedBegin, resumedQueue, refreshed, refreshedFence,
+					ReadCount(&control.drawCalls), ReadCount(&control.refreshCalls), ReadCount(&control.refreshObservedDraws));
+			result |= Check(resumedBegin == RENDER_RESULT_OK && resumedQueue == RENDER_RESULT_OK &&
+				refreshed == RENDER_RESULT_OK && refreshedFence == RENDER_RESULT_OK &&
+				ReadCount(&control.drawCalls) == 2 && ReadCount(&control.refreshCalls) == 1 &&
+				ReadCount(&control.refreshObservedDraws) == 2,
+				"next valid frame resumes refresh after closed draw failure with prior draw completion");
+			result |= Check(QueuePassTriangle(product, 604, 4, handle.resource) == RENDER_RESULT_OK &&
+				EndHiddenPass(product) == RENDER_RESULT_OK && ReadCount(&control.drawCalls) == 3 &&
+				control.draws.back().shaderBits == 604 &&
+				product.Resources().DescribeTexture(handle.resource, &after) == RENDER_RESULT_OK &&
+				after.authority == NATIVE_W3D_CONTENT_CPU && after.authorityEpoch > before.authorityEpoch,
+				"resumed frame publishes fresh CPU authority and completes the final sampling draw");
+		}
+		result |= Check(texture.Reset() == RENDER_RESULT_OK && product.Shutdown() == RENDER_RESULT_OK,
+			"closed barrier fixture releases allocation and owner after completion");
+	}
+	return result;
+}
+
+int TestSortedTextureBarriersCpu()
+{
+	int result = TestClosedFrameTextureBarriersCpu();
+	for (unsigned int mode = 0; mode < 3; ++mode)
+	for (unsigned int route = 0; route < 3; ++route)
+	for (unsigned int fault = 0; fault < 6; ++fault)
+	{
+		// Keep null-output rejection separate from the non-null destination gate.
+		if (fault == 3 && route != 1) continue;
+		// Preserve the original 30 cases; add direct immutable/size rejections.
+		if (fault >= 4 && route != 0) continue;
+		FakeRenderControl control;
+		control.passMode = true;
+		control.rigidMode = fault >= 2;
+		ThreadedRenderOptions options;
+		options.serial = mode == 1;
+		IRenderDevice *device = mode == 0 ? new FakeRenderDevice(false, &control) :
+			CreateThreadedRenderDevice(CreateThreadedFakeRenderDevice, &control, options);
+		if (!device) return result | Check(false, "texture barrier mock allocation");
+		RenderDeviceParameters parameters;
+		parameters.backend = RENDER_BACKEND_D3D11;
+		parameters.window = reinterpret_cast<void *>(1);
+		parameters.width = parameters.height = 4;
+		if (device->initialize(parameters) != RENDER_RESULT_OK)
+		{
+			delete device;
+			return result | Check(false, "texture barrier mock initialization");
+		}
+		ScopedPassDevice deviceLifetime(device);
+		NativeW3D2 product;
+		result |= Check(product.AttachBackend(device, device->immediateContext()) == RENDER_RESULT_OK,
+			"texture barrier attaches actual Native2 owner");
+		NativeW3DTextureOwner texture, invalidDestination;
+		NativeW3DTextureHandle invalidHandle;
+		NativeW3DTextureDescription invalidBefore, invalidAfter;
+		TextureDescriptor descriptor;
+		descriptor.width = descriptor.height = 4;
+		descriptor.format = RENDER_FORMAT_R8G8B8A8_UNORM;
+		descriptor.binding = RENDER_TEXTURE_SHADER_RESOURCE;
+		descriptor.usage = RENDER_USAGE_DEFAULT;
+		unsigned char pixels[64] = {};
+		TextureSubresourceData data;
+		data.data = pixels; data.rowPitch = 16; data.slicePitch = sizeof(pixels);
+		NativeW3DTextureCandidate candidate;
+		NativeW3DTextureHandle handle;
+		result |= Check(texture.CreateCandidate(descriptor, &data, 1, &candidate) == RENDER_RESULT_OK &&
+			texture.PublishCandidate(&candidate, 0) == RENDER_RESULT_OK &&
+			texture.AcquireForSampling(&handle, 0) == RENDER_RESULT_OK &&
+			BeginPassFrame(product, false) == RENDER_RESULT_OK,
+			"texture barrier creates typed resource and opens actual production frame");
+		NativeW3DGpuContentLease lease;
+		if (route != 2)
+		{
+			result |= Check(product.Resources().CopyActiveColorTargetToTexture(handle.resource, &lease) == RENDER_RESULT_OK && lease.isValid(),
+				"copy rejection fixture starts with an actual valid stale lease");
+			InterlockedExchange(&control.copyCalls, 0);
+		}
+		if (fault == 3 || fault == 4)
+		{
+			// Shape and source compatibility are valid, but immutable content is
+			// rejected by the actual resource destination validator. Seed the
+			// non-null output with the compatible texture's real old GPU lease.
+			TextureDescriptor immutable = descriptor;
+			immutable.usage = RENDER_USAGE_IMMUTABLE;
+			NativeW3DTextureCandidate invalidCandidate;
+			result |= Check(invalidDestination.CreateCandidate(immutable, &data, 1, &invalidCandidate) == RENDER_RESULT_OK &&
+				invalidDestination.PublishCandidate(&invalidCandidate, 0) == RENDER_RESULT_OK &&
+				invalidDestination.AcquireForSampling(&invalidHandle, 0) == RENDER_RESULT_OK &&
+				product.Resources().ValidateTextureCopy(invalidHandle.resource) == RENDER_RESULT_UNSUPPORTED &&
+				product.Resources().DescribeTexture(invalidHandle.resource, &invalidBefore) == RENDER_RESULT_OK && lease.isValid(),
+				"non-null typed-copy fixture reaches actual immutable destination preflight with valid stale lease");
+		}
+		result |= Check(QueuePassTriangle(product, 501, 1, route == 2 ? handle.resource : GpuHandle()) == RENDER_RESULT_OK,
+			"texture barrier retains queued draw until the mutation boundary");
+		GpuHandle rigidVertex, rigidIndex;
+		if (fault >= 2)
+		{
+			const RenderResult rigidSetup = QueueBarrierRigidTriangle(product, &rigidVertex, &rigidIndex);
+			if (rigidSetup != RENDER_RESULT_OK || ReadCount(&control.drawCalls) != 0)
+				std::fprintf(stderr, "TEXTURE_RIGID_SETUP mode=%u route=%u fault=%u result=%d draws=%ld\n",
+					mode, route, fault, rigidSetup, ReadCount(&control.drawCalls));
+			result |= Check(rigidSetup == RENDER_RESULT_OK && ReadCount(&control.drawCalls) == 0,
+				"invalid-preflight fixture owns pending rigid and sorted work without backend draws");
+		}
+		NativeW3DTextureDescription before, after;
+		result |= Check(product.Resources().DescribeTexture(handle.resource, &before) == RENDER_RESULT_OK,
+			"texture barrier snapshots authority before mutation");
+		if (fault == 1) InterlockedExchange(&control.failDraw, 1);
+		RenderResult operation;
+		if (route == 0)
+		{
+			GameRenderCommand command = {};
+			command.type = GAME_RENDER_COMMAND_COPY_ACTIVE_TARGET_TO_TEXTURE;
+			const GpuHandle destination = fault == 4 ? invalidHandle.resource : handle.resource;
+			command.resource0.index = destination.index();
+			command.resource0.generation = destination.generation() + (fault == 2 ? 1 : 0);
+			command.output = &lease;
+			command.outputBytes = fault == 5 ? sizeof(lease) - 1 : sizeof(lease);
+			operation = product.ExecuteGameRenderCommand(command);
+		}
+		else if (route == 1)
+			operation = fault == 3 ? invalidDestination.CopyActiveColorTarget(&lease) :
+				texture.CopyActiveColorTarget(fault == 2 ? 0 : &lease);
+		else
+		{
+			TextureSubresourceData requested = data;
+			if (fault == 2) requested.rowPitch = 1;
+			pixels[0] = 99;
+			operation = texture.RefreshCpuContent(descriptor, &requested, 1);
+		}
+		// Drain the device packet only, never Native2 logical batches. This
+		// catches an erroneous asynchronous eager rigid flush before observing zero
+		// draws. RecordGameFailure is latched in NativeW3DRenderer, so this device
+		// fence is healthy; EndHiddenPass must still report the facade error below.
+		if (fault >= 2 && mode != 0)
+			result |= Check(DrainThreadedRenderDevice(device) == RENDER_RESULT_OK,
+				"invalid preflight device fence completes without activating pending logical draws");
+		// All backend observations are read after an owner fence. In the invalid
+		// request case inspect BEFORE the cleanup fence can flush retained work.
+		if (fault == 0)
+		{
+			const RenderResult finished = EndHiddenPass(product);
+			result |= Check(operation == RENDER_RESULT_OK && finished == RENDER_RESULT_OK &&
+				ReadCount(&control.drawCalls) == 1 &&
+				(route == 2 ? ReadCount(&control.refreshObservedDraws) == 1 :
+				 ReadCount(&control.copyObservedDraws) == 1 && lease.isValid()),
+				"queued sorted draw executes before backend copy/refresh in borrowed, serial and parallel lanes");
+		}
+		else
+		{
+			result |= Check(operation == (fault == 1 ? RENDER_RESULT_FAILED :
+				 (fault == 3 || fault == 4) ? RENDER_RESULT_UNSUPPORTED : RENDER_RESULT_INVALID_ARGUMENT) &&
+				((route == 1 && fault == 2) || fault == 5 ? lease.isValid() : !lease.isValid()) &&
+				ReadCount(&control.copyCalls) == 0 && ReadCount(&control.refreshCalls) == 0 &&
+				(fault < 2 || ReadCount(&control.drawCalls) == 0) &&
+				product.Resources().DescribeTexture(handle.resource, &after) == RENDER_RESULT_OK &&
+				after.authority == before.authority && after.authorityEpoch == before.authorityEpoch,
+				"failed barrier or invalid preflight publishes no lease or mutation; null output leaves caller lease untouched");
+			if (fault == 3 || fault == 4)
+			{
+				result |= Check(product.Resources().DescribeTexture(invalidHandle.resource, &invalidAfter) == RENDER_RESULT_OK &&
+					invalidAfter.authority == invalidBefore.authority && invalidAfter.authorityEpoch == invalidBefore.authorityEpoch &&
+					product.FlushGameSortedTriangles() == RENDER_RESULT_OK &&
+					EndHiddenPass(product) == (route == 0 ? RENDER_RESULT_UNSUPPORTED : RENDER_RESULT_OK) &&
+					ReadCount(&control.drawCalls) == 2 && ReadCount(&control.copyCalls) == 0,
+					"non-null invalid typed destination preserves authority and queued draw for normal owner cleanup in every lane");
+			}
+			else
+			{
+				InterlockedExchange(&control.failDraw, 0);
+				if (fault >= 2)
+					result |= Check(product.FlushGameSortedTriangles() == RENDER_RESULT_OK &&
+						EndHiddenPass(product) == (route == 0 ? RENDER_RESULT_INVALID_ARGUMENT : RENDER_RESULT_OK) &&
+						ReadCount(&control.drawCalls) == 2,
+						"invalid copy/refresh retains both accepted draws for ordinary cleanup");
+				else (void)EndHiddenPass(product);
+			}
+		}
+		result |= Check((!rigidVertex.isValid() || product.Resources().Destroy(rigidVertex)) &&
+			(!rigidIndex.isValid() || product.Resources().Destroy(rigidIndex)),
+			"invalid-preflight fixture releases rigid resource ownership after completion");
+		result |= Check(invalidDestination.Reset() == RENDER_RESULT_OK &&
+			texture.Reset() == RENDER_RESULT_OK && product.Shutdown() == RENDER_RESULT_OK,
+			"texture barrier releases retained allocation after isolated completion");
+	}
+	return result;
+}
+
+int TestFilterTargetRestoreCpu()
+{
+	int result = 0;
+	enum Scenario { Refused, HiddenRefused, SortedFailure, Reselected, RefusedCustom };
+	for (Scenario scenario : { Refused, HiddenRefused, SortedFailure, Reselected, RefusedCustom })
+	{
+		ResetTrackedLegacyState();
+		FakeRenderControl control;
+		control.passMode = true;
+		control.failDrawResult = RENDER_RESULT_OUT_OF_MEMORY;
+		FakeRenderDevice device(true, &control);
+		NativeW3D2 product;
+		TextureDescriptor descriptor;
+		descriptor.width = descriptor.height = 4;
+		descriptor.format = RENDER_FORMAT_R8G8B8A8_UNORM;
+		descriptor.binding = RENDER_TEXTURE_RENDER_TARGET | RENDER_TEXTURE_SHADER_RESOURCE;
+		descriptor.usage = RENDER_USAGE_DEFAULT;
+		RenderTargetBinding filter;
+		filter.useBackBufferColor = false;
+		filter.hasColor = true;
+		const bool sorted = scenario == SortedFailure;
+		const bool keepFilter = scenario == Reselected || scenario == RefusedCustom;
+		result |= Check(product.AttachBackend(&device, device.immediateContext()) == RENDER_RESULT_OK &&
+			product.Resources().CreateTexture(descriptor, 0, 0, &filter.color.resource) == RENDER_RESULT_OK &&
+			BeginPassFrame(product, false) == RENDER_RESULT_OK &&
+			SelectPassTarget(product, filter) == RENDER_RESULT_OK &&
+			(!sorted || QueuePassTriangle(product, 53, 1) == RENDER_RESULT_OK),
+			"filter pass opens without a rigid batch");
+
+		// A sorted draw binds its captured target and restores the context
+		// before the producer requests the default attachments.
+		const long refusal = ReadCount(&control.targetCalls) + (sorted ? 3 : 1);
+		InterlockedExchange(&control.failTargetOnCall, refusal);
+		if (sorted) InterlockedExchange(&control.failDrawOnCall, 1);
+		const RenderResult first = sorted ? control.failDrawResult : RENDER_RESULT_FAILED;
+		const RenderTargetBinding request = scenario == RefusedCustom ? filter : RenderTargetBinding();
+		result |= Check(SelectPassTarget(product, request) == first &&
+			ReadCount(&control.targetCalls) == refusal && product.Renderer().IsFrameOpen() &&
+			product.ActiveRenderTargetKind() == GAME_RENDER_TARGET_TEXTURE,
+			"refused binding keeps the filter target active until close and preserves the first error");
+		if (scenario == Reselected)
+			result |= Check(SelectPassTarget(product, filter) == RENDER_RESULT_OK,
+				"explicit filter reselection supersedes the refused default");
+		GameRenderCommand end = {};
+		end.type = GAME_RENDER_COMMAND_END_RENDER;
+		end.value0 = 1;
+		const long binds = ReadCount(&control.targetCalls);
+		const RenderResult closed = scenario == HiddenRefused ? EndHiddenPass(product) :
+			product.ExecuteGameRenderCommand(end);
+		result |= Check(closed == first && !product.Renderer().IsFrameOpen() &&
+			ReadCount(&control.endCalls) == 1 && ReadCount(&control.presentCalls) == 0 &&
+			ReadCount(&control.targetCalls) == binds && control.draws.empty(),
+			"filter failure closes once without presenting, rebinding or retrying draws");
+		result |= Check(product.ActiveRenderTargetKind() ==
+			(keepFilter ? GAME_RENDER_TARGET_TEXTURE : GAME_RENDER_TARGET_BACK_BUFFER),
+			"closed filter frame adopts the latest requested target");
+		if (sorted)
+			result |= Check(!product.Resources().Destroy(filter.color.resource),
+				"retained sorted filter pass keeps the old target pinned");
+		result |= Check(BeginPassFrame(product, true) == RENDER_RESULT_OK &&
+			ReadCount(&control.targetCalls) > binds && control.clears.size() == 1 &&
+			control.clears[0].target.useBackBufferDepth &&
+			(keepFilter ? control.clears[0].target.color.resource == filter.color.resource :
+				control.clears[0].target.useBackBufferColor),
+			"next Begin binds and clears the latest requested target");
+		if (sorted)
+			result |= Check(control.drawsBeforeClear == 1 && control.draws.size() == 1 &&
+				IsPassDraw(control.draws[0], 53, filter.color.resource, RenderViewport(0, 0, 4, 4, 0, 1)) &&
+				product.Resources().Destroy(filter.color.resource),
+				"failed sorted filter draw replays once on its original texture before clear");
+		result |= Check(EndHiddenPass(product) == RENDER_RESULT_OK &&
+			product.Shutdown() == RENDER_RESULT_OK && device.LiveCount() == 0,
+			"filter recovery releases all resources");
+	}
+	ResetTrackedLegacyState();
+	return result;
+}
+
+int TestRigidTargetRestoreCpu()
+{
+	int result = 0;
+	enum Repair { Direct, Retry, AfterCancel };
+	for (Repair repair : { Direct, Retry, AfterCancel })
+	{
+		const bool retained = repair != Direct;
+		ResetTrackedLegacyState();
+		FakeRenderControl control;
+		control.passMode = control.rigidMode = true;
+		control.failDrawResult = RENDER_RESULT_OUT_OF_MEMORY;
+		FakeRenderDevice device(true, &control);
+		NativeW3D2 product;
+		TextureDescriptor descriptor;
+		descriptor.width = descriptor.height = 4;
+		descriptor.format = RENDER_FORMAT_R8G8B8A8_UNORM;
+		descriptor.binding = RENDER_TEXTURE_RENDER_TARGET | RENDER_TEXTURE_SHADER_RESOURCE;
+		descriptor.usage = RENDER_USAGE_DEFAULT;
+		GpuHandle vertex, index;
+		RenderTargetBinding custom;
+		custom.useBackBufferColor = false;
+		custom.hasColor = true;
+		const RenderViewport viewport(0, 0, 4, 4, 0, 1);
+		result |= Check(product.AttachBackend(&device, device.immediateContext()) == RENDER_RESULT_OK &&
+			product.Resources().CreateTexture(descriptor, 0, 0, &custom.color.resource) == RENDER_RESULT_OK &&
+			BeginPassFrame(product, false) == RENDER_RESULT_OK &&
+			SelectPassTarget(product, custom) == RENDER_RESULT_OK &&
+			product.ActiveRenderTargetKind() == GAME_RENDER_TARGET_TEXTURE &&
+			(!retained || QueuePassTriangle(product, 51, 1) == RENDER_RESULT_OK) &&
+			QueueBarrierRigidTriangle(product, &vertex, &index) == RENDER_RESULT_OK &&
+			ReadCount(&control.drawCalls) == 0, "custom pass holds an eligible rigid singleton");
+
+		InterlockedExchange(&control.failDrawOnCall, 1);
+		if (retained)
+		{
+			// A separate backend refusal must not commit the restore or replace
+			// the first draw error. Retry only the binding with the latch set.
+			const long calls = ReadCount(&control.targetCalls);
+			InterlockedExchange(&control.failTargetOnCall, calls + 1);
+			result |= Check(SelectPassTarget(product, RenderTargetBinding()) == control.failDrawResult &&
+				ReadCount(&control.targetCalls) == calls + 1 &&
+				product.ActiveRenderTargetKind() == GAME_RENDER_TARGET_TEXTURE,
+				"rejected default binding preserves the original rigid error and target");
+		}
+		if (repair != AfterCancel)
+		{
+			const long before = ReadCount(&control.targetCalls);
+			result |= Check(SelectPassTarget(product, RenderTargetBinding()) == control.failDrawResult &&
+				ReadCount(&control.targetCalls) == before + 1 &&
+				product.ActiveRenderTargetKind() == GAME_RENDER_TARGET_BACK_BUFFER,
+				"failed rigid draw still restores the default target before End");
+		}
+		const long restored = ReadCount(&control.targetCalls);
+		result |= Check(SelectPassTarget(product, custom) == control.failDrawResult &&
+			ReadCount(&control.targetCalls) == restored && ReadCount(&control.drawCalls) == 1 &&
+			control.draws.empty(), "failed frame rejects custom output without retrying draws");
+		result |= Check(product.Resources().Destroy(custom.color.resource) == !retained,
+			"only a retained sorted pass keeps the old target pinned");
+		GameRenderCommand end = {};
+		end.type = GAME_RENDER_COMMAND_END_RENDER;
+		end.value0 = 1;
+		result |= Check(product.ExecuteGameRenderCommand(end) == control.failDrawResult &&
+			!product.Renderer().IsFrameOpen() && ReadCount(&control.endCalls) == 1 &&
+			ReadCount(&control.presentCalls) == 0 && ReadCount(&control.drawCalls) == 1,
+			"target repair preserves the first error and cancels exactly once");
+		result |= Check(product.ActiveRenderTargetKind() == GAME_RENDER_TARGET_BACK_BUFFER &&
+			ReadCount(&control.targetCalls) == restored,
+			"cancel adopts a refused default restore without issuing another draw or bind");
+
+		const size_t prefix = retained ? 1 : 0;
+		result |= Check(BeginPassFrame(product, true) == RENDER_RESULT_OK &&
+			control.clears.size() == 1 && control.clears[0].target.useBackBufferColor &&
+			control.clears[0].target.useBackBufferDepth && control.drawsBeforeClear == prefix &&
+			control.draws.size() == prefix &&
+			(!retained || IsPassDraw(control.draws[0], 51, custom.color.resource, viewport)),
+			"next Begin clears the back buffer after any retained custom draw");
+		if (retained)
+			result |= Check(product.Resources().Destroy(custom.color.resource),
+				"replayed pass releases its old target");
+		if (result == 0)
+			result |= Check(QueuePassTriangle(product, 52, 2) == RENDER_RESULT_OK &&
+				EndHiddenPass(product) == RENDER_RESULT_OK && control.draws.size() == prefix + 1 &&
+				IsPassDraw(control.draws.back(), 52, GpuHandle(), viewport) &&
+				ReadCount(&control.drawCalls) == (retained ? 3 : 2),
+				"next frame draws on the back buffer without replaying the rigid singleton");
+		if (product.Renderer().IsFrameOpen()) (void)EndHiddenPass(product);
+		result |= Check(product.Resources().Destroy(vertex) && product.Resources().Destroy(index) &&
+			product.Shutdown() == RENDER_RESULT_OK && device.LiveCount() == 0,
+			"target repair releases all resources");
+		if (result != 0) break;
+	}
+	ResetTrackedLegacyState();
+	return result;
+}
+
+int TestSortedPassesAfterRigidFailureCpu()
+{
+	int result = 0;
+	enum Finish { Visible, Hidden, Texture };
+	for (Finish finish : { Visible, Hidden, Texture })
+	{
+		ResetTrackedLegacyState();
+		FakeRenderControl control;
+		control.passMode = control.rigidMode = true;
+		FakeRenderDevice device(true, &control);
+		NativeW3D2 product;
+		const RenderViewport first(0, 0, 4, 4, 0, 1), second(1, 1, 3, 3, 0, 1);
+		GpuHandle vertex, index;
+		// A viewport change splits the active work into two sorted cohorts.
+		result |= Check(product.AttachBackend(&device, device.immediateContext()) == RENDER_RESULT_OK &&
+			BeginPassFrame(product, false) == RENDER_RESULT_OK &&
+			product.SetGameViewport(first) == RENDER_RESULT_OK &&
+			QueuePassTriangle(product, 11, 1) == RENDER_RESULT_OK &&
+			QueuePassTriangle(product, 22, 2) == RENDER_RESULT_OK &&
+			product.SetGameViewport(second) == RENDER_RESULT_OK &&
+			QueuePassTriangle(product, 33, 3) == RENDER_RESULT_OK &&
+			QueueBarrierRigidTriangle(product, &vertex, &index) == RENDER_RESULT_OK &&
+			ReadCount(&control.drawCalls) == 0, "mixed frame holds sorted passes and pending rigid draw");
+		InterlockedExchange(&control.failDrawOnCall, 1);
+		if (finish == Visible)
+			result |= Check(product.FlushGameSortedTriangles() == RENDER_RESULT_FAILED,
+				"WW3D sorted flush stops at failed rigid draw");
+		GameRenderCommand end = {};
+		end.type = GAME_RENDER_COMMAND_END_RENDER;
+		end.value0 = finish == Visible;
+		const RenderResult ended = finish == Texture ? EndHiddenPass(product) : product.ExecuteGameRenderCommand(end);
+		result |= Check(ended == RENDER_RESULT_FAILED && !product.Renderer().IsFrameOpen() &&
+			ReadCount(&control.endCalls) == 1 && ReadCount(&control.presentCalls) == 0 &&
+			ReadCount(&control.drawCalls) == 1 && control.draws.empty(),
+			"mixed rigid failure closes once without replay or presentation");
+		result |= Check(QueuePassTriangle(product, 44, 4) == RENDER_RESULT_OK,
+			"closed frame admits a new sorted tail");
+		if (finish == Texture)
+		{
+			// A second failure after a partial acknowledgement must keep both old passes.
+			InterlockedExchange(&control.failDrawOnCall, 3);
+			result |= Check(BeginPassFrame(product, true) == RENDER_RESULT_FAILED &&
+				!product.Renderer().IsFrameOpen() && control.draws.size() == 1 && control.clears.empty(),
+				"partial pre-clear retry seals without clearing or activating the tail");
+		}
+		InterlockedExchange(&control.failDrawOnCall, 0);
+		result |= Check(BeginPassFrame(product, true) == RENDER_RESULT_OK &&
+			control.clears.size() == 1 && control.drawsBeforeClear == 3 && control.draws.size() == 3 &&
+			IsPassDraw(control.draws[0], 11, GpuHandle(), first) &&
+			IsPassDraw(control.draws[1], 22, GpuHandle(), first) &&
+			IsPassDraw(control.draws[2], 33, GpuHandle(), second),
+			"all active sorted passes blocked by rigid failure must finish once before the next clear");
+		result |= Check(EndHiddenPass(product) == RENDER_RESULT_OK && control.draws.size() == 4 &&
+			IsPassDraw(control.draws[3], 44, GpuHandle(), second) && ReadCount(&control.presentCalls) == 0,
+			"only the matching closed-frame tail draws after clear");
+		result |= Check(product.Resources().Destroy(vertex) && product.Resources().Destroy(index) &&
+			product.Shutdown() == RENDER_RESULT_OK && device.LiveCount() == 0,
+			"mixed failure releases rigid and sorted resources");
+		if (result != 0) break;
+	}
+	ResetTrackedLegacyState();
+	return result;
+}
+
 int TestSortedPassOwnershipCpu()
 {
-	int result = TestDeferredNativePassAdmissionsCpu();
+	int result = TestFilterTargetRestoreCpu();
+	if (result != 0) return result;
+	result = TestRigidTargetRestoreCpu();
+	if (result != 0) return result;
+	result = TestSortedPassesAfterRigidFailureCpu();
+	if (result != 0) return result;
+	result = TestDeferredNativePassAdmissionsCpu();
 	if (result != 0) return result;
 	for (unsigned int mode = 0; mode < 3; ++mode)
 	{
@@ -1254,10 +2230,12 @@ int TestSortedPassOwnershipCpu()
 			copyData.data = &copyPixels[0]; copyData.rowPitch = copyDescriptor.width * 4;
 			copyData.slicePitch = copyPixels.size();
 			NativeW3DGpuContentLease oldCopyLease;
+			NativeW3DTextureHandle seededCopyHandle;
 			const int copySetupFailed = Check(copyOwner.CreateCandidate(copyDescriptor, &copyData, 1, &copyCandidate) == RENDER_RESULT_OK &&
 				copyOwner.PublishCandidate(&copyCandidate, 0) == RENDER_RESULT_OK &&
-				copyOwner.CopyActiveColorTarget(&oldCopyLease) == RENDER_RESULT_OK && oldCopyLease.isValid(),
-				"actual typed owner seeds a valid old copy lease before sorted failure");
+				copyOwner.AcquireForSampling(&seededCopyHandle, 0) == RENDER_RESULT_OK &&
+				product.Resources().CopyActiveColorTargetToTexture(seededCopyHandle.resource, &oldCopyLease) == RENDER_RESULT_OK && oldCopyLease.isValid(),
+				"resource-only seed preserves pending cohort for typed barrier failure test");
 			result |= copySetupFailed;
 			if (copySetupFailed != 0) return result;
 			unsigned char cpuPixels[64] = {};
@@ -1451,6 +2429,11 @@ int TestThreadedResourceCompletion()
 		resources.DescribeBuffer(buffer, &bufferDescription) == RENDER_RESULT_OK &&
 		bufferDescription.authority == NATIVE_W3D_CONTENT_INVALID,
 		"pre-frame threaded partial upload completes without publishing whole authority");
+	NativeW3DBufferBinding partialBinding;
+	result |= Check(resources.QueryBufferBinding(buffer, partialBinding) &&
+		partialBinding.binding == RENDER_BUFFER_VERTEX &&
+		partialBinding.stride == bufferDescriptor.stride && !partialBinding.authorityFailure,
+		"binding accepts a partial DISCARD without acquiring its unwritten tail");
 	GpuHandle validated = GpuHandle(1, 1);
 	result |= Check(resources.AcquireVertexBufferRange(buffer,
 		sizeof(unsigned int), 0, 0, 2, &validated) == RENDER_RESULT_OK &&
@@ -1559,6 +2542,7 @@ int TestThreadedResourceCompletion()
 		resources.PublishThreadedCompletion(
 			failedBeforePartialCompletion.sequence, true) == RENDER_RESULT_OK &&
 		resources.HasBufferAuthorityFailure(buffer) &&
+		resources.QueryBufferBinding(buffer, partialBinding) && partialBinding.authorityFailure &&
 		resources.DescribeBuffer(buffer, &bufferDescription) == RENDER_RESULT_OK,
 		"failed buffer completion invalidates authority before partial recovery");
 	const unsigned int failedPartialAuthorityEpoch = bufferDescription.authorityEpoch;
@@ -1567,6 +2551,7 @@ int TestThreadedResourceCompletion()
 		resources.DescribeBuffer(buffer, &bufferDescription) == RENDER_RESULT_OK &&
 		bufferDescription.authority == NATIVE_W3D_CONTENT_INVALID &&
 		bufferDescription.authorityEpoch > failedPartialAuthorityEpoch &&
+		resources.QueryBufferBinding(buffer, partialBinding) && !partialBinding.authorityFailure &&
 		!resources.HasBufferAuthorityFailure(buffer),
 		"successful partial recovery advances its epoch without claiming whole authority");
 	validated = GpuHandle();
@@ -2149,9 +3134,12 @@ int TestThreadedAdjacentBufferPublication()
 	options.maxFramesInFlight = 3;
 	options.maxPacketBytes = 1024 * 1024;
 	options.maxPacketCommands = 128;
-	options.resourceCapacity = 2;
+	options.resourceCapacity = 33;
 	IRenderDevice *device = CreateThreadedRenderDevice(
-		CreateThreadedFakeRenderDevice, &control, options);
+		[](void *context) -> IRenderDevice * {
+			return new (std::nothrow) FakeRenderDevice(false,
+				static_cast<FakeRenderControl *>(context), 33);
+		}, &control, options);
 	if (device == 0) return Check(false, "adjacent publication device allocates");
 	RenderDeviceParameters parameters;
 	parameters.backend = RENDER_BACKEND_D3D11;
@@ -2161,7 +3149,7 @@ int TestThreadedAdjacentBufferPublication()
 	result |= Check(device->initialize(parameters) == RENDER_RESULT_OK,
 		"adjacent publication device initializes");
 	NativeW3DResourceHost host(2);
-	NativeW3DResources resources(2);
+	NativeW3DResources resources(33);
 	result |= Check(host.Attach(device, device->immediateContext()) ==
 		RENDER_RESULT_OK && resources.BindHost(&host) == RENDER_RESULT_OK,
 		"adjacent publication fixture binds resource host");
@@ -2174,6 +3162,11 @@ int TestThreadedAdjacentBufferPublication()
 	GpuHandle buffer;
 	result |= Check(resources.CreateBuffer(descriptor, 0, 0, &buffer) ==
 		RENDER_RESULT_OK, "adjacent publication buffer creates");
+	// Exercise both sides of a 32-slot boundary and an untouched gap.
+	GpuHandle extra[32];
+	for (unsigned int i = 0; i < 32; ++i)
+		result |= Check(resources.CreateBuffer(descriptor, 0, 0, &extra[i]) ==
+			RENDER_RESULT_OK, "create sparse publication fixture");
 	IRenderContext *context = device->immediateContext();
 	GpuHandle validated;
 	result |= Check(context->beginFrame() == RENDER_RESULT_OK &&
@@ -2182,7 +3175,9 @@ int TestThreadedAdjacentBufferPublication()
 		resources.UpdateBuffer(buffer, words + 1, 4, 4,
 			RENDER_BUFFER_UPDATE_NO_OVERWRITE) == RENDER_RESULT_OK &&
 		resources.UpdateBuffer(buffer, words + 2, 4, 8,
-			RENDER_BUFFER_UPDATE_NO_OVERWRITE) == RENDER_RESULT_OK,
+			RENDER_BUFFER_UPDATE_NO_OVERWRITE) == RENDER_RESULT_OK &&
+		resources.UpdateBuffer(extra[30], words, 4, 0,
+			RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_OK,
 		"same-sequence adjacent writes extend the accepted submission prefix");
 	result |= Check(resources.UpdateBuffer(buffer, words + 1, 4, 4,
 			RENDER_BUFFER_UPDATE_NO_OVERWRITE) == RENDER_RESULT_OK &&
@@ -2196,6 +3191,8 @@ int TestThreadedAdjacentBufferPublication()
 		context->beginFrame() == RENDER_RESULT_OK &&
 		resources.UpdateBuffer(buffer, words + 3, 4, 12,
 			RENDER_BUFFER_UPDATE_NO_OVERWRITE) == RENDER_RESULT_OK &&
+		resources.UpdateBuffer(extra[31], words, 4, 0,
+			RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_OK &&
 		context->endFrame() == RENDER_RESULT_OK &&
 		SubmitThreadedRenderFrame(device, false) == RENDER_RESULT_OK,
 		"later queued sequence cannot use the same-sequence fast path");
@@ -2207,6 +3204,10 @@ int TestThreadedAdjacentBufferPublication()
 		first.sequence < second.sequence &&
 		resources.PublishThreadedCompletion(first.sequence, false) ==
 			RENDER_RESULT_OK &&
+		resources.AcquireVertexBufferRange(extra[30], 4, 0, 0, 1,
+			&validated) == RENDER_RESULT_OK && validated == extra[30] &&
+		resources.AcquireVertexBufferRange(extra[31], 4, 0, 0, 1,
+			&validated) == RENDER_RESULT_INVALID_ARGUMENT &&
 		resources.AcquireVertexBufferRange(buffer, 4, 0, 0, 3,
 			&validated) == RENDER_RESULT_OK && validated == buffer,
 		"first completion preserves its exact prefix while another frame is pending");
@@ -2216,6 +3217,10 @@ int TestThreadedAdjacentBufferPublication()
 		!validated.isValid() &&
 		resources.PublishThreadedCompletion(second.sequence, false) ==
 			RENDER_RESULT_OK &&
+		resources.AcquireVertexBufferRange(extra[31], 4, 0, 0, 1,
+			&validated) == RENDER_RESULT_OK && validated == extra[31] &&
+		resources.AcquireVertexBufferRange(extra[29], 4, 0, 0, 1,
+			&validated) == RENDER_RESULT_INVALID_ARGUMENT &&
 		resources.AcquireVertexBufferRange(buffer, 4, 0, 0, 4,
 			&validated) == RENDER_RESULT_OK && validated == buffer,
 		"second completion publishes only its own dependent extension");
@@ -3027,6 +4032,13 @@ int TestRetiredBufferPublication()
 		resources.IsValid(liveIndex) && device.LiveCount() == 4 &&
 		device.DestroyCount() == destroysBefore,
 		"backend refusal transfers only the exact retired slots to shutdown cleanup");
+	NativeW3DBufferBinding liveBinding;
+	result |= Check(resources.QueryBufferBinding(liveIndex, liveBinding) &&
+		(liveBinding.binding & RENDER_BUFFER_INDEX) != 0 &&
+		!resources.QueryBufferBinding(retiredIndex, liveBinding) &&
+		liveBinding.stride == 0 && liveBinding.binding == 0 && !liveBinding.authorityFailure &&
+		!resources.QueryBufferBinding(retiredVertex, liveBinding),
+		"retired slots remain describable but cannot be bound");
 	NativeW3DBufferDescription retiredVertexDescription;
 	NativeW3DBufferDescription retiredIndexDescription;
 	result |= Check(resources.DescribeBuffer(retiredVertex,
@@ -3147,6 +4159,34 @@ int TestRawHandlesAcrossFreshBackends()
 		resources.CreateTexture(textureDescriptor, 0, 0,
 			&currentTexture) == RENDER_RESULT_OK,
 		"same resource table publishes handles from a fresh backend");
+	NativeW3DBufferBinding currentBinding;
+	result |= Check(resources.QueryBufferBinding(currentBuffer, currentBinding) &&
+		currentBinding.binding == RENDER_BUFFER_VERTEX &&
+		currentBinding.stride == bufferDescriptor.stride &&
+		!resources.QueryBufferBinding(staleBuffer, currentBinding) &&
+		currentBinding.binding == 0 && currentBinding.stride == 0 &&
+		!resources.QueryBufferBinding(currentTexture, currentBinding),
+		"buffer binding rejects same-index stale generations and live textures");
+	NativeW3DBufferBinding foreignBinding;
+	foreignBinding.binding = RENDER_BUFFER_VERTEX;
+	foreignBinding.stride = bufferDescriptor.stride;
+	foreignBinding.authorityFailure = true;
+	bool foreignAccepted = true;
+	std::thread foreignQuery([&]() {
+		foreignAccepted = resources.QueryBufferBinding(currentBuffer, foreignBinding);
+	});
+	foreignQuery.join();
+	result |= Check(!foreignAccepted && !foreignBinding.binding &&
+		!foreignBinding.stride && !foreignBinding.authorityFailure &&
+		resources.QueryBufferBinding(currentBuffer, currentBinding),
+		"foreign binding query clears its output and leaves owner admission intact");
+	secondDevice.shutdown();
+	result |= Check(!resources.QueryBufferBinding(currentBuffer, currentBinding) &&
+		!currentBinding.binding && !currentBinding.stride && !currentBinding.authorityFailure,
+		"current generation still requires a live backend");
+	result |= Check(secondDevice.initialize(RenderDeviceParameters()) == RENDER_RESULT_OK &&
+		resources.QueryBufferBinding(currentBuffer, currentBinding),
+		"binding rechecks the fake backend after readiness returns");
 	result |= Check(staleBuffer.index() == currentBuffer.index() &&
 		staleTexture.index() == currentTexture.index() &&
 		staleBuffer != currentBuffer && staleTexture != currentTexture &&
@@ -3171,6 +4211,14 @@ int TestRawHandlesAcrossFreshBackends()
 
 int main(int argc, char **argv)
 {
+	if (argc == 2 && std::strcmp(argv[1], "--rigid-batch-owner-cpu") == 0)
+		return TestRigidBatchOwnerCpu();
+	if (argc == 2 && std::strcmp(argv[1], "--rigid-unlock-failure-cpu") == 0)
+		return TestRigidUnlockFailureCpu();
+	if (argc == 2 && std::strcmp(argv[1], "--pinned-resource-retirement-cpu") == 0)
+		return TestPinnedResourceRetirementCpu();
+	if (argc == 2 && std::strcmp(argv[1], "--sorted-texture-barriers-cpu") == 0)
+		return TestSortedTextureBarriersCpu();
 	if (argc == 2 && std::strcmp(argv[1], "--sorted-pass-ownership-cpu") == 0)
 		return TestSortedPassOwnershipCpu();
 	char benchmark[2] = {0};
@@ -3178,6 +4226,10 @@ int main(int argc, char **argv)
 		sizeof(benchmark)) == 1 && benchmark[0] == '1')
 		return BenchmarkThreadedAdjacentBufferPublication();
 	int result = 0;
+	result |= TestRigidBatchOwnerCpu();
+	result |= TestRigidUnlockFailureCpu();
+	result |= TestPinnedResourceRetirementCpu();
+	result |= TestSortedTextureBarriersCpu();
 	result |= TestSortedPassOwnershipCpu();
 	result |= TestBufferUpdatePreflight();
 	result |= TestCopyExecutionFailures();

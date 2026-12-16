@@ -45,6 +45,11 @@ enum Phase
 	RendererNativeSubmitCommandSampled64, RendererNativeExecuteCommandSampled64,
 	RendererNativeServiceThreadedCompletionsSampled64,
 	RendererNativeCommandBodySampled64,
+	RendererSortingNodeOrder, RendererSortingDescriptorScratch,
+	RendererSortingKernel, RendererSortingOutputExpansion,
+	RendererSortingTriangleSort, RendererSortingGeometryPack, RendererSortingSink,
+	LogicOwnerIntake, LogicMutableIsland, LogicSpatial, LogicOwnerTail,
+	LogicVerificationPublication,
 	PhaseCount
 };
 
@@ -163,6 +168,7 @@ public:
 		flush();
 		if (!m_file)
 			return;
+		sessionEverStarted().store(true, std::memory_order_release);
 		++m_session;
 		m_mode = m_stream == RenderOwnerStream ? "render_owner" :
 			(mode != NULL && mode[0] == 'h' ? "headless" : "interactive");
@@ -314,6 +320,14 @@ public:
 
 private:
 	friend class SampledScope;
+	// A frame requires a successful session on either stream. Once one starts,
+	// always consult the live TLS binding and owner, even after it ends.
+	static std::atomic<bool>& sessionEverStarted()
+	{
+		static std::atomic<bool> started(false);
+		return started;
+	}
+
 	static std::atomic<Capture*>& instanceSlot()
 	{
 		static std::atomic<Capture*> capture(NULL);
@@ -445,7 +459,12 @@ private:
 			"renderer_skin_draw_categories", "renderer_resource_lookup_scan", "renderer_readiness_check_sampled64",
 			"renderer_native_submit_command_sampled64", "renderer_native_execute_command_sampled64",
 			"renderer_native_service_threaded_completions_sampled64",
-			"renderer_native_command_body_sampled64"
+			"renderer_native_command_body_sampled64",
+			"renderer_sorting_node_order", "renderer_sorting_descriptor_scratch",
+			"renderer_sorting_kernel", "renderer_sorting_output_expansion",
+			"renderer_sorting_triangle_sort", "renderer_sorting_geometry_pack", "renderer_sorting_sink",
+			"logic_owner_intake", "logic_mutable_island", "logic_spatial", "logic_owner_tail",
+			"logic_verification_publication"
 		};
 		static_assert(sizeof(names) / sizeof(names[0]) == PhaseCount,
 			"Every diagnostic phase must retain its CSV name");
@@ -568,26 +587,49 @@ private:
 class SampledScope
 {
 public:
-	explicit SampledScope(Phase phase) : m_capture(selectedCapture()), m_phase(phase), m_start(0)
+#if defined(_MSC_VER)
+	__forceinline
+#endif
+	explicit SampledScope(Phase phase) : m_start(0)
 	{
-		if (m_capture == NULL || !m_capture->isActive() || phase < 0 || phase >= PhaseCount)
-			return;
-		unsigned int& eligibleCalls = sampleCounts()[phase];
-		const unsigned int sequence = eligibleCalls++;
-		if ((sequence & 63U) == 0U)
-			m_start = Capture::clock();
+		if (Capture::sessionEverStarted().load(std::memory_order_acquire))
+			beginSample(phase);
 	}
 	~SampledScope() { finish(); }
 	void finish()
 	{
-		if (!m_start)
-			return;
-		const __int64 start = m_start;
-		m_start = 0;
-		if (m_capture != NULL && m_capture->isActive())
-			m_capture->add(m_phase, Capture::clock() - start);
+		if (m_start)
+			finishSample();
 	}
 private:
+#if defined(_MSC_VER)
+	__declspec(noinline)
+#endif
+	void beginSample(Phase phase)
+	{
+		Capture *capture = selectedCapture();
+		if (capture == NULL || !capture->isActive() || phase < 0 || phase >= PhaseCount)
+			return;
+		unsigned int& eligibleCalls = sampleCounts()[phase];
+		const unsigned int sequence = eligibleCalls++;
+		if ((sequence & 63U) == 0U)
+		{
+			// Only a nonzero start permits finishSample to read these members.
+			m_capture = capture;
+			m_phase = phase;
+			m_start = Capture::clock();
+		}
+	}
+#if defined(_MSC_VER)
+	__declspec(noinline)
+#endif
+	void finishSample()
+	{
+		const __int64 start = m_start;
+		m_start = 0;
+		if (m_capture->isActive())
+			m_capture->add(m_phase, Capture::clock() - start);
+	}
 	static Capture* selectedCapture()
 	{
 		Capture *capture = BoundCaptureSlot();

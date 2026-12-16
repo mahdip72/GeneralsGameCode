@@ -65,6 +65,8 @@ void Disabled(const std::string &directory)
 		const unsigned int beforeThreadIds = threadIdCalls.load();
 		{
 			rts::frame_timing::ExecutionPacket packet(capture, 0x100000001ULL);
+			rts::frame_timing::SampledScope sampled(rts::frame_timing::RendererNativeExecuteCommandSampled64);
+			sampled.finish();
 			rts::frame_timing::Scope timing(rts::frame_timing::RendererConstantPack);
 			timing.finish(); timing.finish();
 		}
@@ -92,6 +94,7 @@ void GameOnly(const std::string &directory)
 		const unsigned int beforeThreadIds = threadIdCalls.load();
 		{
 			rts::frame_timing::ExecutionPacket packet(owner, 1);
+			rts::frame_timing::SampledScope sampled(rts::frame_timing::RendererReadinessCheckSampled64);
 			rts::frame_timing::Scope timing(rts::frame_timing::RendererDrawSubmit);
 		}
 		Check(threadIdCalls.load() == beforeThreadIds, "game-only owner packets/scopes perform no thread-ID queries");
@@ -122,6 +125,10 @@ void GameOnly(const std::string &directory)
 	});
 	renderOwner.join();
 	Check(clockCalls.load() == before, "disabled owner loop performs no clock queries with active game capture");
+	{
+		rts::frame_timing::SampledScope sampled(rts::frame_timing::RendererReadinessCheckSampled64);
+	}
+	Check(clockCalls.load() == before + 2, "unbinding a disabled capture restores game sampling");
 	game.endFrame(1);
 	game.endSession();
 	Check(game.finalize().complete, "game-only fixture finalizes normal main capture");
@@ -146,11 +153,19 @@ void Enabled(const std::string &directory)
 		const unsigned int before = clockCalls.load();
 		std::thread foreign([&owner] {
 			rts::frame_timing::BindCapture binding(owner);
+			rts::frame_timing::SampledScope sampled(rts::frame_timing::RendererNativeExecuteCommandSampled64);
 			rts::frame_timing::Scope timing(rts::frame_timing::RendererDrawSubmit);
 			timing.finish();
 		});
 		foreign.join();
 		Check(clockCalls.load() == before, "foreign bound capture performs no clock queries");
+		for (unsigned int i = 0; i < 65; ++i)
+		{
+			rts::frame_timing::SampledScope sampled(rts::frame_timing::RendererNativeExecuteCommandSampled64);
+			sampled.finish();
+			sampled.finish();
+			Check(clockCalls.load() == before + (i == 64 ? 4 : 2), "sample only eligible calls 1 and 65");
+		}
 	}
 	Check(rts::frame_timing::BoundCaptureSlot() == NULL, "packet restores empty TLS binding");
 	try
@@ -188,19 +203,20 @@ void Enabled(const std::string &directory)
 	{
 		unsigned int session = 0, samples = 0, over33 = 0, over100 = 0;
 		unsigned __int64 begin = 0, end = 0, packets = 0;
-		char mode[32], phase[32];
+		char mode[32], phase[64];
 		double wall, total, average, p95, p99, maximum;
-		const int fields = sscanf(line, "%u,%31[^,],%llu,%llu,%llu,%lf,%31[^,],%u,%lf,%lf,%lf,%lf,%lf,%u,%u",
+		const int fields = sscanf(line, "%u,%31[^,],%llu,%llu,%llu,%lf,%63[^,],%u,%lf,%lf,%lf,%lf,%lf,%u,%u",
 			&session, mode, &begin, &end, &packets, &wall, phase, &samples,
 			&total, &average, &p95, &p99, &maximum, &over33, &over100);
 		Check(fields == 15 && strcmp(mode, "render_owner") == 0 &&
-			begin == first && end == first + 1 && packets == 3 && samples == 3,
+			begin == first && end == first + 1 && packets == 3 && samples == (rows == 2 ? 2U : 3U),
 			"64-bit sequences and three executed segments survive split and unwind");
-		Check(strcmp(phase, rows == 0 ? "execution_packet" : "renderer_draw_submit") == 0,
-			"only packet and owner submission phases emit");
+		Check(fields == 15 && strcmp(phase, rows == 0 ? "execution_packet" :
+			rows == 1 ? "renderer_draw_submit" : "renderer_native_execute_command_sampled64") == 0,
+			"packet, owner submission and sampled execution phases emit in order");
 		++rows;
 	}
-	Check(rows == 2, "no duplicate finish or foreign-owner sample");
+	Check(rows == 3, "no duplicate finish or foreign-owner sample");
 	fclose(file);
 }
 }
@@ -214,8 +230,8 @@ int main()
 	Check(CreateDirectoryA(disabled.c_str(), NULL) != FALSE, "create disabled fixture directory");
 	Check(CreateDirectoryA(enabled.c_str(), NULL) != FALSE, "create enabled fixture directory");
 	Disabled(disabled);
+	Enabled(enabled); // The first successful session must work without a game singleton.
 	GameOnly(disabled);
-	Enabled(enabled);
 	SetEnvironmentVariableA("RTS_FRAME_TIMING_DIR", NULL);
 	SetEnvironmentVariableA("RTS_RENDER_OWNER_TIMING_DIR", NULL);
 	Remove(disabled); Remove(enabled);

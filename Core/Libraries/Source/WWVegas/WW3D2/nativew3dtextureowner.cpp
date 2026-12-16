@@ -154,6 +154,10 @@ void NativeW3DTextureCandidate::Abandon()
 		Clear();
 		return;
 	}
+	// The owner must submit earlier draws even under gate contention.
+	// Foreign destruction only transfers the ticket for ordered owner drain.
+	if (NativeW3DResources::IsCleanupOwnerThread(m_cleanupTicket))
+		(void)FlushGameRigidDraws(); // A latched failure still requires retirement.
 	if (m_cleanupTicket != 0 &&
 		NativeW3DResources::ReleaseTextureCleanupTicket(m_cleanupTicket) ==
 			RENDER_RESULT_OK)
@@ -189,6 +193,8 @@ RenderResult NativeW3DTextureOwner::CreateCandidate(
 	unsigned int subresourceCount,
 	NativeW3DTextureCandidate *candidate) const
 {
+	const RenderResult rigidBarrier = FlushGameRigidDraws();
+	if (rigidBarrier != RENDER_RESULT_OK) return rigidBarrier;
 	NativeGameRenderOwnerScope ownerScope;
 	if (candidate == 0 || candidate->IsValid())
 	{
@@ -275,6 +281,8 @@ RenderResult NativeW3DTextureOwner::PublishCandidate(
 	NativeW3DTextureCandidate *candidate,
 	unsigned int expectedPublicationGeneration)
 {
+	const RenderResult rigidBarrier = FlushGameRigidDraws();
+	if (rigidBarrier != RENDER_RESULT_OK) return rigidBarrier;
 	NativeGameRenderOwnerScope ownerScope;
 	if (candidate == 0 || !candidate->IsValid())
 	{
@@ -455,12 +463,14 @@ RenderResult NativeW3DTextureOwner::AcquireOutputSurface(
 RenderResult NativeW3DTextureOwner::PublishOutputWrite(
 	NativeW3DSurfaceHandle surface, NativeW3DGpuContentLease *gpuLease) const
 {
+	if (gpuLease != 0) *gpuLease = NativeW3DGpuContentLease();
+	const RenderResult rigidBarrier = FlushGameRigidDraws();
+	if (rigidBarrier != RENDER_RESULT_OK) return rigidBarrier;
 	NativeGameRenderOwnerScope ownerScope;
 	if (gpuLease == 0)
 	{
 		return RENDER_RESULT_INVALID_ARGUMENT;
 	}
-	*gpuLease = NativeW3DGpuContentLease();
 	NativeW3DResources *resources = ActiveResources();
 	if (resources == 0 || !m_handle.isValid() || !surface.isValid() ||
 		surface.texture.resource != m_handle.resource ||
@@ -474,14 +484,14 @@ RenderResult NativeW3DTextureOwner::PublishOutputWrite(
 RenderResult NativeW3DTextureOwner::CopyActiveColorTarget(
 	NativeW3DGpuContentLease *gpuLease) const
 {
+	if (gpuLease != 0) *gpuLease = NativeW3DGpuContentLease();
 	NativeGameRenderOwnerScope ownerScope;
 	if (gpuLease == 0)
 	{
 		return RENDER_RESULT_INVALID_ARGUMENT;
 	}
-	*gpuLease = NativeW3DGpuContentLease();
 	NativeW3DResources *resources = ActiveResources();
-	if (resources == 0 || !m_handle.isValid())
+	if (resources == 0 || !resources->IsValid(m_handle))
 	{
 		return RENDER_RESULT_FAILED;
 	}
@@ -509,6 +519,10 @@ RenderResult NativeW3DTextureOwner::CopyActiveColorTarget(
 			 (source.width != m_descriptor.width || source.height != m_descriptor.height)))
 			return RENDER_RESULT_UNSUPPORTED;
 	}
+	const RenderResult validation = resources->ValidateTextureCopy(m_handle.resource);
+	if (validation != RENDER_RESULT_OK) return validation;
+	const RenderResult barrier = gameOwner->FlushGameTextureDraws();
+	if (barrier != RENDER_RESULT_OK) return barrier;
 	return resources->CopyActiveColorTargetToTexture(m_handle.resource,
 		gpuLease);
 }
@@ -520,12 +534,21 @@ RenderResult NativeW3DTextureOwner::RefreshCpuContent(
 {
 	NativeGameRenderOwnerScope ownerScope;
 	NativeW3DResources *resources = ActiveResources();
-	if (resources == 0 || !m_handle.isValid() ||
+	if (resources == 0 || !resources->IsValid(m_handle) ||
 		!EqualTextureDescriptors(descriptor, m_descriptor) ||
 		subresources == 0 ||
 		subresourceCount != descriptor.mipCount * descriptor.arrayCount)
 	{
 		return RENDER_RESULT_INVALID_ARGUMENT;
+	}
+	const RenderResult validation = resources->ValidateTextureRefresh(
+		m_handle.resource, descriptor, subresources, subresourceCount);
+	if (validation != RENDER_RESULT_OK) return validation;
+	IGameRenderClientNativeOwner *gameOwner = ownerScope.Get();
+	if (gameOwner != 0)
+	{
+		const RenderResult barrier = gameOwner->FlushGameTextureDraws();
+		if (barrier != RENDER_RESULT_OK) return barrier;
 	}
 	return resources->RefreshTexture(m_handle, descriptor, subresources,
 		subresourceCount);
@@ -568,6 +591,8 @@ RenderResult NativeW3DTextureOwner::DescribeContentStamp(
 
 RenderResult NativeW3DTextureOwner::Reset()
 {
+	const RenderResult rigidBarrier = FlushGameRigidDraws();
+	if (rigidBarrier != RENDER_RESULT_OK) return rigidBarrier;
 	NativeGameRenderOwnerScope ownerScope;
 	if (!m_handle.isValid())
 	{
@@ -618,6 +643,10 @@ void NativeW3DTextureOwner::AbandonPublication()
 		ClearPublication();
 		return;
 	}
+	// The owner must submit earlier draws even under gate contention.
+	// Foreign destruction only transfers the ticket for ordered owner drain.
+	if (NativeW3DResources::IsCleanupOwnerThread(m_cleanupTicket))
+		(void)FlushGameRigidDraws(); // A latched failure still requires retirement.
 	if (m_cleanupTicket != 0 &&
 		NativeW3DResources::ReleaseTextureCleanupTicket(m_cleanupTicket) ==
 			RENDER_RESULT_OK)

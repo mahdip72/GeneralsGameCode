@@ -39,6 +39,7 @@
 
 class HeightMapTerrainBatch;
 class RadarTerrainPrepareService;
+struct HeightMapTerrainCellInput;
 struct HeightMapTerrainVertex;
 
 
@@ -96,6 +97,10 @@ protected:
 	Int m_extraBlendTilePositionsSize; //<total size of array including unused memory.
 	DX8VertexBufferClass **m_vertexBufferTiles; ///<collection of smaller vertex buffers that make up 1 heightmap
 	VERTEX_FORMAT *m_vertexBufferBackup; ///< In memory copy of the vertex buffer data for quick update of dynamic lighting.
+#if defined(_WIN64)
+	struct StaticTileInputs;
+	StaticTileInputs *m_staticTileInputs;
+#endif
 	HeightMapDynamicLightBatch m_dynamicLightBatch; ///< Reused owner-side dynamic-light staging storage.
 	Int m_originX; ///<  Origin point in the grid.  Slides around.
 	Int m_originY; ///< Origin point in the grid.  Slides around.
@@ -123,8 +128,8 @@ protected:
 	///update vertex buffer vertices inside given rectangle
 	Int updateVB(DX8VertexBufferClass	*pVB, VERTEX_FORMAT *data, Int x0, Int y0, Int x1, Int y1, Int originX, Int originY, WorldHeightMap *pMap, RefRenderObjListIterator *pLightsIterator);
 	Int updateVBSerial(DX8VertexBufferClass	*pVB, VERTEX_FORMAT *data, Int x0, Int y0, Int x1, Int y1, Int originX, Int originY, WorldHeightMap *pMap, RefRenderObjListIterator *pLightsIterator);
-	Int updateVBWithTerrainPreparation(DX8VertexBufferClass	*pVB, VERTEX_FORMAT *data, Int x0, Int y0, Int x1, Int y1, Int originX, Int originY, WorldHeightMap *pMap, RefRenderObjListIterator *pLightsIterator, RadarTerrainPrepareService *service, Bool *leaseHeld);
-	Bool captureHeightMapTerrainBatch(HeightMapTerrainBatch &batch, Int x0, Int y0, Int x1, Int y1, Int originX, Int originY, WorldHeightMap *pMap, RefRenderObjListIterator *pLightsIterator);
+	Int updateVBWithTerrainPreparation(HeightMapTerrainBatch &batch, DX8VertexBufferClass	*pVB, VERTEX_FORMAT *data, Int x0, Int y0, Int x1, Int y1, Int originX, Int originY, WorldHeightMap *pMap, RefRenderObjListIterator *pLightsIterator, RadarTerrainPrepareService *service, Bool *leaseHeld);
+	Bool captureHeightMapTerrainBatch(HeightMapTerrainBatch &batch, const HeightMapTerrainCellInput *cachedCells, Int x0, Int y0, Int x1, Int y1, Int originX, Int originY, WorldHeightMap *pMap, RefRenderObjListIterator *pLightsIterator);
 	void applyHeightMapTerrainDiagnostics(HeightMapTerrainVertex *vertices, Int mapX, Int mapY, Int xCoord, Int yCoord, WorldHeightMap *pMap);
 	///update vertex buffers associated with the given rectangle
 	void initDestAlphaLUT();	///<initialize water depth LUT stored in m_destAlphaTexture

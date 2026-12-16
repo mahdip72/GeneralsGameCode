@@ -85,8 +85,8 @@ bool IsNativeW3DBufferOwnerThread()
 NativeW3DBufferOwner::NativeW3DBufferOwner() :
 	m_resources(0), m_bindingGeneration(0), m_descriptor(), m_handle(),
 	m_cleanupTicket(0), m_deferredHandle(), m_deferredCleanupTicket(0),
-	m_authoritative(0), m_authoritativeBytes(0), m_staging(0),
-	m_stagingCapacity(0), m_lockOffset(0), m_lockBytes(0),
+	m_authoritative(0), m_authoritativeBytes(0), m_authoritativeWrittenEnd(0),
+	m_staging(0), m_stagingCapacity(0), m_lockOffset(0), m_lockBytes(0),
 	m_lockMode(RENDER_BUFFER_UPDATE_PRESERVE), m_locked(false),
 	m_failedMutation(false)
 {
@@ -103,11 +103,14 @@ NativeW3DBufferOwner::~NativeW3DBufferOwner()
 	delete[] m_authoritative;
 	m_authoritative = 0;
 	m_authoritativeBytes = 0;
+	m_authoritativeWrittenEnd = 0;
 }
 
 RenderResult NativeW3DBufferOwner::Create(
 	const BufferDescriptor &descriptor)
 {
+	const RenderResult rigidBarrier = FlushGameRigidDraws();
+	if (rigidBarrier != RENDER_RESULT_OK) return rigidBarrier;
 	NativeGameRenderOwnerScope ownerScope;
 	if (m_resources != 0 || m_handle.isValid() || m_locked ||
 		descriptor.byteCount == 0 || descriptor.stride == 0 ||
@@ -171,12 +174,21 @@ RenderResult NativeW3DBufferOwner::Create(
 	m_cleanupTicket = cleanupTicket;
 	m_authoritative = authoritative;
 	m_authoritativeBytes = descriptor.byteCount;
+	m_authoritativeWrittenEnd = 0;
 	m_failedMutation = false;
 	return RENDER_RESULT_OK;
 }
 
 RenderResult NativeW3DBufferOwner::Reset()
 {
+	// Both tickets originate from the same binding. A foreign destructor
+	// must be able to transfer them while the render owner holds its pin.
+	const bool onOwner = NativeW3DResources::IsCleanupOwnerThread(
+		m_cleanupTicket != 0 ? m_cleanupTicket : m_deferredCleanupTicket);
+	const RenderResult rigidBarrier = onOwner ? FlushGameRigidDraws() : RENDER_RESULT_OK;
+	// A failed flush has relinquished its unsubmitted prefix and latched the
+	// original draw failure. Cleanup must still reach ordered owner retirement
+	// or the allocation-free ticket queue before a destructor drops this facade.
 	ReleaseStaging();
 	RenderResult result = RENDER_RESULT_OK;
 	if (m_deferredCleanupTicket != 0)
@@ -214,7 +226,7 @@ RenderResult NativeW3DBufferOwner::Reset()
 		// table reference prevents resource destruction until the owner can drain
 		// or explicitly resolve that ticket.
 		m_failedMutation = true;
-		return result;
+		return rigidBarrier != RENDER_RESULT_OK ? rigidBarrier : result;
 	}
 	m_deferredHandle = GpuHandle();
 	m_handle = GpuHandle();
@@ -226,12 +238,15 @@ RenderResult NativeW3DBufferOwner::Reset()
 	delete[] m_authoritative;
 	m_authoritative = 0;
 	m_authoritativeBytes = 0;
+	m_authoritativeWrittenEnd = 0;
 	m_failedMutation = false;
-	return result;
+	return rigidBarrier != RENDER_RESULT_OK ? rigidBarrier : result;
 }
 
 RenderResult NativeW3DBufferOwner::RecreateForDiscard()
 {
+	const RenderResult rigidBarrier = FlushGameRigidDraws();
+	if (rigidBarrier != RENDER_RESULT_OK) return rigidBarrier;
 	NativeW3DResources *resources = ActiveResources();
 	if (resources == 0 || !m_handle.isValid() || m_cleanupTicket == 0 ||
 		!resources->IsValid(m_handle))
@@ -300,6 +315,7 @@ RenderResult NativeW3DBufferOwner::RecreateForDiscard()
 	if (m_authoritative != 0 && m_authoritativeBytes != 0)
 	{
 		memset(m_authoritative, 0, m_authoritativeBytes);
+		m_authoritativeWrittenEnd = 0;
 	}
 	m_failedMutation = false;
 	return RENDER_RESULT_OK;
@@ -320,12 +336,14 @@ RenderResult NativeW3DBufferOwner::LockForFullOverwrite(size_t destinationOffset
 RenderResult NativeW3DBufferOwner::LockImpl(size_t destinationOffset,
 	size_t byteCount, RenderBufferUpdateMode mode, void **data, bool fullOverwrite)
 {
+	if (data != 0) *data = 0;
+	const RenderResult rigidBarrier = FlushGameRigidDraws();
+	if (rigidBarrier != RENDER_RESULT_OK) return rigidBarrier;
 	NativeGameRenderOwnerScope ownerScope;
 	if (data == 0)
 	{
 		return RENDER_RESULT_INVALID_ARGUMENT;
 	}
-	*data = 0;
 	NativeW3DResources *resources = ActiveResources();
 	ObserveAuthorityFailure(resources);
 	if (resources == 0 || !m_handle.isValid() || m_locked ||
@@ -374,18 +392,22 @@ RenderResult NativeW3DBufferOwner::LockImpl(size_t destinationOffset,
 		m_stagingCapacity = byteCount;
 	}
 	if (mode == RENDER_BUFFER_UPDATE_DISCARD &&
-		m_authoritative != 0 && m_authoritativeBytes != 0)
+		m_authoritative != 0 && m_authoritativeWrittenEnd != 0)
 	{
 		// D3D discard invalidates the previous contents of the whole resource,
 		// not merely the caller's range. Seed the replacement image only after
 		// staging allocation succeeds; an allocation failure must not mutate the
 		// authoritative shadow before a write has been accepted.
-		memset(m_authoritative, 0, m_authoritativeBytes);
+		// Creation and recovery seed zeroes. Only successful Unlocks can
+		// change bytes, so the untouched suffix is already clear.
+		memset(m_authoritative, 0, m_authoritativeWrittenEnd);
+		m_authoritativeWrittenEnd = 0;
 	}
 	if (!fullOverwrite)
 	{
 		if (mode != RENDER_BUFFER_UPDATE_DISCARD && m_authoritative != 0 &&
-			m_authoritativeBytes == m_descriptor.byteCount)
+			m_authoritativeBytes == m_descriptor.byteCount &&
+			destinationOffset < m_authoritativeWrittenEnd)
 		{
 			// This complete authoritative copy initializes the requested range;
 			// clearing it first only writes the same staging bytes twice.
@@ -406,7 +428,19 @@ RenderResult NativeW3DBufferOwner::LockImpl(size_t destinationOffset,
 
 RenderResult NativeW3DBufferOwner::Unlock()
 {
+	const RenderResult rigidBarrier = FlushGameRigidDraws();
 	NativeGameRenderOwnerScope ownerScope;
+	if (rigidBarrier != RENDER_RESULT_OK)
+	{
+		if (m_locked)
+		{
+			// Consume the lock without publishing staging. DISCARD may already
+			// have cleared the shadow, so require the same recovery as a failed upload.
+			FinishLock();
+			m_failedMutation = true;
+		}
+		return rigidBarrier;
+	}
 	if (!m_locked)
 	{
 		return RENDER_RESULT_INVALID_ARGUMENT;
@@ -426,6 +460,9 @@ RenderResult NativeW3DBufferOwner::Unlock()
 		m_authoritativeBytes == m_descriptor.byteCount)
 	{
 		memcpy(m_authoritative + m_lockOffset, m_staging, m_lockBytes);
+		const size_t end = m_lockOffset + m_lockBytes;
+		if (m_authoritativeWrittenEnd < end)
+			m_authoritativeWrittenEnd = end;
 	}
 	FinishLock();
 	m_failedMutation = result != RENDER_RESULT_OK;
@@ -461,23 +498,30 @@ RenderResult NativeW3DBufferOwner::AcquireVertexRange(unsigned int stride,
 RenderResult NativeW3DBufferOwner::AcquireVertexBinding(
 	GpuHandle *validated) const
 {
+	return AcquireBinding(RENDER_BUFFER_VERTEX, validated);
+}
+
+RenderResult NativeW3DBufferOwner::AcquireBinding(unsigned int requiredBinding,
+	GpuHandle *validated) const
+{
 	NativeGameRenderOwnerScope ownerScope;
 	if (validated == 0)
-	{
 		return RENDER_RESULT_INVALID_ARGUMENT;
-	}
 	*validated = GpuHandle();
 	NativeW3DResources *resources = ActiveResources();
-	ObserveAuthorityFailure(resources);
-	if (resources == 0 || m_locked || m_failedMutation ||
-		!m_handle.isValid() || !resources->IsValid(m_handle))
-	{
+	NativeW3DBufferBinding binding;
+	if (resources == 0 || m_failedMutation || !m_handle.isValid() ||
+		!resources->QueryBufferBinding(m_handle, binding))
 		return RENDER_RESULT_FAILED;
-	}
-	if (m_descriptor.binding != RENDER_BUFFER_VERTEX)
-	{
+
+	// Latch a failed asynchronous mutation even during a lock. A successful
+	// partial DISCARD has no whole-buffer authority and is still bindable.
+	if (binding.authorityFailure)
+		m_failedMutation = true;
+	if (m_locked || m_failedMutation)
+		return RENDER_RESULT_FAILED;
+	if (m_descriptor.binding != requiredBinding)
 		return RENDER_RESULT_INVALID_ARGUMENT;
-	}
 	*validated = m_handle;
 	return RENDER_RESULT_OK;
 }
@@ -513,25 +557,7 @@ RenderResult NativeW3DBufferOwner::AcquireIndexRange(RenderFormat format,
 RenderResult NativeW3DBufferOwner::AcquireIndexBinding(
 	GpuHandle *validated) const
 {
-	NativeGameRenderOwnerScope ownerScope;
-	if (validated == 0)
-	{
-		return RENDER_RESULT_INVALID_ARGUMENT;
-	}
-	*validated = GpuHandle();
-	NativeW3DResources *resources = ActiveResources();
-	ObserveAuthorityFailure(resources);
-	if (resources == 0 || m_locked || m_failedMutation ||
-		!m_handle.isValid() || !resources->IsValid(m_handle))
-	{
-		return RENDER_RESULT_FAILED;
-	}
-	if (m_descriptor.binding != RENDER_BUFFER_INDEX)
-	{
-		return RENDER_RESULT_INVALID_ARGUMENT;
-	}
-	*validated = m_handle;
-	return RENDER_RESULT_OK;
+	return AcquireBinding(RENDER_BUFFER_INDEX, validated);
 }
 
 bool NativeW3DBufferOwner::IsLocked() const

@@ -1,5 +1,8 @@
 #include "Utility/CppMacros.h"
 #include "Renderer/RenderGameClient.h"
+#include "dx8indexbuffer.h"
+#include "dx8vertexbuffer.h"
+#include "WWMath/matrix3d.h"
 
 #include <windows.h>
 
@@ -149,6 +152,63 @@ struct ReentrantCleanupHook : public rts::render::GameRenderCleanupHook
 	int releaseDeviceIndex;
 	int reacquireDeviceCount;
 };
+
+int TestShadowCommandFacade()
+{
+	using namespace rts::render;
+	int failures = 0;
+	Matrix3D transform(true);
+	transform[0][3] = 0.125f;
+	DX8IndexBufferClass *ib = NEW_REF(DX8IndexBufferClass, (3));
+	DX8VertexBufferClass *vb = NEW_REF(DX8VertexBufferClass, (GAME_VERTEX_XYZ, 3));
+	const unsigned short indices[3] = { 0, 1, 2 };
+	const float vertices[9] = { -0.5f, -0.5f, 0, 0, 0.5f, 0, 0.5f, -0.5f, 0 };
+	void *bytes = 0;
+	bool ready = ib && vb && ib->Is_Valid() && vb->Is_Valid() &&
+		ib->Lock_Buffer(0, sizeof(indices), 0, &bytes);
+	if (ready)
+	{
+		std::memcpy(bytes, indices, sizeof(indices));
+		ready = ib->Unlock_Buffer() && vb->Lock_Buffer(0, sizeof(vertices), 0, &bytes);
+	}
+	if (ready)
+	{
+		// Locked vertex storage must decline before changing the world or
+		// submitting an index binding. The ordinary caller owns that fallback.
+		ResetTrackedLegacyState();
+		failures += !Check(!TryDrawGameShadowVolume(ib, vb, transform, 0, 0, 1, 3) &&
+			!HasTrackedLegacyPipelineState(), "locked shadow buffer declines before dispatch");
+		std::memcpy(bytes, vertices, sizeof(vertices));
+		ready = vb->Unlock_Buffer();
+	}
+	failures += !Check(ready, "shadow facade fixture uploads real XYZ and R16 buffers");
+	if (ready)
+	{
+		const GameRenderColor clear = { 0, 0, 0, 1 };
+		for (unsigned int attempt = 0; attempt != 2; ++attempt)
+		{
+			transform[0][3] = attempt == 0 ? 0.125f : -0.25f;
+			const bool began = BeginGameDisplayIteration() == RENDER_RESULT_OK &&
+				BeginGameRender(true, true, clear, 1.0f) == RENDER_RESULT_OK;
+			// The first index range lies beyond the buffer. Once dispatched,
+			// even this failure must suppress a retry through the old setters.
+			const bool handled = began && TryDrawGameShadowVolume(ib, vb, transform,
+				0, attempt == 0 ? 3 : 0, 1, 3);
+			RenderMatrix4 world;
+			const bool tracked = GetTrackedLegacyTransform(LEGACY_TRANSFORM_WORLD, &world);
+			const RenderResult ended = began ? EndGameRender(false) : RENDER_RESULT_FAILED;
+			failures += !Check(began && handled && tracked && world.values[12] == transform[0][3] &&
+				(attempt == 0 ? ended == RENDER_RESULT_INVALID_ARGUMENT : ended == RENDER_RESULT_OK),
+				"submitted rejection does not retry and a valid fresh frame recovers");
+		}
+		SetGameIndexBuffer(static_cast<const IndexBufferClass *>(0), 0);
+		SetGameVertexBuffer(static_cast<const VertexBufferClass *>(0));
+		ResetTrackedLegacyState();
+	}
+	if (ib) ib->Release_Ref();
+	if (vb) vb->Release_Ref();
+	return failures;
+}
 
 int TestNativeLifecycle(HWND window)
 {
@@ -504,6 +564,7 @@ int TestNativeLifecycle(HWND window)
 			&windowed) == rts::render::RENDER_RESULT_OK &&
 		width == 640 && height == 480 && windowed,
 		"startup toggle returns with exact client, backbuffer, resolution, and placement");
+	failures += TestShadowCommandFacade();
 	failures += !Check(rts::render::ShutdownGameRenderer() ==
 		rts::render::RENDER_RESULT_OK,
 		"native bootstrap shuts down after startup toggle coverage");

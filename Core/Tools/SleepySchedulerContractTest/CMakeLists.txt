@@ -1,0 +1,50 @@
+# Compile the selected production code from each title in isolation.
+# CMake regeneration follows source changes, and missing anchors fail closed.
+function(sleepy_section text begin end result)
+    string(FIND "${text}" "${begin}" _start)
+    if(_start LESS 0)
+        message(FATAL_ERROR "Sleepy scheduler start anchor missing: ${begin}")
+    endif()
+    string(SUBSTRING "${text}" ${_start} -1 _tail)
+    string(FIND "${_tail}" "${end}" _finish)
+    if(_finish LESS 0)
+        message(FATAL_ERROR "Sleepy scheduler end anchor missing: ${end}")
+    endif()
+    string(LENGTH "${begin}" _begin_length)
+    string(SUBSTRING "${_tail}" ${_begin_length} -1 _after)
+    string(FIND "${_after}" "${begin}" _duplicate)
+    if(NOT _duplicate EQUAL -1)
+        message(FATAL_ERROR "Sleepy scheduler start anchor is not unique: ${begin}")
+    endif()
+    string(SUBSTRING "${_tail}" 0 ${_finish} _section)
+    set(${result} "${_section}" PARENT_SCOPE)
+endfunction()
+
+foreach(_title IN ITEMS Generals GeneralsMD)
+    set(_source "${CMAKE_SOURCE_DIR}/${_title}/Code/GameEngine/Source/GameLogic/System/GameLogic.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_source}")
+    file(READ "${_source}" _text)
+    sleepy_section("${_text}" "void GameLogic::eraseSleepyUpdate(Int i)"
+        "void GameLogic::pushSleepyUpdate(" _methods)
+    sleepy_section("${_text}" "const Int MAX_SUO = 256;"
+        "currentObject->removeFromList(" _destroy)
+    string(FIND "${_methods}" "#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)" _sift_guard)
+    string(FIND "${_destroy}" "#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS) && !defined(ALLOW_NONSLEEPY_UPDATES)" _destroy_guard)
+    if(_sift_guard LESS 0 OR _destroy_guard LESS 0)
+        message(FATAL_ERROR "${_title} no longer contains the expected native sleepy paths")
+    endif()
+
+    set(_generated "${CMAKE_CURRENT_BINARY_DIR}/${_title}")
+    file(GENERATE OUTPUT "${_generated}/SleepyProduction.inc"
+        CONTENT "${_methods}\nvoid GameLogic::collectAndErase(Object* currentObject)\n{\n${_destroy}\n}\n")
+    string(TOLOWER "${_title}" _name)
+    set(_target "core_sleepy_scheduler_${_name}_tests")
+    add_executable(${_target} SleepySchedulerContractTest.cpp
+        "${_generated}/SleepyProduction.inc")
+    target_include_directories(${_target} PRIVATE "${_generated}")
+    target_compile_definitions(${_target} PRIVATE DIRECT_UPDATEMODULE_ACCESS)
+    set_target_properties(${_target} PROPERTIES CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+    add_test(NAME ${_target} COMMAND ${_target})
+    set_tests_properties(${_target} PROPERTIES TIMEOUT 60)
+endforeach()

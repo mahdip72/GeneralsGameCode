@@ -265,10 +265,57 @@ public:
 
 	// Keep hardware cursor selection restricted to backends that expose a
 	// visible hardware cursor.  Other backends use the visible polygon path.
-	static RedrawMode resolveHardwareCursorMode(RedrawMode requested, Bool hardwareCursorVisible)
+	static RedrawMode resolveHardwareCursorMode(RedrawMode requested, Bool hardwareCursorVisible,
+		Bool offscreen = FALSE)
 	{
+		// Neither Windows nor hardware cursors are part of the offscreen surface.
+		if (offscreen && (requested == RM_WINDOWS || requested == RM_DX8))
+			return RM_POLYGON;
 		return requested == RM_DX8 && !hardwareCursorVisible ? RM_POLYGON : requested;
 	}
+
+	// The shell can keep its pointer hidden until the player reveals the menu.
+	static Bool wantsOffscreenCursor(Bool visible, MouseCursor cursor)
+	{
+		return visible && cursor >= FIRST_CURSOR && cursor < NUM_MOUSE_CURSORS;
+	}
+
+#if defined(_WIN64)
+	struct OffscreenCursorPasses
+	{
+		enum Draw { NoDraw, Polygon, Model };
+		unsigned long passes, visible, polygons, models;
+		bool missed;
+
+		OffscreenCursorPasses() : passes(0), visible(0), polygons(0), models(0), missed(false) {}
+
+		// Report only the first miss. Keep counting through shutdown.
+		bool record(bool requested, Draw draw)
+		{
+			++passes;
+			if (!requested) return false;
+			++visible;
+			if (draw == Polygon) ++polygons;
+			else if (draw == Model) ++models;
+			else if (!missed)
+			{
+				missed = true;
+				return true;
+			}
+			return false;
+		}
+	};
+
+	static bool supportsOffscreenCursorTexture(Int frames, Int directions, bool named)
+	{
+		return frames == 1 && directions == 1 && named;
+	}
+
+	static bool validOffscreenCursorTexture(bool initialized, bool missing, Int width, Int height)
+	{
+		return initialized && !missing && width > 0 && height > 0;
+	}
+#endif
 
 	CursorInfo m_cursorInfo[NUM_MOUSE_CURSORS];
 

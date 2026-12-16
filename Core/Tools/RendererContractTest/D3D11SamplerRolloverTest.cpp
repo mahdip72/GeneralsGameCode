@@ -75,7 +75,7 @@ class SamplerFixture
 {
 public:
 	SamplerFixture() : m_stateUseSerial(0), m_device(&device), m_context(&context),
-		m_pipelineHasTextures(false)
+		m_pipelineHasTextures(false), m_transformConstantsChanged(false)
 	{
 		memset(m_boundSamplerStates, 0, sizeof(m_boundSamplerStates));
 	}
@@ -126,6 +126,7 @@ public:
 	RecordingDevice *m_device;
 	RecordingContext *m_context;
 	bool m_pipelineHasTextures;
+	bool m_transformConstantsChanged;
 	RecordingSampler *m_boundSamplerStates[LEGACY_TEXTURE_STAGE_COUNT];
 	std::vector<SamplerStateEntry> m_samplerStates;
 	std::vector<RecencyEntry> m_blendStates, m_depthStates, m_rasterizerStates, m_inputLayouts;
@@ -174,6 +175,8 @@ int RunGatherCase(bool rollover, bool failCreate)
 	const HRESULT gatherResult = fixture.Gather(descriptors, gathered);
 	result |= Check(gatherResult == (failCreate ? E_FAIL : S_OK),
 		"production gather propagates expected creation result");
+	result |= Check(fixture.m_transformConstantsChanged == failCreate,
+		"only a failed gather invalidates the unpublished constant binding");
 	result |= Check(!first->released && !second->released,
 		"later cache miss retains previously gathered samplers across rollover");
 	result |= Check(!previouslyBound->released,

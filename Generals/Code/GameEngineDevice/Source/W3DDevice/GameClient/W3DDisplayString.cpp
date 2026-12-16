@@ -86,6 +86,7 @@ W3DDisplayString::W3DDisplayString()
 	m_size.x = 0;
 	m_size.y = 0;
 	m_fontChanged = FALSE;
+	m_clipChanged = FALSE;
 	m_clipRegion.lo.x = 0;
 	m_clipRegion.lo.y = 0;
 	m_clipRegion.hi.x = 0;
@@ -194,6 +195,7 @@ void W3DDisplayString::draw( Int x, Int y, Color color, Color dropColor, Int xDr
 	// text data has changed, we need to redo the texture quads
 	//
 	if( needNewPolys ||
+			m_clipChanged ||
 			x != m_textPos.x ||
 			y != m_textPos.y ||
 			color != m_currTextColor ||
@@ -205,6 +207,7 @@ void W3DDisplayString::draw( Int x, Int y, Color color, Color dropColor, Int xDr
 		m_textPos.y = y;
 		m_currTextColor = color;
 		m_currDropColor = dropColor;
+		m_clipChanged = FALSE;
 
 		// reset the quads
 		m_textRenderer.Reset_Polys();
@@ -336,6 +339,7 @@ void W3DDisplayString::setClipRegion( IRegion2D *region )
 
 		// assign new region
 		m_clipRegion = *region;
+		m_clipChanged = TRUE;
 
 		// set new region in renderer
 		m_textRenderer.Set_Clipping_Rect( RectClass( m_clipRegion.lo.x,
@@ -388,6 +392,19 @@ void W3DDisplayString::setWordWrap( Int wordWrap )
 
 void W3DDisplayString::setUseHotkey( Bool useHotkey, Color hotKeyColor )
 {
+	// Retain a clean sentence only while its hotkey and renderer state agree.
+	if( m_hotKeyColor == hotKeyColor &&
+			((!useHotkey && !m_useHotKey && !m_textRenderer.Get_Hot_Key_Parse()) ||
+			 (useHotkey && m_useHotKey && m_textRenderer.Get_Hot_Key_Parse() &&
+			  m_textRendererHotKey.Peek_Font() != 0)) &&
+			!m_textChanged && !m_fontChanged &&
+			m_textRenderer.Peek_Font() != 0 &&
+			m_textRenderer.Are_Textures_Published() && m_textRendererHotKey.Are_Textures_Published() &&
+			(!TheGlobalLanguageData ||
+			 (m_textRenderer.Get_Use_Hard_Word_Wrap() == (TheGlobalLanguageData->m_useHardWrap == TRUE) &&
+			  m_textRendererHotKey.Get_Use_Hard_Word_Wrap() == (TheGlobalLanguageData->m_useHardWrap == TRUE))) )
+		return;
+
 	m_useHotKey = useHotkey;
 	m_hotKeyColor = hotKeyColor;
 	m_textRenderer.Set_Hot_Key_Parse(useHotkey);

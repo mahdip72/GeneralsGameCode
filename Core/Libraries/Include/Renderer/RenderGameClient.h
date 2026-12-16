@@ -35,6 +35,21 @@ namespace rts
 namespace render
 {
 
+class GameRigidDrawHintScope
+{
+public:
+	GameRigidDrawHintScope(bool enabled, const void *geometry, const void *category)
+		: m_enabled(enabled)
+	{
+		if (m_enabled) (void)BeginGameRigidDrawScope(geometry, category);
+	}
+	~GameRigidDrawHintScope() { if (m_enabled) EndGameRigidDrawScope(); }
+private:
+	GameRigidDrawHintScope(const GameRigidDrawHintScope &);
+	GameRigidDrawHintScope &operator=(const GameRigidDrawHintScope &);
+	bool m_enabled;
+};
+
 // Backend-neutral copy of the legacy object-space sort volume.  Keeping this
 // POD in the public seam avoids making the renderer depend on WWMath's
 // SphereClass while retaining the center/radius values used by deferred
@@ -381,6 +396,12 @@ void SetGameTransform(GameRenderTransformSlot slot, const Matrix4x4 &matrix);
 // WWMath getter preserves its column-vector layout for save/restore callers.
 void SetGameTransform(GameRenderTransformSlot slot, const void *matrix);
 void GetGameTransform(GameRenderTransformSlot slot, Matrix4x4 *matrix);
+#if defined(_WIN64)
+// Keep the usual GET_TRANSFORM boundary and report admission failure. On
+// success snapshot receives the original renderer-order matrix, if requested.
+bool GetGameTransformChecked(GameRenderTransformSlot slot, Matrix4x4 *matrix,
+	RenderMatrix4 *snapshot);
+#endif
 void GetGameTransform(GameRenderTransformSlot slot, void *matrix);
 void SetGameViewport(unsigned int x, unsigned int y, unsigned int width,
 	unsigned int height, float minimumDepth, float maximumDepth);
@@ -391,6 +412,10 @@ void SetGameTextureBumpEnvironment(unsigned int stage, float matrix00,
 
 void SetGameVertexBuffer(const VertexBufferClass *buffer, unsigned int stream = 0);
 bool SetGameVertexBuffer(const DynamicVBAccessClass &buffer);
+#if defined(_WIN64)
+// Return whether the static binding was admitted. A rejected bind must not draw.
+bool SetGameVertexBufferChecked(const VertexBufferClass *buffer, unsigned int stream = 0);
+#endif
 void SetGameIndexBuffer(const IndexBufferClass *buffer,
 	unsigned short indexBaseOffset);
 bool SetGameIndexBuffer(const DynamicIBAccessClass &buffer,
@@ -398,6 +423,12 @@ bool SetGameIndexBuffer(const DynamicIBAccessClass &buffer,
 void SetGameIndexBufferOffset(unsigned int offset);
 
 void SetGameRenderState(GameRenderState state, unsigned int value);
+#if defined(_WIN64)
+// False requests the individual setters. True means a command was submitted,
+// even on failure, so the caller must never retry it.
+bool TrySetGameTextureFilters(unsigned int stage, unsigned int minFilter,
+	unsigned int magFilter, unsigned int mipFilter, bool clampU, bool clampV);
+#endif
 void SetGameTextureStageState(unsigned int stage, GameTextureStageState state,
 	unsigned int value);
 void ApplyGameRenderStateChanges();
@@ -414,6 +445,14 @@ bool DeleteGameVertexShader(unsigned int shader);
 bool DeleteGamePixelShader(unsigned int shader);
 unsigned int ConvertGameColorClamp(const Vector4 &color);
 
+#if defined(_WIN64)
+// False requests the ordinary sequence, before any command was sent.
+// True includes a failed submission, which must never be retried.
+bool TryDrawGameShadowVolume(const IndexBufferClass *indices,
+	const VertexBufferClass *vertices, const Matrix3D &transform,
+	unsigned short baseVertex, unsigned short startIndex,
+	unsigned short polygonCount, unsigned short vertexCount);
+#endif
 void DrawGameTriangles(unsigned short startIndex, unsigned short polygonCount,
 	unsigned short minVertexIndex, unsigned short vertexCount);
 // Sorted submissions are deferred until the native owner flushes its ordering
@@ -438,7 +477,8 @@ rts::render::RenderResult DrawGamePrimitiveUP(GamePrimitiveTopology topology,
 RenderResult DrawGameSortedIndexedTrianglesUP(unsigned int triangleCount,
 	const void *vertices, unsigned int vertexCount, unsigned int stride,
 	unsigned int vertexFormat, const unsigned short *indices,
-	size_t vertexBytes, size_t indexBytes);
+	size_t vertexBytes, size_t indexBytes,
+	const RenderMatrix4 *billboardView = nullptr);
 #endif
 
 void SetGameRenderTarget(TextureClass *colorTexture,
@@ -538,6 +578,11 @@ RenderResult SetGameGamma(float gamma, float brightness, float contrast,
 // ordering it needs.
 void SetGameRenderCamera(void *camera);
 void FlushGameRenderMeshes();
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11)
+void PublishGamePendingDraws();
+#else
+inline void PublishGamePendingDraws() {}
+#endif
 void ClearGameRenderMeshPendingDeletes();
 void InvalidateGameMeshCache();
 unsigned int GetGameLastFramePolygonCount();

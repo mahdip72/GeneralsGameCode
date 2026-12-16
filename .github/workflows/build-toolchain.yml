@@ -264,22 +264,38 @@ jobs:
           & $test.FullName
           exit $LASTEXITCODE
 
+      - name: Check the validation scratch directory before CTest
+        if: inputs.extras && inputs.validation_scratch
+        shell: pwsh
+        run: |
+          $scratchRoot = $env:RTS_STAGE5_VALIDATION_SCRATCH_ROOT
+          if ([string]::IsNullOrWhiteSpace($scratchRoot) -or
+              -not $scratchRoot.StartsWith('H:\', [StringComparison]::OrdinalIgnoreCase) -or
+              -not (Test-Path -LiteralPath $scratchRoot -PathType Container)) {
+            throw "Stage 5 validation scratch root is not an existing H: directory: $scratchRoot"
+          }
+          $scratchItem = Get-Item -LiteralPath $scratchRoot -Force
+          if (($scratchItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Stage 5 validation scratch root is a reparse point: $scratchRoot"
+          }
+
+      - name: Verify focused CTest inventory
+        if: inputs.focused_test_regex != ''
+        shell: pwsh
+        run: |
+          $inventoryPath = Join-Path $env:RUNNER_TEMP 'focused-ctest-inventory.json'
+          $configuration = if ('${{ inputs.preset }}' -match 'debug|asan') { 'Debug' } else { 'Release' }
+          $inventoryJson = & ctest --test-dir "build\${{ inputs.preset }}" --show-only=json-v1 -C $configuration
+          $ctestInventoryExitCode = $LASTEXITCODE
+          if ($ctestInventoryExitCode -ne 0) { exit $ctestInventoryExitCode }
+          $inventoryJson | Set-Content -LiteralPath $inventoryPath -Encoding utf8
+          py -3 .github/workflows/PRWorkflowPolicy.py --ctest-inventory $inventoryPath --focused-test-regex '${{ inputs.focused_test_regex }}'
+          exit $LASTEXITCODE
+
       - name: Run Core extras tests for ${{ inputs.game }} with ${{ inputs.preset }}
         if: inputs.extras
         shell: pwsh
         run: |
-          if ('${{ inputs.validation_scratch }}' -eq 'true') {
-            $scratchRoot = $env:RTS_STAGE5_VALIDATION_SCRATCH_ROOT
-            if ([string]::IsNullOrWhiteSpace($scratchRoot) -or
-                -not $scratchRoot.StartsWith('H:\', [StringComparison]::OrdinalIgnoreCase) -or
-                -not (Test-Path -LiteralPath $scratchRoot -PathType Container)) {
-              throw "Stage 5 validation scratch root is not an existing H: directory: $scratchRoot"
-            }
-            $scratchItem = Get-Item -LiteralPath $scratchRoot -Force
-            if (($scratchItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-              throw "Stage 5 validation scratch root is a reparse point: $scratchRoot"
-            }
-          }
           $arguments = @('--test-dir', "build\${{ inputs.preset }}", '--output-on-failure', '--no-tests=error')
           if (-not [string]::IsNullOrWhiteSpace('${{ inputs.focused_test_regex }}')) {
             $arguments += @('-R', '${{ inputs.focused_test_regex }}')

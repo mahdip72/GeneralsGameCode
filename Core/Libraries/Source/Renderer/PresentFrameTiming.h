@@ -1,7 +1,7 @@
 #pragma once
 
-// Private owner-only diagnostic. Native Present events do not depend on GPU
-// query slots, readiness, or allocation. Recording is bounded and performs no I/O.
+// Owner-thread diagnostics for native Present calls and offscreen GPU completions.
+// Each owner session exports one event type. Recording is bounded and performs no I/O.
 #include "D3D11GpuFrameTiming.h"
 #include <wchar.h>
 
@@ -55,6 +55,11 @@ public:
 	void record(uint64_t start, uint64_t end, uint64_t frequency, long result,
 		unsigned int swapInterval, unsigned int flags, unsigned int width, unsigned int height)
 	{
+		recordFrame(m_frame, start, end, frequency, result, swapInterval, flags, width, height);
+	}
+	void recordFrame(uint64_t frame, uint64_t start, uint64_t end, uint64_t frequency, long result,
+		unsigned int swapInterval, unsigned int flags, unsigned int width, unsigned int height)
+	{
 		if (!enabled()) return;
 		++m_counts.calls;
 		if (result == 0) ++m_counts.succeeded;
@@ -63,7 +68,7 @@ public:
 		if (start == 0 || end == 0 || end < start || frequency == 0) ++m_counts.invalidClocks;
 		if (m_counts.retained == Capacity) { ++m_counts.dropped; return; }
 		PresentTimingRecord& row = m_records[m_counts.retained++];
-		row = { m_epoch, m_frame, m_counts.calls, start, end, frequency, result,
+		row = { m_epoch, frame, m_counts.calls, start, end, frequency, result,
 			swapInterval, flags, width, height };
 	}
 	const PresentTimingCounters& counters() const { return m_counts; }
@@ -105,10 +110,14 @@ template<class Gpu, class Present> void EndPresentTiming(Gpu& gpu, Present& pres
 	present.record(start, stop, frequency, result, swapInterval, flags, width, height);
 }
 
-enum { PresentTimingCsvColumns = 18 };
+enum { PresentTimingCsvColumns = 18, OffscreenTimingCsvColumns = 16 };
 inline const char *PresentTimingCsvHeader()
 {
 	return "row_type,owner_session,process_id,owner_thread_id,owner_start_qpc,device_epoch,backend_frame_ordinal,present_ordinal,present_start_qpc,present_end_qpc,cpu_qpc_frequency,present_hresult,swap_interval,present_flags,width,height,status,count\n";
+}
+inline const char *OffscreenTimingCsvHeader()
+{
+	return "row_type,owner_session,process_id,owner_thread_id,owner_start_qpc,device_epoch,backend_frame_ordinal,completion_ordinal,submit_qpc,completion_qpc,cpu_qpc_frequency,completion_hresult,width,height,status,count\n";
 }
 inline const char *PresentTimingResultName(long result)
 {
@@ -120,8 +129,8 @@ inline const char *PresentTimingResultName(long result)
 class PresentTimingOutput
 {
 public:
-	PresentTimingOutput(const wchar_t *directory, const PresentTimingOwner& owner) :
-		m_directory(directory), m_owner(owner), m_file(0) { m_path[0] = m_pending[0] = 0; }
+	PresentTimingOutput(const wchar_t *directory, const PresentTimingOwner& owner, bool offscreen = false) :
+		m_directory(directory), m_owner(owner), m_offscreen(offscreen), m_file(0) { m_path[0] = m_pending[0] = 0; }
 	~PresentTimingOutput() { close(); }
 	bool open()
 	{
@@ -129,8 +138,8 @@ public:
 		for (unsigned int attempt = 0; attempt < 16; ++attempt)
 		{
 			if (_snwprintf_s(m_path, _countof(m_path), _TRUNCATE,
-				L"%ls\\present-frame-timing-%lu-%lu-%llu-%llu-%u.csv", m_directory,
-				m_owner.process, m_owner.thread, static_cast<unsigned long long>(m_owner.session),
+				L"%ls\\%ls-frame-timing-%lu-%lu-%llu-%llu-%u.csv", m_directory,
+				m_offscreen ? L"offscreen" : L"present", m_owner.process, m_owner.thread, static_cast<unsigned long long>(m_owner.session),
 				static_cast<unsigned long long>(m_owner.start), attempt) < 0 ||
 				_snwprintf_s(m_pending, _countof(m_pending), _TRUNCATE, L"%ls.pending", m_path) < 0) return false;
 			if (GetFileAttributesW(m_path) != INVALID_FILE_ATTRIBUTES) continue;
@@ -148,9 +157,22 @@ public:
 		}
 		return false;
 	}
-	bool header() { return fprintf(m_file, "%s", PresentTimingCsvHeader()) >= 0; }
+	bool header()
+	{
+		return fprintf(m_file, "%s", m_offscreen ? OffscreenTimingCsvHeader() : PresentTimingCsvHeader()) >= 0;
+	}
 	bool frame(const PresentTimingRecord& row)
 	{
+		if (m_offscreen)
+		{
+			const char *status = row.result == 0 ? "s_ok" : (row.result > 0 ? "positive" : "failed");
+			return fprintf(m_file, "offscreen_complete,%llu,%lu,%lu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%ld,%u,%u,%s,\n",
+				static_cast<unsigned long long>(m_owner.session), m_owner.process, m_owner.thread,
+				static_cast<unsigned long long>(m_owner.start), static_cast<unsigned long long>(row.epoch),
+				static_cast<unsigned long long>(row.frame), static_cast<unsigned long long>(row.ordinal),
+				static_cast<unsigned long long>(row.start), static_cast<unsigned long long>(row.end),
+				static_cast<unsigned long long>(row.frequency), row.result, row.width, row.height, status) >= 0;
+		}
 		return fprintf(m_file, "present,%llu,%lu,%lu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%ld,%u,%u,%u,%u,%s,\n",
 			static_cast<unsigned long long>(m_owner.session), m_owner.process, m_owner.thread,
 			static_cast<unsigned long long>(m_owner.start), static_cast<unsigned long long>(row.epoch),
@@ -163,7 +185,8 @@ public:
 	{
 		if (fprintf(m_file, "summary,%llu,%lu,%lu,%llu", static_cast<unsigned long long>(m_owner.session),
 			m_owner.process, m_owner.thread, static_cast<unsigned long long>(m_owner.start)) < 0) return false;
-		for (unsigned int column = 5; column < PresentTimingCsvColumns - 2; ++column)
+		const unsigned int columns = m_offscreen ? OffscreenTimingCsvColumns : PresentTimingCsvColumns;
+		for (unsigned int column = 5; column < columns - 2; ++column)
 			if (fputc(',', m_file) == EOF) return false;
 		return fprintf(m_file, ",%s,%llu\n", name, static_cast<unsigned long long>(value)) >= 0;
 	}
@@ -174,6 +197,7 @@ public:
 private:
 	const wchar_t *m_directory;
 	PresentTimingOwner m_owner;
+	bool m_offscreen;
 	wchar_t m_path[MAX_PATH + 128], m_pending[MAX_PATH + 128];
 	FILE *m_file;
 };
@@ -203,18 +227,23 @@ template<class Driver, class Output> bool ExportPresentTimingCapture(PresentTimi
 class D3D11PresentFrameTiming
 {
 public:
-	D3D11PresentFrameTiming() : m_configured(false), m_session(0) { m_directory[0] = 0; }
-	void attachDevice()
+	D3D11PresentFrameTiming() : m_configured(false), m_offscreen(false), m_session(0) { m_directory[0] = 0; }
+	bool attachDevice(bool offscreen = false)
 	{
 		if (!m_configured)
 		{
 			m_configured = true;
+			m_offscreen = offscreen;
 			const DWORD length = GetEnvironmentVariableW(L"RTS_PRESENT_FRAME_TIMING_DIR", m_directory, MAX_PATH);
-			if (length == 0) return;
-			if (length >= MAX_PATH || !validDirectory()) { m_directory[0] = 0; return; }
-			m_capture.enable(PresentTimingClockDriver(), ++m_session, GetCurrentProcessId(), GetCurrentThreadId());
+			if (length > 0 && length < MAX_PATH && validDirectory())
+			{
+				m_capture.enable(PresentTimingClockDriver(), ++m_session, GetCurrentProcessId(), GetCurrentThreadId());
+			}
+			else m_directory[0] = 0;
 		}
+		if (offscreen != m_offscreen) return false;
 		m_capture.attachDevice();
+		return !offscreen || enabled();
 	}
 	bool enabled() const { return m_capture.enabled(); }
 	void beginFrame() { m_capture.beginFrame(); }
@@ -222,20 +251,29 @@ public:
 	uint64_t cpuFrequency() { return m_capture.cpuFrequency(); }
 	void record(uint64_t start, uint64_t end, uint64_t frequency, long result,
 		unsigned int swapInterval, unsigned int flags, unsigned int width, unsigned int height)
-	{ m_capture.record(start, end, frequency, result, swapInterval, flags, width, height); }
-	void writeOnShutdown()
 	{
-		if (enabled() && GetCurrentThreadId() != m_capture.owner().thread) return;
+		if (!m_offscreen) m_capture.record(start, end, frequency, result, swapInterval, flags, width, height);
+	}
+	void recordOffscreenCompletion(uint64_t frame, uint64_t submitted, uint64_t completed,
+		uint64_t frequency, long result, unsigned int width, unsigned int height)
+	{
+		if (m_offscreen) m_capture.recordFrame(frame, submitted, completed, frequency, result, 0, 0, width, height);
+	}
+	bool writeOnShutdown()
+	{
+		if (enabled() && GetCurrentThreadId() != m_capture.owner().thread) return false;
+		bool exported = !m_offscreen;
 		if (enabled())
 		{
 			if (validDirectory())
 			{
-				PresentTimingOutput output(m_directory, m_capture.owner());
-				ExportPresentTimingCapture(m_capture, output);
+				PresentTimingOutput output(m_directory, m_capture.owner(), m_offscreen);
+				exported = ExportPresentTimingCapture(m_capture, output);
 			}
 			else m_capture.noteIoFailure();
 		}
-		m_capture.reset(); m_configured = false; m_directory[0] = 0;
+		m_capture.reset(); m_configured = false; m_offscreen = false; m_directory[0] = 0;
+		return exported;
 	}
 private:
 	bool validDirectory()
@@ -251,7 +289,7 @@ private:
 		wcscpy_s(m_directory, MAX_PATH, absolute);
 		return true;
 	}
-	bool m_configured;
+	bool m_configured, m_offscreen;
 	uint64_t m_session;
 	wchar_t m_directory[MAX_PATH];
 	PresentTimingCapture<PresentTimingClockDriver> m_capture;

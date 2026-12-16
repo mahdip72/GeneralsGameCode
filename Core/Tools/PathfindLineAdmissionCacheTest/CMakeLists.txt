@@ -1,0 +1,95 @@
+add_executable(core_pathfind_line_admission_cache_tests PathfindLineAdmissionCacheTest.cpp)
+# Compile the generic production walker alongside the optimized ground walk.
+set(_path_source "${CMAKE_SOURCE_DIR}/Core/GameEngine/Source/GameLogic/AI/AIPathfind.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_path_source}")
+file(READ "${_path_source}" _path_text)
+string(REPLACE "\r\n" "\n" _path_text "${_path_text}")
+string(FIND "${_path_text}" "template <class Visit>\nstatic Int walkPathfindLine(" _start REVERSE)
+if(_start LESS 0)
+    message(FATAL_ERROR "Missing production pathfinding line walker")
+endif()
+string(SUBSTRING "${_path_text}" ${_start} -1 _walk)
+string(FIND "${_walk}" "\n}\n" _end)
+string(FIND "${_walk}" "Visit visit, void *userData)\n{" _definition)
+if(_end LESS 0 OR _definition LESS 0 OR _definition GREATER _end)
+    message(FATAL_ERROR "Missing production line walker definition")
+endif()
+math(EXPR _length "${_end} + 3")
+string(SUBSTRING "${_walk}" 0 ${_length} _walk)
+# This isolated C++98 target does not include the engine's compatibility defines.
+string(REPLACE "nullptr" "NULL" _walk "${_walk}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/PathfindLineWalk.inc" "${_walk}")
+target_include_directories(core_pathfind_line_admission_cache_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_definitions(core_pathfind_line_admission_cache_tests PRIVATE TEST_PRODUCTION_LINE_WALK=1)
+target_include_directories(core_pathfind_line_admission_cache_tests PRIVATE
+    "${CMAKE_SOURCE_DIR}/Core/GameEngine/Include"
+)
+set_target_properties(core_pathfind_line_admission_cache_tests PROPERTIES
+    CXX_STANDARD 98
+    CXX_STANDARD_REQUIRED YES
+    CXX_EXTENSIONS NO
+)
+add_test(NAME core_pathfind_line_admission_cache_tests
+    COMMAND core_pathfind_line_admission_cache_tests
+)
+
+# Compile both retail rulesets with and without the native summary.
+if(WIN32 AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set(_logic "${CMAKE_SOURCE_DIR}/Core/GameEngine/Include/GameLogic")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${_logic}/AIPathfind.h" "${_logic}/PathfindLineAdmissionCache.h")
+    file(READ "${_logic}/AIPathfind.h" _header)
+    string(REPLACE "\r\n" "\n" _header "${_header}")
+    file(READ "${_logic}/PathfindLineAdmissionCache.h" _cache)
+
+    function(pathfind_fragment source name first after)
+        string(FIND "${${source}}" "${first}" start)
+        string(FIND "${${source}}" "${first}" last REVERSE)
+        if(start LESS 0 OR NOT start EQUAL last)
+            message(FATAL_ERROR "Missing or ambiguous production ${name}")
+        endif()
+        string(SUBSTRING "${${source}}" ${start} -1 tail)
+        set(offset 0)
+        if(after STREQUAL "BODY")
+            # Keep the body of this function up to its unindented closing brace.
+            string(FIND "${tail}" "{" brace)
+            if(brace LESS 0)
+                message(FATAL_ERROR "Missing body of production ${name}")
+            endif()
+            math(EXPR offset "${brace} + 1")
+            set(after "\n}\n")
+        endif()
+        string(FIND "${tail}" "${after}" end)
+        if(end LESS_EQUAL offset)
+            message(FATAL_ERROR "Missing end of production ${name}")
+        endif()
+        math(EXPR length "${end} - ${offset}")
+        string(SUBSTRING "${tail}" ${offset} ${length} code)
+        string(REPLACE "nullptr" "NULL" code "${code}")
+        file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/${name}.inc" "${code}\n")
+    endfunction()
+
+    pathfind_fragment(_header CellFlags "enum CellFlags" "/// reset the cell")
+    pathfind_fragment(_header Lookup "inline PathfindCell *Pathfinder::getCell( PathfindLayerEnum layer, Int x, Int y )" BODY)
+    pathfind_fragment(_path_text Layer "PathfindCell *PathfindLayer::getCell(" BODY)
+    pathfind_fragment(_path_text Clip "bool Pathfinder::checkCellOutsideExtents(" BODY)
+    pathfind_fragment(_path_text Movement "Bool Pathfinder::checkForMovement(" "\n/**")
+    pathfind_fragment(_path_text RayCallback "struct ExamineCellsStruct" "Int Pathfinder::examineNeighboringCells(")
+    pathfind_fragment(_path_text Neighbors "Int Pathfinder::examineNeighboringCells(" BODY)
+    pathfind_fragment(_path_text CacheSetup "PathfindLineAdmissionCache lineAdmissions;" "\n\t//\n\t// Continue search")
+    pathfind_fragment(_path_text CacheStep "if (remainingBeforeCaching > 0" "// The serial search leaves")
+    # Only the namespaced fixture copy uses the fault-injecting allocator.
+    string(REPLACE "std::calloc(" "testCalloc(" _cache "${_cache}")
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/GroundTestCache.h" "${_cache}")
+
+    foreach(_generals IN ITEMS 0 1)
+        math(EXPR _zero_hour "1 - ${_generals}")
+        set(_fixture pathfind_ground_expansion_${_generals})
+        add_library(${_fixture} OBJECT PathfindGroundExpansionTest.cpp)
+        set_target_properties(${_fixture} PROPERTIES CXX_STANDARD 98 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+        target_include_directories(${_fixture} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+        target_compile_definitions(${_fixture} PRIVATE RTS_GENERALS=${_generals} RTS_ZEROHOUR=${_zero_hour})
+        target_link_libraries(core_pathfind_line_admission_cache_tests PRIVATE ${_fixture})
+    endforeach()
+    target_compile_definitions(core_pathfind_line_admission_cache_tests PRIVATE TEST_GROUND_EXPANSION=1)
+endif()

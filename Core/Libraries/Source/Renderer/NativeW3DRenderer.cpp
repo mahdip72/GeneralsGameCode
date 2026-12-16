@@ -1,4 +1,5 @@
 #include "Renderer/NativeW3DRenderer.h"
+#include "Renderer/RigidInstancingPolicy.h"
 #include "Renderer/NativeW3DResources.h"
 #include "Renderer/NativeW3DRenderState.h"
 #include "Lib/FrameTimingDiagnostics.h"
@@ -349,8 +350,7 @@ RenderResult NativeW3DRenderer::SetViewportInternal(
 	const RenderViewport &viewport, bool requireFacadeFrame)
 {
 	IRenderContext *context = m_state == 0 ? 0 : m_state->Context();
-	if (context == 0 || (requireFacadeFrame && !m_frameOpen) ||
-		!IsOwnerThread())
+	if (context == 0 || (requireFacadeFrame && !m_frameOpen))
 	{
 		return RENDER_RESULT_INVALID_ARGUMENT;
 	}
@@ -372,22 +372,180 @@ RenderResult NativeW3DRenderer::SubmitExternal(
 	return SubmitInternal(resources, state, packet, false, 0, 0);
 }
 
+bool NativeW3DRenderer::SupportsRigidInstancing() const
+{
+	IRenderDevice *device = m_state == 0 ? 0 : m_state->Device();
+	return device != 0 && device->isOperational() &&
+		device->supportsRigidInstancing();
+}
+
+RenderResult NativeW3DRenderer::SubmitInstanced(
+	const NativeW3DResources &resources, const LegacyLogicalState &state,
+	const NativeDrawPacket &packet, const RenderMatrix4 *worlds,
+	unsigned int instanceCount)
+{
+	return SubmitInstancedInternal(resources, state, packet, worlds,
+		instanceCount, true);
+}
+
+RenderResult NativeW3DRenderer::SubmitInstancedExternal(
+	const NativeW3DResources &resources, const LegacyLogicalState &state,
+	const NativeDrawPacket &packet, const RenderMatrix4 *worlds,
+	unsigned int instanceCount)
+{
+	return SubmitInstancedInternal(resources, state, packet, worlds,
+		instanceCount, false);
+}
+
+RenderResult NativeW3DRenderer::SubmitInstancedInternal(
+	const NativeW3DResources &resources, const LegacyLogicalState &state,
+	const NativeDrawPacket &packet, const RenderMatrix4 *worlds,
+	unsigned int instanceCount, bool requireFacadeFrame)
+{
+	if (worlds == 0 || instanceCount < 2 ||
+		instanceCount > RENDER_RIGID_INSTANCE_MAX || !packet.indexed)
+		return RENDER_RESULT_INVALID_ARGUMENT;
+	IRenderContext *context = m_state == 0 ? 0 : m_state->Context();
+	// Context() already checked this thread. Keep the independent table,
+	// generation, admission and live backend checks in IsBoundTo.
+	if (context == 0 || (requireFacadeFrame && !m_frameOpen))
+	{
+		return RENDER_RESULT_INVALID_ARGUMENT;
+	}
+	if (!resources.IsBoundTo(this))
+	{
+		return RENDER_RESULT_INVALID_ARGUMENT;
+	}
+	if (!packet.vertexBuffer.isValid())
+	{
+		return RENDER_RESULT_INVALID_ARGUMENT;
+	}
+	if (packet.vertexStride == 0)
+	{
+		return RENDER_RESULT_INVALID_ARGUMENT;
+	}
+	if (packet.vertexLayout.stride != packet.vertexStride)
+	{
+		return RENDER_RESULT_INVALID_ARGUMENT;
+	}
+	if (packet.vertexCount == 0)
+	{
+		return RENDER_RESULT_INVALID_ARGUMENT;
+	}
+	if (packet.vertexLayout.elementCount >
+		RenderVertexLayout::MAX_ELEMENT_COUNT)
+	{
+		return RENDER_RESULT_INVALID_ARGUMENT;
+	}
+	unsigned int declaredVertexStart = 0;
+	if (!ComputeDeclaredVertexStart(packet, &declaredVertexStart))
+	{
+		return RENDER_RESULT_INVALID_ARGUMENT;
+	}
+	if (packet.vertexCount > UINT_MAX - declaredVertexStart)
+	{
+		return RENDER_RESULT_INVALID_ARGUMENT;
+	}
+	if (!resources.IsVertexRangeValidForSubmission(packet.vertexBuffer,
+		packet.vertexStride, packet.vertexOffset, declaredVertexStart,
+		packet.vertexCount))
+	{
+		return RENDER_RESULT_INVALID_ARGUMENT;
+	}
+	if (packet.indexed && !resources.IsIndexRangeValidForSubmission(
+		packet.indexBuffer, packet.indexFormat, packet.indexOffset,
+		packet.startIndex, packet.indexCount))
+	{
+		return RENDER_RESULT_INVALID_ARGUMENT;
+	}
+	if ((packet.texturePresenceMask & ~((1U << LEGACY_TEXTURE_STAGE_COUNT) - 1U)) != 0)
+	{
+		return RENDER_RESULT_INVALID_ARGUMENT;
+	}
+	for (unsigned int stage = 0; stage < LEGACY_TEXTURE_STAGE_COUNT; ++stage)
+	{
+		const bool expected = (packet.texturePresenceMask & (1U << stage)) != 0;
+		const bool supplied = packet.textures[stage].isValid();
+		if (expected != supplied || !resources.IsTextureValidOrEmpty(packet.textures[stage]))
+		{
+			return RENDER_RESULT_INVALID_ARGUMENT;
+		}
+	}
+	for (unsigned int i = 0; i < instanceCount; ++i)
+		if (!RigidInstancingWorldValid(worlds[i]))
+			return RENDER_RESULT_INVALID_ARGUMENT;
+	// These are the only clean fallback returns. No state, uploads or queued
+	// commands have been accepted before this complete preparation succeeds.
+	if (!SupportsRigidInstancing() || !RigidInstancingDrawEligible(packet, state))
+		return RENDER_RESULT_UNSUPPORTED;
+
+#if defined(RTS_RENDERER_HAS_D3D11)
+	IRenderDevice *const queueDevice = m_state->Device();
+	if (IsThreadedRenderDevice(queueDevice))
+	{
+		ThreadedIndexedInstancedDraw draw(state);
+		PopulateLegacyLayout(packet.vertexLayout, draw.shared.layout);
+		draw.shared.vertexFormat = packet.vertexFormat;
+		draw.shared.useVertexFormat = false;
+		draw.shared.texturePresenceMask = packet.texturePresenceMask;
+		draw.shared.vertexBuffer = packet.vertexBuffer;
+		draw.shared.vertexStride = packet.vertexStride;
+		draw.shared.vertexOffset = packet.vertexOffset;
+		draw.shared.indexBuffer = packet.indexBuffer;
+		draw.shared.indexFormat = packet.indexFormat;
+		draw.shared.indexOffset = packet.indexOffset;
+		draw.shared.topology = packet.topology;
+		draw.shared.bindIndexBuffer = true;
+		draw.shared.indexCount = packet.indexCount;
+		draw.shared.startIndex = packet.startIndex;
+		draw.shared.baseVertex = packet.baseVertex;
+		for (unsigned int stage = 0; stage < LEGACY_TEXTURE_STAGE_COUNT; ++stage)
+			draw.shared.textures[stage] = packet.textures[stage];
+		draw.instanceCount = instanceCount;
+		for (unsigned int i = 0; i < instanceCount; ++i)
+			draw.worlds[i] = worlds[i];
+		const RenderResult admitted = SubmitThreadedIndexedInstancedDraw(
+			queueDevice, draw);
+		// A backend/wrapper capability inconsistency is terminal here. Never
+		// expose UNSUPPORTED after entering admission as permission to replay.
+		return admitted == RENDER_RESULT_UNSUPPORTED ? RENDER_RESULT_FAILED : admitted;
+	}
+#endif
+	LegacyVertexLayout layout;
+	PopulateLegacyLayout(packet.vertexLayout, layout);
+	RenderResult result = context->setLegacyStateForInstancedDraw(state, layout,
+		packet.texturePresenceMask);
+	if (result == RENDER_RESULT_OK)
+		result = context->setVertexBuffer(packet.vertexBuffer,
+			packet.vertexStride, packet.vertexOffset);
+	for (unsigned int textureStage = 0; result == RENDER_RESULT_OK &&
+		textureStage < LEGACY_TEXTURE_STAGE_COUNT; ++textureStage)
+		result = context->setTexture(textureStage, packet.textures[textureStage]);
+	if (result == RENDER_RESULT_OK)
+		result = context->setPrimitiveTopology(packet.topology);
+	if (result == RENDER_RESULT_OK)
+		result = context->setIndexBuffer(packet.indexBuffer, packet.indexFormat,
+			packet.indexOffset);
+	if (result == RENDER_RESULT_OK)
+		result = context->drawIndexedInstanced(packet.indexCount,
+			packet.startIndex, packet.baseVertex, worlds, instanceCount);
+	return result == RENDER_RESULT_UNSUPPORTED ? RENDER_RESULT_FAILED : result;
+}
+
 RenderResult NativeW3DRenderer::SubmitInternal(
 	const NativeW3DResources &resources, const LegacyLogicalState &state,
 	const NativeDrawPacket &packet, bool requireFacadeFrame,
 	NativeW3DTextureBindingCache *textureBindingCache,
-	NativeW3DSortedBatchBindingCache *sortedBatchBindingCache)
+	NativeW3DSortedBatchBindingCache *sortedBatchBindingCache,
+	ThreadedSortedDrawBatch *sortedDraws)
 {
+#if !defined(RTS_RENDERER_HAS_D3D11)
+	(void)sortedDraws;
+#endif
 	IRenderContext *context = m_state == 0 ? 0 : m_state->Context();
-	if (context == 0)
-	{
-		return RENDER_RESULT_INVALID_ARGUMENT;
-	}
-	if (requireFacadeFrame && !m_frameOpen)
-	{
-		return RENDER_RESULT_INVALID_ARGUMENT;
-	}
-	if (!IsOwnerThread())
+	// Context() already checked this thread. Keep the independent table,
+	// generation, admission and live backend checks in IsBoundTo.
+	if (context == 0 || (requireFacadeFrame && !m_frameOpen))
 	{
 		return RENDER_RESULT_INVALID_ARGUMENT;
 	}
@@ -457,27 +615,52 @@ RenderResult NativeW3DRenderer::SubmitInternal(
 	// this four-float stream.  All other packets retain the declaration-aware
 	// compatibility path.
 	#if defined(RTS_RENDERER_HAS_D3D11)
-	if (packet.indexed && IsThreadedRenderDevice(m_state->Device()))
+	IRenderDevice *const queueDevice = packet.indexed ? m_state->Device() : 0;
+	if (IsThreadedRenderDevice(queueDevice))
 	{
-		ThreadedIndexedDraw draw(state);
-		PopulateLegacyLayout(packet.vertexLayout, draw.layout);
-		draw.vertexFormat = packet.vertexFormat;
-		draw.useVertexFormat = packet.texturePresenceMask == 0 &&
-			packet.vertexFormat == RENDER_VERTEX_POSITION3_COLOR &&
-			IsCompactPositionColorLayout(packet.vertexLayout, packet.vertexStride);
-		draw.texturePresenceMask = packet.texturePresenceMask;
-		draw.vertexBuffer = packet.vertexBuffer; draw.vertexStride = packet.vertexStride;
-		draw.vertexOffset = packet.vertexOffset;
-		draw.indexBuffer = packet.indexBuffer; draw.indexFormat = packet.indexFormat;
-		draw.indexOffset = packet.indexOffset; draw.topology = packet.topology;
-		draw.bindIndexBuffer = sortedBatchBindingCache == 0 ||
-			!sortedBatchBindingCache->IsIndexBufferKnown(packet.indexBuffer,
-				packet.indexFormat, packet.indexOffset);
-		draw.indexCount = packet.indexCount; draw.startIndex = packet.startIndex;
-		draw.baseVertex = packet.baseVertex;
-		for (unsigned int stage = 0; stage < LEGACY_TEXTURE_STAGE_COUNT; ++stage)
-			draw.textures[stage] = packet.textures[stage];
-		const RenderResult admitted = SubmitThreadedIndexedDraw(m_state->Device(), draw);
+		auto populate = [&](ThreadedIndexedDraw &draw) {
+			// Restore newly inactive elements when a scratch layout shrinks.
+			if (draw.layout.elementCount > packet.vertexLayout.elementCount)
+				draw.layout = LegacyVertexLayout();
+			PopulateLegacyLayout(packet.vertexLayout, draw.layout);
+			draw.vertexFormat = packet.vertexFormat;
+			draw.useVertexFormat = packet.texturePresenceMask == 0 &&
+				packet.vertexFormat == RENDER_VERTEX_POSITION3_COLOR &&
+				IsCompactPositionColorLayout(packet.vertexLayout, packet.vertexStride);
+			draw.texturePresenceMask = packet.texturePresenceMask;
+			draw.vertexBuffer = packet.vertexBuffer; draw.vertexStride = packet.vertexStride;
+			draw.vertexOffset = packet.vertexOffset;
+			draw.indexBuffer = packet.indexBuffer; draw.indexFormat = packet.indexFormat;
+			draw.indexOffset = packet.indexOffset; draw.topology = packet.topology;
+			draw.bindIndexBuffer = sortedBatchBindingCache == 0 ||
+				!sortedBatchBindingCache->IsIndexBufferKnown(packet.indexBuffer,
+					packet.indexFormat, packet.indexOffset);
+			draw.indexCount = packet.indexCount; draw.startIndex = packet.startIndex;
+			draw.baseVertex = packet.baseVertex;
+			for (unsigned int stage = 0; stage < LEGACY_TEXTURE_STAGE_COUNT; ++stage)
+				draw.textures[stage] = packet.textures[stage];
+		};
+		RenderResult admitted;
+		if (sortedDraws != 0)
+		{
+			populate(sortedDraws->scratch);
+			admitted = sortedDraws->Submit(queueDevice, state);
+		}
+		else
+		{
+			ThreadedDrawWriter writer(queueDevice);
+			if (ThreadedIndexedDraw *draw = writer.Prepare())
+			{
+				populate(*draw);
+				admitted = writer.Submit(state);
+			}
+			else
+			{
+				ThreadedIndexedDraw owned(state);
+				populate(owned);
+				admitted = SubmitThreadedIndexedDraw(queueDevice, owned);
+			}
+		}
 		if (admitted == RENDER_RESULT_OK)
 		{
 			if (textureBindingCache != 0) textureBindingCache->Acknowledge(packet.textures);
@@ -563,19 +746,19 @@ RenderResult NativeW3DRenderer::SubmitInternal(
 RenderResult NativeW3DRenderer::GetBackBufferInfo(
 	RenderBackBufferInfo *info) const
 {
-	if (info == 0 || m_state == 0 || m_state->Device() == 0 ||
-		!IsOwnerThread())
+	IRenderDevice *device = info == 0 || m_state == 0 ? 0 : m_state->Device();
+	if (device == 0)
 		return RENDER_RESULT_INVALID_ARGUMENT;
-	return m_state->Device()->getBackBufferInfo(info);
+	return device->getBackBufferInfo(info);
 }
 
 RenderResult NativeW3DRenderer::GetTextureFilterCapabilities(
 	RenderTextureFilterCapabilities *capabilities) const
 {
-	if (capabilities == 0 || m_state == 0 || m_state->Device() == 0 ||
-		!IsOwnerThread())
+	IRenderDevice *device = capabilities == 0 || m_state == 0 ? 0 : m_state->Device();
+	if (device == 0)
 		return RENDER_RESULT_INVALID_ARGUMENT;
-	return m_state->Device()->getTextureFilterCapabilities(capabilities);
+	return device->getTextureFilterCapabilities(capabilities);
 }
 
 RenderResult NativeW3DRenderer::EndFrame(bool present)

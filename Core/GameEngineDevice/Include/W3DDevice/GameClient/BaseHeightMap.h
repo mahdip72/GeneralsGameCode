@@ -289,6 +289,14 @@ protected:
 		UnsignedShort maxTileCoordinate;	//highest coordinate in list.
 	};
 
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+	// One private, write-once default VB. The draw window and diagonals stay live.
+	DX8VertexBufferClass *m_shoreVertices = nullptr;
+	const WorldHeightMap *m_shoreVertexMap = nullptr;
+	unsigned int m_shoreVertexRevision = 0;
+	void releaseShoreVertices();
+	void prepareShoreVertices();
+#endif
 	shoreLineTileInfo *m_shoreLineTilePositions;	///<array holding x,y tile positions of all shoreline terrain.
 	Int m_numShoreLineTiles;		///<number of tiles in m_shoreLineTilePositions.
 	Int m_numVisibleShoreLineTiles;	///<number of visible tiles.

@@ -41,6 +41,7 @@
 
 #include "texture.h"
 
+#include "Lib/RenderAssetTiming.h"
 #include "Renderer/RenderGameClient.h"
 #include "Renderer/RenderTexturePublication.h"
 #include "WWLib/TARGA.h"
@@ -322,6 +323,7 @@ bool TextureBaseClass::Apply_Native_Texture(
 	unsigned int subresource_count, WW3DFormat source_format,
 	bool initialized, bool disable_auto_invalidation, bool missing_texture)
 {
+	rts::render_asset_timing::Scope timing("texture-publish", Get_Texture_Name().str());
 	rts::render::NativeGameRenderOwnerScope ownerScope;
 	const unsigned int expected_count = descriptor.mipCount * descriptor.arrayCount;
 	if (descriptor.width == 0 || descriptor.height == 0 ||
@@ -1536,8 +1538,35 @@ void TextureClass::Apply_New_Surface
 //! Apply texture states
 /*!
 */
+#if defined(_WIN64)
+namespace
+{
+	// Scoped to a single virtual Apply. Never use this hint to reuse a
+	// native handle, suppress stage publication or bypass usage accounting.
+	thread_local const TextureClass *repeatedBillboardTexture = nullptr;
+}
+
+void TextureClass::Bind_Repeated_Billboard()
+{
+	struct ScopedHint
+	{
+		explicit ScopedHint(const TextureClass *texture) : previous(repeatedBillboardTexture)
+		{
+			repeatedBillboardTexture = texture;
+		}
+		~ScopedHint() { repeatedBillboardTexture = previous; }
+		const TextureClass *previous;
+	} hint(this);
+	rts::render::SetGameTexture(0, this);
+}
+#endif
+
 void TextureClass::Apply(unsigned int stage)
 {
+#if defined(_WIN64)
+	const bool repeated = stage == 0 && repeatedBillboardTexture == this && Initialized;
+	if (repeated) repeatedBillboardTexture = nullptr;
+#endif
 	// Initialization needs to be done when texture is used if it hasn't been done before.
 	// XBOX always initializes textures at creation time.
 	if (!Initialized)
@@ -1583,6 +1612,12 @@ void TextureClass::Apply(unsigned int stage)
 		rts::render::PublishTextureStage(stage, nullptr);
 	}
 
+#if defined(_WIN64)
+	// Check the actual sampler, including current filter tables and effective
+	// LOD. SetGameTexture still reacquires and validates the published handle.
+	if (repeated && Filter.Matches_Billboard_Sampler(Get_Effective_Native_Texture_LOD()))
+		return;
+#endif
 	Filter.Apply(stage);
 #if defined(_WIN64)
 	if (stage < rts::render::LEGACY_TEXTURE_STAGE_COUNT)

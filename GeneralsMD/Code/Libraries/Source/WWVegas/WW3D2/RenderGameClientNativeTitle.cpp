@@ -74,16 +74,6 @@ void CopyMatrix(const Matrix3D &source, RenderMatrix4 *destination)
 	destination->values[15] = 1.0f;
 }
 
-void SetLightCommandFields(GameRenderCommand *command,
-	const LegacyLightState &light, unsigned int index)
-{
-	memset(command, 0, sizeof(*command));
-	command->type = GAME_RENDER_COMMAND_SET_LIGHT;
-	command->value0 = index;
-	command->input = &light;
-	command->inputBytes = sizeof(light);
-}
-
 }
 
 namespace rts
@@ -192,19 +182,12 @@ void SetGameLightEnvironment(LightEnvironmentClass *lightEnvironment)
 	const unsigned int ambientColor = PackLegacyARGB(equivalentAmbient.X,
 		equivalentAmbient.Y, equivalentAmbient.Z, 0.0f);
 	const RenderFloat4 ambient = DecodeLegacyAmbientColor(ambientColor);
-	GameRenderCommand command;
-	memset(&command, 0, sizeof(command));
-	command.type = GAME_RENDER_COMMAND_SET_AMBIENT_COLOR;
-	command.float0 = ambient.x;
-	command.float1 = ambient.y;
-	command.float2 = ambient.z;
-	command.float3 = ambient.w;
-	if (SubmitCommand(owner, command) != RENDER_RESULT_OK)
-		return;
-
+	// Default construction disables every unused slot, clearing lights
+	// retained from the previous mesh even for an empty environment.
+	LegacyLightState lights[LEGACY_LIGHT_COUNT];
 	for (int index = 0; index < lightCount; ++index)
 	{
-		LegacyLightState light;
+		LegacyLightState &light = lights[index];
 		light.enabled = true;
 		light.type = RENDER_LIGHT_DIRECTIONAL;
 		const Vector3 &diffuse =
@@ -251,21 +234,17 @@ void SetGameLightEnvironment(LightEnvironmentClass *lightEnvironment)
 			light.attenuation2 = 8.0f /
 				(outerRadius * outerRadius);
 		}
-
-		SetLightCommandFields(&command, light,
-			static_cast<unsigned int>(index));
-		if (SubmitCommand(owner, command) != RENDER_RESULT_OK)
-			return;
 	}
 
-	for (unsigned int index = static_cast<unsigned int>(lightCount);
-		index < LEGACY_LIGHT_COUNT; ++index)
-	{
-		LegacyLightState light;
-		SetLightCommandFields(&command, light, index);
-		if (SubmitCommand(owner, command) != RENDER_RESULT_OK)
-			return;
-	}
+	GameRenderCommand command = {};
+	command.type = GAME_RENDER_COMMAND_SET_LIGHT_ENVIRONMENT;
+	command.float0 = ambient.x;
+	command.float1 = ambient.y;
+	command.float2 = ambient.z;
+	command.float3 = ambient.w;
+	command.input = lights;
+	command.inputBytes = sizeof(lights);
+	(void)SubmitCommand(owner, command);
 }
 
 void SetGameRenderCamera(void *cameraOpaque)

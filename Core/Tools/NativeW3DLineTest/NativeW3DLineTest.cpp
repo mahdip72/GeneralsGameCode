@@ -138,6 +138,130 @@ HWND CreateHiddenWindow()
 		0, 0, 64, 64, 0, 0, windowClass.hInstance, 0);
 }
 
+// Compare the actual pixels produced by the shared stream with the original
+// per-line upload. More than one stream's worth of clipped draws separates
+// the visible draws, exercising both NO_OVERWRITE and the DISCARD wrap.
+int RunNativeLine3DStreamParity(NativeW3D2 &owner,
+	rts::render::NativeLine3DSubmitter *submitter)
+{
+	using namespace rts::render;
+	const float positions[NATIVE_LINE3D_VERTEX_COUNT * 3] = {
+		-0.85f, -0.55f, 0.4f, -0.85f, 0.55f, 0.4f,
+		-0.10f, -0.55f, 0.4f, -0.10f, 0.55f, 0.4f,
+		-0.85f, -0.55f, 0.6f, -0.85f, 0.55f, 0.6f,
+		-0.10f, -0.55f, 0.6f, -0.10f, 0.55f, 0.6f
+	};
+	NativeLine3DGeometry red, green, clipped, custom;
+	int result = Check(Build_Native_Line3D_Geometry(positions,
+		NATIVE_LINE3D_VERTEX_COUNT, RenderFloat4(1, 0, 0, 1), &red),
+		"line stream parity prepares the visible reference geometry");
+	green = red;
+	clipped = red;
+	for (unsigned int i = 0; i < NATIVE_LINE3D_VERTEX_COUNT; ++i)
+	{
+		green.vertices[i].x += 0.35f;
+		green.vertices[i].color = Pack_Native_Line3D_Color(
+			RenderFloat4(0, 1, 0, 0.5f));
+		clipped.vertices[i].x += 10.0f;
+	}
+	custom = green;
+	// Preserve the same triangle with opposite winding, but force the
+	// documented noncanonical-index fallback between streamed draws.
+	const unsigned short first = custom.indices[0];
+	custom.indices[0] = custom.indices[1];
+	custom.indices[1] = first;
+	LegacyLogicalState opaque;
+	opaque.pipeline.rasterizer.cullMode = RENDER_CULL_NONE;
+	opaque.pipeline.depthStencil.depthEnable = false;
+	opaque.pipeline.depthStencil.depthWrite = false;
+	opaque.pipeline.lightingEnable = false;
+	opaque.pipeline.blend.blendEnable = false;
+	opaque.pipeline.textureStages[0].colorOperation =
+		RENDER_TEXTURE_OP_SELECT_ARGUMENT_1;
+	opaque.pipeline.textureStages[0].colorArgument1 = RENDER_TEXTURE_ARG_DIFFUSE;
+	opaque.pipeline.textureStages[0].alphaOperation =
+		RENDER_TEXTURE_OP_SELECT_ARGUMENT_1;
+	opaque.pipeline.textureStages[0].alphaArgument1 = RENDER_TEXTURE_ARG_DIFFUSE;
+	LegacyLogicalState translucent = opaque;
+	translucent.pipeline.blend.blendEnable = true;
+	translucent.pipeline.blend.sourceColor = RENDER_BLEND_SOURCE_ALPHA;
+	translucent.pipeline.blend.destinationColor =
+		RENDER_BLEND_INVERSE_SOURCE_ALPHA;
+	translucent.pipeline.blend.sourceAlpha = RENDER_BLEND_SOURCE_ALPHA;
+	translucent.pipeline.blend.destinationAlpha =
+		RENDER_BLEND_INVERSE_SOURCE_ALPHA;
+
+	NativeLine3DBufferSet referenceBuffers[3];
+	NativeLine3DBufferSet streamBuffers;
+	NativeLine3DBufferSet customBuffers;
+	unsigned char pixels[2][64 * 64 * 4] = {};
+	for (unsigned int pass = 0; pass < 2; ++pass)
+	{
+		result |= Check(owner.Renderer().BeginFrame() == RENDER_RESULT_OK &&
+			owner.Renderer().SetViewport(RenderViewport(0, 0, 64, 64, 0, 1)) ==
+				RENDER_RESULT_OK &&
+			owner.Renderer().ClearExternal(RENDER_CLEAR_COLOR,
+				RenderFloat4(0, 0, 0, 1), 1, 0) == RENDER_RESULT_OK,
+			"line stream parity starts a cleared frame");
+		RenderResult draw = pass == 0 ?
+			Submit_Native_Line3D(&owner.Renderer(), &owner.Resources(),
+				&opaque, &red, &referenceBuffers[0]) :
+			submitter->SubmitLine3D(red, opaque, &streamBuffers);
+		result |= Check(draw == RENDER_RESULT_OK,
+			"line stream parity submits the first visible draw");
+		if (pass != 0)
+		{
+			for (unsigned int i = 0; i < 520 && draw == RENDER_RESULT_OK; ++i)
+			{
+				draw = submitter->SubmitLine3D(clipped, opaque, &streamBuffers);
+			}
+			result |= Check(draw == RENDER_RESULT_OK,
+				"line stream submits clipped draws across its wrap");
+		}
+		draw = pass == 0 ?
+			Submit_Native_Line3D(&owner.Renderer(), &owner.Resources(),
+				&translucent, &custom, &referenceBuffers[1]) :
+			submitter->SubmitLine3D(custom, translucent, &customBuffers);
+		result |= Check(draw == RENDER_RESULT_OK &&
+			(pass == 0 || (customBuffers.vertexBuffer.isValid() &&
+				customBuffers.indexBuffer.isValid())),
+			"noncanonical line indices retain their independent buffer path");
+		draw = pass == 0 ?
+			Submit_Native_Line3D(&owner.Renderer(), &owner.Resources(),
+				&translucent, &green, &referenceBuffers[2]) :
+			submitter->SubmitLine3D(green, translucent, &streamBuffers);
+		result |= Check(draw == RENDER_RESULT_OK,
+			"line stream rebinds its buffers after an independent draw");
+		result |= Check(owner.Renderer().EndFrame(false) == RENDER_RESULT_OK,
+			"line stream parity closes its frame");
+		RenderFormat format = RENDER_FORMAT_UNKNOWN;
+		result |= Check(owner.Renderer().CaptureBackBuffer(pixels[pass],
+			sizeof(pixels[pass]), 64 * 4, &format) == RENDER_RESULT_OK &&
+			format == RENDER_FORMAT_B8G8R8A8_UNORM,
+			"line stream parity captures actual D3D11 output");
+	}
+	unsigned int redPixels = 0;
+	unsigned int greenPixels = 0;
+	for (unsigned int i = 0; i < sizeof(pixels[0]); i += 4)
+	{
+		if (pixels[0][i + 2] > 32) ++redPixels;
+		if (pixels[0][i + 1] > 32) ++greenPixels;
+	}
+	result |= Check(redPixels > 16 && greenPixels > 16 &&
+		memcmp(pixels[0], pixels[1], sizeof(pixels[0])) == 0,
+		"line stream preserves visible opaque and blended pixels across wrap");
+	for (unsigned int i = 0; i < 3; ++i)
+	{
+		result |= Check(Release_Native_Line3D_Buffers(&owner.Resources(),
+			&referenceBuffers[i]), "line parity releases reference buffers");
+	}
+	result |= Check(submitter->ReleaseLine3D(&streamBuffers),
+		"line parity releases the stream sidecar");
+	result |= Check(submitter->ReleaseLine3D(&customBuffers),
+		"line parity releases the independent buffer sidecar");
+	return result;
+}
+
 int RunNativeW3D2LifecycleContract()
 {
 	using namespace rts::render;
@@ -216,9 +340,9 @@ int RunNativeW3D2LifecycleContract()
 			RENDER_RESULT_OK,
 			"attached NativeW3D2 accepts the Line3D viewport");
 		result |= Check(submitter->SubmitLine3D(geometry, state, &buffers) ==
-			RENDER_RESULT_OK && buffers.vertexBuffer.isValid() &&
-			buffers.indexBuffer.isValid(),
-			"the published Line3D submitter uploads and submits geometry");
+			RENDER_RESULT_OK && !buffers.vertexBuffer.isValid() &&
+			!buffers.indexBuffer.isValid(),
+			"the published Line3D submitter uses context-owned stream buffers");
 		result |= Check(nativeW3D.Renderer().EndFrame(false) == RENDER_RESULT_OK,
 			"attached NativeW3D2 closes the Line3D frame");
 		result |= Check(nativeW3D.ReplaceBackendContext(context) ==
@@ -231,6 +355,10 @@ int RunNativeW3D2LifecycleContract()
 			"Line3D reuses recoverable buffers after backend-context reset");
 		result |= Check(nativeW3D.Renderer().EndFrame(false) == RENDER_RESULT_OK,
 			"the rebound backend closes the second Line3D frame");
+	}
+	if (result == 0)
+	{
+		result |= RunNativeLine3DStreamParity(nativeW3D, submitter);
 	}
 	if (result == 0)
 	{
@@ -260,6 +388,20 @@ int RunNativeW3D2LifecycleContract()
 	NativeLine3DSubmitter *reboundSubmitter = Get_Native_Line3D_Submitter();
 	result |= Check(reboundSubmitter == submitter,
 		"Line3D owner identity remains stable across backend rebind");
+	const RenderResult reboundBegin = nativeW3D.Renderer().BeginFrame();
+	result |= Check(reboundBegin == RENDER_RESULT_OK,
+		"rebound Line3D owner begins a new frame");
+	if (reboundBegin == RENDER_RESULT_OK)
+	{
+		result |= Check(nativeW3D.Renderer().SetViewport(
+			RenderViewport(0, 0, 64, 64, 0, 1)) == RENDER_RESULT_OK &&
+			reboundSubmitter != 0 &&
+			reboundSubmitter->SubmitLine3D(geometry, state, &buffers) ==
+				RENDER_RESULT_OK,
+			"Line3D recreates its context stream after shutdown and rebind");
+		result |= Check(nativeW3D.Renderer().EndFrame(false) == RENDER_RESULT_OK,
+			"the recreated Line3D stream frame closes");
+	}
 	result |= Check(nativeW3D.Shutdown() == RENDER_RESULT_OK &&
 		Get_Native_Line3D_Submitter() == 0,
 		"rebound NativeW3D2 teardown clears the Line3D owner deterministically");

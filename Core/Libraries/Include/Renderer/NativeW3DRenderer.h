@@ -15,6 +15,7 @@ class NativeW3DResources;
 class NativeW3DRenderState;
 class NativeW3DRecoveryTestAccess;
 class NativeLine3DRenderContext;
+class ThreadedSortedDrawBatch;
 struct ThreadedRenderFrameCompletion;
 struct ThreadedRenderMetrics;
 // Native facade inputs are intentionally logical and handle-based.  Game code
@@ -242,6 +243,15 @@ public:
 	RenderResult SubmitExternal(const NativeW3DResources &resources,
 		const LegacyLogicalState &state,
 		const NativeDrawPacket &packet);
+	// UNSUPPORTED is returned only before any context/queue side effect.
+	// Once admitted, failure is terminal: never replay as ordinary draws.
+	bool SupportsRigidInstancing() const;
+	RenderResult SubmitInstanced(const NativeW3DResources &resources,
+		const LegacyLogicalState &state, const NativeDrawPacket &packet,
+		const RenderMatrix4 *worlds, unsigned int instanceCount);
+	RenderResult SubmitInstancedExternal(const NativeW3DResources &resources,
+		const LegacyLogicalState &state, const NativeDrawPacket &packet,
+		const RenderMatrix4 *worlds, unsigned int instanceCount);
 	RenderResult GetBackBufferInfo(RenderBackBufferInfo *info) const;
 	RenderResult EndFrame(bool present);
 	// Finalize an already-ended owner-thread frame.  Capture/readback must run
@@ -299,8 +309,8 @@ private:
 	bool m_borrowedMode;
 
 	bool IsOwnerThread() const;
-	// A pinned aggregate may borrow this producer-owned device only for its
-	// nonblocking completion poll. End the borrow before lifecycle or callbacks.
+	// A pinned aggregate may borrow this producer-owned device to poll
+	// completions or publish pending commands. End the borrow before lifecycle or callbacks.
 	IRenderDevice *BorrowThreadedCompletionDevice() const;
 	bool HasRecoverableOwnedDevice() const;
 	void RecordFrameFailure(RenderResult result);
@@ -310,7 +320,12 @@ private:
 		const LegacyLogicalState &state, const NativeDrawPacket &packet,
 		bool requireFacadeFrame,
 		NativeW3DTextureBindingCache *textureBindingCache,
-		NativeW3DSortedBatchBindingCache *sortedBatchBindingCache);
+		NativeW3DSortedBatchBindingCache *sortedBatchBindingCache,
+		ThreadedSortedDrawBatch *sortedDraws = 0);
+	RenderResult SubmitInstancedInternal(const NativeW3DResources &resources,
+		const LegacyLogicalState &state, const NativeDrawPacket &packet,
+		const RenderMatrix4 *worlds, unsigned int instanceCount,
+		bool requireFacadeFrame);
 	RenderResult AttachBorrowedState(NativeW3DRenderState *state);
 	RenderResult DetachBorrowedState();
 	// Destruction can be initiated by a worker, but the backend and its

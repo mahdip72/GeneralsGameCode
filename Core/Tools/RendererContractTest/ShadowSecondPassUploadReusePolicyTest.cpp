@@ -6,7 +6,9 @@
 
 // Device-free C++98 checks for generation- and range-safe shadow upload reuse.
 #include "Renderer/ShadowSecondPassUploadReusePolicy.h"
+#include "Renderer/ShadowVolumeUploadBatch.h"
 #include <stdio.h>
+#include <vector>
 
 static int failures = 0;
 
@@ -97,8 +99,217 @@ static bool SameShadowPageArrayFields(
 	return true;
 }
 
+struct TestShadowVolume
+{
+	unsigned int vertexCount;
+	unsigned int indexCount;
+};
+
+struct TestShadowDraw
+{
+	unsigned int volume;
+	unsigned int vertexStart;
+	unsigned int indexStart;
+};
+
+struct TestShadowVolumeSubmitter
+{
+	enum { VertexCapacity = 8, IndexCapacity = 12 };
+
+	const TestShadowVolume *volumes;
+	rts::render::ShadowStreamPageState vertexPage;
+	rts::render::ShadowStreamPageState indexPage;
+	unsigned int sequence;
+	bool failIndexCommit;
+	bool groupCommitted;
+	unsigned int renderEpoch;
+	unsigned int liveEpoch;
+	char recoverAt;
+	std::vector<TestShadowDraw> draws;
+	std::vector<char> events;
+
+	explicit TestShadowVolumeSubmitter(const TestShadowVolume *geometry)
+		: volumes(geometry), sequence(0), failIndexCommit(false), groupCommitted(false),
+		  renderEpoch(1), liveEpoch(1), recoverAt(0)
+	{
+		rts::render::InitializeShadowStreamPageState(&vertexPage, &vertexPage);
+		rts::render::InitializeShadowStreamPageState(&indexPage, &indexPage);
+	}
+
+	bool IsCurrent() const { return renderEpoch == liveEpoch; }
+
+	void RecoverAt(char event)
+	{
+		if (event != recoverAt)
+			return;
+		recoverAt = 0;
+		rts::render::AdvanceShadowStreamPageGeneration(&liveEpoch);
+		// Even immediate reacquisition at the same addresses retires the offsets.
+		rts::render::InitializeShadowStreamPageState(&vertexPage, &vertexPage);
+		rts::render::InitializeShadowStreamPageState(&indexPage, &indexPage);
+		groupCommitted = false;
+	}
+
+	bool Reserve(const TestShadowVolume &volume,
+		rts::render::ShadowStreamPageReservation &vertices,
+		rts::render::ShadowStreamPageReservation &indices)
+	{
+		++sequence;
+		return rts::render::ReserveShadowStreamPageAppend(
+			&vertexPage, 1, 0, liveEpoch, VertexCapacity, volume.vertexCount, sequence, &vertices) &&
+			rts::render::ReserveShadowStreamPageAppend(
+				&indexPage, 1, 0, liveEpoch, IndexCapacity, volume.indexCount, sequence, &indices);
+	}
+
+	bool Upload(const TestShadowVolume *, unsigned int,
+		const rts::render::ShadowStreamPageReservation &vertices,
+		const rts::render::ShadowStreamPageReservation &indices)
+	{
+		events.push_back('U');
+		groupCommitted = rts::render::CommitShadowStreamPageAppend(&vertexPage, 1, VertexCapacity, vertices) &&
+			!failIndexCommit &&
+			rts::render::CommitShadowStreamPageAppend(&indexPage, 1, IndexCapacity, indices);
+		RecoverAt('U');
+		return groupCommitted;
+	}
+
+	void Invalidate()
+	{
+		events.push_back('R');
+		Check(vertexPage.cursor != 0 && indexPage.cursor == 0,
+			"failed index upload leaves a committed vertex range to invalidate");
+		rts::render::InvalidateShadowStreamPageState(&vertexPage);
+		rts::render::InvalidateShadowStreamPageState(&indexPage);
+	}
+
+	void DrawUploaded(unsigned int volume, unsigned int vertexStart, unsigned int indexStart)
+	{
+		Check(groupCommitted, "grouped draw requires both buffer commits");
+		events.push_back('D');
+		const TestShadowDraw range = { volume, vertexStart, indexStart };
+		draws.push_back(range);
+		RecoverAt('D');
+	}
+
+	void DrawSingleton(unsigned int volume)
+	{
+		events.push_back('S');
+		rts::render::ShadowStreamPageReservation vertices;
+		rts::render::ShadowStreamPageReservation indices;
+		const bool committed = Reserve(volumes[volume], vertices, indices) &&
+			rts::render::CommitShadowStreamPageAppend(&vertexPage, 1, VertexCapacity, vertices) &&
+			rts::render::CommitShadowStreamPageAppend(&indexPage, 1, IndexCapacity, indices);
+		Check(committed, "the ordinary path can recover its exact ranges");
+		const TestShadowDraw range = { volume, vertices.start, indices.start };
+		draws.push_back(range);
+		RecoverAt('S');
+	}
+
+	bool MatchesEvents(const char *expected) const
+	{
+		unsigned int i = 0;
+		for (; i < events.size() && expected[i] != 0; ++i)
+			if (events[i] != expected[i])
+				return false;
+		return i == events.size() && expected[i] == 0;
+	}
+
+	bool MatchesDraw(unsigned int ordinal, unsigned int vertexStart, unsigned int indexStart) const
+	{
+		return ordinal < draws.size() && draws[ordinal].volume == ordinal &&
+			draws[ordinal].vertexStart == vertexStart && draws[ordinal].indexStart == indexStart;
+	}
+};
+
+static void CheckRetiredShadowBatch(TestShadowVolumeSubmitter &batch)
+{
+	const unsigned int sequence = batch.sequence;
+	const rts::render::ShadowStreamPageState vertex = batch.vertexPage;
+	const rts::render::ShadowStreamPageState index = batch.indexPage;
+	const size_t events = batch.events.size();
+	const size_t draws = batch.draws.size();
+	// Later grouped and singleton flushes belong to the same cancelled pass.
+	rts::render::SubmitShadowVolumeUploadBatch(batch.volumes, 3,
+		TestShadowVolumeSubmitter::VertexCapacity, TestShadowVolumeSubmitter::IndexCapacity, batch);
+	rts::render::SubmitShadowVolumeUploadBatch(batch.volumes, 1,
+		TestShadowVolumeSubmitter::VertexCapacity, TestShadowVolumeSubmitter::IndexCapacity, batch);
+	Check(!batch.IsCurrent() && batch.sequence == sequence && batch.events.size() == events &&
+		batch.draws.size() == draws && SameShadowPageStateFields(vertex, batch.vertexPage) &&
+		SameShadowPageStateFields(index, batch.indexPage),
+		"a retired batch cannot reserve, draw or change either reacquired page");
+}
+
+static void CheckShadowVolumeUploadBatch()
+{
+	const TestShadowVolume volumes[] = {{2, 3}, {2, 3}, {2, 6}, {2, 3}, {2, 3}};
+	TestShadowVolumeSubmitter submitter(volumes);
+	rts::render::ShadowStreamPageReservation vertices;
+	rts::render::ShadowStreamPageReservation indices;
+	const TestShadowVolume existing = {1, 3};
+	Check(submitter.Reserve(existing, vertices, indices) &&
+		rts::render::CommitShadowStreamPageAppend(&submitter.vertexPage, 1,
+			TestShadowVolumeSubmitter::VertexCapacity, vertices) &&
+		rts::render::CommitShadowStreamPageAppend(&submitter.indexPage, 1,
+			TestShadowVolumeSubmitter::IndexCapacity, indices),
+		"batch setup begins from independent vertex and index tails");
+
+	rts::render::SubmitShadowVolumeUploadBatch(volumes, 5,
+		TestShadowVolumeSubmitter::VertexCapacity, TestShadowVolumeSubmitter::IndexCapacity, submitter);
+	Check(submitter.MatchesEvents("UDDSUDD"),
+		"independent page boundaries split ordered groups with a singleton between");
+	Check(submitter.MatchesDraw(0, 1, 3) && submitter.MatchesDraw(1, 3, 6) &&
+		submitter.MatchesDraw(2, 5, 0) && submitter.MatchesDraw(3, 0, 6) &&
+		submitter.MatchesDraw(4, 2, 9),
+		"every draw retains its original order and independent vertex and index ranges");
+
+	TestShadowVolumeSubmitter failed(volumes);
+	failed.failIndexCommit = true;
+	rts::render::SubmitShadowVolumeUploadBatch(volumes, 3,
+		TestShadowVolumeSubmitter::VertexCapacity, TestShadowVolumeSubmitter::IndexCapacity, failed);
+	Check(failed.MatchesEvents("URSSS"),
+		"a partial upload invalidates before retrying each volume in order");
+	Check(failed.MatchesDraw(0, 0, 0) && failed.MatchesDraw(1, 2, 3) &&
+		failed.MatchesDraw(2, 4, 6),
+		"recovery discards the partial upload and draws every volume once");
+
+	TestShadowVolumeSubmitter interrupted(volumes);
+	interrupted.recoverAt = 'D';
+	rts::render::SubmitShadowVolumeUploadBatch(volumes, 5,
+		TestShadowVolumeSubmitter::VertexCapacity, TestShadowVolumeSubmitter::IndexCapacity, interrupted);
+	CheckRetiredShadowBatch(interrupted);
+	Check(interrupted.MatchesEvents("UD") && interrupted.draws.size() == 1 &&
+		interrupted.vertexPage.cursor == 0 && interrupted.indexPage.cursor == 0,
+		"cleanup during a grouped draw retires the rest of the group and later batches in that pass");
+	interrupted.renderEpoch = interrupted.liveEpoch;
+	interrupted.events.clear();
+	interrupted.draws.clear();
+	rts::render::SubmitShadowVolumeUploadBatch(volumes, 3,
+		TestShadowVolumeSubmitter::VertexCapacity, TestShadowVolumeSubmitter::IndexCapacity, interrupted);
+	Check(interrupted.MatchesEvents("UDDD") && interrupted.MatchesDraw(0, 0, 0) &&
+		interrupted.MatchesDraw(1, 2, 3) && interrupted.MatchesDraw(2, 4, 6),
+		"a fresh pass uploads and draws all ranges on the reacquired pages");
+
+	TestShadowVolumeSubmitter retiredUpload(volumes);
+	retiredUpload.recoverAt = 'U';
+	rts::render::SubmitShadowVolumeUploadBatch(volumes, 3,
+		TestShadowVolumeSubmitter::VertexCapacity, TestShadowVolumeSubmitter::IndexCapacity, retiredUpload);
+	CheckRetiredShadowBatch(retiredUpload);
+	Check(retiredUpload.MatchesEvents("U"),
+		"retired uploads cannot invalidate or retry against replacement pages");
+
+	TestShadowVolumeSubmitter retiredRetry(volumes);
+	retiredRetry.failIndexCommit = true;
+	retiredRetry.recoverAt = 'S';
+	rts::render::SubmitShadowVolumeUploadBatch(volumes, 3,
+		TestShadowVolumeSubmitter::VertexCapacity, TestShadowVolumeSubmitter::IndexCapacity, retiredRetry);
+	CheckRetiredShadowBatch(retiredRetry);
+	Check(retiredRetry.MatchesEvents("URS"),
+		"cleanup during a singleton retry stops the remaining retries");
+}
+
 int main()
 {
+	CheckShadowVolumeUploadBatch();
 	int geometryA = 0, geometryB = 0;
 	float transformA[12]={0};
 	int vertexBufferA = 0, vertexBufferB = 0;
@@ -336,7 +547,24 @@ int main()
 	Check(!rts::render::ReserveShadowStreamPageAppend(vertexPages,4,0,20,4,5,9,
 		&invalidReservation) && !invalidReservation.valid,
 		"an append larger than one page cannot wrap or reserve a range");
-	Check(!rts::render::ReserveShadowStreamPageAppend(vertexPages,5,0,20,4,1,9,
+	enum { PoolSize = rts::render::ShadowStreamPageMaximumCount };
+	int poolOwners[PoolSize];
+	rts::render::ShadowStreamPageState pool[PoolSize];
+	rts::render::ShadowStreamPageReservation append;
+	for (unsigned int slot=0; slot<PoolSize; ++slot)
+	{
+		rts::render::InitializeShadowStreamPageState(&pool[slot],&poolOwners[slot]);
+		Check(rts::render::ReserveShadowStreamPageAppend(pool,PoolSize,-1,20,4,4,slot+1,&append) &&
+			append.discard && append.pageIndex==slot &&
+			rts::render::CommitShadowStreamPageAppend(pool,PoolSize,4,append),
+			"every configured page fills before the first eviction");
+	}
+	Check(rts::render::ReserveShadowStreamPageAppend(pool,PoolSize,-1,20,4,1,PoolSize+1,&append) &&
+		append.discard && append.pageIndex==0 && pool[0].discardGeneration==2 &&
+		rts::render::CommitShadowStreamPageAppend(pool,PoolSize,4,append) &&
+		pool[0].discardGeneration==3 && pool[PoolSize-1].discardGeneration==2,
+		"overflow discards only the oldest page at the configured limit");
+	Check(!rts::render::ReserveShadowStreamPageAppend(pool,PoolSize+1,0,20,4,1,PoolSize+2,
 		&invalidReservation) && !invalidReservation.valid,
 		"page count is bounded by the fixed owner array");
 

@@ -199,13 +199,38 @@ Render2DSentenceClass::Set_Shader (ShaderClass shader)
 //	Render
 //
 ////////////////////////////////////////////////////////////////////////////////////
+bool
+Render2DSentenceClass::Are_Textures_Published () const
+{
+	if (PendingSurfaces.Count () != 0) {
+		return false;
+	}
+	for (int index = 0; index < Renderers.Count (); index ++) {
+		Render2DClass *renderer = Renderers[index].Renderer;
+		const TextureClass *texture = renderer ? renderer->Peek_Texture () : nullptr;
+		if (texture == nullptr || !texture->Is_Initialized ()) {
+			return false;
+		}
+	}
+	return true;
+}
+
+
 void
 Render2DSentenceClass::Render ()
 {
 	//
 	//	Build any textures that are pending
 	//
-	Build_Textures ();
+	// A cached sentence can render again without rebuilding its quads.
+	// Wait for all its atlases before submitting any part of it.
+	if (!Build_Textures ()) {
+#if defined(_WIN64)
+		// Keep the failed atlases for retry, but do not present a frame missing this sentence.
+		rts::render::RecordGameRenderFailure(rts::render::RENDER_RESULT_FAILED);
+#endif
+		return;
+	}
 
 	//
 	//	Ask each renderer to draw its contents
@@ -324,7 +349,7 @@ Render2DSentenceClass::Release_Pending_Surfaces ()
 //	Build_Textures
 //
 ////////////////////////////////////////////////////////////////////////////////////
-void
+bool
 Render2DSentenceClass::Build_Textures ()
 {
 	WWMEMLOG(MEM_TEXTURE);
@@ -347,9 +372,15 @@ Render2DSentenceClass::Build_Textures ()
 	//
 	//	Convert all pending surfaces to textures
 	//
+	bool all_published = true;
 	for (int index = 0; index < PendingSurfaces.Count (); index ++) {
 		PendingSurfaceStruct &surface_info = PendingSurfaces[index];
 		SurfaceClass *curr_surface = surface_info.Surface;
+		if (curr_surface == nullptr) {
+			// Already published on an earlier attempt. Leave the nested
+			// renderer lists in place until the entire batch is ready.
+			continue;
+		}
 
 		//
 		//	Get the dimensions of the surface
@@ -389,11 +420,10 @@ Render2DSentenceClass::Build_Textures ()
 		REF_PTR_RELEASE (texture_surface);
 #endif
 		if (!copy_succeeded) {
-			// A native publication failure must not install a texture whose
-			// contents are stale or undefined.  Keep the pending renderer
-			// untouched and continue building independent sentence surfaces.
+			// Retain the atlas and its renderer bindings for the next Render.
+			// Reset also owns the cleanup path if the sentence changes first.
 			REF_PTR_RELEASE (new_texture);
-			REF_PTR_RELEASE (curr_surface);
+			all_published = false;
 			continue;
 		}
 
@@ -409,15 +439,13 @@ Render2DSentenceClass::Build_Textures ()
 		//	Release our hold on the objects
 		//
 		REF_PTR_RELEASE (new_texture);
-		REF_PTR_RELEASE (curr_surface);
+		REF_PTR_RELEASE (surface_info.Surface);
 	}
 
-	//
-	//	Reset the list
-	//
-	if (PendingSurfaces.Count()>0) {
+	if (all_published && PendingSurfaces.Count () > 0) {
 		PendingSurfaces.Delete_All ();
 	}
+	return all_published;
 }
 
 

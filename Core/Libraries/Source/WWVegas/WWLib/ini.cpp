@@ -89,6 +89,10 @@
 #include	"b64straw.h"
 #include	"cstraw.h"
 #include "INI.h"
+#ifdef _WIN32
+#include "Renderer/OffscreenBenchmark.h"
+#include <stdio.h>
+#endif
 #include	"readline.h"
 #include	"trim.h"
 #include	"win.h"
@@ -2286,6 +2290,12 @@ void INIClass::DuplicateCRCError(const char *message, const char *section, const
 
 #ifdef RTS_RELEASE
 #ifdef _WIN32
+	if (rts::render::IsOffscreenBenchmarkRequested())
+	{
+		fputs("GGC_OFFSCREEN_BENCHMARK_FAIL reason=duplicate_ini_crc\n", stderr);
+		fflush(stderr);
+		ExitProcess(2);
+	}
 	MessageBox(nullptr, buffer, "Duplicate CRC in INI file.", MB_ICONSTOP | MB_OK);
 #endif
 #endif

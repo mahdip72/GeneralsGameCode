@@ -3,6 +3,10 @@
 
 #include "Renderer/RendererDevice.h"
 
+#ifdef _WIN64
+#include <atomic>
+#endif
+
 namespace rts
 {
 namespace render
@@ -118,6 +122,13 @@ public:
 private:
 	NativeW3DOwnerQueue(const NativeW3DOwnerQueue &);
 	NativeW3DOwnerQueue &operator=(const NativeW3DOwnerQueue &);
+
+#ifdef _WIN64
+	// Keep the packed owner ID and admission flags next to the render state.
+	// Zero rejects both queries, even when allocating or binding the queue
+	// failed. Only BindOwner and Close publish under the queue lock.
+	std::atomic<unsigned long long> m_ownerQueryState{0};
+#endif
 
 	struct Impl;
 	Impl *m_impl;

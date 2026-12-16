@@ -39,6 +39,16 @@
 #include "Lib/PipelineExecutionPolicy.h"
 #include "WW3D2/camera.h"
 
+#if defined(_WIN64)
+#include "WW3D2/ww3d.h"
+#include "WW3D2/dx8vertexbuffer.h"
+#include "WW3D2/vertmaterial.h"
+#include "Renderer/RenderGameClient.h"
+
+#include <algorithm>
+#include <typeinfo>
+#endif
+
 
 //------------------------------------------------------------------------------ Performance Timers
 //#include "Common/PerfMetrics.h"
@@ -122,6 +132,57 @@ void DoParticles( RenderInfoClass &rinfo )
 		TheParticleSystemManager->doParticles(rinfo);
 }
 
+static const ShaderClass *getParticleShader(ParticleSystemInfo::ParticleShaderType type)
+{
+	switch (type)
+	{
+		case ParticleSystemInfo::ADDITIVE:
+			return &ShaderClass::_PresetAdditiveSpriteShader;
+		case ParticleSystemInfo::ALPHA:
+			return &ShaderClass::_PresetAlphaSpriteShader;
+		case ParticleSystemInfo::ALPHA_TEST:
+			return &ShaderClass::_PresetATestSpriteShader;
+		case ParticleSystemInfo::MULTIPLY:
+			return &ShaderClass::_PresetMultiplicativeSpriteShader;
+		default:
+			return nullptr;
+	}
+}
+
+#if defined(_WIN64)
+static bool canCombineParticleEmitters(TextureClass *texture)
+{
+#if defined(RTS_RENDERER_HAS_D3D11) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	// Only a regular file texture and the unmapped point material have no
+	// per-emitter Apply side effects. Never reuse a published native handle.
+	if (!texture || !texture->Is_Initialized() || texture->Is_Procedural() ||
+		typeid(*texture) != typeid(TextureClass) ||
+		!rts::render::IsNativeGameRendererActive() ||
+		rts::render::HasLegacyStatePublicationFailure())
+		return false;
+
+	VertexMaterialClass *material =
+		VertexMaterialClass::Get_Preset(VertexMaterialClass::PRELIT_DIFFUSE);
+	if (!material)
+		return false;
+	bool unmapped = true;
+	for (int stage = 0; stage < MeshBuilderClass::MAX_STAGES; ++stage)
+	{
+		if (material->Peek_Mapper(stage))
+		{
+			unmapped = false;
+			break;
+		}
+	}
+	material->Release_Ref();
+	return unmapped;
+#else
+	(void)texture;
+	return false;
+#endif
+}
+#endif
+
 void W3DParticleSystemManager::doParticles(RenderInfoClass &rinfo)
 {
 	rts::frame_timing::Scope particleTiming(rts::frame_timing::RendererParticles);
@@ -152,6 +213,34 @@ void W3DParticleSystemManager::doParticles(RenderInfoClass &rinfo)
 	Real beX = bbox.Extent.X;
 	Real beY = bbox.Extent.Y;
 	Real beZ = bbox.Extent.Z;
+
+	Vector3 *const batchPositions = m_posBuffer->Get_Array();
+	Real *const batchSizes = m_sizeBuffer->Get_Array();
+	Vector4 *const batchColors = m_RGBABuffer->Get_Array();
+	uint8 *const batchAngles = m_angleBuffer->Get_Array();
+#if defined(_WIN64)
+	Vector3 stagedPositions[MAX_POINTS_PER_GROUP];
+	Real stagedSizes[MAX_POINTS_PER_GROUP];
+	Vector4 stagedColors[MAX_POINTS_PER_GROUP];
+	uint8 stagedAngles[MAX_POINTS_PER_GROUP];
+	Int pendingPointCount = 0;
+	const ShaderClass *pendingShader = nullptr;
+	const AsciiString *pendingTextureName = nullptr;
+	Bool pendingBillboard = FALSE;
+
+	// Native quads have no sorting sphere. Adjacent identical draws feed
+	// the same ordered triangle stream to the depth sort, including ties.
+	bool pendingSorted = false;
+	PointGroupClass::SortedBillboardRun sortedRun;
+	const auto flushPointBatch = [&]()
+	{
+		m_pointGroup->Set_Arrays(m_posBuffer, m_RGBABuffer, nullptr, m_sizeBuffer,
+			m_angleBuffer, nullptr, pendingPointCount);
+		m_pointGroup->Render(rinfo, pendingSorted ? &sortedRun : nullptr);
+		pendingPointCount = 0;
+		pendingSorted = false;
+	};
+#endif
 
 	unsigned int personalities[MAX_POINTS_PER_GROUP];
 	ParticleRenderBatch &preparedParticles = m_preparedParticles;
@@ -219,10 +308,55 @@ void W3DParticleSystemManager::doParticles(RenderInfoClass &rinfo)
 		// initialize them here still, of course
 		// build W3D particle buffer
 		Int count = 0;
-		Vector3 *posArray = m_posBuffer->Get_Array();
-		Real *sizeArray = m_sizeBuffer->Get_Array();
-		Vector4 *RGBAArray = m_RGBABuffer->Get_Array();
-		uint8 *angleArray = m_angleBuffer->Get_Array();
+		const AsciiString &textureName = sys->getParticleTypeName();
+		const ShaderClass *shader = getParticleShader(sys->getShaderType());
+		const Bool billboard = sys->shouldBillboard();
+		const Bool isStreak = sys->isUsingStreak();
+		const Bool isVolume = sys->isUsingVolumeParticles();
+		Vector3 *posArray = batchPositions;
+		Real *sizeArray = batchSizes;
+		Vector4 *RGBAArray = batchColors;
+		uint8 *angleArray = batchAngles;
+
+#if defined(_WIN64)
+		// Match the immediate draw predicate in PointGroupClass::Render.
+		const bool canBatch = m_pointGroup && !isStreak && !isVolume && shader &&
+			(!billboard || shader->Get_Dst_Blend_Func() == ShaderClass::DSTBLEND_ZERO ||
+			shader->Get_Alpha_Test() != ShaderClass::ALPHATEST_DISABLE || !WW3D::Is_Sorting_Enabled());
+
+		// Only defer a sorted draw for a directly adjacent candidate. No
+		// renderer calls or other particle types can intervene in this run.
+		const auto hasMatchingNext = [&]()
+		{
+			auto next = it;
+			if (++next == particleSysList.end())
+				return false;
+			ParticleSystem *other = *next;
+			return other && other->m_particleType == ParticleSystemInfo::PARTICLE &&
+				other->shouldBillboard() && other->getShaderType() == sys->getShaderType() &&
+				other->getParticleTypeName() == textureName;
+		};
+		const bool stage = pendingPointCount != 0 &&
+			(pendingSorted ? !canBatch && sys->m_particleType == ParticleSystemInfo::PARTICLE : canBatch) &&
+			pendingShader == shader && pendingBillboard == billboard &&
+			*pendingTextureName == textureName;
+		if (stage)
+		{
+			// Gather this emitter independently so its first 512 visible particles
+			// still qualify even if the preceding batch has almost filled.
+			posArray = stagedPositions;
+			sizeArray = stagedSizes;
+			RGBAArray = stagedColors;
+			angleArray = stagedAngles;
+		}
+		else if (pendingPointCount != 0)
+		{
+			// Draw the pending points before admitting another texture or rendering
+			// any incompatible emitter.
+			rts::frame_timing::Scope submissionTiming(rts::frame_timing::RendererParticleSubmit);
+			flushPointBatch();
+		}
+#endif
 		const Coord3D *pos;
 		const RGBColor *color;
 		Real psize;
@@ -322,33 +456,73 @@ void W3DParticleSystemManager::doParticles(RenderInfoClass &rinfo)
 		}
 
 		if ( count == 0 )
+		{
+#if defined(_WIN64)
+			if (pendingSorted)
+			{
+				preparationTiming.finish();
+				rts::frame_timing::Scope submissionTiming(rts::frame_timing::RendererParticleSubmit);
+				flushPointBatch();
+			}
+#endif
 			continue;	//this system has no particles to render
+		}
 
 		preparationTiming.finish();
 		rts::frame_timing::Scope submissionTiming(rts::frame_timing::RendererParticleSubmit);
-		TextureClass *texture = W3DDisplay::m_assetManager->Get_Texture( sys->getParticleTypeName().str() );
+#if defined(_WIN64)
+		// Keep each emitter whole. In particular, a nearly full batch never
+		// reduces the next emitter's independent 512-visible-point limit.
+		// Growing the sorted VB restarts its offset. Preserve that boundary
+		// and each independent allocation near the 16-bit vertex limit.
+		if (stage && (count > MAX_POINTS_PER_GROUP - pendingPointCount ||
+			(pendingSorted && !DynamicVBAccessClass::Can_Append_Sorted_Vertices(
+				4U * (pendingPointCount + count)))))
+			flushPointBatch();
 
-		if ( m_streakLine && sys->isUsingStreak() && (count >= 2) )
+		// Preserve every emitter's real lookup. A name can resolve to a different
+		// texture, in which case the old points still own the previous binding.
+		TextureClass *texture = W3DDisplay::m_assetManager->Get_Texture(textureName.str());
+		if (stage)
+		{
+			if (pendingPointCount != 0 && (!texture || texture != m_pointGroup->Peek_Texture() ||
+				!texture->Is_Initialized()))
+				flushPointBatch();
+
+			std::copy_n(stagedPositions, count, batchPositions + pendingPointCount);
+			std::copy_n(stagedSizes, count, batchSizes + pendingPointCount);
+			std::copy_n(stagedColors, count, batchColors + pendingPointCount);
+			std::copy_n(stagedAngles, count, batchAngles + pendingPointCount);
+			if (pendingPointCount != 0)
+			{
+				m_pointGroup->Set_Texture(texture);
+				texture->Release_Ref();
+				pendingPointCount += count;
+				if (pendingPointCount == MAX_POINTS_PER_GROUP || (pendingSorted && !hasMatchingNext()))
+					flushPointBatch();
+				m_onScreenParticleCount += count;
+				continue;
+			}
+			// A flushed batch left this emitter at offset zero. Use
+			// its own texture and the ordinary setup below.
+		}
+
+		const bool sortedBillboard = m_pointGroup && !isStreak && !isVolume &&
+			billboard && shader && !canBatch && texture && texture->Is_Initialized();
+		// A different initialized texture can share the material and shader.
+		// Its own Apply, current sampler check and resource admission are mandatory.
+		if (!sortedBillboard) sortedRun.ready = false;
+#else
+		TextureClass *texture = W3DDisplay::m_assetManager->Get_Texture(textureName.str());
+#endif
+		if (m_streakLine && isStreak && count >= 2)
 		{
 			m_streakLine->Reset_Line();
 
 			m_streakLine->Set_Texture( texture );
 			texture->Release_Ref();//release reference since it's held by streakline
-			switch( sys->getShaderType() )
-			{
-				case ParticleSystemInfo::ADDITIVE:
-					m_streakLine->Set_Shader( ShaderClass::_PresetAdditiveSpriteShader );
-					break;
-				case ParticleSystemInfo::ALPHA:
-					m_streakLine->Set_Shader( ShaderClass::_PresetAlphaSpriteShader );
-					break;
-				case ParticleSystemInfo::ALPHA_TEST:
-					m_streakLine->Set_Shader( ShaderClass::_PresetATestSpriteShader );
-					break;
-				case ParticleSystemInfo::MULTIPLY:
-					m_streakLine->Set_Shader( ShaderClass::_PresetMultiplicativeSpriteShader );
-					break;
-			}
+			if (shader)
+				m_streakLine->Set_Shader(*shader);
 
 			//UPDATE THE STREAK'S ARRAYS
 			m_streakLine->Set_LocsWidthsColors(
@@ -362,10 +536,10 @@ void W3DParticleSystemManager::doParticles(RenderInfoClass &rinfo)
 			//WWASSERT( m_streakLine->Get_Num_Points() == count );
 
 			// This is the happy place for this!
-			RGBAArray[0].X = 0;//eliminates the scissor edge on the trailing edge of the streak
-			RGBAArray[0].Y = 0;
-			RGBAArray[0].Z = 0;
-			RGBAArray[0].W = 0;
+			batchColors[0].X = 0;//eliminates the scissor edge on the trailing edge of the streak
+			batchColors[0].Y = 0;
+			batchColors[0].Z = 0;
+			batchColors[0].W = 0;
 
 
 			//RENDER STREAK!
@@ -384,47 +558,53 @@ void W3DParticleSystemManager::doParticles(RenderInfoClass &rinfo)
 				texture->Release_Ref();//release reference since it's held by pointGroup
 				m_pointGroup->Set_Flag( PointGroupClass::TRANSFORM, true );	// transform to screen space
 
-				switch( sys->getShaderType() )
-				{
-					case ParticleSystemInfo::ADDITIVE:
-						m_pointGroup->Set_Shader( ShaderClass::_PresetAdditiveSpriteShader );
-						break;
-					case ParticleSystemInfo::ALPHA:
-						m_pointGroup->Set_Shader( ShaderClass::_PresetAlphaSpriteShader );
-						break;
-					case ParticleSystemInfo::ALPHA_TEST:
-						m_pointGroup->Set_Shader( ShaderClass::_PresetATestSpriteShader );
-						break;
-					case ParticleSystemInfo::MULTIPLY:
-						m_pointGroup->Set_Shader( ShaderClass::_PresetMultiplicativeSpriteShader );
-						break;
-				}
+				if (shader)
+					m_pointGroup->Set_Shader(*shader);
 
 				/// @todo Use both QUADS and TRIS for particles
 				m_pointGroup->Set_Point_Mode( PointGroupClass::QUADS );
-				m_pointGroup->Set_Arrays( m_posBuffer, m_RGBABuffer, nullptr, m_sizeBuffer, m_angleBuffer, nullptr, count );
-				m_pointGroup->Set_Billboard(sys->shouldBillboard());
+#if defined(_WIN64)
+				// Immediate and sorted draws both skip a virtual Apply when combined.
+				// Preserve each boundary for derived textures or mapped materials.
+				const bool defer = count < MAX_POINTS_PER_GROUP &&
+					(canBatch || (sortedBillboard && sys->m_particleType == ParticleSystemInfo::PARTICLE &&
+						hasMatchingNext())) && canCombineParticleEmitters(texture);
+				if (!defer)
+#endif
+					m_pointGroup->Set_Arrays(m_posBuffer, m_RGBABuffer, nullptr, m_sizeBuffer,
+						m_angleBuffer, nullptr, count);
+				m_pointGroup->Set_Billboard(billboard);
 
 				/// @todo Support animated texture particles
 				/// @todo lorenzen sez: unimplemented code wastes cpu cycles
 				m_pointGroup->Set_Point_Frame( 0 );
 
-				//RENDER IT!
-				const UnsignedInt volumeParticleDepth = sys->getVolumeParticleDepth();
-				if( sys->isUsingVolumeParticles() && volumeParticleDepth > DEFAULT_VOLUME_PARTICLE_DEPTH )
+#if defined(_WIN64)
+				if (defer)
 				{
-					// Inclusive: layer transforms, expansion, packing and submission.
-					m_pointGroup->RenderVolumeParticle( rinfo, volumeParticleDepth);
+					pendingPointCount = count;
+					pendingSorted = sortedBillboard;
+					pendingShader = shader;
+					pendingTextureName = &textureName;
+					pendingBillboard = billboard;
+					m_onScreenParticleCount += count;
+					continue;
 				}
+#endif
+				const UnsignedInt volumeParticleDepth = sys->getVolumeParticleDepth();
+				if (isVolume && volumeParticleDepth > DEFAULT_VOLUME_PARTICLE_DEPTH)
+					m_pointGroup->RenderVolumeParticle(rinfo, volumeParticleDepth);
+#if defined(_WIN64)
+				else if (sortedBillboard)
+					m_pointGroup->Render(rinfo, &sortedRun);
+#endif
 				else
-					m_pointGroup->Render( rinfo );
+					m_pointGroup->Render(rinfo);
 
 			}
 		}
 
 
-		/// @todo lorenzen sez: this should be debug only:
-		//add particle count to total
 		m_onScreenParticleCount += count;
 
 	/*
@@ -447,7 +627,14 @@ void W3DParticleSystemManager::doParticles(RenderInfoClass &rinfo)
 
 	}
 
-		/// @todo lorenzen sez: this should be debug only:
+#if defined(_WIN64)
+	if (pendingPointCount != 0)
+	{
+		rts::frame_timing::Scope submissionTiming(rts::frame_timing::RendererParticleSubmit);
+		flushPointBatch();
+	}
+#endif
+
 	TheParticleSystemManager->setOnScreenParticleCount(m_onScreenParticleCount);
 
 	//Draw any particles belonging to weather effects

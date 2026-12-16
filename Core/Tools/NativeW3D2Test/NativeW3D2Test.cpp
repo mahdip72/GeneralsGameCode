@@ -4,6 +4,8 @@
 #include "nativew3dbufferowner.h"
 #include "nativew3dtextureowner.h"
 #include "Renderer/LegacyRenderState.h"
+#include "Renderer/LegacyFvfLayout.h"
+#include "Renderer/RigidInstancingPolicy.h"
 #include "Renderer/NativeW3DRenderState.h"
 #include "Renderer/ThreadedRenderDevice.h"
 #include "Lib/PipelineExecutionPolicy.h"
@@ -13,6 +15,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <thread>
 #include <windows.h>
 
 namespace rts
@@ -122,6 +125,51 @@ public:
 			renderer->DrainThreaded() == RENDER_RESULT_OK;
 	}
 
+
+	static unsigned int PendingRigidDraws(const NativeW3D2 *owner)
+	{
+		return owner->m_rigidDrawBatch.Count();
+	}
+
+	static bool HasRigidHint(const NativeW3D2 *owner, bool enabled,
+		const void *geometry, const void *category)
+	{
+		return owner->m_rigidHintEnabled == enabled &&
+			owner->m_rigidGeometry == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(geometry)) &&
+			owner->m_rigidCategory == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(category));
+	}
+
+	static bool HasShadowBindings(const NativeW3D2 *owner, GpuHandle vb,
+		GpuHandle ib, int baseVertex)
+	{
+		// Check every field, including defaults in inactive slots. Object
+		// padding is not part of the declaration contract.
+		RenderVertexLayout expected;
+		const RenderVertexLayout &actual = owner->m_gameVertexLayout;
+		if (!DecodeLegacyFvfVertexLayout(GAME_VERTEX_XYZ, 12U, &expected) ||
+			actual.stride != expected.stride || actual.elementCount != expected.elementCount ||
+			actual.preTransformed != expected.preTransformed)
+			return false;
+		for (unsigned int i = 0; i < RenderVertexLayout::MAX_ELEMENT_COUNT; ++i)
+		{
+			const RenderVertexElement &a = actual.elements[i];
+			const RenderVertexElement &b = expected.elements[i];
+			if (a.semantic != b.semantic || a.semanticIndex != b.semanticIndex ||
+				a.format != b.format || a.byteOffset != b.byteOffset)
+				return false;
+		}
+		return owner->m_gameVertexBound && owner->m_gameIndexBound &&
+			owner->m_gameVertexBuffer == vb && owner->m_gameIndexBuffer == ib &&
+			owner->m_gameVertexStride == 12U && owner->m_gameVertexOffset == 0U &&
+			owner->m_gameVertexStream == 0U && owner->m_gameIndexOffset == 0U &&
+			owner->m_gameIndexFormat == RENDER_FORMAT_R16_UINT &&
+			owner->m_gameIndexBaseVertex == baseVertex &&
+			owner->m_gameVertexLayout.stride == 12U &&
+			owner->m_gameVertexLayout.elementCount == 1U &&
+			owner->m_gameVertexLayout.elements[0].semantic == RENDER_VERTEX_SEMANTIC_POSITION &&
+			owner->m_gameVertexLayout.elements[0].format == RENDER_VERTEX_DATA_FLOAT3;
+	}
+
 	static NativeW3DRenderState *RetainState(NativeW3DRenderer *renderer)
 	{
 		NativeW3DRenderState *state = renderer == 0 ? 0 : renderer->m_state;
@@ -210,12 +258,13 @@ struct CaptureProbe
 struct ThreadedCaptureFactoryContext
 {
 	ThreadedCaptureFactoryContext() : failCapture(false), failClear(false),
-		failUpdateRemoval(false),
+		failUpdateRemoval(false), failUpdate(false),
 		presentCalls(0), captureCalls(0), destroyCalls(0), destroyRefusals(0) {}
 
 	bool failCapture;
 	bool failClear;
 	bool failUpdateRemoval;
+	bool failUpdate;
 	unsigned int presentCalls;
 	unsigned int captureCalls;
 	unsigned int destroyCalls;
@@ -458,6 +507,8 @@ public:
 	{
 		if (m_contextState != 0 && m_contextState->failUpdateRemoval)
 			return rts::render::RENDER_RESULT_DEVICE_REMOVED;
+		if (m_contextState != 0 && m_contextState->failUpdate)
+			return rts::render::RENDER_RESULT_FAILED;
 		return m_backendContext == 0 ?
 			rts::render::RENDER_RESULT_INVALID_ARGUMENT :
 			m_backendContext->updateBuffer(buffer, data, byteCount,
@@ -796,7 +847,9 @@ int TestSortedScratchRendering(NativeW3D2 *owner)
 {
 	using namespace rts::render;
 	int result = 0;
-	NativeSortedDraw draw;
+	LegacyLogicalState scratchState;
+	scratchState.pipeline.rasterizer.cullMode = RENDER_CULL_NONE;
+	NativeSortedDraw draw(scratchState);
 	draw.packet.vertexStride = sizeof(NativeVertex);
 	draw.packet.vertexLayout.stride = sizeof(NativeVertex);
 	draw.packet.vertexLayout.elementCount = 2;
@@ -810,7 +863,6 @@ int TestSortedScratchRendering(NativeW3D2 *owner)
 	draw.packet.vertexCount = 3;
 	draw.packet.indexCount = 3;
 	draw.packet.indexed = true;
-	draw.state.pipeline.rasterizer.cullMode = RENDER_CULL_NONE;
 	const unsigned short indices[3] = { 0, 1, 2 };
 	const NativeVertex queuedVertices[3] = {
 		{ -0.8f, -0.8f, 0.0f, 0xff0000ffU },
@@ -897,6 +949,142 @@ DWORD WINAPI PollCompletionFromWorker(void *parameter)
 	request->result = NativeW3DRecoveryTestAccess::PollCompletions(
 		request->owner, 0, 0);
 	return 0;
+}
+
+// The serial backend completes a failed upload without publishing its mailbox.
+// The next owner command publishes it while cancelling a different open frame.
+int TestShadowUploadPublication(NativeW3D2 &owner, ThreadedCaptureFactoryContext &context,
+	bool compact, bool failVertex, bool failIndex)
+{
+	using namespace rts::render;
+	NativeGameRenderOwnerScope scope;
+	NativeW3DBufferOwner previousVertices, previousIndices, vertices, indices;
+	const float xyz[6 * 3] = {};
+	const unsigned short triangle[3] = { 0, 1, 2 };
+	BufferDescriptor buffer;
+	buffer.usage = RENDER_USAGE_DYNAMIC;
+	buffer.binding = RENDER_BUFFER_VERTEX;
+	buffer.stride = 3 * sizeof(float);
+	buffer.byteCount = sizeof(xyz);
+	GpuHandle oldVb, oldIb, vb, ib;
+	if (Check(scope.Get() == &owner && previousVertices.Create(buffer) == RENDER_RESULT_OK &&
+		vertices.Create(buffer) == RENDER_RESULT_OK &&
+		previousVertices.AcquireVertexBinding(&oldVb) == RENDER_RESULT_OK &&
+		vertices.AcquireVertexBinding(&vb) == RENDER_RESULT_OK && oldVb != vb,
+		"shadow publication creates two distinct XYZ buffers")) return 1;
+	buffer.binding = RENDER_BUFFER_INDEX;
+	buffer.stride = sizeof(unsigned short);
+	buffer.byteCount = sizeof(triangle);
+	if (Check(previousIndices.Create(buffer) == RENDER_RESULT_OK &&
+		indices.Create(buffer) == RENDER_RESULT_OK &&
+		previousIndices.AcquireIndexBinding(&oldIb) == RENDER_RESULT_OK &&
+		indices.AcquireIndexBinding(&ib) == RENDER_RESULT_OK && oldIb != ib,
+		"shadow publication creates two distinct R16 buffers")) return 1;
+
+	GameRenderCommand vertex = {}, index = {}, transform = {};
+	vertex.type = GAME_RENDER_COMMAND_SET_VERTEX_BUFFER;
+	vertex.resource0 = { oldVb.index(), oldVb.generation() };
+	vertex.value0 = GAME_VERTEX_XYZ;
+	vertex.value1 = 3 * sizeof(float);
+	index.type = GAME_RENDER_COMMAND_SET_INDEX_BUFFER;
+	index.resource0 = { oldIb.index(), oldIb.generation() };
+	index.value0 = RENDER_FORMAT_R16_UINT;
+	RenderMatrix4 world;
+	transform.type = GAME_RENDER_COMMAND_SET_TRANSFORM;
+	transform.value0 = LEGACY_TRANSFORM_WORLD;
+	transform.input = &world;
+	transform.inputBytes = sizeof(world);
+	ResetTrackedLegacyState();
+	LegacyPipelineState pipeline;
+	pipeline.vertexProgram = RENDER_LEGACY_VERTEX_TREES;
+	TrackLegacyPipelineState(pipeline);
+	if (Check(owner.ExecuteGameRenderCommand(index) == RENDER_RESULT_OK &&
+		owner.ExecuteGameRenderCommand(transform) == RENDER_RESULT_OK &&
+		owner.ExecuteGameRenderCommand(vertex) == RENDER_RESULT_OK &&
+		NativeW3DRecoveryTestAccess::HasShadowBindings(&owner, oldVb, oldIb, 0),
+		"shadow publication starts with a different vertex, index and base")) return 1;
+
+	const unsigned int presents = context.presentCalls;
+	auto upload = [&]() {
+		return (!failVertex || owner.Resources().UpdateBuffer(vb, xyz, sizeof(xyz), 0,
+			RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_OK) &&
+			(!failIndex || owner.Resources().UpdateBuffer(ib, triangle, sizeof(triangle), 0,
+				RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_OK);
+	};
+	// In the paired case also fail the new DISCARD writes. A successful
+	// replacement during cancellation would restore the published ranges.
+	if (Check(owner.Renderer().BeginFrame() == RENDER_RESULT_OK && upload() &&
+		owner.Renderer().EndFrame(false) == RENDER_RESULT_OK &&
+		owner.Renderer().FinalizeEndedFrame(true) == RENDER_RESULT_FAILED &&
+		owner.Renderer().BeginFrame() == RENDER_RESULT_OK && (!(failVertex && failIndex) || upload()),
+		"failed upload leaves a completion for the next frame")) return 1;
+	const NativeW3DSubmissionSequence open = owner.Renderer().CurrentThreadedFrameSequence();
+	GpuHandle acquired;
+	if (Check(open != 0 && owner.IsReadyForRendering() &&
+		indices.AcquireIndexBinding(&acquired) == RENDER_RESULT_OK && acquired == ib &&
+		vertices.AcquireVertexBinding(&acquired) == RENDER_RESULT_OK && acquired == vb &&
+		!owner.Resources().HasBufferAuthorityFailure(vb) &&
+		!owner.Resources().HasBufferAuthorityFailure(ib),
+		"both shadow bindings are live and admitted before publication")) return 1;
+
+	world.values[12] = 0.375f;
+	index.resource0 = { ib.index(), ib.generation() };
+	index.signedValue0 = 3;
+	GameRenderCommand draw = {};
+	draw.value1 = 1;
+	draw.value3 = 3;
+	if (compact)
+	{
+		draw.type = GAME_RENDER_COMMAND_DRAW_SHADOW_VOLUME;
+		draw.resource0 = { vb.index(), vb.generation() };
+		draw.resource1 = index.resource0;
+		draw.signedValue0 = index.signedValue0;
+		draw.input = &world;
+		draw.inputBytes = sizeof(world);
+	}
+	else
+	{
+		// As in the title, acquire the vertex only after index and world.
+		if (Check(owner.ExecuteGameRenderCommand(index) == RENDER_RESULT_OK &&
+			owner.ExecuteGameRenderCommand(transform) == RENDER_RESULT_OK,
+			"ordinary index and world survive publication")) return 1;
+		const RenderResult bound = vertices.AcquireVertexBinding(&acquired);
+		if (failVertex)
+		{
+			if (Check(bound == RENDER_RESULT_FAILED && !acquired.isValid(),
+				"ordinary vertex acquisition rejects failed content")) return 1;
+			owner.RecordGameFailure(RENDER_RESULT_INVALID_ARGUMENT);
+		}
+		else
+		{
+			vertex.resource0 = { acquired.index(), acquired.generation() };
+			if (Check(bound == RENDER_RESULT_OK && acquired == vb &&
+				owner.ExecuteGameRenderCommand(vertex) == RENDER_RESULT_OK,
+				"ordinary vertex setter survives failed index content")) return 1;
+		}
+		owner.SetGameVertexShader(GAME_VERTEX_XYZ);
+		draw.type = GAME_RENDER_COMMAND_DRAW_TRIANGLES;
+	}
+	const RenderResult rejected = owner.ExecuteGameRenderCommand(draw);
+	LegacyLogicalState tracked;
+	int result = Check(rejected == RENDER_RESULT_INVALID_ARGUMENT && owner.IsOperational() &&
+		!owner.Renderer().IsFrameOpen() && owner.Renderer().CurrentThreadedFrameSequence() == 0 &&
+		owner.Renderer().LastThreadedSubmissionSequence() == open && context.presentCalls == presents &&
+		owner.Resources().IsValid(vb) && owner.Resources().IsValid(ib) &&
+		owner.Resources().HasBufferAuthorityFailure(vb) == failVertex &&
+		owner.Resources().HasBufferAuthorityFailure(ib) == failIndex,
+		"publication cancels the exact frame without presenting or retiring handles");
+	result |= Check(GetTrackedLegacyLogicalState(&tracked) &&
+		std::memcmp(tracked.constants.world.values, world.values, sizeof(world.values)) == 0 &&
+		tracked.pipeline.vertexProgram == RENDER_LEGACY_VERTEX_FIXED_FUNCTION &&
+		NativeW3DRecoveryTestAccess::HasShadowBindings(&owner, failVertex ? oldVb : vb, ib, 3),
+		compact ? "compact shadow retains the ordinary setters after failed publication" :
+			"ordinary shadow retains successful setters after failed publication");
+	result |= Check(owner.BeginGameDisplayIteration() == RENDER_RESULT_FAILED &&
+		owner.BeginGameDisplayIteration() == RENDER_RESULT_OK,
+		"shadow publication reports the deferred failure exactly once");
+	ResetTrackedLegacyState();
+	return result;
 }
 
 int TestPinnedCompletionPolling(HWND window)
@@ -1107,6 +1295,14 @@ int TestPinnedCompletionPolling(HWND window)
 		result |= Check(NativeW3DRecoveryTestAccess::ServiceCompletions(&owner) ==
 			RENDER_RESULT_OK, "subsequent service obtains a fresh poll borrow");
 	}
+	factoryContext.failUpdate = true;
+	for (unsigned int path = 0; path != 2; ++path)
+	{
+		result |= TestShadowUploadPublication(owner, factoryContext, path != 0, true, false);
+		result |= TestShadowUploadPublication(owner, factoryContext, path != 0, false, true);
+		result |= TestShadowUploadPublication(owner, factoryContext, path != 0, true, true);
+	}
+	factoryContext.failUpdate = false;
 	factoryContext.failClear = true;
 	NativeW3DSubmissionSequence firstFailure = 0;
 	for (unsigned int frame = 0; frame != 2; ++frame)
@@ -1210,6 +1406,28 @@ int TestPinnedOwnedRecoveryFailure(HWND window)
 			RENDER_RESULT_INVALID_ARGUMENT && !owner.Renderer().IsFrameOpen() &&
 			NativeW3DRecoveryTestAccess::ServiceCompletions(&owner) == RENDER_RESULT_OK,
 			"next command and poll observe detached state without a stale device borrow");
+	}
+	result |= Check(!owner.Renderer().HasBackendState() &&
+		owner.Resources().IsOwnerThread() &&
+		GetGameRenderClientNativeOwner() == &owner,
+		"terminal recovery retains its published owner and attached resource state");
+	// The command pin above has been released. The original owner thread waits
+	// for the worker before inspecting the result or touching the aggregate.
+	ShutdownRequest foreignShutdown = { &owner, RENDER_RESULT_OK };
+	HANDLE shutdownThread = CreateThread(0, 0, ShutdownFromWorker,
+		&foreignShutdown, 0, 0);
+	result |= Check(shutdownThread != 0,
+		"terminal recovery starts an off-owner shutdown probe");
+	if (shutdownThread != 0)
+	{
+		WaitForSingleObject(shutdownThread, INFINITE);
+		CloseHandle(shutdownThread);
+		result |= Check(foreignShutdown.result == RENDER_RESULT_INVALID_ARGUMENT,
+			"terminal recovery rejects off-owner shutdown");
+		result |= Check(GetGameRenderClientNativeOwner() == &owner,
+			"rejected off-owner shutdown preserves owner publication");
+		result |= Check(owner.Resources().IsOwnerThread(),
+			"rejected off-owner shutdown preserves the attached resource state");
 	}
 	(void)extraRegistry.Shutdown();
 	(void)owner.Shutdown();
@@ -2489,6 +2707,254 @@ int TestOwnedLogicalStateCapture()
 	return result;
 }
 
+int TestMaterialPublication(NativeW3D2 *owner)
+{
+	using namespace rts::render;
+	int result = 0;
+	ResetTrackedLegacyState();
+	const unsigned int last = LEGACY_TEXTURE_STAGE_COUNT - 1U;
+	LegacyPipelineState live;
+	live.textureFactor = 0x12345678U;
+	live.textureStages[0].cameraSpaceNormal = true;
+	live.textureStages[last].cameraSpacePosition = true;
+	live.textureStages[last].cameraSpaceReflectionVector = true;
+	live.textureStages[last].textureTransformEnable = true;
+	live.textureStages[last].textureTransformCount = 3U;
+	live.textureStages[last].projectedCoordinates = true;
+	live.textureStages[last].colorOperation = RENDER_TEXTURE_OP_ADD;
+	live.textureStages[last].sampler.addressU = RENDER_TEXTURE_ADDRESS_BORDER;
+	TrackLegacyPipelineState(live);
+	RenderMatrix4 view;
+	view.values[12] = 23.0f;
+	TrackLegacyTransform(LEGACY_TRANSFORM_VIEW, view.values);
+	TrackLegacyTexturePresence(last, true);
+	LegacyVertexMaterialState material;
+	material.textureStageResetMask = 1U << last;
+	material.textureCoordinateIndex[last] = 1U;
+	material.lightingEnable = true;
+	material.material.diffuse.x = 0.25f;
+	material.ambientMaterialSource = RENDER_MATERIAL_SOURCE_COLOR1;
+	material.emissiveMaterialSource = RENDER_MATERIAL_SOURCE_COLOR2;
+	GameRenderCommand command = {};
+	command.type = GAME_RENDER_COMMAND_SET_MATERIAL;
+	command.input = &material;
+	command.inputBytes = sizeof(material);
+	LegacyLogicalState state;
+	result |= Check(owner->ExecuteGameRenderCommand(command) == RENDER_RESULT_OK &&
+		GetTrackedLegacyLogicalState(&state) &&
+		state.pipeline.textureFactor == live.textureFactor &&
+		state.pipeline.textureStages[0].cameraSpaceNormal &&
+		!state.pipeline.textureStages[last].cameraSpacePosition &&
+		!state.pipeline.textureStages[last].cameraSpaceReflectionVector &&
+		!state.pipeline.textureStages[last].textureTransformEnable &&
+		!state.pipeline.textureStages[last].projectedCoordinates &&
+		state.pipeline.textureStages[last].textureTransformCount == 0 &&
+		state.pipeline.textureStages[last].textureCoordinateIndex == 1U &&
+		state.pipeline.textureStages[last].sampler.addressU == RENDER_TEXTURE_ADDRESS_BORDER &&
+		state.pipeline.textureStages[last].colorOperation == RENDER_TEXTURE_OP_ADD &&
+		state.pipeline.ambientMaterialSource == RENDER_MATERIAL_SOURCE_COLOR1 &&
+		state.pipeline.emissiveMaterialSource == RENDER_MATERIAL_SOURCE_COLOR2 &&
+		state.pipeline.lightingEnable && state.constants.material.diffuse.x == 0.25f,
+		"material changes only its mapped fields and the selected coordinate generator");
+
+	TrackLegacyShaderBits(0xffffffffU);
+	MarkLegacyStatePublicationFailure();
+	LegacyPipelineState defaults;
+	result |= Check(!HasTrackedLegacyPipelineState() &&
+		owner->ExecuteGameRenderCommand(command) == RENDER_RESULT_OK &&
+		GetTrackedLegacyLogicalState(&state) &&
+		state.pipeline.textureFactor == defaults.textureFactor &&
+		!state.pipeline.textureStages[0].cameraSpaceNormal &&
+		state.pipeline.textureStages[last].sampler.addressU == defaults.textureStages[last].sampler.addressU &&
+		state.pipeline.textureStages[last].colorOperation == defaults.textureStages[last].colorOperation &&
+		state.pipeline.textureStages[last].textureCoordinateIndex == 1U &&
+		state.constants.view.values[12] == 23.0f && state.texturePresenceMask == (1U << last) &&
+		state.constants.material.diffuse.x == 0.25f && HasLegacyStatePublicationFailure(),
+		"material seeds invalid pipeline without erasing constants, texture presence or failure");
+	ResetLegacyStatePublicationFailure();
+	material.material.diffuse.x = 0.75f;
+	material.lightingEnable = false;
+	material.textureCoordinateIndex[last] = LEGACY_TEXTURE_STAGE_COUNT;
+	result |= Check(owner->ExecuteGameRenderCommand(command) == RENDER_RESULT_INVALID_ARGUMENT &&
+		GetTrackedLegacyLogicalState(&state) && state.pipeline.lightingEnable &&
+		state.constants.material.diffuse.x == 0.25f &&
+		state.pipeline.textureStages[last].textureCoordinateIndex == 1U,
+		"invalid final coordinate rejects the whole material before publication");
+	result |= Check(owner->BeginGameDisplayIteration() == RENDER_RESULT_OK,
+		"begin clean iteration after rejected material");
+	ResetTrackedLegacyState();
+	return result;
+}
+
+int TestLightEnvironmentCommand(NativeW3D2 *owner)
+{
+	using namespace rts::render;
+	int result = 0;
+	ResetTrackedLegacyState();
+	LegacyLightState lights[LEGACY_LIGHT_COUNT];
+	for (unsigned int i = 0; i < LEGACY_LIGHT_COUNT; ++i)
+	{
+		lights[i].enabled = true;
+		lights[i].diffuse.x = static_cast<float>(i + 1);
+	}
+	lights[0].specular.x = 1.0f;
+	lights[0].direction.z = -1.0f;
+	lights[1].type = RENDER_LIGHT_POINT;
+	lights[1].position.y = 13.0f;
+	lights[1].attenuation2 = 0.125f;
+	GameRenderCommand command = {};
+	command.type = GAME_RENDER_COMMAND_SET_LIGHT_ENVIRONMENT;
+	command.float0 = 0.25f;
+	command.float1 = 0.5f;
+	command.float2 = 0.75f;
+	command.float3 = 1.0f;
+	command.input = lights;
+	command.inputBytes = sizeof(lights);
+	result |= Check(owner->BeginGameDisplayIteration() == RENDER_RESULT_OK &&
+		owner->ExecuteGameRenderCommand(command) == RENDER_RESULT_OK &&
+		!HasTrackedLegacyPipelineState(),
+		"an environment updates constants without seeding a pipeline");
+	SeedTrackedLegacyPipelineState();
+	LegacyLogicalState state;
+	for (unsigned int i = 0; i < LEGACY_LIGHT_COUNT; ++i)
+		lights[i] = LegacyLightState();
+	result |= Check(GetTrackedLegacyLogicalState(&state) &&
+		state.constants.globalAmbient.x == 0.25f && state.constants.globalAmbient.y == 0.5f &&
+		state.constants.globalAmbient.z == 0.75f && state.constants.globalAmbient.w == 1.0f &&
+		state.constants.lights[0].specular.x == 1.0f && state.constants.lights[0].direction.z == -1.0f &&
+		state.constants.lights[1].type == RENDER_LIGHT_POINT &&
+		state.constants.lights[1].position.y == 13.0f && state.constants.lights[1].attenuation2 == 0.125f,
+		"ambient, directional and point lights survive caller storage reuse");
+	for (unsigned int i = 0; i < LEGACY_LIGHT_COUNT; ++i)
+		result |= Check(state.constants.lights[i].enabled &&
+			state.constants.lights[i].diffuse.x == static_cast<float>(i + 1),
+			"environment retains every slot in order");
+
+	command.float0 = 0.0f;
+	for (unsigned int i = 0; i < 5; ++i)
+	{
+		GameRenderCommand bad = command;
+		if (i == 0) bad.input = 0;
+		else if (i == 1) --bad.inputBytes;
+		else if (i == 2) ++bad.inputBytes;
+		else if (i == 3) bad.float3 = std::numeric_limits<float>::quiet_NaN();
+		else bad.resource1.index = 1;
+		result |= Check(owner->BeginGameDisplayIteration() == RENDER_RESULT_OK &&
+			owner->ExecuteGameRenderCommand(bad) == RENDER_RESULT_INVALID_ARGUMENT &&
+			GetTrackedLegacyLogicalState(&state) && state.constants.globalAmbient.x == 0.25f &&
+			state.constants.lights[0].enabled && state.constants.lights[LEGACY_LIGHT_COUNT - 1].enabled,
+			"invalid envelopes leave ambient and all light slots untouched");
+	}
+	result |= Check(owner->BeginGameDisplayIteration() == RENDER_RESULT_OK &&
+		owner->ExecuteGameRenderCommand(command) == RENDER_RESULT_OK &&
+		GetTrackedLegacyLogicalState(&state) && state.constants.globalAmbient.x == 0.0f,
+		"empty environment publishes its new ambient");
+	for (unsigned int i = 0; i < LEGACY_LIGHT_COUNT; ++i)
+		result |= Check(!state.constants.lights[i].enabled &&
+			state.constants.lights[i].diffuse.x == 0.0f,
+			"empty environment clears previously enabled lights");
+	ResetTrackedLegacyState();
+	return result;
+}
+
+int TestNativeShaderPublication(NativeW3D2 *owner)
+{
+	using namespace rts::render;
+	int result = 0;
+	ResetTrackedLegacyState();
+	LegacyPipelineState scene;
+	scene.blend.blendEnable = true;
+	scene.blend.sourceColor = RENDER_BLEND_SOURCE_ALPHA;
+	scene.blend.destinationColor = RENDER_BLEND_INVERSE_SOURCE_ALPHA;
+	scene.blend.sourceAlpha = RENDER_BLEND_DESTINATION_ALPHA;
+	scene.blend.destinationAlpha = RENDER_BLEND_INVERSE_DESTINATION_ALPHA;
+	scene.blend.colorOperation = RENDER_BLEND_SUBTRACT;
+	scene.blend.colorWriteMask = 5;
+	scene.alphaTestEnable = true;
+	scene.alphaFunction = RENDER_COMPARE_NOT_EQUAL;
+	scene.alphaReference = 37;
+	scene.rasterizer.depthBias = 9;
+	scene.rasterizer.cullMode = RENDER_CULL_FRONT;
+	scene.depthStencil.stencilReference = 12;
+	scene.lightingEnable = true;
+	scene.textureFactor = 0x12345678U;
+	for (unsigned int i = 0; i < LEGACY_TEXTURE_STAGE_COUNT; ++i)
+	{
+		LegacyTextureStageState &s = scene.textureStages[i];
+		s.colorOperation = s.alphaOperation = RENDER_TEXTURE_OP_ADD;
+		s.colorArgument0 = s.alphaArgument0 = RENDER_TEXTURE_ARG_SPECULAR;
+		s.colorArgument1 = s.alphaArgument1 = RENDER_TEXTURE_ARG_TEMP;
+		s.colorArgument2 = s.alphaArgument2 = RENDER_TEXTURE_ARG_TEXTURE_FACTOR;
+		s.colorArgument0Complement = s.alphaArgument0Complement = true;
+		s.colorArgument0AlphaReplicate = s.alphaArgument0AlphaReplicate = true;
+		s.colorArgument1Complement = s.alphaArgument1Complement = true;
+		s.colorArgument1AlphaReplicate = s.alphaArgument1AlphaReplicate = true;
+		s.colorArgument2Complement = s.alphaArgument2Complement = true;
+		s.colorArgument2AlphaReplicate = s.alphaArgument2AlphaReplicate = true;
+		s.resultArgument = RENDER_TEXTURE_ARG_TEMP;
+		s.textureTransformEnable = s.cameraSpacePosition = true;
+		s.textureCoordinateIndex = 7 - i;
+		s.sampler.addressU = RENDER_TEXTURE_ADDRESS_CLAMP;
+		s.bumpEnvironmentMatrix01 = 3.0f;
+	}
+	for (int seeded = 0; seeded < 2; ++seeded)
+	{
+		TrackLegacyPipelineState(scene);
+		if (!seeded) TrackLegacyShaderBits(0xffffffffU);
+		bool valid = false;
+		LegacyPipelineState expected = scene;
+		expected.rasterizer.frontCounterClockwise = seeded != 0;
+		result |= Check(owner->SetGameShaderCullInverted(false) == RENDER_RESULT_OK &&
+			rigid_instancing_detail::Equal(CaptureTrackedLegacyLogicalState(valid).pipeline, expected) &&
+			valid == (seeded != 0), "cull inversion writes only the winding of a valid pipeline");
+		result |= Check(owner->ApplyGameShaderBits(0xffffffffU) == RENDER_RESULT_INVALID_ARGUMENT &&
+			rigid_instancing_detail::Equal(CaptureTrackedLegacyLogicalState(valid).pipeline, expected) &&
+			valid == (seeded != 0), "invalid native shader preserves stored fields and validity");
+		result |= Check(owner->BeginGameDisplayIteration() == RENDER_RESULT_OK,
+			"clear rejected native shader iteration");
+
+		const unsigned int opaque = (1U << 14) | (1U << 4) | 2U;
+		expected.shaderBits = opaque;
+		expected.rasterizer.frontCounterClockwise = true;
+		expected.rasterizer.cullMode = RENDER_CULL_NONE;
+		expected.depthStencil.depthFunction = RENDER_COMPARE_EQUAL;
+		expected.depthStencil.depthWrite = false;
+		expected.blend.blendEnable = expected.alphaTestEnable = false;
+		for (unsigned int i = 0; i < 2; ++i)
+		{
+			LegacyTextureStageState &s = expected.textureStages[i];
+			s.colorOperation = s.alphaOperation = RENDER_TEXTURE_OP_DISABLE;
+			s.colorArgument1 = s.alphaArgument1 = RENDER_TEXTURE_ARG_TEXTURE;
+			s.colorArgument2 = s.alphaArgument2 = i ? RENDER_TEXTURE_ARG_DIFFUSE : RENDER_TEXTURE_ARG_CURRENT;
+			s.colorArgument1Complement = s.alphaArgument1Complement = false;
+			s.colorArgument1AlphaReplicate = s.alphaArgument1AlphaReplicate = false;
+			s.colorArgument2Complement = s.alphaArgument2Complement = false;
+			s.colorArgument2AlphaReplicate = s.alphaArgument2AlphaReplicate = false;
+		}
+		LegacyPipelineState actual;
+		result |= Check(owner->ApplyGameShaderBits(opaque) == RENDER_RESULT_OK &&
+			GetTrackedLegacyPipelineState(&actual) && rigid_instancing_detail::Equal(actual, expected),
+			"opaque shader replaces only its fields while retaining inactive factors and alpha reference");
+		const unsigned int detail = (3U << 24) | (12U << 20) | (1U << 19) | (1U << 18) |
+			(1U << 16) | (3U << 14) | (5U << 10) | (1U << 4);
+		result |= Check(owner->SetGameShaderCullInverted(true) == RENDER_RESULT_OK &&
+			owner->ApplyGameShaderBits(detail) == RENDER_RESULT_OK &&
+			GetTrackedLegacyPipelineState(&actual) && !actual.rasterizer.frontCounterClockwise &&
+			actual.rasterizer.cullMode == RENDER_CULL_BACK && actual.blend.colorWriteMask == 5 &&
+			actual.blend.blendEnable && actual.blend.sourceColor == RENDER_BLEND_INVERSE_SOURCE_ALPHA &&
+			actual.alphaTestEnable && actual.alphaReference == 0x9fU &&
+			actual.alphaFunction == RENDER_COMPARE_LESS_EQUAL &&
+			actual.textureStages[0].colorOperation == RENDER_TEXTURE_OP_MODULATE_2X &&
+			actual.textureStages[1].colorOperation == RENDER_TEXTURE_OP_MODULATE_ALPHA_ADD_COLOR &&
+			actual.textureStages[1].alphaOperation == RENDER_TEXTURE_OP_ADD_SMOOTH,
+			"native shader publishes active factors, alpha test, winding and detail combiners");
+	}
+	result |= Check(owner->SetGameShaderCullInverted(false) == RENDER_RESULT_OK,
+		"restore the default native shader winding");
+	ResetTrackedLegacyState();
+	return result;
+}
+
 int TestTrackedPipelineValidityQuery(NativeW3D2 *owner)
 {
 	using namespace rts::render;
@@ -2609,6 +3075,101 @@ int TestTrackedPipelineValidityQuery(NativeW3D2 *owner)
 		BuildLegacyShaderKey(logical.pipeline, 0, 0) == BuildLegacyShaderKey(defaults, 0, 0) &&
 		logical.constants.world.values[12] == 13,
 		"cache invalidation still reseeds deterministic pipeline defaults only");
+	return result;
+}
+
+int TestTextureFilterCommand(NativeW3D2 *owner)
+{
+	using namespace rts::render;
+	int result = 0;
+	const GameTextureStageState states[] = {
+		GAME_TEXTURE_STAGE_MINIFICATION_FILTER, GAME_TEXTURE_STAGE_MAGNIFICATION_FILTER,
+		GAME_TEXTURE_STAGE_MIP_FILTER, GAME_TEXTURE_STAGE_ADDRESS_U, GAME_TEXTURE_STAGE_ADDRESS_V
+	};
+	GameRenderCommand filters = {};
+	filters.type = GAME_RENDER_COMMAND_SET_TEXTURE_FILTERS;
+	filters.value1 = RENDER_TEXTURE_FILTER_ANISOTROPIC;
+	filters.value2 = RENDER_TEXTURE_FILTER_POINT;
+	filters.value3 = RENDER_TEXTURE_FILTER_NONE;
+	filters.value4 = RENDER_TEXTURE_ADDRESS_CLAMP;
+	filters.value5 = RENDER_TEXTURE_ADDRESS_CLAMP;
+	const unsigned int values[] = {
+		filters.value1, filters.value2, filters.value3, filters.value4, filters.value5
+	};
+	for (unsigned int slot = 0; slot < LEGACY_TEXTURE_STAGE_COUNT; ++slot)
+	{
+		filters.value0 = slot;
+		LegacyPipelineState pipeline;
+		LegacyTextureStageState &stage = pipeline.textureStages[slot];
+		stage.colorOperation = RENDER_TEXTURE_OP_ADD;
+		stage.textureCoordinateIndex = 3;
+		stage.textureTransformEnable = true;
+		stage.textureTransformCount = 3;
+		stage.projectedCoordinates = true;
+		stage.sampler.addressW = RENDER_TEXTURE_ADDRESS_BORDER;
+		stage.sampler.maximumMipLevel = 2;
+		stage.sampler.maximumAnisotropy = 4;
+		stage.sampler.mipLodBias = -0.5f;
+		for (unsigned int mode = 0; mode < 3; ++mode)
+		{
+			LegacyTextureStageState expected;
+			for (unsigned int grouped = 0; grouped < 2; ++grouped)
+			{
+				ResetTrackedLegacyState();
+				if (mode != 0) TrackLegacyPipelineState(pipeline);
+				if (mode == 2) TrackLegacyShaderBits(0xffffffffU);
+				if (!grouped)
+				{
+					GameRenderCommand single = {};
+					single.type = GAME_RENDER_COMMAND_SET_TEXTURE_STAGE_STATE;
+					single.value0 = slot;
+					for (unsigned int i = 0; i < 5; ++i)
+					{
+						single.value1 = states[i];
+						single.value2 = values[i];
+						result |= Check(owner->ExecuteGameRenderCommand(single) == RENDER_RESULT_OK,
+							"individual filter setter succeeds");
+					}
+					result |= Check(GetTrackedLegacyTextureStage(slot, &expected),
+						"read raw stage after individual setters");
+				}
+				else
+				{
+					LegacyTextureStageState actual;
+					result |= Check(owner->ExecuteGameRenderCommand(filters) == RENDER_RESULT_OK &&
+						GetTrackedLegacyTextureStage(slot, &actual) &&
+						rigid_instancing_detail::Equal(expected, actual),
+						"grouped filters match every raw stage field with a reset, live or stale pipeline");
+				}
+				result |= Check(HasTrackedLegacyPipelineState() == (mode == 1),
+					"filter publication preserves pipeline validity");
+			}
+		}
+	}
+	ResetTrackedLegacyState();
+	SeedTrackedLegacyPipelineState();
+	LegacyTextureStageState saved;
+	result |= Check(GetTrackedLegacyTextureStage(filters.value0, &saved),
+		"save last stage before rejecting malformed filters");
+	for (unsigned int i = 0; i < 6; ++i)
+	{
+		GameRenderCommand bad = filters;
+		if (i == 0) bad.value0 = LEGACY_TEXTURE_STAGE_COUNT;
+		else if (i == 1) bad.value1 = UINT_MAX;
+		else if (i == 2) bad.value2 = UINT_MAX;
+		else if (i == 3) bad.value3 = UINT_MAX;
+		else if (i == 4) bad.value4 = UINT_MAX;
+		else bad.value5 = UINT_MAX;
+		LegacyTextureStageState actual;
+		result |= Check(owner->BeginGameDisplayIteration() == RENDER_RESULT_OK &&
+			owner->ExecuteGameRenderCommand(bad) == RENDER_RESULT_INVALID_ARGUMENT &&
+			GetTrackedLegacyTextureStageIfValid(filters.value0, &actual) &&
+			rigid_instancing_detail::Equal(saved, actual),
+			"malformed filter envelopes leave the stage untouched");
+	}
+	result |= Check(owner->BeginGameDisplayIteration() == RENDER_RESULT_OK,
+		"clear the last rejected filter iteration");
+	ResetTrackedLegacyState();
 	return result;
 }
 
@@ -3257,6 +3818,453 @@ int TestOffOwnerAggregatePublication(HWND window)
 	return result;
 }
 
+
+// The owner is idle while each foreign call runs; join before reading either
+// the result or the hint. Re-arm after the first probe so a failed Begin does
+// not mask an independently broken End.
+int TestRigidDrawScopeOwnerThread(HWND window)
+{
+	using namespace rts::render;
+	NativeW3D2 owner;
+	NativeW3DRendererDescriptor descriptor;
+	descriptor.width = descriptor.height = 64;
+	descriptor.enableVsync = false;
+	descriptor.allowSoftwareFallback = true;
+	const RenderResult initialized = owner.Initialize(window, descriptor);
+	if (initialized == RENDER_RESULT_UNSUPPORTED) return 77;
+	if (initialized != RENDER_RESULT_OK)
+		return Check(false, "rigid scope fixture initializes production owner");
+	if (!owner.Renderer().SupportsRigidInstancing())
+	{
+		const RenderResult shutdown = owner.Shutdown();
+		if (shutdown != RENDER_RESULT_OK)
+			return Check(false, "unsupported rigid scope fixture shuts down");
+		std::fprintf(stderr, "SKIP: rigid instancing unavailable for owner scope probe\n");
+		return 77;
+	}
+	const RenderResult frame = owner.Renderer().BeginFrame();
+	if (frame != RENDER_RESULT_OK)
+	{
+		(void)owner.Shutdown();
+		return Check(false, "rigid scope fixture opens a frame");
+	}
+
+	int geometry = 0, category = 0, foreignGeometry = 0, foreignCategory = 0;
+	int result = Check(owner.Resources().IsOwnerThread() &&
+		owner.BeginGameRigidDrawScope(&geometry, &category) == RENDER_RESULT_OK &&
+		NativeW3DRecoveryTestAccess::HasRigidHint(&owner, true, &geometry, &category),
+		"owner opens a valid rigid hint");
+	RenderResult foreignBegin = RENDER_RESULT_OK;
+	bool beginJoined = false;
+	try
+	{
+		std::thread worker([&]() {
+			foreignBegin = owner.BeginGameRigidDrawScope(&foreignGeometry, &foreignCategory);
+		});
+		worker.join();
+		beginJoined = true;
+	}
+	catch (...) {}
+	result |= Check(beginJoined && foreignBegin == RENDER_RESULT_UNSUPPORTED &&
+		NativeW3DRecoveryTestAccess::HasRigidHint(&owner, true, &geometry, &category),
+		"foreign Begin is rejected without changing the active owner hint");
+
+	result |= Check(owner.BeginGameRigidDrawScope(&geometry, &category) == RENDER_RESULT_OK &&
+		NativeW3DRecoveryTestAccess::HasRigidHint(&owner, true, &geometry, &category),
+		"owner reopens the rigid hint before the foreign End probe");
+	bool endJoined = false;
+	try
+	{
+		std::thread worker([&]() { owner.EndGameRigidDrawScope(); });
+		worker.join();
+		endJoined = true;
+	}
+	catch (...) {}
+	result |= Check(endJoined &&
+		NativeW3DRecoveryTestAccess::HasRigidHint(&owner, true, &geometry, &category),
+		"foreign End leaves the active owner hint untouched");
+	owner.EndGameRigidDrawScope();
+	result |= Check(NativeW3DRecoveryTestAccess::HasRigidHint(&owner, false, 0, 0),
+		"owner End clears the rigid hint and its identities");
+
+	const RenderResult end = owner.Renderer().EndFrame(false);
+	const RenderResult finalized = end == RENDER_RESULT_OK ?
+		owner.Renderer().FinalizeEndedFrame(false) : end;
+	const RenderResult drained = owner.Renderer().DrainThreaded();
+	result |= Check(end == RENDER_RESULT_OK && finalized == RENDER_RESULT_OK &&
+		drained == RENDER_RESULT_OK, "rigid scope fixture closes its frame");
+	result |= Check(owner.Shutdown() == RENDER_RESULT_OK,
+		"rigid scope fixture shuts down");
+	return result;
+}
+
+int TestCompactShadowVolumeCommand(HWND window)
+{
+	using namespace rts::render;
+#ifdef _WIN64
+	CountingResizeHook recoveryHook; // Outlive the owner even on a failed rebuild.
+#endif
+	NativeW3D2 owner;
+	NativeW3DRendererDescriptor descriptor;
+	descriptor.width = descriptor.height = 64;
+	descriptor.enableVsync = false;
+	descriptor.allowSoftwareFallback = true;
+	const RenderResult initialized = owner.Initialize(window, descriptor);
+	if (initialized == RENDER_RESULT_UNSUPPORTED) return 77;
+	int result = Check(initialized == RENDER_RESULT_OK,
+		"shadow command fixture initializes its production owner");
+	if (result) return result;
+
+	struct Position { float x, y, z; };
+	const Position vertices[6] = {
+		{ 0.0f, -0.8f, 0 }, { 0.15f, 0.8f, 0 }, { 0.3f, -0.8f, 0 },
+		{ -0.9f, -0.8f, 0 }, { -0.5f, 0.8f, 0 }, { -0.1f, -0.8f, 0 }
+	};
+	const unsigned short indices[6] = { 0, 0, 0, 0, 1, 2 };
+	struct RigidVertex { float x, y, z, nx, ny, nz, u, v; };
+	const RigidVertex rigidVertices[3] = {
+		{ -0.9f, -0.8f, 0, 0, 0, 1, 0, 0 },
+		{ -0.5f,  0.8f, 0, 0, 0, 1, 0, 0 },
+		{ -0.1f, -0.8f, 0, 0, 0, 1, 0, 0 }
+	};
+	BufferDescriptor buffer;
+	buffer.byteCount = sizeof(vertices);
+	buffer.stride = sizeof(Position);
+	buffer.binding = RENDER_BUFFER_VERTEX;
+	buffer.usage = RENDER_USAGE_DEFAULT;
+	GpuHandle vb, ib, rigidVb;
+	const RenderResult createVb = owner.Resources().CreateBuffer(buffer, vertices,
+		sizeof(vertices), &vb);
+	buffer.byteCount = sizeof(indices);
+	buffer.stride = sizeof(unsigned short);
+	buffer.binding = RENDER_BUFFER_INDEX;
+	const RenderResult createIb = owner.Resources().CreateBuffer(buffer, indices,
+		sizeof(indices), &ib);
+	buffer.byteCount = sizeof(rigidVertices);
+	buffer.stride = sizeof(RigidVertex);
+	buffer.binding = RENDER_BUFFER_VERTEX;
+	const RenderResult createRigid = owner.Resources().CreateBuffer(buffer,
+		rigidVertices, sizeof(rigidVertices), &rigidVb);
+	result |= Check(sizeof(Position) == 12U && sizeof(RigidVertex) == 32U &&
+		createVb == RENDER_RESULT_OK && createIb == RENDER_RESULT_OK &&
+		createRigid == RENDER_RESULT_OK, "shadow command creates distinct XYZ, R16 and rigid buffers");
+	if (result)
+	{
+		if (vb.isValid()) (void)owner.Resources().Destroy(vb);
+		if (ib.isValid()) (void)owner.Resources().Destroy(ib);
+		if (rigidVb.isValid()) (void)owner.Resources().Destroy(rigidVb);
+		(void)owner.Shutdown();
+		return result;
+	}
+
+	ResetTrackedLegacyState();
+	LegacyPipelineState pipeline;
+	pipeline.rasterizer.cullMode = RENDER_CULL_NONE;
+	pipeline.depthStencil.depthEnable = false;
+	pipeline.depthStencil.depthWrite = false;
+	pipeline.textureStages[0].colorOperation = RENDER_TEXTURE_OP_SELECT_ARGUMENT_1;
+	pipeline.textureStages[0].colorArgument1 = RENDER_TEXTURE_ARG_TEXTURE_FACTOR;
+	pipeline.textureStages[0].alphaOperation = RENDER_TEXTURE_OP_SELECT_ARGUMENT_1;
+	pipeline.textureStages[0].alphaArgument1 = RENDER_TEXTURE_ARG_TEXTURE_FACTOR;
+	pipeline.textureFactor = 0xff00ff00U;
+	TrackLegacyPipelineState(pipeline);
+	auto begin = [&]() {
+		return owner.Renderer().BeginFrame() == RENDER_RESULT_OK &&
+			owner.Renderer().SetViewport(RenderViewport(0, 0, 64, 64, 0, 1)) == RENDER_RESULT_OK &&
+			owner.Renderer().ClearExternal(RENDER_CLEAR_COLOR | RENDER_CLEAR_DEPTH,
+				RenderFloat4(), 1, 0) == RENDER_RESULT_OK;
+	};
+	auto capture = [&]() {
+		owner.RequestGameBackBufferCapture();
+		GameRenderCommand end = {};
+		end.type = GAME_RENDER_COMMAND_END_RENDER;
+		end.value0 = 1;
+		return owner.ExecuteGameRenderCommand(end) == RENDER_RESULT_OK &&
+			owner.ConsumeGameBackBufferCaptureSuccess();
+	};
+	GameRenderCommand shadow = {};
+	shadow.type = GAME_RENDER_COMMAND_DRAW_SHADOW_VOLUME;
+	shadow.resource0.index = vb.index();
+	shadow.resource0.generation = vb.generation();
+	shadow.resource1.index = ib.index();
+	shadow.resource1.generation = ib.generation();
+	RenderMatrix4 world;
+	world.values[12] = 0.125f;
+	shadow.input = &world;
+	shadow.inputBytes = sizeof(world);
+	shadow.value0 = 3; shadow.value1 = 1; shadow.value2 = 0; shadow.value3 = 3;
+	shadow.signedValue0 = 3;
+	std::remove("D3D11RendererCapture.tga");
+	result |= Check(begin(), "shadow command begins a clean frame");
+	// If the backend supports rigid batching, leave a green draw pending. The
+	// red shadow draw overlaps it and must be emitted after that prefix.
+	const bool rigidSupported = owner.Renderer().SupportsRigidInstancing();
+	if (rigidSupported)
+	{
+		GameRenderCommand bind = {};
+		bind.type = GAME_RENDER_COMMAND_SET_VERTEX_BUFFER;
+		bind.resource0.index = rigidVb.index();
+		bind.resource0.generation = rigidVb.generation();
+		bind.value0 = GAME_VERTEX_XYZNUV1; bind.value1 = sizeof(RigidVertex);
+		const RenderResult bindVb = owner.ExecuteGameRenderCommand(bind);
+		bind = {};
+		bind.type = GAME_RENDER_COMMAND_SET_INDEX_BUFFER;
+		bind.resource0.index = ib.index(); bind.resource0.generation = ib.generation();
+		bind.value0 = RENDER_FORMAT_R16_UINT;
+		const RenderResult bindIb = owner.ExecuteGameRenderCommand(bind);
+		const RenderResult scope = owner.BeginGameRigidDrawScope(&vertices, &indices);
+		GameRenderCommand rigid = {};
+		rigid.type = GAME_RENDER_COMMAND_DRAW_TRIANGLES;
+		rigid.value0 = 3; rigid.value1 = 1; rigid.value3 = 3;
+		result |= Check(bindVb == RENDER_RESULT_OK && bindIb == RENDER_RESULT_OK &&
+			scope == RENDER_RESULT_OK && owner.ExecuteGameRenderCommand(rigid) == RENDER_RESULT_OK &&
+			NativeW3DRecoveryTestAccess::PendingRigidDraws(&owner) == 1,
+			"shadow command fixture queues an eligible rigid prefix");
+	}
+	pipeline.textureFactor = 0xffff0000U;
+	pipeline.vertexProgram = RENDER_LEGACY_VERTEX_TREES;
+	TrackLegacyPipelineState(pipeline);
+	const RenderResult first = owner.ExecuteGameRenderCommand(shadow);
+	LegacyLogicalState tracked;
+	result |= Check(first == RENDER_RESULT_OK && GetTrackedLegacyLogicalState(&tracked) &&
+		std::memcmp(tracked.constants.world.values, world.values, sizeof(world.values)) == 0 &&
+		tracked.pipeline.vertexProgram == RENDER_LEGACY_VERTEX_FIXED_FUNCTION &&
+		NativeW3DRecoveryTestAccess::HasShadowBindings(&owner, vb, ib, 3) &&
+		(!rigidSupported || NativeW3DRecoveryTestAccess::PendingRigidDraws(&owner) == 0),
+		"shadow command installs world, fixed vertex state and retained XYZ/R16 bindings after the rigid prefix");
+	owner.EndGameRigidDrawScope();
+	result |= Check(capture() && HasNativeCapturePixel(16, 32, 0, 0, 255) &&
+		HasNativeCapturePixel(48, 32, 0, 0, 0),
+		"shadow command renders its nonzero index/base offsets after the rigid prefix");
+
+	pipeline.vertexProgram = RENDER_LEGACY_VERTEX_FIXED_FUNCTION;
+	pipeline.textureFactor = 0xff00ff00U;
+	TrackLegacyPipelineState(pipeline);
+	GameRenderCommand ordinary = {};
+	ordinary.type = GAME_RENDER_COMMAND_DRAW_TRIANGLES;
+	ordinary.value0 = 3; ordinary.value1 = 1; ordinary.value2 = 0; ordinary.value3 = 3;
+	result |= Check(begin() && owner.ExecuteGameRenderCommand(ordinary) == RENDER_RESULT_OK &&
+		capture() && HasNativeCapturePixel(16, 32, 0, 255, 0),
+		"later ordinary draw uses the shadow command's retained buffers and base vertex");
+
+#ifdef _WIN64
+	// Fence a faulted copy, leaving the threaded producer frame open. Enter
+	// the owner directly to model removal after the client's readiness check.
+	// Neither a polling loop nor an actual adapter reset is needed.
+	auto recoverOnDraw = [&](bool compact) {
+		RenderBackBufferInfo info;
+		if (!owner.Renderer().IsThreaded() ||
+			owner.GetGameRenderTargetInfo(&info) != RENDER_RESULT_OK)
+			return false;
+		TextureDescriptor texture;
+		texture.width = info.width;
+		texture.height = info.height;
+		texture.mipCount = texture.arrayCount = 1;
+		texture.dimension = RENDER_TEXTURE_2D;
+		texture.format = info.format;
+		texture.binding = RENDER_TEXTURE_SHADER_RESOURCE;
+		texture.usage = RENDER_USAGE_DEFAULT;
+		GpuHandle target;
+		if (owner.Resources().CreateTexture(texture, 0, 0, &target) != RENDER_RESULT_OK)
+			return false;
+
+		auto prepare = [&]() {
+			if (compact) return true;
+			GameRenderCommand index = {}, transform = {}, vertex = {};
+			index.type = GAME_RENDER_COMMAND_SET_INDEX_BUFFER;
+			index.resource0 = shadow.resource1;
+			index.value0 = RENDER_FORMAT_R16_UINT;
+			index.signedValue0 = shadow.signedValue0;
+			transform.type = GAME_RENDER_COMMAND_SET_TRANSFORM;
+			transform.value0 = LEGACY_TRANSFORM_WORLD;
+			transform.input = &world;
+			transform.inputBytes = sizeof(world);
+			vertex.type = GAME_RENDER_COMMAND_SET_VERTEX_BUFFER;
+			vertex.resource0 = shadow.resource0;
+			vertex.value0 = GAME_VERTEX_XYZ;
+			vertex.value1 = sizeof(Position);
+			return owner.ExecuteGameRenderCommand(index) == RENDER_RESULT_OK &&
+				owner.ExecuteGameRenderCommand(transform) == RENDER_RESULT_OK &&
+				owner.ExecuteGameRenderCommand(vertex) == RENDER_RESULT_OK;
+		};
+		const GameRenderCommand &draw = compact ? shadow : ordinary;
+		recoveryHook.releaseCalls = recoveryHook.reacquireCalls = 0;
+		owner.SetGameCleanupHook(&recoveryHook);
+		if (NativeW3DRecoveryTestAccess::ConfigureResourceFault(&owner.Renderer(),
+			RENDER_RESOURCE_FAULT_TEXTURE_COPY_AFTER_ISSUE, 1,
+			RENDER_RESULT_DEVICE_REMOVED) != RENDER_RESULT_OK || !begin() || !prepare())
+			return false;
+		const NativeW3DSubmissionSequence sequence = owner.Renderer().CurrentThreadedFrameSequence();
+		NativeW3DGpuContentLease lease;
+		if (Check(sequence != 0 && owner.Resources().CopyActiveColorTargetToTexture(target, &lease) ==
+			RENDER_RESULT_DEVICE_REMOVED && !lease.isValid() && !owner.IsOperational() &&
+			owner.Renderer().IsFrameOpen() && owner.Renderer().CurrentThreadedFrameSequence() == sequence &&
+			recoveryHook.releaseCalls == 0 && recoveryHook.reacquireCalls == 0,
+			"copy fence reports removal without sealing the frame or invoking cleanup"))
+			return false;
+
+		// The stale draw must service recovery itself, then reject the now
+		// closed frame. Check the callbacks before any other service boundary.
+		if (Check(owner.ExecuteGameRenderCommand(draw) == RENDER_RESULT_INVALID_ARGUMENT &&
+			recoveryHook.releaseCalls == 1 && recoveryHook.reacquireCalls == 1 &&
+			owner.IsOperational() && !owner.Renderer().IsFrameOpen() &&
+			owner.Renderer().CurrentThreadedFrameSequence() == 0 &&
+			owner.Renderer().LastThreadedSubmissionSequence() == sequence,
+			"shadow draw seals the removed frame and completes both resource callbacks"))
+			return false;
+
+		// The title may still traverse the second stencil pass. Even with
+		// surviving bindings, recovery cannot resume or present this frame.
+		GameRenderCommand visibleEnd = {};
+		visibleEnd.type = GAME_RENDER_COMMAND_END_RENDER;
+		visibleEnd.value0 = 1;
+		if (Check(prepare() && owner.ExecuteGameRenderCommand(draw) == RENDER_RESULT_INVALID_ARGUMENT &&
+			owner.ExecuteGameRenderCommand(visibleEnd) == RENDER_RESULT_INVALID_ARGUMENT &&
+			!owner.Renderer().IsFrameOpen() && owner.Renderer().CurrentThreadedFrameSequence() == 0 &&
+			owner.Renderer().LastThreadedSubmissionSequence() == sequence,
+			"later shadow draws and visible end cannot submit a second packet for the removed frame"))
+			return false;
+		if (Check(owner.BeginGameDisplayIteration() == RENDER_RESULT_DEVICE_REMOVED &&
+			owner.BeginGameDisplayIteration() == RENDER_RESULT_OK &&
+			recoveryHook.releaseCalls == 1 && recoveryHook.reacquireCalls == 1,
+			"the next boundary reports removal once without repeating cleanup"))
+			return false;
+		owner.SetGameCleanupHook(0);
+		pipeline.textureFactor = compact ? 0xffff0000U : 0xff00ff00U;
+		TrackLegacyPipelineState(pipeline);
+		std::remove("D3D11RendererCapture.tga");
+		return owner.Resources().Destroy(target) && begin() && prepare() &&
+			owner.ExecuteGameRenderCommand(draw) == RENDER_RESULT_OK &&
+			NativeW3DRecoveryTestAccess::HasShadowBindings(&owner, vb, ib, 3) &&
+			capture() && HasNativeCapturePixel(16, 32, 0, compact ? 0 : 255, compact ? 255 : 0);
+	};
+	result |= Check(recoverOnDraw(true), "compact shadow draw services open-frame removal and renders again");
+	if (!result)
+		result |= Check(recoverOnDraw(false), "ordinary shadow draw services open-frame removal and renders again");
+	if (result)
+	{
+		(void)owner.Shutdown();
+		return result;
+	}
+#endif
+
+	// A/B/A uses the same non-world state but distinct worlds. The third
+	// draw uses the other triangle in the same buffers, so its visible pixel
+	// proves both its world override and its base-vertex suffix were retained.
+	const RenderMatrix4 worldA = world;
+	pipeline.textureFactor = 0xffff0000U;
+	TrackLegacyPipelineState(pipeline);
+	const bool sequenceBegan = begin();
+	auto drawShadow = [&](float x, int base) {
+		world.values[12] = x;
+		shadow.signedValue0 = base;
+		return sequenceBegan && owner.ExecuteGameRenderCommand(shadow) == RENDER_RESULT_OK &&
+			GetTrackedLegacyLogicalState(&tracked) &&
+			tracked.pipeline.vertexProgram == RENDER_LEGACY_VERTEX_FIXED_FUNCTION &&
+			tracked.pipeline.textureFactor == pipeline.textureFactor &&
+			std::memcmp(tracked.constants.world.values, world.values, sizeof(world.values)) == 0 &&
+			NativeW3DRecoveryTestAccess::HasShadowBindings(&owner, vb, ib, base);
+	};
+	const bool drawA = drawShadow(worldA.values[12], 3);
+	const bool drawB = drawShadow(worldA.values[12] + 1.0f, 3);
+	const bool drawAgainA = drawShadow(worldA.values[12], 0);
+	pipeline.textureFactor = 0xff00ff00U;
+	TrackLegacyPipelineState(pipeline);
+	const bool changed = drawShadow(worldA.values[12], 3);
+	const bool sequenceCaptured = sequenceBegan && capture();
+	result |= Check(drawA && drawB && drawAgainA && changed && sequenceCaptured &&
+		HasNativeCapturePixel(16, 32, 0, 255, 0) &&
+		HasNativeCapturePixel(48, 32, 0, 0, 255) &&
+		HasNativeCapturePixel(40, 32, 0, 0, 255),
+		"queued shadow A/B/A worlds, geometry suffix, changed pipeline and retained bindings");
+
+#ifdef _WIN64
+	// Simulate a producer-side nested command while an outer draw owns the
+	// snapshot. The nested command must use an owned value, not alter the lease.
+	{
+		LegacyShadowSnapshot outer;
+		const LegacyLogicalState *leased = outer.TryAcquire();
+		const LegacyLogicalState before = leased ? *leased : LegacyLogicalState();
+		const unsigned long long identity = leased ? LegacyShadowSnapshot::NonWorldIdentity(*leased) : 0;
+		world.values[12] = worldA.values[12] + 1.0f;
+		const bool nestedBegan = begin();
+		const RenderResult nested = nestedBegan ? owner.ExecuteGameRenderCommand(shadow) : RENDER_RESULT_FAILED;
+		const bool preserved = leased && identity != 0 &&
+			LegacyShadowSnapshot::NonWorldIdentity(*leased) == identity &&
+			rigid_instancing_detail::Equal(*leased, before) &&
+			std::memcmp(leased->constants.world.values, before.constants.world.values, sizeof(world.values)) == 0 &&
+			GetTrackedLegacyLogicalState(&tracked) &&
+			std::memcmp(tracked.constants.world.values, world.values, sizeof(world.values)) == 0 &&
+			NativeW3DRecoveryTestAccess::HasShadowBindings(&owner, vb, ib, 3);
+		const bool nestedCaptured = nestedBegan && capture();
+		result |= Check(nestedBegan && nested == RENDER_RESULT_OK && preserved && nestedCaptured &&
+			HasNativeCapturePixel(16, 32, 0, 0, 0) &&
+			HasNativeCapturePixel(48, 32, 0, 255, 0),
+			"nested shadow command owns its live world without modifying the outer lease");
+	}
+	world = worldA;
+	result |= Check(TrackLegacyTransform(LEGACY_TRANSFORM_WORLD, world.values),
+		"restore shadow world after the nested command");
+#endif
+
+	for (unsigned int invalid = 0; invalid != 5; ++invalid)
+	{
+		GameRenderCommand bad = shadow;
+		bad.signedValue0 = 0;
+		RenderMatrix4 malformed = world;
+		if (invalid == 0) { malformed.values[0] = std::numeric_limits<float>::quiet_NaN(); bad.input = &malformed; }
+		if (invalid == 1) { bad.resource0 = shadow.resource1; bad.resource1 = shadow.resource0; }
+		if (invalid == 2) bad.inputBytes = sizeof(world) - 1U;
+		if (invalid == 3) ++bad.resource0.generation;
+		if (invalid == 4) { bad.resource0.index = rigidVb.index(); bad.resource0.generation = rigidVb.generation(); }
+		const bool began = begin();
+		const RenderResult rejected = began ? owner.ExecuteGameRenderCommand(bad) : RENDER_RESULT_FAILED;
+		const bool preserved = GetTrackedLegacyLogicalState(&tracked) &&
+			std::memcmp(tracked.constants.world.values, world.values, sizeof(world.values)) == 0 &&
+			tracked.pipeline.vertexProgram == RENDER_LEGACY_VERTEX_FIXED_FUNCTION &&
+			NativeW3DRecoveryTestAccess::HasShadowBindings(&owner, vb, ib, 3);
+		const RenderResult ended = began ? owner.Renderer().EndFrame(false) : RENDER_RESULT_FAILED;
+		result |= Check(began && rejected == RENDER_RESULT_INVALID_ARGUMENT && preserved &&
+			ended == RENDER_RESULT_INVALID_ARGUMENT,
+			"malformed world, stale or swapped handles and wrong stride preserve retained state");
+		(void)owner.Renderer().DrainThreaded();
+	}
+	const bool recoveredBegin = begin();
+	const RenderResult recoveredDraw = recoveredBegin ? owner.ExecuteGameRenderCommand(shadow) : RENDER_RESULT_FAILED;
+	const RenderResult recoveredEnd = recoveredBegin ? owner.Renderer().EndFrame(false) : RENDER_RESULT_FAILED;
+	result |= Check(recoveredBegin && recoveredDraw == RENDER_RESULT_OK &&
+		recoveredEnd == RENDER_RESULT_OK && owner.Renderer().FinalizeEndedFrame(false) == RENDER_RESULT_OK &&
+		owner.Renderer().DrainThreaded() == RENDER_RESULT_OK,
+		"valid shadow command recovers in a fresh frame after rejection");
+	// Completion publication can close the frame between acquisition and
+	// submission. Valid setters still take effect before the draw rejects it.
+	world.values[12] = -0.375f;
+	shadow.signedValue0 = 0;
+	TrackLegacyVertexProgram(RENDER_LEGACY_VERTEX_TREES);
+	result |= Check(!owner.Renderer().IsFrameOpen() &&
+		owner.ExecuteGameRenderCommand(shadow) == RENDER_RESULT_INVALID_ARGUMENT &&
+		GetTrackedLegacyLogicalState(&tracked) &&
+		std::memcmp(tracked.constants.world.values, world.values, sizeof(world.values)) == 0 &&
+		tracked.pipeline.vertexProgram == RENDER_LEGACY_VERTEX_FIXED_FUNCTION &&
+		NativeW3DRecoveryTestAccess::HasShadowBindings(&owner, vb, ib, 0),
+		"closed frame rejects shadow draw after ordinary setter and barrier semantics");
+#ifdef _WIN64
+	{
+		LegacyShadowSnapshot afterFailure;
+		const LegacyLogicalState *leased = afterFailure.TryAcquire();
+		result |= Check(leased && LegacyShadowSnapshot::NonWorldIdentity(*leased) != 0 &&
+			std::memcmp(leased->constants.world.values, world.values, sizeof(world.values)) == 0,
+			"failed closed-frame shadow submission releases its snapshot lease");
+	}
+#endif
+	result |= Check(owner.Resources().Destroy(vb) && owner.Resources().Destroy(ib) &&
+		owner.Resources().Destroy(rigidVb), "shadow command fixture releases its buffers");
+	std::remove("D3D11RendererCapture.tga");
+	ResetTrackedLegacyState();
+	result |= Check(owner.Shutdown() == RENDER_RESULT_OK, "shadow command fixture shuts down");
+	return result;
+}
+
 int TestCpuSortingImmediateTriangles(HWND window)
 {
 	using namespace rts::render;
@@ -3745,10 +4753,14 @@ int main(int argc, char **argv)
 		std::strcmp(argv[1], "--copy-active-preflight-serial") == 0;
 	const bool copyParallel = argc == 2 &&
 		std::strcmp(argv[1], "--copy-active-preflight-parallel") == 0;
+	const bool shadowSerial = argc == 2 &&
+		std::strcmp(argv[1], "--shadow-volume-command-serial") == 0;
+	const bool shadowParallel = argc == 2 &&
+		std::strcmp(argv[1], "--shadow-volume-command-parallel") == 0;
 	// Startup policy is immutable after any execution owner starts. Run each
 	// production mode in its own process, before even the invalid-window probe.
-	if ((explicitSerial || explicitParallel || copySerial || copyParallel) &&
-		!rts::SetPipelineExecutionMode((explicitSerial || copySerial) ?
+	if ((explicitSerial || explicitParallel || copySerial || copyParallel || shadowSerial || shadowParallel) &&
+		!rts::SetPipelineExecutionMode((explicitSerial || copySerial || shadowSerial) ?
 			rts::PIPELINE_EXECUTION_SERIAL : rts::PIPELINE_EXECUTION_PARALLEL))
 		return 1;
 	int result = 0;
@@ -3797,6 +4809,22 @@ int main(int argc, char **argv)
 		DestroyWindow(window);
 		return immediateResult;
 	}
+	if (shadowSerial || shadowParallel ||
+		(argc == 2 && std::strcmp(argv[1], "--shadow-volume-command") == 0))
+	{
+		const int shadowResult = TestCompactShadowVolumeCommand(window);
+		DestroyWindow(window);
+		return shadowResult;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--rigid-scope-owner-thread") == 0)
+	{
+		const int scopeResult = TestRigidDrawScopeOwnerThread(window);
+		DestroyWindow(window);
+		return scopeResult;
+	}
+	const int scopeResult = TestRigidDrawScopeOwnerThread(window);
+	if (scopeResult == 77) skipped = true;
+	else result |= scopeResult;
 	// Keep the owned/borrowed threaded lifecycle fixture independent from the
 	// longer native contract sequence below. Earlier negative assertions in the
 	// latter must not suppress coverage for capture ordering, failed clear
@@ -3812,6 +4840,9 @@ int main(int argc, char **argv)
 	result |= TestResizeRollback(window);
 	result |= TestResizeOwnerThread(window);
 	result |= TestReacquireFailureFailClosed(window);
+	const int shadowResult = TestCompactShadowVolumeCommand(window);
+	if (shadowResult == 77) skipped = true;
+	else result |= shadowResult;
 	const int cpuSortingResult = TestCpuSortingImmediateTriangles(window);
 	if (cpuSortingResult == 77)
 		skipped = true;
@@ -3845,7 +4876,11 @@ int main(int argc, char **argv)
 		result |= TestNativeHardwareZBias(&w3d);
 		result |= TestNativeCameraBiasSequences(&w3d);
 		result |= TestOwnedLogicalStateCapture();
+		result |= TestMaterialPublication(&w3d);
+		result |= TestLightEnvironmentCommand(&w3d);
+		result |= TestNativeShaderPublication(&w3d);
 		result |= TestTrackedPipelineValidityQuery(&w3d);
+		result |= TestTextureFilterCommand(&w3d);
 		result |= TestNativeCommandsPreservePipelineState(&w3d);
 		result |= TestTextureStageGetterValidity(&w3d);
 		result |= TestGetTransformWithInvalidPipeline(&w3d);
@@ -4260,8 +5295,7 @@ int main(int argc, char **argv)
 			result |= Check(w3d.Renderer().BeginFrame() ==
 				rts::render::RENDER_RESULT_OK,
 				"native sorted cleanup test starts a faulted frame");
-			rts::render::NativeSortedDraw faultDraw;
-			faultDraw.state = state;
+			rts::render::NativeSortedDraw faultDraw(state);
 			faultDraw.packet.vertexStride = sizeof(NativeVertex);
 			faultDraw.packet.vertexLayout.stride = sizeof(NativeVertex);
 			faultDraw.packet.vertexLayout.elementCount = 2;

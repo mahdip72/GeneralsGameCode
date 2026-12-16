@@ -27,6 +27,8 @@
 // Unhandled exception handler
 //////////////////////////////////////////////////////////////////////////////
 #include "debug.h"
+#include "Renderer/OffscreenBenchmark.h"
+#include <stdio.h>
 #include "internal_except.h"
 #include <windows.h>
 #include <commctrl.h>
@@ -404,6 +406,14 @@ static INT_PTR CALLBACK ExceptionDlgProc(HWND hWnd, UINT uMsg, WPARAM wParam, LP
 
 LONG __stdcall DebugExceptionhandler::ExceptionFilter(struct _EXCEPTION_POINTERS* pExPtrs)
 {
+  // Both the initial exception and a recursive fault can open a modal dialog.
+  if (rts::render::IsOffscreenBenchmarkRequested())
+  {
+    fputs("GGC_OFFSCREEN_BENCHMARK_FAIL reason=legacy_exception_handler\n", stderr);
+    fflush(stderr);
+    ExitProcess(2);
+  }
+
   // we should not be calling ourselves!
   static bool inExceptionFilter;
   if (inExceptionFilter)

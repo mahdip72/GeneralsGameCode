@@ -13,6 +13,23 @@
 #include "Lib/HeightMapTerrainKernel.h"
 #include "W3DDevice/Common/RadarTerrainPrepare.h"
 
+#if defined(_WIN64)
+// Owner-only proof of all height samples used by one contiguous tile. The
+// final normal can sample a distant edge even if the tile itself is contiguous.
+struct HeightMapTerrainWindow
+{
+	enum { Length = 32, Side = Length + 3 };
+	Int x, y, right, bottom, border;
+	bool adjustCliffs;
+	UnsignedByte samples[Side][Side];
+
+	bool capture(const UnsignedByte *source, Int width, Int height,
+		Int firstX, Int firstY, Int lastX, Int lastY, Int nextX, Int nextY,
+		Int mapBorder, bool cliffAdjustment);
+	bool matches(const HeightMapTerrainWindow &other) const;
+};
+#endif
+
 /*
  * Capture one owner-resolved cell from the map's immutable height storage.
  * The caller supplies all origin-adjusted/clamped neighbor indices and the
@@ -61,6 +78,15 @@ public:
 	/* Allocate all cells, lights, and output or leave the batch unallocated. */
 	bool initialize(unsigned width, unsigned height,
 		unsigned globalLightCount, unsigned sceneLightCount);
+#if defined(_WIN64)
+	// For the next tile only after the prior synchronous consumer has joined.
+	// A deferred snapshot has no cells until a reuse miss supplies the
+	// retained tile. The next beginCapture discards a hit's pending state.
+	bool beginCapture(unsigned width, unsigned height,
+		unsigned globalLightCount, unsigned sceneLightCount, bool deferCells = false);
+	bool completeFromRetainedCells(const HeightMapTerrainCellInput *cells,
+		unsigned count);
+#endif
 	void reset();
 	/* Owner calls this only after all captured POD fields are populated. */
 	bool markComplete();

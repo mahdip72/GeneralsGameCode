@@ -28,7 +28,11 @@
 #include <string>
 #include <vector>
 
+#include "Lib/AnimatedMenuBenchmarkOptions.h"
 #include "Lib/RenderedBattleBenchmarkOptions.h"
+#include "Renderer/OffscreenBenchmark.h"
+#include <winioctl.h>
+#include <wchar.h>
 
 // The real benchmark header includes Windows.h; keep the fixture's Bool constants.
 #undef TRUE
@@ -101,13 +105,14 @@ private:
 struct GlobalData
 {
 	GlobalData()
-		: m_headless(FALSE), m_windowed(FALSE), m_playIntro(TRUE), m_playSizzle(TRUE),
+		: m_headless(FALSE), m_windowed(FALSE), m_xResolution(0), m_yResolution(0), m_playIntro(TRUE), m_playSizzle(TRUE),
 		  m_shellMapOn(TRUE), m_useFpsLimit(TRUE), m_framesPerSecondLimit(30),
 		  m_simulateReplayJobs(-1), m_simulateReplays(), m_commandLineData() {}
 
 	CommandLineData m_commandLineData;
 	Bool m_headless;
 	Bool m_windowed;
+	Int m_xResolution, m_yResolution;
 	Bool m_playIntro;
 	Bool m_playSizzle;
 	Bool m_shellMapOn;
@@ -134,14 +139,30 @@ struct Scenario
 
 static Scenario s_scenario;
 static GlobalData s_globalData;
-GlobalData *TheGlobalData = &s_globalData;
 GlobalData *TheWritableGlobalData = &s_globalData;
+// A cold start assigns the writable pointer. Both views must observe it.
+GlobalData *&TheGlobalData = TheWritableGlobalData;
 
 namespace rts
 {
 namespace render
 {
+using ::rts::render::IsOffscreenBenchmarkCaptureRequested;
+using ::rts::render::IsOffscreenBenchmarkFlagSet;
+using ::rts::render::IsOffscreenBenchmarkRequested;
+using ::rts::render::IsValidOffscreenBenchmarkSelection;
 Bool GameRenderer_IsWindowed = TRUE;
+// The production renderer callback dispatches to this bounded native backend double.
+enum RenderBackend { RENDER_BACKEND_DX8, RENDER_BACKEND_D3D11 };
+static RenderBackend requestedBackend = RENDER_BACKEND_DX8;
+static Bool ParseRenderBackend(const char *name, RenderBackend *backend)
+{
+	if (_stricmp(name, "d3d11") != 0) return FALSE;
+	*backend = RENDER_BACKEND_D3D11;
+	return TRUE;
+}
+static Bool IsRenderBackendSupported(RenderBackend backend) { return backend == RENDER_BACKEND_D3D11; }
+static void SetRequestedRenderBackend(RenderBackend backend) { requestedBackend = backend; }
 }
 
 namespace fixture
@@ -164,6 +185,8 @@ static Bool ParseCommandLine(Int, const char *const *, Bool, Request *request,
 }
 
 namespace ai_fixture = ::rts::ai_fixture;
+namespace animated_menu = ::rts::animated_menu;
+namespace validation = ::rts::validation;
 namespace rendered_battle = ::rts::rendered_battle;
 
 class JobSystem
@@ -245,6 +268,7 @@ static void CaptureExit(Int code)
 // Match Common/Debug.h's native Release definitions for the extracted source.
 #define DEBUG_ASSERTCRASH(condition, message) ((void)0)
 #define DEBUG_LOG(message) ((void)0)
+#define DEBUG_CRASH(message) ((void)0)
 
 // The generated source includes every real table row.  Dependencies that are
 // not part of this contract are generated as throwing stubs by CMake, so an
@@ -279,12 +303,13 @@ static void Reset(const char *command)
 	s_skirmishAILegacySaveTestSeenAtStartup = FALSE;
 	s_legacySaveRequested = FALSE;
 #endif
+	rts::animated_menu::ProcessOptions() = rts::animated_menu::Options();
 	s_scenario = Scenario();
 	s_scenario.command = command == 0 ? "game" : command;
 	s_globalData = GlobalData();
-	TheGlobalData = &s_globalData;
 	TheWritableGlobalData = &s_globalData;
 	rts::render::GameRenderer_IsWindowed = TRUE;
+	rts::render::requestedBackend = rts::render::RENDER_BACKEND_DX8;
 }
 
 static Bool RunPass(Bool startup, Int *exitCode)
@@ -548,6 +573,229 @@ static void TestRenderedBattleBenchmarkActualDispatch()
 			}
 }
 
+static const char *const profileVariable = "RTS_STAGE5_VALIDATION_PROFILE_ROOT";
+static const char *const menuCommand = "game -win -nologo -xres 1920 -yres 1080 -runAnimatedMenuBenchmark -renderer d3d11";
+
+static void CheckRejectedBeforeGlobalData(const char *command, const char *message)
+{
+	for (int pass = 0; pass < 2; ++pass)
+	{
+		Int exitCode = 0;
+		Reset(command);
+		TheWritableGlobalData = NULL;
+		Check(!RunPass(pass == 0, &exitCode) && exitCode == 2 && !TheGlobalData &&
+			!rts::animated_menu::ProcessOptions().requested, message);
+		delete TheWritableGlobalData;
+		TheWritableGlobalData = &s_globalData;
+	}
+}
+
+static void TestMenuProfileBoundary(const char *parent)
+{
+	Int exitCode = 0;
+	SetEnvironmentVariableA(profileVariable, NULL);
+	Reset("game -win -nologo -runAnimatedMenuBenchmarkExtra");
+	TheWritableGlobalData = NULL;
+	Check(RunFullCommandLine(&exitCode) && TheGlobalData && TheGlobalData->m_windowed &&
+		!rts::animated_menu::ProcessOptions().requested,
+		"ordinary startup with a similar option needs no isolated profile");
+	delete TheWritableGlobalData;
+	TheWritableGlobalData = &s_globalData;
+
+	CheckRejectedBeforeGlobalData(menuCommand, "missing menu profile fails before GlobalData");
+	Check(SetEnvironmentVariableA(profileVariable, "relative-profile") != 0, "set malformed profile");
+	CheckRejectedBeforeGlobalData("\"game name.exe\" -win -nologo -renderer d3d11 -xres 1920 -yres 1080 -RUNANIMATEDMENUBENCHMARK",
+		"malformed profile fails before GlobalData with a quoted executable and mixed-case flag");
+	SetEnvironmentVariableA(profileVariable, NULL);
+
+#if RTS_ZEROHOUR
+	const char *battleCommand = "game -runRenderedBattleBenchmark 1729";
+	const char *battleProfileVariable = "RTS_RENDERED_BATTLE_PROFILE";
+	Check(SetEnvironmentVariableA(battleProfileVariable, "mechanized_512") != 0, "set named battle profile");
+	CheckRejectedBeforeGlobalData(battleCommand, "named foreground battle missing root fails before GlobalData");
+	Check(SetEnvironmentVariableA(profileVariable, "relative-profile") != 0, "set malformed battle root");
+	CheckRejectedBeforeGlobalData(battleCommand, "named foreground battle malformed root fails before GlobalData");
+	Check(SetEnvironmentVariableA(profileVariable, NULL) != 0, "clear malformed battle root");
+	Check(SetEnvironmentVariableA(battleProfileVariable, NULL) != 0, "clear named battle profile");
+#endif
+
+	// Only create fresh children of the CTest binary directory. Never follow
+	// or remove an alias inherited from a previous test.
+	if (strlen(parent) + 64 >= MAX_PATH ||
+		!rts::validation::IsProcessLocalProfileRootPathValid(parent, static_cast<DWORD>(strlen(parent))) ||
+		!rts::rendered_battle::IsNonReparseDirectoryTree(parent))
+	{
+		Check(FALSE, "menu fixture requires a valid non-reparse test directory");
+		return;
+	}
+	const std::string root = std::string(parent) + "/menu-" + std::to_string(GetCurrentProcessId());
+	const std::string leaf = root + "/profile";
+	const std::string alias = root + "-alias";
+	const std::string redirected = alias + "/profile";
+	const bool created = CreateDirectoryA(root.c_str(), NULL) != 0;
+	Check(created, "create fresh menu fixture directory");
+	if (!created) return;
+	const bool haveLeaf = CreateDirectoryA(leaf.c_str(), NULL) != 0;
+	Check(haveLeaf, "create menu fixture profile");
+	if (haveLeaf)
+	{
+		Check(SetEnvironmentVariableA(profileVariable, leaf.c_str()) != 0, "set isolated menu profile");
+#if RTS_ZEROHOUR
+		Check(SetEnvironmentVariableA(battleProfileVariable, "unknown_profile") != 0, "set invalid battle profile name");
+		CheckRejectedBeforeGlobalData(battleCommand, "invalid foreground battle profile name fails before GlobalData");
+		Check(SetEnvironmentVariableA(battleProfileVariable, "mechanized_512") != 0, "set valid battle profile name");
+		Reset(battleCommand);
+		TheWritableGlobalData = NULL;
+		Check(RunFullCommandLine(&exitCode) && TheGlobalData &&
+			rts::rendered_battle::ProcessTestOptions().benchmarkRequested &&
+			rts::rendered_battle::ProcessTestOptions().benchmarkProfile ==
+				rts::rendered_battle::BENCHMARK_PROFILE_MECHANIZED_512,
+			"valid named foreground battle passes both parser passes");
+		delete TheWritableGlobalData;
+		TheWritableGlobalData = &s_globalData;
+		Check(SetEnvironmentVariableA(battleProfileVariable, NULL) != 0, "clear battle profile name");
+		Reset(menuCommand);
+		Check(RunPass(TRUE, &exitCode), "isolated menu startup succeeds");
+		Check(SetEnvironmentVariableA(profileVariable, NULL) != 0, "remove menu profile after startup");
+		Check(RunPass(TRUE, &exitCode), "repeated startup remains inert");
+		Check(!RunPass(FALSE, &exitCode) && exitCode == 2 && s_globalData.m_playIntro,
+			"engine pass rechecks profile before dispatching nologo");
+		Check(SetEnvironmentVariableA(profileVariable, leaf.c_str()) != 0, "restore isolated menu profile");
+		Reset(menuCommand);
+		TheWritableGlobalData = NULL;
+		Check(RunFullCommandLine(&exitCode) && TheGlobalData && rts::animated_menu::ProcessOptions().requested,
+			"Zero Hour accepts the isolated menu benchmark through both parser passes");
+		Check(TheGlobalData && rts::animated_menu::IsBenchmarkDisplay(
+			rts::render::requestedBackend == rts::render::RENDER_BACKEND_D3D11,
+			TheGlobalData->m_windowed, TheGlobalData->m_xResolution, TheGlobalData->m_yResolution),
+			"both passes dispatch the requested menu display");
+		Check(TheGlobalData && !TheGlobalData->m_headless && TheGlobalData->m_useFpsLimit &&
+			!TheGlobalData->m_commandLineData.hasRenderedBattleDiagnosticRequest(),
+			"menu benchmark keeps normal pacing preferences and does not arm a battle");
+		delete TheWritableGlobalData;
+		TheWritableGlobalData = &s_globalData;
+#else
+		CheckRejectedBeforeGlobalData(menuCommand, "Generals rejects even an isolated menu benchmark");
+#endif
+		Check(!rts::animated_menu::IsBenchmarkDisplay(false, true, 1920, 1080) &&
+			!rts::animated_menu::IsBenchmarkDisplay(true, false, 1920, 1080) &&
+			!rts::animated_menu::IsBenchmarkDisplay(true, true, 1280, 1080) &&
+			!rts::animated_menu::IsBenchmarkDisplay(true, true, 1920, 720),
+			"effective renderer, window mode and dimensions must all match");
+		const char *invalidDisplays[] = {
+			"-xres 1920 -yres 1080 -renderer d3d11",
+			"-fullscreen -xres 1920 -yres 1080 -renderer d3d11",
+			"-win -renderer d3d11",
+			"-win -xres 1920 -renderer d3d11",
+			"-win -yres 1080 -renderer d3d11",
+			"-win -xres 1280 -yres 1080 -renderer d3d11",
+			"-win -xres 1920 -yres 720 -renderer d3d11",
+			"-win -xres 1920junk -yres 1080 -renderer d3d11",
+			"-win -xres 1920 -yres 1080",
+			"-win -xres 1920 -yres 1080 -renderer",
+			"-win -xres 1920 -yres 1080 -renderer dx8",
+			"-renderer -win -xres 1920 -yres 1080 -renderer d3d11"
+		};
+		for (unsigned i = 0; i < ARRAY_SIZE(invalidDisplays); ++i)
+		{
+			const std::string command = std::string("game -runAnimatedMenuBenchmark -nologo ") + invalidDisplays[i];
+			CheckRejectedBeforeGlobalData(command.c_str(), invalidDisplays[i]);
+		}
+		Check(SetEnvironmentVariableA("GGC_BENCHMARK_OFFSCREEN", "1") != 0, "enable offscreen menu");
+#if RTS_ZEROHOUR
+		Reset(menuCommand);
+		Check(RunFullCommandLine(&exitCode) && rts::animated_menu::ProcessOptions().requested,
+			"documented offscreen menu remains valid with an isolated profile");
+#else
+		CheckRejectedBeforeGlobalData(menuCommand, "Generals rejects the isolated offscreen menu");
+#endif
+		Check(SetEnvironmentVariableA("GGC_BENCHMARK_OFFSCREEN", NULL) != 0, "clear offscreen menu");
+		const char *conflicts[] = { "-fullscreen", "-win", "-xres 1920", "-yres 1080", "-renderer d3d11",
+			"-xres 1280", "-yres 720", "-renderer dx8", "-headless", "-quickstart", "-installedNet3Validation",
+			"-installedLockstepV2Validation", "-rendererCaptureFrame" };
+		for (unsigned i = 0; i < ARRAY_SIZE(conflicts); ++i)
+		{
+			const std::string before = std::string("game ") + conflicts[i] + " " + (menuCommand + strlen("game "));
+			const std::string after = std::string(menuCommand) + " " + conflicts[i];
+			CheckRejectedBeforeGlobalData(before.c_str(),
+				"preceding menu conflict fails before GlobalData with a valid profile");
+			CheckRejectedBeforeGlobalData(after.c_str(),
+				"following menu conflict fails before GlobalData with a valid profile");
+		}
+
+		const bool haveAlias = CreateDirectoryA(alias.c_str(), NULL) != 0;
+		Check(haveAlias, "create fresh menu fixture junction directory");
+		if (haveAlias)
+		{
+			const bool linked = CreateTestJunction(alias.c_str(), root.c_str());
+			Check(linked, "create menu fixture junction");
+			if (linked)
+			{
+				Check(SetEnvironmentVariableA(profileVariable, redirected.c_str()) != 0,
+					"set menu profile with junction parent");
+				char profile[MAX_PATH];
+				Check(rts::validation::ReadProcessLocalProfileRoot(profile, sizeof(profile)) ==
+					rts::validation::PROCESS_LOCAL_PROFILE_ROOT_VALID,
+					"the redirected leaf alone passes historical profile validation");
+				CheckRejectedBeforeGlobalData(menuCommand,
+					"junction ancestor fails before GlobalData despite a valid leaf");
+#if RTS_ZEROHOUR
+				Check(SetEnvironmentVariableA(battleProfileVariable, "mechanized_512") != 0, "set junction battle profile");
+				CheckRejectedBeforeGlobalData(battleCommand,
+					"named foreground battle junction ancestor fails before GlobalData");
+				Check(SetEnvironmentVariableA(battleProfileVariable, NULL) != 0, "clear junction battle profile");
+#endif
+			}
+			Check(RemoveDirectoryA(alias.c_str()) != 0, "remove menu fixture alias");
+		}
+		SetEnvironmentVariableA(profileVariable, NULL);
+		Check(RemoveDirectoryA(leaf.c_str()) != 0, "remove menu fixture profile");
+	}
+	Check(RemoveDirectoryA(root.c_str()) != 0, "remove menu fixture directory");
+}
+
+static void TestBenchmarkStartupGuards()
+{
+	// Debug logging can parse startup arguments before WinMain checks the environment.
+	// No benchmark token is needed to trigger these malformed process settings.
+	const struct { const char *name; const char *value; } invalid[] = {
+		{ "GGC_BENCHMARK_OFFSCREEN", "typo" },
+		{ "GGC_BENCHMARK_OFFSCREEN", "" },
+		{ "GGC_BENCHMARK_OFFSCREEN_CAPTURE", "1" },
+		{ "GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC", "1" },
+		{ "GGC_BENCHMARK_OFFSCREEN_CAPTURE_FRAME", "425" }
+	};
+	for (unsigned i = 0; i < ARRAY_SIZE(invalid); ++i)
+	{
+		Check(SetEnvironmentVariableA(invalid[i].name, invalid[i].value) != 0, "set invalid selection");
+		CheckRejectedBeforeGlobalData("game", "malformed selection reached GlobalData");
+		Check(SetEnvironmentVariableA(invalid[i].name, NULL) != 0, "clear invalid selection");
+	}
+
+	Int exitCode = 0;
+	Check(SetEnvironmentVariableA("GGC_BENCHMARK_OFFSCREEN", "1") != 0,
+		"enable the process-local offscreen parser guard");
+	CheckRejectedBeforeGlobalData(
+		"game -win -nologo -runAnimatedMenuBenchmark -renderer d3d11 -xres 1920 -yres 1080",
+		"otherwise valid offscreen menu requires a profile before GlobalData");
+	for (int pass = 0; pass < 2; ++pass)
+	{
+		Reset("game -nologo -runSkirmishAITestHardAI2v6 1733");
+		Check(!RunPass(pass == 0, &exitCode) && exitCode == 2 &&
+			!s_globalData.m_headless && s_globalData.m_playIntro && !s_scenario.multiInstanceCalls,
+			"offscreen mode rejects the AI fixture before dispatch");
+		Reset("game -win -nologo -runRenderedBattleBenchmark 1729");
+		Check(!RunPass(pass == 0, &exitCode) && exitCode == 2 && s_globalData.m_playIntro,
+			"offscreen battle requires explicit D3D11 and dimensions before dispatch");
+#if RTS_ZEROHOUR
+		Check(!s_globalData.m_commandLineData.hasRenderedBattleDiagnosticRequest(),
+			"invalid offscreen request leaves the battle disarmed");
+#endif
+	}
+	Check(SetEnvironmentVariableA("GGC_BENCHMARK_OFFSCREEN", NULL) != 0,
+		"clear the process-local offscreen parser guard");
+}
+
 static void TestZeroHourLegacySaveReplayGuards()
 {
 #if RTS_ZEROHOUR
@@ -764,11 +1012,18 @@ static void TestMalformedLocalIndexRemainsRejected()
 
 } // namespace hard_ai_2v6_fixture
 
-int main()
+int main(int argc, char **argv)
 {
+	if (argc != 3 || strcmp(argv[1], "--hard-ai-2v6-cli-recorder") != 0) return 2;
 	// Exercise ordinary parser behavior even when the parent process opts into
 	// rendered-battle test modes. These removals affect only this test process.
 	const char *testOptIns[] = {
+		"GGC_BENCHMARK_OFFSCREEN",
+		"GGC_BENCHMARK_OFFSCREEN_CAPTURE",
+		"GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC",
+		"GGC_BENCHMARK_OFFSCREEN_CAPTURE_FRAME",
+		"RTS_STAGE5_VALIDATION_PROFILE_ROOT",
+		"RTS_RENDERED_BATTLE_PROFILE",
 		"RTS_RENDERED_BATTLE_BACKGROUND_STARTUP",
 		"RTS_RENDERED_BATTLE_VISUAL_CAPTURE",
 		"RTS_RENDER_VISUAL_CAPTURE_SAMPLES"
@@ -791,6 +1046,8 @@ int main()
 	TestExistingModesRemainInert();
 	TestRenderedBattleActualDispatch();
 	TestRenderedBattleBenchmarkActualDispatch();
+	TestMenuProfileBoundary(argv[2]);
+	TestBenchmarkStartupGuards();
 	TestZeroHourLegacySaveReplayGuards();
 	TestRecorderLocalIndexRoundTrip();
 	TestMalformedLocalIndexRemainsRejected();

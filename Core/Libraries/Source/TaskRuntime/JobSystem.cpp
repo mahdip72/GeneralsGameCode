@@ -258,10 +258,25 @@ bool equalsAsciiNoCase(const char *left, const char *right)
 	return *left == 0 && *right == 0;
 }
 
+#if defined(_WIN64) && defined(RTS_BUILD_CORE_EXTRAS)
+// Enable only while stopped. The test owns the scheduler through worker join.
+bool s_testOwnerTopology = false;
+thread_local unsigned s_testThreadCpuSet = 0;
+thread_local unsigned s_testCpuSetWrites = 0;
+#endif
+
 #if defined(_WIN32)
 bool getSelectedCpuSets(HANDLE target, bool process,
 	std::vector<unsigned> &selectedIds)
 {
+#if defined(_WIN64) && defined(RTS_BUILD_CORE_EXTRAS)
+	if (s_testOwnerTopology)
+	{
+		selectedIds.clear();
+		if (!process && s_testThreadCpuSet) selectedIds.push_back(s_testThreadCpuSet);
+		return true;
+	}
+#endif
 	typedef BOOL (WINAPI *GetSelectedCpuSetsFunction)(HANDLE, PULONG,
 		ULONG, PULONG);
 	HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
@@ -287,6 +302,16 @@ bool getSelectedCpuSets(HANDLE target, bool process,
 
 bool setCurrentThreadCpuSets(const unsigned *selectedIds, unsigned count)
 {
+#if defined(_WIN64) && defined(RTS_BUILD_CORE_EXTRAS)
+	if (s_testOwnerTopology)
+	{
+		// The fixture exercises empty selections and singleton assignments.
+		if (count > 1) return false;
+		++s_testCpuSetWrites;
+		s_testThreadCpuSet = count ? selectedIds[0] : 0;
+		return true;
+	}
+#endif
 	typedef BOOL (WINAPI *SetThreadSelectedCpuSetsFunction)(
 		HANDLE, const ULONG *, ULONG);
 	HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
@@ -302,6 +327,19 @@ std::vector<JobCpuSetInfo> enumerateSystemCpuSets()
 	typedef BOOL (WINAPI *GetSystemCpuSetInformationFunction)(
 		PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
 	std::vector<JobCpuSetInfo> result;
+#if defined(_WIN64) && defined(RTS_BUILD_CORE_EXTRAS)
+	if (s_testOwnerTopology)
+	{
+		for (unsigned index = 0; index < 8; ++index)
+		{
+			JobCpuSetInfo cpu;
+			cpu.id = index + 1;
+			cpu.coreIndex = cpu.logicalProcessorIndex = index;
+			result.push_back(cpu);
+		}
+		return result;
+	}
+#endif
 	HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
 	GetSystemCpuSetInformationFunction getCpuSets = kernel != 0 ?
 		reinterpret_cast<GetSystemCpuSetInformationFunction>(
@@ -438,6 +476,31 @@ unsigned processAvailableCpuCount()
 }
 
 #if defined(RTS_BUILD_CORE_EXTRAS)
+#if defined(_WIN64)
+extern "C" void rts_job_system_set_test_owner_topology(bool enabled)
+{
+	s_testOwnerTopology = enabled;
+	s_testThreadCpuSet = enabled ? 8 : 0;
+	s_testCpuSetWrites = 0;
+}
+
+extern "C" void rts_job_system_set_test_inherited_cpu(unsigned id)
+{
+	s_testThreadCpuSet = id;
+	s_testCpuSetWrites = 0;
+}
+
+extern "C" unsigned rts_job_system_test_cpu_set_writes()
+{
+	return s_testCpuSetWrites;
+}
+
+extern "C" unsigned rts_job_system_test_thread_cpu_set()
+{
+	return s_testThreadCpuSet;
+}
+#endif
+
 extern "C" void rts_job_system_set_test_fault(unsigned fault,
 	unsigned occurrence)
 {
@@ -1378,6 +1441,9 @@ struct JobSystem::State
 	std::vector<unsigned> selectedCpuSetIds;
 	unsigned ownerCpuSetIds[2];
 	OwnerThread ownerThreads[JOB_OWNER_COUNT];
+#if defined(_WIN64)
+	bool interactiveGameOwner = false;
+#endif
 	bool pinWorkers;
 	std::unique_ptr<Worker> ownerHelper;
 	std::thread::id ownerThread;
@@ -2290,7 +2356,26 @@ void JobSystem::shutdown()
 	}
 }
 
+#if defined(_WIN64)
+bool JobSystem::registerInteractiveGameThread()
+{
+	return registerCurrentThreadInternal(JOB_OWNER_GAME, true);
+}
+
+bool JobSystem::registerParallelRenderThread()
+{
+	return registerCurrentThreadInternal(JOB_OWNER_RENDER, true);
+}
+
 bool JobSystem::registerCurrentThread(JobOwnerRole role)
+{
+	return registerCurrentThreadInternal(role, false);
+}
+
+bool JobSystem::registerCurrentThreadInternal(JobOwnerRole role, bool frameOwner)
+#else
+bool JobSystem::registerCurrentThread(JobOwnerRole role)
+#endif
 {
 	if (m_state == 0 || role < JOB_OWNER_GAME || role >= JOB_OWNER_COUNT ||
 		isWorkerThread()) return false;
@@ -2306,6 +2391,17 @@ bool JobSystem::registerCurrentThread(JobOwnerRole role)
 		return false;
 	LockPipelineExecutionMode();
 	owner.thread = current;
+#if defined(_WIN64)
+	// Two reservations require auto policy, no explicit worker count and at
+	// least eight eligible CPUs. Keep both reservations, but leave existing
+	// thread selections untouched. There is no affinity change to restore.
+	if (frameOwner && m_state->running && m_state->reservedOwnerCpuCount == 2 &&
+		UseParallelPipelines())
+	{
+		if (role == JOB_OWNER_GAME) m_state->interactiveGameOwner = true;
+		if (m_state->interactiveGameOwner) return true;
+	}
+#endif
 #if defined(_WIN32)
 	if (m_state->pinWorkers && !m_state->selectedCpuSetIds.empty())
 	{
@@ -2340,6 +2436,9 @@ bool JobSystem::unregisterCurrentThread(JobOwnerRole role)
 		owner.previousCpuSetIds.empty() ? 0 : &owner.previousCpuSetIds[0],
 		static_cast<unsigned>(owner.previousCpuSetIds.size())))
 		m_state->affinityFailureCount.fetch_add(1, std::memory_order_relaxed);
+#endif
+#if defined(_WIN64)
+	if (role == JOB_OWNER_GAME) m_state->interactiveGameOwner = false;
 #endif
 	owner.thread = std::thread::id();
 	owner.affinityApplied = false;
@@ -3177,11 +3276,21 @@ bool JobSystem::wait(const JobHandle &handle)
 			{
 				continue;
 			}
+#if defined(RTS_BUILD_CORE_EXTRAS)
+			pauseJobSystemTest(65536);
+#endif
 			std::unique_lock<std::mutex> lock(record->mutex);
 #if defined(RTS_BUILD_CORE_EXTRAS)
 			pauseJobSystemTest(1024);
 #endif
-			record->completed.wait_for(lock, std::chrono::milliseconds(1));
+			// The last job may have notified us while we were checking the queue.
+			if (!record->complete.load(std::memory_order_acquire))
+			{
+#if defined(RTS_BUILD_CORE_EXTRAS)
+				pauseJobSystemTest(131072);
+#endif
+				record->completed.wait_for(lock, std::chrono::milliseconds(1));
+			}
 		}
 		return true;
 	}
@@ -3214,8 +3323,18 @@ bool JobSystem::wait(const JobGroup &group)
 			{
 				continue;
 			}
+#if defined(RTS_BUILD_CORE_EXTRAS)
+			pauseJobSystemTest(65536);
+#endif
 			std::unique_lock<std::mutex> lock(record->mutex);
-			record->completed.wait_for(lock, std::chrono::milliseconds(1));
+			// The last job may have notified us while we were checking the queue.
+			if (record->pending.load(std::memory_order_acquire) != 0)
+			{
+#if defined(RTS_BUILD_CORE_EXTRAS)
+				pauseJobSystemTest(131072);
+#endif
+				record->completed.wait_for(lock, std::chrono::milliseconds(1));
+			}
 		}
 		return true;
 	}

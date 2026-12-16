@@ -4,6 +4,7 @@
 #include "dx8vertexbuffer.h"
 #include "WW3D2/NativeW3DMeshCapacity.h"
 #include "Renderer/NativeW3DRenderer.h"
+#include "Renderer/RenderGameClientNative.h"
 #include "nativew3dline.h"
 
 #include <cstdio>
@@ -21,6 +22,10 @@ struct NativeW3DBufferOwnerTestAccess
 	static size_t StagingCapacity(const NativeW3DBufferOwner &owner)
 	{
 		return owner.m_stagingCapacity;
+	}
+	static size_t WrittenEnd(const NativeW3DBufferOwner &owner)
+	{
+		return owner.m_authoritativeWrittenEnd;
 	}
 	static unsigned char *StagingData(NativeW3DBufferOwner &owner)
 	{
@@ -505,12 +510,107 @@ int RunNativeLine3DDestroyFailureContract()
 	return result;
 }
 
+int RunDynamicBufferResetContract(FakeRenderDevice &device)
+{
+	int result = 0;
+	const unsigned int initialLive = device.LiveCount();
+	for (unsigned int failures = 1; failures <= 3; ++failures)
+	{
+		const bool failVertex = (failures & 1U) != 0;
+		const bool failIndex = (failures & 2U) != 0;
+		const unsigned int retired = unsigned(failVertex) + unsigned(failIndex);
+		{
+			DynamicVBAccessClass vb(BUFFER_TYPE_DYNAMIC_DX8, dynamic_fvf_type, 3);
+			DynamicIBAccessClass ib(BUFFER_TYPE_DYNAMIC_DX8, 3);
+			DynamicVBAccessClass::WriteLockClass vertices(&vb);
+			DynamicIBAccessClass::WriteLockClass indices(&ib);
+			result |= Check(vertices.Is_Locked() && indices.Is_Locked(),
+				"reset fixture locks both streams");
+			device.FailUpdate(failVertex);
+			const bool wroteVertices = vertices.Commit();
+			device.FailUpdate(failIndex);
+			const bool wroteIndices = indices.Commit();
+			device.FailUpdate(false);
+			result |= Check(wroteVertices == !failVertex && wroteIndices == !failIndex &&
+				vb.Is_Valid() == !failVertex && ib.Is_Valid() == !failIndex &&
+				Reset_Native_W3D_Buffer_Allocators(true) == RENDER_RESULT_INVALID_ARGUMENT,
+				"reset never invalidates a live reservation");
+		}
+		const unsigned int created = device.CreateCount();
+		result |= Check(Reset_Native_W3D_Buffer_Allocators(false) == RENDER_RESULT_FAILED &&
+			device.LiveCount() == initialLive + 2 &&
+			Reset_Native_W3D_Buffer_Allocators(true) == RENDER_RESULT_FAILED &&
+			device.LiveCount() == initialLive + 2 - retired &&
+			Reset_Native_W3D_Buffer_Allocators(true) == RENDER_RESULT_OK,
+			"only a frame boundary retires failed streams and still reports the failure");
+		{
+			DynamicVBAccessClass vb(BUFFER_TYPE_DYNAMIC_DX8, dynamic_fvf_type, 3);
+			DynamicIBAccessClass ib(BUFFER_TYPE_DYNAMIC_DX8, 3);
+			DynamicVBAccessClass::WriteLockClass vertices(&vb);
+			DynamicIBAccessClass::WriteLockClass indices(&ib);
+			GpuHandle vertex, index;
+			result |= Check(device.CreateCount() == created + retired &&
+				vertices.Commit() && indices.Commit() && vb.Get_Vertex_Buffer_Offset() == 0 &&
+				ib.Get_Index_Buffer_Offset() == 0 && vb.Acquire_Native_Vertex_Buffer(&vertex) &&
+				ib.Acquire_Native_Index_Buffer(&index),
+				"only failed streams are replaced and both ranges are usable from offset zero");
+		}
+		DynamicIBAccessClass::_Deinit();
+		DynamicVBAccessClass::_Deinit();
+		result |= Check(device.LiveCount() == initialLive, "reset fixture releases both streams");
+	}
+	return result;
+}
+
 int RunDynamicBufferPoolWrapContract(FakeRenderDevice &device)
 {
 	using namespace rts::render;
 	int result = 0;
 	const unsigned short maxCount = static_cast<unsigned short>(65535U);
 
+	DynamicVBAccessClass::_Deinit();
+	result |= Check(!DynamicVBAccessClass::Can_Append_Sorted_Vertices(4),
+		"the first sorted emitter must establish the buffer");
+	{
+		DynamicVBAccessClass seed(BUFFER_TYPE_DYNAMIC_SORTING,
+			dynamic_fvf_type, 4096);
+		result |= Check(seed.Is_Valid() &&
+			!DynamicVBAccessClass::Can_Append_Sorted_Vertices(4),
+			"no merge while a sorted reservation is active");
+	}
+	result |= Check(DynamicVBAccessClass::Can_Append_Sorted_Vertices(904) &&
+		!DynamicVBAccessClass::Can_Append_Sorted_Vertices(908) &&
+		!DynamicVBAccessClass::Can_Append_Sorted_Vertices(0),
+		"exact fit can merge, growth retains the emitter boundary");
+	{
+		DynamicVBAccessClass grow(BUFFER_TYPE_DYNAMIC_SORTING, dynamic_fvf_type, 908);
+		result |= Check(grow.Is_Valid() && grow.Get_Vertex_Buffer_Offset() == 0,
+			"a separate allocation restarts the offset on growth");
+	}
+	DynamicVBAccessClass::_Reset(false);
+	{
+		DynamicVBAccessClass fill(BUFFER_TYPE_DYNAMIC_SORTING, dynamic_fvf_type,
+			static_cast<unsigned short>(maxCount - 4));
+		result |= Check(fill.Is_Valid(), "fill sorted pool to the last four vertices");
+	}
+	{
+		DynamicVBAccessClass rejected(BUFFER_TYPE_DYNAMIC_SORTING, dynamic_fvf_type, 8);
+		result |= Check(!rejected.Is_Valid(), "independent overflow rejects the large emitter");
+	}
+	{
+		DynamicVBAccessClass last(BUFFER_TYPE_DYNAMIC_SORTING, dynamic_fvf_type, 4);
+		result |= Check(last.Is_Valid(), "a later smaller emitter still fits after overflow");
+	}
+	DynamicVBAccessClass::_Reset(false);
+	{
+		DynamicVBAccessClass fill(BUFFER_TYPE_DYNAMIC_SORTING, dynamic_fvf_type,
+			static_cast<unsigned short>(maxCount - 4));
+		result |= Check(fill.Is_Valid(), "refill existing pool without growth");
+	}
+	result |= Check(DynamicVBAccessClass::Can_Append_Sorted_Vertices(4) &&
+		!DynamicVBAccessClass::Can_Append_Sorted_Vertices(8) &&
+		!DynamicVBAccessClass::Can_Append_Sorted_Vertices(~0U),
+		"a merged overflow must preserve the first fitting emitter");
 	DynamicVBAccessClass::_Deinit();
 	{
 		DynamicVBAccessClass seed(BUFFER_TYPE_DYNAMIC_DX8,
@@ -659,6 +759,7 @@ int RunFullOverwriteLockContract(FakeRenderDevice &device,
 		void *bytes = nullptr;
 		unsigned char zero[16] = {};
 		result |= Check(owner.Create(descriptor) == RENDER_RESULT_OK &&
+			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 0 &&
 			owner.LockForFullOverwrite(0, 4, RENDER_BUFFER_UPDATE_DISCARD,
 				&bytes) == RENDER_RESULT_OK && bytes != nullptr &&
 			std::memcmp(NativeW3DBufferOwnerTestAccess::AuthoritativeData(owner),
@@ -681,6 +782,35 @@ int RunFullOverwriteLockContract(FakeRenderDevice &device,
 			owner.AcquireIndexRange(RENDER_FORMAT_R16_UINT, 0, 2, 1, &rejected)) ==
 				RENDER_RESULT_INVALID_ARGUMENT && !rejected.isValid(),
 			"full-overwrite first discard cannot authorize untouched bytes");
+
+		// Write a disjoint range, then a lower one. A later discard must
+		// clear through the highest write, even if the last write is shorter.
+		result |= Check(owner.Lock(8, 4, RENDER_BUFFER_UPDATE_NO_OVERWRITE,
+			&bytes) == RENDER_RESULT_OK && bytes && std::memcmp(bytes, zero, 4) == 0 &&
+			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 4,
+			"append into a known zero suffix clears reused staging");
+		if (bytes) Fill(bytes, 4, 0xA3);
+		result |= Check(owner.Unlock() == RENDER_RESULT_OK &&
+			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 12,
+			"a disjoint append extends the written prefix bound");
+		result |= Check(owner.Lock(0, 4, RENDER_BUFFER_UPDATE_PRESERVE,
+			&bytes) == RENDER_RESULT_OK && bytes &&
+			static_cast<unsigned char *>(bytes)[0] == 0x09,
+			"a lower preserve reloads its exact authoritative range");
+		if (bytes) Fill(bytes, 4, 0x46);
+		result |= Check(owner.Unlock() == RENDER_RESULT_OK &&
+			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 12,
+			"a shorter write cannot lower the written prefix bound");
+		result |= Check(owner.Lock(0, 4, RENDER_BUFFER_UPDATE_DISCARD,
+			&bytes) == RENDER_RESULT_OK && bytes && std::memcmp(bytes, zero, 4) == 0 &&
+			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 0 &&
+			std::memcmp(NativeW3DBufferOwnerTestAccess::AuthoritativeData(owner),
+				zero, sizeof(zero)) == 0,
+			"partial discard clears both the prefix and distant writes");
+		if (bytes) Fill(bytes, 4, 0x31);
+		result |= Check(owner.Unlock() == RENDER_RESULT_OK &&
+			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 4,
+			"discard publication starts a fresh prefix bound");
 
 		result |= Check(owner.LockForFullOverwrite(0, 0,
 			RENDER_BUFFER_UPDATE_PRESERVE, &bytes) == RENDER_RESULT_OK,
@@ -787,16 +917,17 @@ int RunFullOverwriteLockContract(FakeRenderDevice &device,
 			"default tail lock remains publishable after opt-in discard");
 
 		device.FailUpdate(true);
-		result |= Check(owner.LockForFullOverwrite(4, 4,
+		result |= Check(owner.LockForFullOverwrite(12, 4,
 			RENDER_BUFFER_UPDATE_NO_OVERWRITE, &bytes) == RENDER_RESULT_OK,
 			"full-overwrite obtains a bounded failure-injection span");
 		Fill(bytes, 4, 0x55);
 		result |= Check(owner.Unlock() == RENDER_RESULT_FAILED &&
 			owner.HasFailedMutation() && !owner.IsLocked() &&
+			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 12 &&
 			(binding == RENDER_BUFFER_VERTEX ? owner.AcquireVertexBinding(&rejected) :
 				owner.AcquireIndexBinding(&rejected)) == RENDER_RESULT_FAILED &&
 			!rejected.isValid() &&
-			owner.LockForFullOverwrite(4, 4, RENDER_BUFFER_UPDATE_NO_OVERWRITE,
+			owner.LockForFullOverwrite(12, 4, RENDER_BUFFER_UPDATE_NO_OVERWRITE,
 				&rejectedBytes) == RENDER_RESULT_FAILED && rejectedBytes == nullptr &&
 			owner.LockForFullOverwrite(0, 16, RENDER_BUFFER_UPDATE_PRESERVE,
 				&rejectedBytes) == RENDER_RESULT_FAILED && rejectedBytes == nullptr,
@@ -824,6 +955,7 @@ int RunFullOverwriteLockContract(FakeRenderDevice &device,
 			resources.DescribeBuffer(recovered, &description) == RENDER_RESULT_OK &&
 			description.authority == NATIVE_W3D_CONTENT_CPU &&
 			!owner.HasFailedMutation() && owner.Reset() == RENDER_RESULT_OK &&
+			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 0 &&
 			NativeW3DBufferOwnerTestAccess::StagingCapacity(owner) == 0,
 			"full-overwrite recovery publishes all bytes on a new generation and reset frees staging");
 	}
@@ -834,8 +966,105 @@ int RunFullOverwriteLockContract(FakeRenderDevice &device,
 
 }
 
+int RunRigidFailureDestructorRetirement()
+{
+	using namespace rts::render;
+	class StickyFailureOwner : public IGameRenderClientNativeOwner
+	{
+	public:
+		explicit StickyFailureOwner(NativeW3DResources &resources) :
+			table(resources), sticky(false), failure(RENDER_RESULT_FAILED), liveAtBarrier(0),
+			lockOutput(0), clearedOutputsAtBarrier(0) {}
+		bool IsInitialized() const override { return true; }
+		bool IsOperational() const override { return true; }
+		GameRenderTargetKind ActiveRenderTargetKind() const override
+			{ return GAME_RENDER_TARGET_BACK_BUFFER; }
+		RenderResult FlushGameRigidDraws() override
+		{
+			if (!sticky) return RENDER_RESULT_OK;
+			if (table.IsValid(watched)) ++liveAtBarrier;
+			if (lockOutput != 0 && *lockOutput == 0) ++clearedOutputsAtBarrier;
+			return failure;
+		}
+		NativeW3DResources &table;
+		GpuHandle watched;
+		bool sticky;
+		RenderResult failure;
+		unsigned int liveAtBarrier;
+		void **lockOutput;
+		unsigned int clearedOutputsAtBarrier;
+	};
+	int result = 0;
+	for (unsigned int mode = 0; mode < 3; ++mode)
+	{
+		FakeRenderDevice device;
+		NativeW3DResourceHost host(8);
+		NativeW3DResources resources(16);
+		result |= Check(host.Attach(&device, device.immediateContext()) == RENDER_RESULT_OK &&
+			resources.BindHost(&host) == RENDER_RESULT_OK &&
+			BindNativeW3DBufferResources(&resources) == RENDER_RESULT_OK,
+			"sticky buffer fixture binds a real ticket table");
+		StickyFailureOwner gameOwner(resources);
+		IGameRenderClientNativeOwner *previous = GetGameRenderClientNativeOwner();
+		SetGameRenderClientNativeOwner(&gameOwner);
+		BufferDescriptor descriptor;
+		descriptor.byteCount = 36;
+		descriptor.stride = 12;
+		descriptor.binding = RENDER_BUFFER_VERTEX;
+		descriptor.usage = RENDER_USAGE_DEFAULT;
+		const unsigned int destroyedBefore = device.DestroyCount();
+		{
+			NativeW3DBufferOwner buffer;
+			result |= Check(buffer.Create(descriptor) == RENDER_RESULT_OK &&
+				buffer.AcquireVertexBinding(&gameOwner.watched) == RENDER_RESULT_OK,
+				"sticky buffer fixture creates an actual cleanup ticket and captures its identity");
+			gameOwner.sticky = true;
+			const unsigned int updatesBefore = device.UpdateCount();
+			void *outputData = reinterpret_cast<void *>(1);
+			gameOwner.lockOutput = &outputData;
+			result |= Check(buffer.Lock(0, 36, RENDER_BUFFER_UPDATE_PRESERVE, &outputData) ==
+				RENDER_RESULT_FAILED && outputData == 0,
+				"failed rigid flush clears an ordinary lock's previous output pointer");
+			outputData = reinterpret_cast<void *>(1);
+			result |= Check(buffer.LockForFullOverwrite(0, 36, RENDER_BUFFER_UPDATE_PRESERVE,
+				&outputData) == RENDER_RESULT_FAILED && outputData == 0 &&
+				gameOwner.clearedOutputsAtBarrier == 2 && !buffer.IsLocked() &&
+				device.UpdateCount() == updatesBefore && resources.IsValid(gameOwner.watched) &&
+				gameOwner.failure == RENDER_RESULT_FAILED,
+				"both lock outputs clear before the failed barrier without acquiring or updating storage");
+			gameOwner.lockOutput = 0;
+			if (mode == 1)
+				result |= Check(buffer.Reset() == RENDER_RESULT_FAILED &&
+					!resources.IsValid(gameOwner.watched),
+					"explicit Reset preserves the original draw error after mandatory cleanup");
+			if (mode == 2) device.FailDestroy(true);
+		}
+		result |= Check(gameOwner.liveAtBarrier != 0 &&
+			gameOwner.failure == RENDER_RESULT_FAILED && !resources.IsValid(gameOwner.watched) &&
+			device.DestroyCount() == destroyedBefore + (mode == 2 ? 0U : 1U),
+			"sticky failure buffer destructor releases exactly once without clearing its draw error");
+		SetGameRenderClientNativeOwner(previous);
+		result |= Check(UnbindNativeW3DBufferResources(&resources) == RENDER_RESULT_OK,
+			"sticky buffer fixture unbinds its exact publication");
+		if (mode == 2)
+		{
+			result |= Check(resources.Shutdown() == RENDER_RESULT_FAILED && device.LiveCount() == 1,
+				"failed physical buffer retirement remains owned and reachable for shutdown retry");
+			device.FailDestroy(false);
+		}
+		result |= Check(resources.Shutdown() == RENDER_RESULT_OK && device.LiveCount() == 0 &&
+			device.DestroyCount() == destroyedBefore + 1 &&
+			resources.BindHost(&host) == RENDER_RESULT_OK && resources.Shutdown() == RENDER_RESULT_OK &&
+			host.Detach() == RENDER_RESULT_OK,
+			"buffer destructor leaves no orphan ticket blocking shutdown or replacement binding");
+	}
+	return result;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 2 && std::strcmp(argv[1], "--rigid-failure-retirement-cpu") == 0)
+		return RunRigidFailureDestructorRetirement();
 	using namespace rts::render;
 	int result = 0;
 	const bool baselineSafeAppendMode = argc == 2 &&
@@ -1030,6 +1259,7 @@ int main(int argc, char **argv)
 	}
 	DynamicIBAccessClass::_Deinit();
 	DynamicVBAccessClass::_Deinit();
+	result |= RunDynamicBufferResetContract(device);
 	result |= RunDynamicBufferPoolWrapContract(device);
 	DX8IndexBufferClass *nativeIndex = NEW_REF(DX8IndexBufferClass,(3));
 	DX8VertexBufferClass *nativeVertex = NEW_REF(DX8VertexBufferClass,(
@@ -1607,6 +1837,7 @@ int main(int argc, char **argv)
 		host.Detach() == RENDER_RESULT_OK && device.LiveCount() == 0,
 		"registry shutdown leaves no native buffer resource alive");
 	result |= RunNativeLine3DDestroyFailureContract();
+	result |= RunRigidFailureDestructorRetirement();
 
 	return result;
 }

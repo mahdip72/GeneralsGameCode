@@ -1,4 +1,5 @@
 #include "nativew3dline.h"
+#include "nativew3dbuffercompat.h"
 
 #include <atomic>
 #include <mutex>
@@ -11,6 +12,7 @@ namespace render
 {
 namespace
 {
+enum { NATIVE_LINE3D_STREAM_CAPACITY = 512 };
 std::atomic<NativeLine3DSubmitter *> g_nativeLine3DSubmitter(0);
 std::mutex g_nativeLine3DSubmitterMutex;
 
@@ -135,6 +137,28 @@ BufferDescriptor MakeLineIndexBufferDescriptor()
 	return descriptor;
 }
 
+void BuildLineDrawPacket(GpuHandle vertexBuffer, GpuHandle indexBuffer,
+	unsigned int vertexOffset, NativeDrawPacket *packet)
+{
+	*packet = NativeDrawPacket();
+	packet->vertexBuffer = vertexBuffer;
+	packet->indexBuffer = indexBuffer;
+	packet->vertexStride = sizeof(NativeLine3DVertex);
+	packet->vertexOffset = vertexOffset;
+	packet->indexOffset = 0;
+	packet->indexFormat = RENDER_FORMAT_R16_UINT;
+	packet->vertexFormat = RENDER_VERTEX_POSITION3_COLOR;
+	Build_Native_Line3D_Layout(&packet->vertexLayout);
+	packet->topology = RENDER_PRIMITIVE_TRIANGLE_LIST;
+	packet->texturePresenceMask = 0;
+	packet->vertexCount = NATIVE_LINE3D_VERTEX_COUNT;
+	packet->startVertex = 0;
+	packet->indexCount = NATIVE_LINE3D_INDEX_COUNT;
+	packet->startIndex = 0;
+	packet->baseVertex = 0;
+	packet->indexed = true;
+}
+
 bool HasCompleteLineBuffers(const NativeW3DResources *resources,
 	const NativeLine3DBufferSet *buffers)
 {
@@ -153,7 +177,9 @@ NativeLine3DBufferSet::NativeLine3DBufferSet() : vertexBuffer(), indexBuffer(),
 
 NativeLine3DRenderContext::NativeLine3DRenderContext(
 	NativeW3DRenderer *renderer, NativeW3DResources *resources) :
-	m_renderer(renderer), m_resources(resources), m_bufferSets(0)
+	m_renderer(renderer), m_resources(resources), m_bufferSets(0),
+	m_lineVertexStream(), m_lineIndexBuffer(),
+	m_lineStreamCursor(NATIVE_LINE3D_STREAM_CAPACITY)
 {
 }
 
@@ -210,8 +236,19 @@ RenderResult NativeLine3DRenderContext::SubmitLine3D(
 		{
 			buffers->contextReferenceActive = true;
 		}
-		result = Submit_Native_Line3D(m_renderer, m_resources,
-			&state, &geometry, buffers);
+		// A caller-provided nonstandard index list, or a set already holding
+		// individually owned resources, keeps the original submission contract.
+		if (buffers->vertexBuffer.isValid() || buffers->indexBuffer.isValid() ||
+			memcmp(geometry.indices, Get_Native_Line3D_Indices(),
+				sizeof(geometry.indices)) != 0)
+		{
+			result = Submit_Native_Line3D(m_renderer, m_resources,
+				&state, &geometry, buffers);
+		}
+		else
+		{
+			result = SubmitStreamedLine3D(geometry, state);
+		}
 	}
 	if (result != RENDER_RESULT_OK && m_renderer != 0)
 	{
@@ -220,8 +257,114 @@ RenderResult NativeLine3DRenderContext::SubmitLine3D(
 	return result;
 }
 
+RenderResult NativeLine3DRenderContext::SubmitStreamedLine3D(
+	const NativeLine3DGeometry &geometry, const LegacyLogicalState &state)
+{
+	if (m_renderer == 0 || m_resources == 0 || !m_resources->IsOwnerThread())
+	{
+		return RENDER_RESULT_INVALID_ARGUMENT;
+	}
+
+	// The stream belongs to the render context, not any Line3D object. A stale
+	// handle after shutdown/rebind is cleared using the same owner retry rule
+	// as the per-line resources.
+	if (m_lineVertexStream.isValid() &&
+		!m_resources->IsValid(m_lineVertexStream))
+	{
+		// An unavailable backend does not make this resource stale.
+		if (!m_renderer->IsInitialized() ||
+			!DestroyNativeLineBuffer(m_resources, &m_lineVertexStream))
+		{
+			return RENDER_RESULT_FAILED;
+		}
+		m_lineStreamCursor = NATIVE_LINE3D_STREAM_CAPACITY;
+	}
+	if (!m_lineVertexStream.isValid())
+	{
+		BufferDescriptor descriptor;
+		descriptor.byteCount = sizeof(geometry.vertices) *
+			NATIVE_LINE3D_STREAM_CAPACITY;
+		descriptor.stride = sizeof(NativeLine3DVertex);
+		descriptor.binding = RENDER_BUFFER_VERTEX;
+		descriptor.usage = RENDER_USAGE_DYNAMIC;
+		const RenderResult created = m_resources->CreateBuffer(descriptor,
+			0, 0, &m_lineVertexStream);
+		if (created != RENDER_RESULT_OK)
+		{
+			return created;
+		}
+		m_lineStreamCursor = NATIVE_LINE3D_STREAM_CAPACITY;
+	}
+	if (m_resources->HasBufferAuthorityFailure(m_lineVertexStream))
+	{
+		m_lineStreamCursor = NATIVE_LINE3D_STREAM_CAPACITY;
+	}
+
+	GpuHandle validatedIndex;
+	if (m_lineIndexBuffer.isValid() &&
+		(!m_resources->IsValid(m_lineIndexBuffer) ||
+		 m_resources->AcquireIndexBufferRange(m_lineIndexBuffer,
+			RENDER_FORMAT_R16_UINT, 0, 0, NATIVE_LINE3D_INDEX_COUNT,
+			&validatedIndex) != RENDER_RESULT_OK))
+	{
+		if (!m_renderer->IsInitialized() ||
+			!DestroyNativeLineBuffer(m_resources, &m_lineIndexBuffer))
+		{
+			return RENDER_RESULT_FAILED;
+		}
+	}
+	if (!m_lineIndexBuffer.isValid())
+	{
+		const BufferDescriptor descriptor = MakeLineIndexBufferDescriptor();
+		const RenderResult created = m_resources->CreateBuffer(descriptor,
+			geometry.indices, sizeof(geometry.indices), &m_lineIndexBuffer);
+		if (created != RENDER_RESULT_OK)
+		{
+			return created;
+		}
+	}
+
+	const bool discard = Native_W3D_Stream_Needs_Discard(
+		static_cast<int>(m_lineStreamCursor), NATIVE_LINE3D_STREAM_CAPACITY, 1);
+	const unsigned int slot = discard ? 0 : m_lineStreamCursor;
+	const unsigned int vertexOffset =
+		slot * static_cast<unsigned int>(sizeof(geometry.vertices));
+	const RenderResult uploaded = m_resources->UpdateBuffer(m_lineVertexStream,
+		geometry.vertices, sizeof(geometry.vertices), vertexOffset,
+		discard ? RENDER_BUFFER_UPDATE_DISCARD :
+			RENDER_BUFFER_UPDATE_NO_OVERWRITE);
+	if (uploaded != RENDER_RESULT_OK)
+	{
+		// A rejected or failed write cannot make the next draw reuse a range
+		// whose content/queue ownership is uncertain.
+		m_lineStreamCursor = NATIVE_LINE3D_STREAM_CAPACITY;
+		return uploaded;
+	}
+	// Consume the range even if draw admission fails after the upload.
+	m_lineStreamCursor = slot + 1;
+	NativeDrawPacket packet;
+	BuildLineDrawPacket(m_lineVertexStream, m_lineIndexBuffer, vertexOffset,
+		&packet);
+	return m_renderer->Submit(*m_resources, state, packet);
+}
+
+void NativeLine3DRenderContext::ReleaseLine3DStream()
+{
+	(void)DestroyNativeLineBuffer(m_resources, &m_lineVertexStream);
+	(void)DestroyNativeLineBuffer(m_resources, &m_lineIndexBuffer);
+	m_lineStreamCursor = NATIVE_LINE3D_STREAM_CAPACITY;
+}
+
 bool NativeLine3DRenderContext::ReleaseLine3D(NativeLine3DBufferSet *buffers)
 {
+	// Line-owned registry entries are retired by the resource owner, even if
+	// their geometry now lives in the shared stream rather than the sidecar.
+	// This preserves worker-destruction handoff to DrainLine3D.
+	if (buffers != 0 && buffers->contextReferenceActive && m_resources != 0 &&
+		!m_resources->IsOwnerThread())
+	{
+		return false;
+	}
 	const bool released = Release_Native_Line3D_Buffers(m_resources, buffers);
 	if (released)
 	{
@@ -258,6 +401,7 @@ void NativeLine3DRenderContext::DrainLine3D()
 		}
 		node = next;
 	}
+	ReleaseLine3DStream();
 }
 
 unsigned int NativeLine3DRenderContext::PendingLine3DCount() const
@@ -468,22 +612,7 @@ RenderResult Submit_Native_Line3D(NativeW3DRenderer *renderer,
 		return uploadResult;
 	}
 	NativeDrawPacket packet;
-	packet.vertexBuffer = buffers->vertexBuffer;
-	packet.indexBuffer = buffers->indexBuffer;
-	packet.vertexStride = sizeof(NativeLine3DVertex);
-	packet.vertexOffset = 0;
-	packet.indexOffset = 0;
-	packet.indexFormat = RENDER_FORMAT_R16_UINT;
-	packet.vertexFormat = RENDER_VERTEX_POSITION3_COLOR;
-	Build_Native_Line3D_Layout(&packet.vertexLayout);
-	packet.topology = RENDER_PRIMITIVE_TRIANGLE_LIST;
-	packet.texturePresenceMask = 0;
-	packet.vertexCount = NATIVE_LINE3D_VERTEX_COUNT;
-	packet.startVertex = 0;
-	packet.indexCount = NATIVE_LINE3D_INDEX_COUNT;
-	packet.startIndex = 0;
-	packet.baseVertex = 0;
-	packet.indexed = true;
+	BuildLineDrawPacket(buffers->vertexBuffer, buffers->indexBuffer, 0, &packet);
 	return renderer->Submit(*resources, *state, packet);
 }
 

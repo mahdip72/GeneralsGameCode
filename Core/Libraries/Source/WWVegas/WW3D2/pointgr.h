@@ -42,6 +42,9 @@
 #include "WWMath/vector3.h"
 #include "WWMath/vector2.h"
 #include "WWLib/Vector.h"
+#if defined(_WIN64)
+#include "Renderer/LegacyRenderState.h"
+#endif
 
 class VertexMaterialClass;
 class RenderInfoClass;
@@ -119,7 +122,18 @@ public:
 
 	int						Get_Polygon_Count();
 
+#if defined(_WIN64)
+	// Local to one particle-manager traversal. The group owns the bound
+	// texture. This value never owns resources or changes submission order.
+	struct SortedBillboardRun
+	{
+		rts::render::LegacyPipelineState pipeline;
+		bool ready = false;
+	};
+	void Render(RenderInfoClass &rinfo, SortedBillboardRun *run = nullptr);
+#else
 	void						Render(RenderInfoClass &rinfo);
+#endif
 	void						RenderVolumeParticle(RenderInfoClass &rinfo, unsigned int depth);
 
 protected:

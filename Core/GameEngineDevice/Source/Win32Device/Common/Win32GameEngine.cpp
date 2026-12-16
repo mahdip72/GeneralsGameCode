@@ -35,6 +35,7 @@
 #include "Common/PerfTimer.h"
 #include "Common/GameThreadOwnership.h"
 #include "AudioDevice/AudioManagerFactory.h"
+#include "Renderer/OffscreenBenchmark.h"
 
 #include "rts/profile.h"
 
@@ -44,7 +45,7 @@ extern DWORD TheMessageTime;
 
 AudioManager *Win32GameEngine::createAudioManager(Bool dummy)
 {
-	return AudioManagerFactory::create(dummy);
+	return AudioManagerFactory::create(dummy || rts::render::IsOffscreenBenchmarkRequested());
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -52,8 +53,16 @@ AudioManager *Win32GameEngine::createAudioManager(Bool dummy)
 //-------------------------------------------------------------------------------------------------
 Win32GameEngine::Win32GameEngine()
 {
-	// Stop blue screen
-	m_previousErrorMode = SetErrorMode( SEM_FAILCRITICALERRORS );
+	// Stop blue screen. Retain offscreen dialog suppression in the first call
+	// as well as after restoring any additional inherited error-mode flags.
+	if (rts::render::IsOffscreenBenchmarkRequested())
+	{
+		const UINT flags = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX;
+		m_previousErrorMode = SetErrorMode(flags);
+		SetErrorMode(m_previousErrorMode | flags);
+	}
+	else
+		m_previousErrorMode = SetErrorMode( SEM_FAILCRITICALERRORS );
 }
 
 //-------------------------------------------------------------------------------------------------

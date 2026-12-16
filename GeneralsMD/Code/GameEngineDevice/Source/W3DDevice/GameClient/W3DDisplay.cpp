@@ -118,6 +118,8 @@ static void drawFramerateBar();
 #include "WW3D2/rddesc.h"
 #include "WWLib/TARGA.h"
 #include "Renderer/RenderGameClient.h"
+#include "Renderer/OffscreenBenchmark.h"
+#include "Renderer/BenchmarkFrameIntegrity.h"
 #include "Lib/RenderedBattleBenchmarkOptions.h"
 #include "Renderer/RenderSubmissionPolicy.h"
 
@@ -1959,6 +1961,9 @@ void W3DDisplay::step()
 //DECLARE_PERF_TIMER(W3DDisplay_draw)
 void W3DDisplay::draw()
 {
+#if defined(_WIN64)
+	rts::render::BenchmarkDisplayAttempt entry(rts::render::BenchmarkFrames());
+#endif
 	//USE_PERF_TIMER(W3DDisplay_draw)
 
 	extern HWND ApplicationHWnd;
@@ -2114,8 +2119,16 @@ AGAIN:
 		// limit the framerate, because while fast time is on, the game logic is running as fast as it can.
 	}
 
+#if defined(_WIN64)
+	// The frozen camera can render more than once per call. Check each pass
+	// separately once we have made it past all the early returns.
+	entry.dismiss();
+#endif
 	do {
 		bool renderTargetTexturesReady = true;
+#if defined(_WIN64)
+		rts::render::BenchmarkDisplayAttempt pass(rts::render::BenchmarkFrames());
+#endif
 		// The native render owner retires transient GPU-copy leases at its frame
 		// boundary.  The display only submits semantic render work here.
 
@@ -2195,6 +2208,9 @@ AGAIN:
 
 				// draw all views of the world
 				drawViews();
+
+				// Publish completed world draws while the UI is prepared.
+				rts::render::PublishGamePendingDraws();
 
 				// draw the user interface
 				TheInGameUI->DRAW();
@@ -2278,6 +2294,7 @@ AGAIN:
 				// Diagnostic samples use the ordinary GAME-thread PNG request path.
 				// Uninstrumented frames do no extra clocks, environment reads, or IO.
 				if (rts::rendered_battle::ProcessTestOptions().visualSamples &&
+					!rts::render::IsOffscreenBenchmarkRequested() &&
 					TheGameClient && TheGameClient->getFrame() != 0 &&
 					rts::render::IsNativeGameRendererActive())
 				{
@@ -2304,6 +2321,13 @@ AGAIN:
 						}
 					}
 				}
+#if defined(_WIN64)
+				// Offscreen capture has its own validated opt-in. The windowed
+				// background-startup flag is absent in a fully hidden run.
+				if (rts::render::BenchmarkFrames().active && TheGameLogic)
+					rts::render::BenchmarkCapture().select(TheGameLogic->getFrame(),
+						rts::render::BenchmarkFrames().submitted);
+#endif
 				// render is all done!
 				const bool captureArmed = rendererCaptureFrameGate.arm(
 					rts::render::IsNativeGameRendererActive());
@@ -2321,6 +2345,11 @@ AGAIN:
 			}
 			else
 			{
+#if defined(_WIN64)
+				if (rts::render::BenchmarkFrames().active && !TheGlobalData->m_breakTheMovie &&
+					!TheGlobalData->m_disableRender)
+					++rts::render::BenchmarkFrames().failedBegins;
+#endif
 				if (couldRender)
 				{
 					couldRender = false;

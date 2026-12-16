@@ -977,12 +977,17 @@ void RTS3DScene::Flush(RenderInfoClass & rinfo)
 	if (m_customPassMode == SCENE_PASS_DEFAULT && Get_Extra_Pass_Polygon_Mode() == EXTRA_PASS_DISABLE)
 	{
 		DoShadows(rinfo, false);	//draw all non-stencil shadows (decals) since they fall under other objects.
+		// Publish completed shadow draws while opaque meshes are processed.
+		rts::render::PublishGamePendingDraws();
 	}
 
 	{
 		rts::frame_timing::Scope primaryOpaqueMeshFlushTiming(rts::frame_timing::RendererScenePrimaryOpaqueMeshFlush);
 		rts::render::FlushGameRenderMeshes();	//draw all non-translucent objects.
 	}
+
+	// Publish completed opaque draws while occluded objects are processed.
+	rts::render::PublishGamePendingDraws();
 
 	//draw all non-translucent objects which were separated because they are hidden and need custom rendering.
 	{
@@ -1003,6 +1008,8 @@ void RTS3DScene::Flush(RenderInfoClass & rinfo)
 	if (m_customPassMode == SCENE_PASS_DEFAULT && Get_Extra_Pass_Polygon_Mode() == EXTRA_PASS_DISABLE)
 	{
 		DoShadows(rinfo, true);	//draw all stencil shadows
+		// Publish completed shadow draws while static sort lists are processed.
+		rts::render::PublishGamePendingDraws();
 	}
 
 	{
@@ -1022,6 +1029,8 @@ void RTS3DScene::Flush(RenderInfoClass & rinfo)
 		//don't draw transparent in this mode because they interfere with destination alpha
 		if (m_customPassMode == SCENE_PASS_DEFAULT && Get_Extra_Pass_Polygon_Mode() == EXTRA_PASS_DISABLE)
 		{
+			// Publish completed scene draws while particles are prepared.
+			rts::render::PublishGamePendingDraws();
 			DoParticles(rinfo);	//queue up particles for rendering.
 		}
 
@@ -1312,6 +1321,10 @@ void RTS3DScene::Customized_Render( RenderInfoClass &rinfo )
 		return;
 	}
 #endif
+
+	// Publish completed terrain draws while the render list is processed.
+	if (terrainObject)
+		rts::render::PublishGamePendingDraws();
 
 	// loop through all render objects in the list:
 	for (it.First(&RenderList); !it.Is_Done();)
@@ -1830,29 +1843,6 @@ void RTS3DScene::flushTranslucentObjects(RenderInfoClass & rinfo)
 	//function gets called right after we flush regular render objects.
 	PublishSceneAmbient(this->Get_Ambient_Light());
 }
-
-//=============================================================================
-// RTS3DScene::createLightsIterator
-//=============================================================================
-/** Returns an iterator of the lights in the scene. */
-//=============================================================================
-RefRenderObjListIterator * RTS3DScene::createLightsIterator()
-{
-	RefRenderObjListIterator * it = NEW RefRenderObjListIterator(&LightList);	// poolify
-	return it;
-}
-
-
-//=============================================================================
-// RTS3DScene::destroyLightsIterator
-//=============================================================================
-/** Destroys the iterator returned by createLightsIterator. */
-//=============================================================================
-void RTS3DScene::destroyLightsIterator(RefRenderObjListIterator * it)
-{
-	delete it;
-}
-
 
 //=============================================================================
 // RTS3DScene::addDynamicLight

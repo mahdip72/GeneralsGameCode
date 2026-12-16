@@ -48,8 +48,10 @@
 #include "Lib/PipelineExecutionPolicy.h"
 #include "Lib/SimulationExecutionPolicy.h"
 #include "Lib/RenderedBattleBenchmarkOptions.h"
+#include "Lib/AnimatedMenuBenchmarkOptions.h"
 #include "Renderer/RenderGameClient.h"
 #include "Renderer/RendererDevice.h"
+#include "Renderer/OffscreenBenchmark.h"
 #include "WWLib/trim.h"
 
 #include <errno.h>
@@ -1016,6 +1018,8 @@ Int parseRunSkirmishAITestPractical1v7ForStartup(char *args[], int num)
 }
 
 #if RTS_ZEROHOUR
+Int parseRunAnimatedMenuBenchmark(char *args[], int num) { return 1; }
+
 Int parseRunRenderedBattleDiagnosticForStartup(char *args[], int num)
 {
 	Int seed = 0;
@@ -1797,6 +1801,7 @@ static CommandLineParam paramsForStartup[] =
 	{ "-runSkirmishAIAlliedTest", parseRunSkirmishAIAlliedTestForStartup },
 	{ "-runRenderedBattleDiagnostic", parseRunRenderedBattleDiagnosticForStartup },
 	{ "-runRenderedBattleBenchmark", parseRunRenderedBattleDiagnosticForStartup },
+	{ "-runAnimatedMenuBenchmark", parseRunAnimatedMenuBenchmark },
 	// Explicit snapshot-only legacy-save probe; the argument is a leaf .sav name.
 	{ "-runSkirmishAILegacySaveTest", parseRunSkirmishAILegacySaveTestForStartup },
 #endif
@@ -1840,6 +1845,7 @@ static CommandLineParam paramsForEngineInit[] =
 	{ "-runSkirmishAIAlliedTest", parseRunSkirmishAIAlliedTest },
 	{ "-runRenderedBattleDiagnostic", parseRunRenderedBattleDiagnostic },
 	{ "-runRenderedBattleBenchmark", parseRunRenderedBattleDiagnostic },
+	{ "-runAnimatedMenuBenchmark", parseRunAnimatedMenuBenchmark },
 	{ "-runSkirmishAILegacySaveTest", parseRunSkirmishAILegacySaveTest },
 #endif
 	{ "-nologo", parseNoLogo }, // TheSuperHackers @tweak Is now available in Release builds.
@@ -2061,17 +2067,174 @@ char *nextParam(char *newSource, const char *seps)
 	return first;
 }
 
-static void parseCommandLine(const CommandLineParam* params, int numParams)
+static bool hasIsolatedBenchmarkProfile()
 {
-	std::vector<char*> argv;
+	char profileRoot[MAX_PATH];
+	return rts::validation::ReadProcessLocalProfileRoot(profileRoot, sizeof(profileRoot)) ==
+		rts::validation::PROCESS_LOCAL_PROFILE_ROOT_VALID &&
+		rts::rendered_battle::IsNonReparseDirectoryTree(profileRoot);
+}
 
-	std::string cmdLine = GetCommandLineA();
+// Menu and offscreen benchmarks share a positive command-line grammar. The
+// existing menu and battle validators still validate the selected mode and
+// battle seed; this prevents unrelated startup options from reaching either
+// parser pass or accidentally starting an interactive game.
+static const char *validateBenchmarkArguments(int argc, char *const *argv, bool offscreen)
+{
+	int menus = 0, battles = 0, windows = 0, renderers = 0, widths = 0, heights = 0;
+	int logos = 0, noAudio = 0, simulationModes = 0, workerPolicies = 0;
+	for (int i = 1; i < argc; ++i)
+	{
+		const char *option = argv[i];
+		if (_stricmp(option, "-runAnimatedMenuBenchmark") == 0) ++menus;
+		else if (_stricmp(option, "-runRenderedBattleBenchmark") == 0)
+		{
+			++battles;
+			if (++i >= argc) return "missing_battle_seed";
+		}
+		else if (_stricmp(option, "-win") == 0) ++windows;
+		else if (_stricmp(option, "-nologo") == 0) ++logos;
+		else if (_stricmp(option, "-noaudio") == 0) ++noAudio;
+		else if (_stricmp(option, "-renderer") == 0)
+		{
+			++renderers;
+			if (++i >= argc || _stricmp(argv[i], "d3d11") != 0) return "requires_d3d11";
+		}
+		else if (_stricmp(option, "-xres") == 0)
+		{
+			++widths;
+			if (++i >= argc || strcmp(argv[i], "1920") != 0) return "requires_1920x1080";
+		}
+		else if (_stricmp(option, "-yres") == 0)
+		{
+			++heights;
+			if (++i >= argc || strcmp(argv[i], "1080") != 0) return "requires_1920x1080";
+		}
+		else if (_stricmp(option, "-simulationMode") == 0)
+		{
+			++simulationModes;
+			if (++i >= argc || (_stricmp(argv[i], "serial") != 0 &&
+				_stricmp(argv[i], "parallel") != 0 && _stricmp(argv[i], "shadow") != 0))
+				return "invalid_simulation_mode";
+		}
+		else if (_stricmp(option, "-workerPolicy") == 0)
+		{
+			++workerPolicies;
+			if (++i >= argc || (_stricmp(argv[i], "auto") != 0 && _stricmp(argv[i], "all") != 0))
+				return "invalid_worker_policy";
+		}
+		else return "invalid_cli_grammar";
+	}
+	if (menus + battles != 1) return "requires_one_benchmark";
+	if (offscreen && rts::render::IsOffscreenBenchmarkFlagSet(L"GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC") &&
+		(battles != 1 || !rts::render::IsOffscreenBenchmarkCaptureRequested()))
+		return "logic_capture_requires_battle_and_capture";
+	if (windows != 1 || renderers != 1 || widths != 1 || heights != 1)
+		return "requires_explicit_1920x1080_d3d11_windowed";
+	if (offscreen && logos != 1) return "requires_nologo";
+	if (logos > 1 || noAudio > 1 || simulationModes > 1 || workerPolicies > 1)
+		return "duplicate_option";
+
+	// The old visual-sampling path requests readbacks and writes its own result
+	// records. It is incompatible even with the separate offscreen diagnostic.
+	char value[2];
+	const char *visualOptions[] = { "RTS_RENDER_VISUAL_CAPTURE_SAMPLES", "RTS_RENDERED_BATTLE_VISUAL_CAPTURE" };
+	for (unsigned int visualIndex = 0; visualIndex < sizeof(visualOptions) / sizeof(visualOptions[0]); ++visualIndex)
+	{
+		SetLastError(ERROR_SUCCESS);
+		if (GetEnvironmentVariableA(visualOptions[visualIndex], value, sizeof(value)) != 0 ||
+			GetLastError() != ERROR_ENVVAR_NOT_FOUND) return "visual_capture_conflict";
+	}
+	if (!hasIsolatedBenchmarkProfile())
+		return "requires_valid_isolated_profile";
+	return NULL;
+}
+
+// Debug initialization may reach startup before WinMain. Validate the same
+// tokens we will dispatch before GlobalData can create a live profile directory.
+// The caller owns cmdLine for as long as argv points into it.
+static void prepareCommandLine(std::string &cmdLine, std::vector<char*> &argv)
+{
+	// Invalid or orphaned capture flags must fail even when the master flag
+	// is absent and debug startup reaches this parser before WinMain.
+	if (!rts::render::IsValidOffscreenBenchmarkSelection())
+	{
+		fprintf(stderr, "GGC_OFFSCREEN_BENCHMARK_FAIL reason=invalid_mode_selection\n");
+		fflush(stderr);
+		exit(2);
+	}
+	cmdLine = GetCommandLineA();
 	char *token = nextParam(&cmdLine[0], "\" ");
 	while (token != nullptr)
 	{
 		argv.push_back(strtrim(token));
 		token = nextParam(nullptr, "\" ");
 	}
+	int argc = argv.size();
+	const bool offscreen = rts::render::IsOffscreenBenchmarkRequested();
+	if (offscreen)
+	{
+		const char *offscreenError = validateBenchmarkArguments(
+			argc, argv.empty() ? NULL : &argv[0], true);
+		if (offscreenError)
+		{
+			printf("GGC_OFFSCREEN_BENCHMARK_FAIL reason=%s\n", offscreenError);
+			fflush(stdout);
+			exit(2);
+		}
+	}
+	const char *menuError = NULL;
+	bool menuSupported = false;
+#if RTS_ZEROHOUR && defined(_WIN64)
+	menuSupported = true;
+#endif
+	const bool menuValid = rts::animated_menu::Configure(argc, argv.empty() ? NULL : &argv[0], menuSupported, &menuError);
+	if (menuValid && rts::animated_menu::ProcessOptions().requested && !offscreen)
+		menuError = validateBenchmarkArguments(argc, &argv[0], false);
+	if (!menuValid || menuError)
+	{
+		rts::animated_menu::ProcessOptions().requested = false;
+		printf("ANIMATED_MENU_BENCHMARK_FAIL reason=%s\n",
+			menuError ? menuError : "invalid_arguments");
+		fflush(stdout);
+		exit(2);
+	}
+
+#if RTS_ZEROHOUR && defined(_WIN64)
+	// A named foreground battle needs an isolated profile before GlobalData
+	// can fall back to Documents. Its normal CLI does not require display flags.
+	if (!TheGlobalData && !offscreen)
+	{
+		for (int i = 1; i < argc; ++i)
+		{
+			if (_stricmp(argv[i], "-runRenderedBattleBenchmark") != 0) continue;
+			rts::rendered_battle::BenchmarkProfile profile;
+			const char *profileError = NULL;
+			if (!rts::rendered_battle::ReadBenchmarkProfileEnvironment(&profile))
+				profileError = "invalid_rendered_battle_profile";
+			else if (rts::rendered_battle::IsExplicitBenchmarkProfile(profile))
+			{
+				char root[MAX_PATH];
+				if (rts::validation::ReadProcessLocalProfileRoot(root, sizeof(root)) !=
+					rts::validation::PROCESS_LOCAL_PROFILE_ROOT_VALID)
+					profileError = "test_requires_valid_process_local_profile";
+				else if (!rts::rendered_battle::IsNonReparseDirectoryTree(root))
+					profileError = "test_profile_reparse_ancestor";
+			}
+			if (profileError)
+			{
+				printf("RENDERED_BATTLE_TEST_OPTIONS_FAIL reason=%s\n", profileError);
+				fflush(stdout);
+				exit(2);
+			}
+			break;
+		}
+	}
+#endif
+}
+
+static void parseCommandLine(const CommandLineParam* params, int numParams, std::vector<char*> &argv)
+{
 	int argc = argv.size();
 #if RTS_ZEROHOUR
 	// Validate mode conflicts before either parser pass can mutate startup
@@ -2241,19 +2404,23 @@ void createGlobalData()
 
 void CommandLine::parseCommandLineForStartup()
 {
-	// We need the GlobalData initialized before parsing the command line.
-	// Note that this function is potentially called multiple times and only initializes the first time.
-	createGlobalData();
-
-	if (TheGlobalData->m_commandLineData.m_hasParsedCommandLineForStartup)
+	if (TheGlobalData && TheGlobalData->m_commandLineData.m_hasParsedCommandLineForStartup)
 		return;
+
+	std::string cmdLine;
+	std::vector<char*> argv;
+	prepareCommandLine(cmdLine, argv);
+	createGlobalData();
 	TheWritableGlobalData->m_commandLineData.m_hasParsedCommandLineForStartup = true;
 
-	parseCommandLine(paramsForStartup, ARRAY_SIZE(paramsForStartup));
+	parseCommandLine(paramsForStartup, ARRAY_SIZE(paramsForStartup), argv);
 }
 
 void CommandLine::parseCommandLineForEngineInit()
 {
+	std::string cmdLine;
+	std::vector<char*> argv;
+	prepareCommandLine(cmdLine, argv);
 	createGlobalData();
 
 	DEBUG_ASSERTCRASH(TheGlobalData->m_commandLineData.m_hasParsedCommandLineForStartup,
@@ -2262,5 +2429,5 @@ void CommandLine::parseCommandLineForEngineInit()
 		("parseCommandLineForEngineInit is expected to be called once only\n"));
 	TheWritableGlobalData->m_commandLineData.m_hasParsedCommandLineForEngineInit = true;
 
-	parseCommandLine(paramsForEngineInit, ARRAY_SIZE(paramsForEngineInit));
+	parseCommandLine(paramsForEngineInit, ARRAY_SIZE(paramsForEngineInit), argv);
 }

@@ -86,6 +86,13 @@ target_compile_features(core_launcher_process_contract_test PRIVATE cxx_std_20)
 target_compile_definitions(core_launcher_process_contract_test PRIVATE
     RTS_LAUNCHER_POINTER_BYTES=${CMAKE_SIZEOF_VOID_P})
 
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    rts_generate_launcher_lcf(core_launcher_process_contract_test
+        "$<TARGET_FILE_DIR:core_launcher_process_contract_test>/$<TARGET_FILE_BASE_NAME:core_launcher_process_contract_test>.lcf")
+    target_compile_definitions(core_launcher_process_contract_test PRIVATE
+        RTS_OFFSCREEN_GAME_NAME="$<TARGET_FILE_NAME:core_launcher_process_contract_test>")
+endif()
+
 target_link_libraries(core_launcher_process_contract_test PRIVATE core_task_runtime)
 
 target_include_directories(core_launcher_process_contract_test PRIVATE

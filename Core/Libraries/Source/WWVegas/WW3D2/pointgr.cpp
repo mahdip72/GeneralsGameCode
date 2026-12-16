@@ -85,6 +85,12 @@
 #include "Renderer/RenderGameClient.h"
 #include "Renderer/LegacyColorPacking.h"
 #include "Renderer/PointGroupColorPacking.h"
+#include <string.h>
+#if defined(_WIN64)
+#include <cfloat>
+#include <optional>
+#include <typeinfo>
+#endif
 #include "rinfo.h"
 #include "camera.h"
 #include "Lib/FrameTimingDiagnostics.h"
@@ -134,6 +140,32 @@ VectorClass<Vector2>			VertexUV;		// vertex texture coords
 
 DX8IndexBufferClass			*Tris, *Quads;						// Index buffers.
 SortingIndexBufferClass		*SortingTris, *SortingQuads;	// Sorting index buffers.
+
+#if defined(_WIN64)
+// Both point renderers use the same committed vertex stream and static quad
+// indices as the buffered path. The UP command copies only the used ranges
+// into the sorting queue and does not retain either pointer.
+static bool Submit_Native_Sorted_Quads(const void *vertices,
+	unsigned int vertex_count, unsigned int stride, unsigned int fvf,
+	const unsigned short *indices, unsigned int initialized_index_count,
+	const rts::render::RenderMatrix4 *billboardView = nullptr)
+{
+	const unsigned int index_count = (vertex_count / 4U) * 6U;
+	if (vertices == nullptr || indices == nullptr || vertex_count == 0U ||
+		vertex_count > MAX_VB_SIZE || vertex_count % 4U != 0U ||
+		stride != sizeof(VertexFormatXYZNDUV2) || fvf != dynamic_fvf_type ||
+		initialized_index_count < index_count ||
+		initialized_index_count > MAX_QUAD_IB_SIZE) {
+		rts::render::RecordGameRenderFailure(rts::render::RENDER_RESULT_INVALID_ARGUMENT);
+		return false;
+	}
+	return rts::render::DrawGameSortedIndexedTrianglesUP(vertex_count / 2U,
+		vertices, vertex_count, stride, fvf, indices,
+		static_cast<size_t>(vertex_count) * stride,
+		static_cast<size_t>(index_count) * sizeof(unsigned short), billboardView) ==
+		rts::render::RENDER_RESULT_OK;
+}
+#endif
 
 /**************************************************************************
  * PointGroupClass::PointGroupClass -- PointGroupClass CTor.              *
@@ -877,7 +909,42 @@ void PointGroupClass::Prepare_Vertex_Arrays(const Matrix4x4 &view,
 		PointCount, PointLoc->Get_Count(), vertex_count, polygon_count);
 }
 
-void PointGroupClass::Render(RenderInfoClass &rinfo)
+#if defined(_WIN64)
+// Compare the live owner state, not just the title's shader cache. Device
+// recovery may have reset it during the view commands. A conservative
+// byte mismatch (including any padding) simply takes the full setup path.
+static bool Matches_Sorted_Billboard_State(
+	const PointGroupClass::SortedBillboardRun &run, VertexMaterialClass *material)
+{
+	using namespace rts::render;
+	if (!run.ready || !material || HasLegacyStatePublicationFailure() ||
+		run.pipeline.rasterizer.frontCounterClockwise == ShaderClass::Is_Backface_Culling_Inverted() ||
+		run.pipeline.lightingEnable != (!WW3D::Is_Coloring_Enabled() && material->Get_Lighting()) ||
+		run.pipeline.ambientMaterialSource != static_cast<RenderMaterialSource>(material->Get_Ambient_Color_Source()) ||
+		run.pipeline.diffuseMaterialSource != static_cast<RenderMaterialSource>(material->Get_Diffuse_Color_Source()) ||
+		run.pipeline.emissiveMaterialSource != static_cast<RenderMaterialSource>(material->Get_Emissive_Color_Source())) {
+		return false;
+	}
+	for (unsigned int i = 0; i < MeshBuilderClass::MAX_STAGES; ++i) {
+		const LegacyTextureStageState &stage = run.pipeline.textureStages[i];
+		if (material->Peek_Mapper(i) || stage.cameraSpacePosition ||
+			stage.cameraSpaceNormal || stage.cameraSpaceReflectionVector ||
+			stage.textureTransformEnable || stage.projectedCoordinates ||
+			stage.textureTransformCount != 0U ||
+			stage.textureCoordinateIndex != static_cast<unsigned int>(material->Get_UV_Source(i))) {
+			return false;
+		}
+	}
+	return MatchesTrackedLegacyBillboardState(run.pipeline,
+		material->Get_Renderer_Material_State());
+}
+#endif
+
+void PointGroupClass::Render(RenderInfoClass &rinfo
+#if defined(_WIN64)
+	, SortedBillboardRun *run
+#endif
+	)
 {
 	/// @todo lorenzen asks: is particle culling in the shader perhaps faster than in DoParticles? Fix winding and find out...
 	// NB: the winding for pointgroups is wrong, but we
@@ -885,7 +952,12 @@ void PointGroupClass::Render(RenderInfoClass &rinfo)
 	Shader.Set_Cull_Mode(ShaderClass::CULL_MODE_DISABLE);
 
 	// If no points, do nothing:
-	if (PointCount == 0) return;
+	if (PointCount == 0) {
+#if defined(_WIN64)
+		if (run) run->ready = false;
+#endif
+		return;
+	}
 
 	WWASSERT(PointLoc && PointLoc->Get_Array());
 
@@ -985,9 +1057,28 @@ void PointGroupClass::Render(RenderInfoClass &rinfo)
 
 	// Get the world and view matrices
 	Matrix4x4 view;
-	rts::render::GetGameTransform(rts::render::GAME_TRANSFORM_VIEW, &view);
 	const bool fused_billboards = Can_Pack_Billboard_Quads(
 		dynamic_fvf_type, sizeof(VertexFormatXYZNDUV2));
+#if defined(_WIN64)
+	// Keep GET_VIEW as the rigid flush and completion boundary. An initialized
+	// file texture's base Apply publishes the effective stage and sampler but
+	// does not inspect the view. Derived Apply implementations may do so.
+	std::optional<rts::render::NativeGameRenderOwnerScope> billboardOwner;
+#if defined(RTS_RENDERER_HAS_D3D11) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	if (run && run->ready && fused_billboards && PointDiffuse && Texture &&
+		Texture->Is_Initialized() && !Texture->Is_Procedural() &&
+		typeid(*Texture) == typeid(TextureClass))
+		billboardOwner.emplace();
+#endif
+	rts::render::RenderMatrix4 capturedView;
+	if (!rts::render::GetGameTransformChecked(rts::render::GAME_TRANSFORM_VIEW,
+		&view, billboardOwner ? &capturedView : nullptr)) {
+		if (run) run->ready = false;
+		return;
+	}
+#else
+	rts::render::GetGameTransform(rts::render::GAME_TRANSFORM_VIEW, &view);
+#endif
 
 	// Update the arrays with the offsets.
 	int vnum, pnum;
@@ -1004,14 +1095,77 @@ void PointGroupClass::Render(RenderInfoClass &rinfo)
 	// so set world and view matrices to identity and render
 
 	Matrix4x4 identity(true);
-	rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_WORLD,
-		identity);
-	rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_VIEW,
-		identity);
+#if defined(_WIN64)
+	const bool runEligible = run && fused_billboards && PointDiffuse &&
+		Texture && Texture->Is_Initialized() &&
+		Shader.Get_Dst_Blend_Func() != ShaderClass::DSTBLEND_ZERO &&
+		Shader.Get_Alpha_Test() == ShaderClass::ALPHATEST_DISABLE &&
+		WW3D::Is_Sorting_Enabled() && rts::render::IsNativeGameRendererActive();
+	const bool checkRun = runEligible && run->ready;
+	const bool snapshotView = checkRun && billboardOwner && billboardOwner->Get() &&
+		run->pipeline.shaderBits == Shader.Get_Bits() &&
+		Matches_Sorted_Billboard_State(*run, PointMaterial);
+	if (snapshotView) {
+		// The ordinary restore command rejects nonfinite transforms, even
+		// when VB admission fails. Check before skipping that command.
+		for (float value : capturedView.values) {
+			if (!(value >= -FLT_MAX && value <= FLT_MAX)) {
+				run->ready = false;
+				rts::render::RecordGameRenderFailure(rts::render::RENDER_RESULT_INVALID_ARGUMENT);
+				return;
+			}
+		}
+	} else {
+		billboardOwner.reset();
+	}
+	if (!checkRun)
+#endif
+		rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_WORLD,
+			identity);
+#if defined(_WIN64)
+	if (!snapshotView)
+#endif
+		rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_VIEW, identity);
 
-	rts::render::SetGameMaterial(PointMaterial);
-	rts::render::SetGameShader(Shader);
-	rts::render::SetGameTexture(0, Texture);
+#if defined(_WIN64)
+	// Mapped materials and nonstandard textures retain the full view scope.
+	// Recheck after SET_VIEW, which can service another owner completion.
+	// A shader transition keeps the ordinary identity-view scope. Only
+	// reuse the world and unmapped material when the *previous* pipeline
+	// is still live. The new shader owns its combiners and must be applied.
+	const bool changeShader = checkRun && !snapshotView &&
+		run->pipeline.shaderBits != Shader.Get_Bits();
+	bool allowTransition = false;
+#if defined(RTS_RENDERER_HAS_D3D11) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	if (changeShader && Texture && Texture->Is_Initialized() &&
+		!Texture->Is_Procedural() && typeid(*Texture) == typeid(TextureClass))
+		allowTransition = true;
+#endif
+	const bool reuse = snapshotView || (checkRun && (!changeShader || allowTransition) &&
+		Matches_Sorted_Billboard_State(*run, PointMaterial));
+	if (run) run->ready = false; // A failed VB, lock or submission breaks the run.
+	if (checkRun && !reuse)
+		rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_WORLD, identity);
+	if (reuse) {
+		if (changeShader)
+			rts::render::SetGameShader(Shader);
+		// Preserve the ordinary texture path on shader failure. A successful
+		// transition still performs virtual Apply and reacquires the handle.
+		if (changeShader && rts::render::HasLegacyStatePublicationFailure())
+			rts::render::SetGameTexture(0, Texture);
+		else
+			Texture->Bind_Repeated_Billboard();
+	} else
+#endif
+	{
+		rts::render::SetGameMaterial(PointMaterial);
+		rts::render::SetGameShader(Shader);
+		rts::render::SetGameTexture(0, Texture);
+	}
+#if defined(_WIN64)
+	const bool preparedRun = runEligible && !rts::render::HasLegacyStatePublicationFailure() &&
+		rts::render::GetTrackedLegacyPipelineState(&run->pipeline);
+#endif
 
 	// Enable sorting if the primitives are translucent and alpha testing is not enabled.
 	// TheSuperHackers @bugfix stephanmeesters 30/06/2026 However, do not apply sorting to ground-aligned particles.
@@ -1067,6 +1221,26 @@ void PointGroupClass::Render(RenderInfoClass &rinfo)
 			}
 		}
 
+#if defined(_WIN64)
+		if (sort && PointMode == QUADS && rts::render::IsNativeGameRendererActive()) {
+			if (!Submit_Native_Sorted_Quads(PointVerts.Get_Sorted_Vertex_Data(),
+				static_cast<unsigned int>(delta), PointVerts.FVF_Info().Get_FVF_Size(),
+				PointVerts.FVF_Info().Get_FVF(),
+				SortingQuads ? SortingQuads->Get_Index_Data() : nullptr,
+				SortingQuads ? SortingQuads->Get_Initialized_Index_Count() : 0U,
+				snapshotView ? &capturedView : nullptr)) {
+				break;
+			}
+			current += delta;
+			continue;
+		}
+		if (snapshotView) {
+			// Never submit view-space geometry through a buffered fallback
+			// while the tracker still holds the camera.
+			rts::render::RecordGameRenderFailure(rts::render::RENDER_RESULT_FAILED);
+			break;
+		}
+#endif
 		rts::render::SetGameIndexBuffer(indexbuffer, 0);
 		if (!rts::render::SetGameVertexBuffer(PointVerts)) {
 			break;
@@ -1086,6 +1260,19 @@ void PointGroupClass::Render(RenderInfoClass &rinfo)
 		current+=delta;
 	}
 
+#if defined(_WIN64)
+	if (preparedRun && sort && current == vnum && rts::render::IsNativeGameRendererActive())
+		run->ready = true;
+	if (snapshotView) {
+		rts::render::RenderMatrix4 liveView;
+		if (rts::render::GetTrackedLegacyTransform(rts::render::LEGACY_TRANSFORM_VIEW,
+			&liveView) && !memcmp(liveView.values, capturedView.values,
+				sizeof(capturedView.values)))
+			return;
+		// A completion reset the tracker. Preserve the ordinary restore path.
+		run->ready = false;
+	}
+#endif
 	// restore the matrices
 	rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_VIEW, view);
 }
@@ -2058,6 +2245,19 @@ void PointGroupClass::RenderVolumeParticle(RenderInfoClass &rinfo, unsigned int 
 				}
 			}
 
+#if defined(_WIN64)
+			if (sort && PointMode == QUADS && rts::render::IsNativeGameRendererActive()) {
+				if (!Submit_Native_Sorted_Quads(PointVerts.Get_Sorted_Vertex_Data(),
+					static_cast<unsigned int>(delta), PointVerts.FVF_Info().Get_FVF_Size(),
+					PointVerts.FVF_Info().Get_FVF(),
+					SortingQuads ? SortingQuads->Get_Index_Data() : nullptr,
+					SortingQuads ? SortingQuads->Get_Initialized_Index_Count() : 0U)) {
+					break;
+				}
+				current += delta;
+				continue;
+			}
+#endif
 			rts::render::SetGameIndexBuffer(indexbuffer, 0);
 			if (!rts::render::SetGameVertexBuffer(PointVerts)) {
 				break;

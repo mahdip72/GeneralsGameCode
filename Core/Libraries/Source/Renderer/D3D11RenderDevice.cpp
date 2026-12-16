@@ -1,5 +1,8 @@
 #include "Renderer/RendererDevice.h"
 #include "Renderer/NormalMatrixSubgroupCache.h"
+#include "Renderer/OffscreenBenchmark.h"
+#include "Renderer/BenchmarkFrameIntegrity.h"
+#include "Renderer/RigidInstancingPolicy.h"
 #include "Lib/FrameTimingDiagnostics.h"
 
 #include <windows.h>
@@ -11,6 +14,7 @@
 #include "D3D11ResultTranslation.h"
 #include "D3D11GpuFrameTiming.h"
 #include "PresentFrameTiming.h"
+#include "OffscreenBenchmarkCapture.h"
 #include "IndexedDrawValidationCache.h"
 #include "TransformConstantArenaPolicy.h"
 #include "LegacyFixedFunctionPS.h"
@@ -32,14 +36,18 @@
 #include "LegacyTexturedPS.h"
 #include "LegacyTexturedVS.h"
 #include "LegacyTexturedUnweightedVS.h"
+#include "LegacyRigidInstancedVS.h"
 #include "PresentationColorTransformPS.h"
 #include "PresentationColorTransformVS.h"
 
 #include <algorithm>
 #include <float.h>
+#include <stddef.h>
 #include <limits.h>
 #include <new>
+#include <stdio.h>
 #include <string.h>
+#include <type_traits>
 #include <vector>
 
 namespace rts
@@ -706,10 +714,24 @@ bool CanDisableLegacyPixelShader(const LegacyPipelineState &pipeline)
 
 class D3D11RenderDevice : public IRenderDevice, public IRenderContext
 {
+	// Bound the GPU lead without waiting for each just-submitted frame.
+	enum { OffscreenQueueCapacity = 3, OffscreenWaitTimeoutMs = 5000 };
+	struct OffscreenFrame
+	{
+		ID3D11Query *query;
+		uint64_t ordinal;
+		uint64_t submitQpc;
+	};
+
 public:
 	D3D11RenderDevice() : m_device(0), m_context(0), m_context1(0),
 		m_featureLevel(D3D_FEATURE_LEVEL_9_1), m_debugLayer(0),
 		m_debugLayerActive(false), m_swapChain(0),
+		m_offscreenBenchmark(false), m_offscreenCaptureRequested(false),
+		m_offscreenCaptureWritten(false), m_offscreenFramePending(false),
+		m_offscreenResult(S_OK), m_offscreenFrames(),
+		m_offscreenHead(0), m_offscreenPending(0), m_offscreenFrequency(0),
+		m_offscreenSubmitted(0),
 		m_renderTarget(0), m_renderTargetResource(0),
 		m_multisampleColorTexture(0), m_multisampleRenderTarget(0),
 		m_presentationSource(0), m_presentationSourceView(0),
@@ -720,7 +742,7 @@ public:
 		m_transformArena(0),
 		m_vertexShader(0), m_pixelShader(0), m_positionColorLayout(0),
 		m_texturedVertexShader(0), m_texturedPixelShader(0),
-		m_texturedUnweightedVertexShader(0),
+		m_texturedUnweightedVertexShader(0), m_instancedVertexShader(0), m_instanceBuffer(0), m_instancedInputLayout(0), m_instancedInputLayout32(0),
 		m_texturedFixed1PixelShader(0), m_texturedFixed2PixelShader(0),
 		m_waterFlatPixelShader(0), m_waterRiverPixelShader(0),
 		m_seaWaveVertexShader(0), m_seaWavePixelShader(0),
@@ -745,12 +767,11 @@ public:
 		m_boundRasterizerState(0), m_boundInputLayout(0),
 		m_boundVertexShader(0), m_boundPixelShader(0),
 		m_pipelineHasTextures(false), m_cachedLegacyStateValid(false),
-		m_cachedLegacyPipelineValid(false),
 		m_cachedLegacyVertexFormat(RENDER_VERTEX_POSITION3_COLOR),
 		m_cachedLegacyTexturePresenceMask(0), m_cachedLegacyCubeTextureMask(0),
 		m_cachedLegacySignedTextureMask(0),
 		m_cachedLegacyVertexLayoutFlags(0), m_cachedLegacyInputLayout(0),
-		m_transformConstantsValid(false),
+		m_transformConstantsValid(false), m_transformConstantsForInstancing(false), m_transformConstantsOrdinaryRestorePending(false), m_originalWorldAdmissionValid(false), m_originalWorldAdmissionControls(0), m_instancedReuseLayoutValid(false), m_instancedPublicationControls(0), m_instancedReuseInputLayout(0),
 		m_transformConstantsChanged(false), m_hasInputLayoutOverride(false),
 		m_inputLayoutOverride(0), m_renderTargetsBound(false),
 		m_textureBindingsValid(false),
@@ -768,8 +789,6 @@ public:
 		memset(&m_boundRasterizerDescriptor, 0,
 			sizeof(m_boundRasterizerDescriptor));
 		memset(m_boundSamplerStates, 0, sizeof(m_boundSamplerStates));
-		memset(m_cachedLegacyState, 0, sizeof(m_cachedLegacyState));
-		memset(m_cachedLegacyPipeline, 0, sizeof(m_cachedLegacyPipeline));
 		memset(m_boundTextures, 0, sizeof(m_boundTextures));
 		memset(&m_lastTransformConstants, 0, sizeof(m_lastTransformConstants));
 #if defined(_MSC_VER) && defined(_M_X64)
@@ -806,9 +825,22 @@ public:
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		}
 
+		m_offscreenBenchmark = IsOffscreenBenchmarkRequested();
+		m_offscreenCaptureRequested = m_offscreenBenchmark && IsOffscreenBenchmarkCaptureRequested();
+		m_offscreenCaptureWritten = false;
+		m_offscreenSubmitted = 0;
+		m_offscreenResult = S_OK;
+		if (m_offscreenBenchmark && (parameters.width != OffscreenBenchmarkWidth ||
+			parameters.height != OffscreenBenchmarkHeight))
+		{
+			return TranslateResult(failOffscreenBenchmark(E_INVALIDARG, "target_size"));
+		}
+
 		HRESULT result = createNativeDevice(parameters);
 		if (FAILED(result))
 		{
+			if (m_offscreenBenchmark)
+				failOffscreenBenchmark(result, "hardware_device");
 			releaseDeviceObjects();
 			return TranslateResult(result);
 		}
@@ -834,34 +866,54 @@ public:
 		}
 
 		m_ownerThread = GetCurrentThreadId();
-		m_swapInterval = parameters.enableVsync ? 1 : 0;
+		m_swapInterval = !m_offscreenBenchmark && parameters.enableVsync ? 1 : 0;
 		m_width = parameters.width;
 		m_height = parameters.height;
 		m_parameters = parameters;
-		if (parameters.window != 0)
-		{
+		if (!m_offscreenBenchmark && parameters.window != 0)
 			result = createSwapChain(static_cast<HWND>(parameters.window));
-			if (FAILED(result))
-			{
-				shutdownInternal();
-				return TranslateResult(result);
-			}
+		if (SUCCEEDED(result) && (m_offscreenBenchmark || m_swapChain != 0))
 			result = createBackBufferTargets(m_width, m_height);
-			if (FAILED(result))
-			{
-				shutdownInternal();
-				return TranslateResult(result);
-			}
-		}
-		result = createPipelineResources();
 		if (FAILED(result))
 		{
+			if (m_offscreenBenchmark)
+				failOffscreenBenchmark(result, "render_targets");
 			shutdownInternal();
 			return TranslateResult(result);
 		}
+
+		result = createPipelineResources();
+		if (FAILED(result))
+		{
+			if (m_offscreenBenchmark)
+				failOffscreenBenchmark(result, "render_pipeline");
+			shutdownInternal();
+			return TranslateResult(result);
+		}
+		if (m_offscreenBenchmark)
+		{
+			result = createOffscreenQueries();
+			if (FAILED(result))
+				failOffscreenBenchmark(result, "completion_queries");
+			else if (m_offscreenCaptureRequested)
+			{
+				if (!m_offscreenCapture.configure())
+					result = failOffscreenBenchmark(E_INVALIDARG, "capture_configuration");
+			}
+			else if (!m_presentTiming.attachDevice(true))
+				result = failOffscreenBenchmark(E_FAIL, "timing_configuration");
+			if (FAILED(result))
+			{
+				shutdownInternal();
+				m_presentTiming.writeOnShutdown();
+				return TranslateResult(result);
+			}
+		}
 		m_initialized = true;
-		m_gpuTiming.attach(m_device, m_context);
-		m_presentTiming.attachDevice();
+		if (!m_offscreenCaptureRequested)
+			m_gpuTiming.attach(m_device, m_context);
+		if (!m_offscreenBenchmark)
+			m_presentTiming.attachDevice();
 		return RENDER_RESULT_OK;
 	}
 
@@ -871,10 +923,19 @@ public:
 		{
 			return;
 		}
+		const bool exportOffscreenTiming =
+			m_initialized && m_offscreenBenchmark && !m_offscreenCaptureRequested;
+		if (m_offscreenBenchmark && m_initialized)
+		{
+			pollOffscreenFrames(true);
+			if (m_offscreenCaptureRequested && !m_offscreenCaptureWritten)
+				failOffscreenBenchmark(E_FAIL, "capture_frame_missing");
+		}
 		m_gpuTiming.release(detail::GpuTimingShutdownPending);
 		shutdownInternal();
 		m_gpuTiming.writeOnShutdown();
-		m_presentTiming.writeOnShutdown();
+		if (!m_presentTiming.writeOnShutdown() && exportOffscreenTiming)
+			failOffscreenBenchmark(E_FAIL, "timing_export");
 	}
 
 	virtual IRenderContext *immediateContext()
@@ -1562,6 +1623,8 @@ public:
 		{
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		}
+		if (m_offscreenBenchmark)
+			return TranslateResult(failOffscreenBenchmark(DXGI_ERROR_UNSUPPORTED, "device_recovery"));
 		m_parameters.width = m_width;
 		m_parameters.height = m_height;
 		m_gpuTiming.release(detail::GpuTimingDeviceReleased);
@@ -1672,6 +1735,8 @@ public:
 			// resize until a non-zero client area is reported.
 			return RENDER_RESULT_OK;
 		}
+		if (m_offscreenBenchmark)
+			return TranslateResult(failOffscreenBenchmark(E_INVALIDARG, "target_resize"));
 		m_gpuTiming.resize();
 		if (m_swapChain != 0)
 		{
@@ -1839,7 +1904,7 @@ public:
 		{
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		}
-		if (m_swapChain == 0)
+		if (!m_offscreenBenchmark && m_swapChain == 0)
 		{
 			m_gpuTiming.cancel(detail::GpuTimingUnpresented);
 			// Headless passes have no Present call to surface asynchronous device
@@ -1847,12 +1912,21 @@ public:
 			// silently reporting success after a lost GPU.
 			return TranslateResult(m_device->GetDeviceRemovedReason());
 		}
+		if (m_offscreenBenchmark)
+		{
+			if (FAILED(m_offscreenResult))
+				return TranslateResult(m_offscreenResult);
+			if (!m_offscreenFramePending)
+				return TranslateResult(failOffscreenBenchmark(E_FAIL, "frame_not_begun"));
+		}
 		const bool gammaApplied = !isPresentationIdentity() && isDefaultBackBufferTarget();
 		if (m_gpuTiming.enabled()) m_gpuTiming.beforeResolve(gpuTimingFrameInfo(gammaApplied));
 		const RenderResult resolveResult = resolveBackBuffer();
 		if (resolveResult != RENDER_RESULT_OK)
 		{
 			m_gpuTiming.cancel(detail::GpuTimingPresentFailed);
+			if (m_offscreenBenchmark)
+				rejectOffscreenFrame(TranslateInjectedFault(resolveResult), "resolve");
 			return resolveResult;
 		}
 		m_gpuTiming.afterResolve();
@@ -1862,22 +1936,29 @@ public:
 			if (transformResult != RENDER_RESULT_OK)
 			{
 				m_gpuTiming.cancel(detail::GpuTimingPresentFailed);
+				if (m_offscreenBenchmark)
+					rejectOffscreenFrame(TranslateInjectedFault(transformResult), "gamma_pass");
 				return transformResult;
 			}
 		}
 		m_gpuTiming.beforePresent();
+		if (m_offscreenBenchmark)
+			return TranslateResult(submitOffscreenFrame());
 		const uint64_t cpuPresentStart = detail::BeginPresentTiming(m_gpuTiming, m_presentTiming);
 		const HRESULT presentResult = m_swapChain->Present(
 			m_swapInterval, 0);
 		detail::EndPresentTiming(m_gpuTiming, m_presentTiming, cpuPresentStart, presentResult,
 			m_swapInterval, 0, m_width, m_height);
-		if (FAILED(presentResult))
+		HRESULT finalResult = presentResult;
+		if (SUCCEEDED(presentResult))
 		{
-			return TranslateResult(presentResult);
+			finalResult = m_device->GetDeviceRemovedReason();
+			if (FAILED(finalResult)) m_gpuTiming.failPresentation(finalResult);
 		}
-		const HRESULT deviceResult = m_device->GetDeviceRemovedReason();
-		if (FAILED(deviceResult)) m_gpuTiming.failPresentation(deviceResult);
-		return TranslateResult(deviceResult);
+#if defined(_WIN64)
+		if (BenchmarkFrames().active) BenchmarkFrames().completedPresent(presentResult, finalResult);
+#endif
+		return TranslateResult(finalResult);
 	}
 
 	virtual RenderResult setSwapInterval(unsigned int interval)
@@ -1886,6 +1967,8 @@ public:
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		if (!isOperational())
 			return RENDER_RESULT_INVALID_ARGUMENT;
+		if (m_offscreenBenchmark)
+			return RENDER_RESULT_OK;
 		if (m_swapChain == 0)
 			return RENDER_RESULT_UNSUPPORTED;
 		m_swapInterval = interval;
@@ -1898,7 +1981,7 @@ public:
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		if (!isOperational())
 			return RENDER_RESULT_INVALID_ARGUMENT;
-		if (m_swapChain == 0)
+		if (!m_offscreenBenchmark && m_swapChain == 0)
 			return RENDER_RESULT_UNSUPPORTED;
 		*interval = m_swapInterval;
 		return RENDER_RESULT_OK;
@@ -1909,7 +1992,7 @@ public:
 	{
 		if (!isOwner() || m_frameOpen || !isOperational())
 			return RENDER_RESULT_INVALID_ARGUMENT;
-		if (m_swapChain == 0)
+		if (!m_offscreenBenchmark && m_swapChain == 0)
 			return RENDER_RESULT_UNSUPPORTED;
 		if (gamma != gamma || brightness != brightness || contrast != contrast)
 			return RENDER_RESULT_INVALID_ARGUMENT;
@@ -1933,7 +2016,7 @@ public:
 			calibrate == 0 || useLimit == 0 || !isOwner() || m_frameOpen ||
 			!isOperational())
 			return RENDER_RESULT_INVALID_ARGUMENT;
-		if (m_swapChain == 0)
+		if (!m_offscreenBenchmark && m_swapChain == 0)
 			return RENDER_RESULT_UNSUPPORTED;
 		*gamma = m_gamma;
 		*brightness = m_brightness;
@@ -1945,20 +2028,27 @@ public:
 
 	virtual RenderResult getBackBufferInfo(RenderBackBufferInfo *info) const
 	{
-		if (!isOwner() || info == 0 || m_swapChain == 0)
+		if (!isOwner() || info == 0 || (!m_offscreenBenchmark && m_swapChain == 0))
 		{
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		}
-		ID3D11Texture2D *backBuffer = 0;
-		const HRESULT result = m_swapChain->GetBuffer(0,
-			__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&backBuffer));
-		if (FAILED(result))
-		{
-			return TranslateResult(result);
-		}
 		D3D11_TEXTURE2D_DESC descriptor;
-		backBuffer->GetDesc(&descriptor);
-		backBuffer->Release();
+		if (m_offscreenBenchmark)
+		{
+			if (m_renderTargetResource == 0)
+				return RENDER_RESULT_FAILED;
+			static_cast<ID3D11Texture2D *>(m_renderTargetResource)->GetDesc(&descriptor);
+		}
+		else
+		{
+			ID3D11Texture2D *backBuffer = 0;
+			const HRESULT result = m_swapChain->GetBuffer(0,
+				__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&backBuffer));
+			if (FAILED(result))
+				return TranslateResult(result);
+			backBuffer->GetDesc(&descriptor);
+			backBuffer->Release();
+		}
 		const RenderFormat format = TranslateBackBufferFormat(descriptor.Format);
 		if (format == RENDER_FORMAT_UNKNOWN || descriptor.Width == 0 ||
 			descriptor.Height == 0 || descriptor.SampleDesc.Count != 1)
@@ -1978,8 +2068,20 @@ public:
 		{
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		}
+		if (m_offscreenBenchmark)
+		{
+			if (FAILED(m_offscreenResult))
+				return TranslateResult(m_offscreenResult);
+			// A projected-shadow texture producer can end without presenting.
+			// Its GPU commands remain ordered before the next terminal frame.
+			const HRESULT result = pollOffscreenFrames(false);
+			if (FAILED(result))
+				return TranslateResult(result);
+			m_offscreenFramePending = true;
+		}
 		if (m_gpuTiming.enabled()) m_gpuTiming.begin(gpuTimingFrameInfo(false));
-		m_presentTiming.beginFrame();
+		if (!m_offscreenBenchmark)
+			m_presentTiming.beginFrame();
 		bindDefaultRenderTargets();
 		bindDefaultViewport(m_width, m_height);
 		bool needsTextureReset = !m_textureBindingsValid;
@@ -1993,7 +2095,11 @@ public:
 			unbindTextureResources();
 		}
 		m_pipelineStateValid = false;
+		m_transformConstantsOrdinaryRestorePending = false;
 		m_transformConstantsValid = false;
+		m_transformConstantsForInstancing = false;
+		m_instancedReuseLayoutValid = false;
+		m_originalWorldAdmissionValid = false;
 		// A frame reset must discard, never NO_OVERWRITE an earlier live slice.
 		m_transformArenaPolicy.reset();
 		m_pipelineBound = false;
@@ -2500,13 +2606,81 @@ public:
 		return RENDER_RESULT_OK;
 	}
 
+	// The legacy additive and alpha sprite presets can alternate within the
+	// depth-sorted stream. Preserve every draw and all SRV validation. Skip
+	// non-blend setup only when the published constants and pipeline match.
+	bool canReuseOrdinaryBlendInputs(const LegacyLogicalState &state,
+		LegacyVertexFormat vertexFormat, unsigned int texturePresenceMask,
+		unsigned int vertexLayoutFlags, ID3D11InputLayout *inputLayout,
+		bool instancedConstants)
+	{
+		if (instancedConstants || !state.pipeline.blend.blendEnable ||
+			state.pipeline.pixelProgram != RENDER_LEGACY_PIXEL_FIXED_FUNCTION ||
+			state.pipeline.vertexProgram != RENDER_LEGACY_VERTEX_FIXED_FUNCTION ||
+			!(texturePresenceMask & 1U) || CountActiveFixedFunctionStages(state.pipeline) != 1)
+			return false;
+		if (!m_pipelineStateValid || !m_pipelineBound || !m_cachedLegacyStateValid ||
+			!m_transformConstantsValid || m_transformConstantsChanged ||
+			m_transformConstantsForInstancing || m_transformConstantsOrdinaryRestorePending)
+			return false;
+		if (m_cachedLegacyVertexFormat != vertexFormat ||
+			m_cachedLegacyTexturePresenceMask != texturePresenceMask ||
+			m_cachedLegacyCubeTextureMask != m_boundCubeTextureMask ||
+			m_cachedLegacySignedTextureMask != m_boundSignedTextureMask ||
+			m_cachedLegacyVertexLayoutFlags != vertexLayoutFlags ||
+			m_cachedLegacyInputLayout != inputLayout)
+			return false;
+		const LegacyPipelineState &previous = m_cachedLegacyState.pipeline;
+		const unsigned int shaderDelta = previous.shaderBits ^ state.pipeline.shaderBits;
+		// ShaderClass destination blend bits 5..7 and source bits 14..15.
+		// The write mask also determines whether the pixel shader is bound.
+		if (!shaderDelta || (shaderDelta & ~0xc0e0U) || !previous.blend.blendEnable ||
+			previous.blend.colorWriteMask != state.pipeline.blend.colorWriteMask)
+			return false;
+		if ((m_blendPublicationControls & 0x1f80U) != 0x1f80U ||
+			(detail::ReadNormalMatrixCacheControls() & ~0x3fU) != m_blendPublicationControls)
+			return false;
+		static_assert(offsetof(LegacyLogicalState, pipeline) == 0 &&
+			offsetof(LegacyPipelineState, shaderBits) == 0, "legacy state prefix");
+		const size_t header = sizeof(previous.shaderBits);
+		const size_t blend = offsetof(LegacyPipelineState, blend);
+		const size_t afterBlend = blend + sizeof(previous.blend);
+		const unsigned char *oldBytes = reinterpret_cast<const unsigned char *>(&m_cachedLegacyState);
+		const unsigned char *newBytes = reinterpret_cast<const unsigned char *>(&state);
+		if (memcmp(oldBytes + header, newBytes + header, blend - header) != 0)
+			return false;
+		if (memcmp(oldBytes + afterBlend, newBytes + afterBlend,
+			sizeof(previous) - afterBlend) != 0)
+			return false;
+		if (memcmp(oldBytes + sizeof(previous), newBytes + sizeof(previous),
+			sizeof(state) - sizeof(previous)) != 0)
+			return false;
+		return true;
+	}
+
+	struct InstancedWorldAdmission
+	{
+		InstancedWorldAdmission(const RenderMatrix4 &source, unsigned int validatedControls) :
+			world(&source), controls(validatedControls) {}
+		const RenderMatrix4 *world;
+		unsigned int controls;
+	};
+
 	virtual RenderResult setLegacyState(const LegacyLogicalState &state,
 		LegacyVertexFormat vertexFormat, unsigned int texturePresenceMask)
+	{
+		return setLegacyStateInternal(state, vertexFormat, texturePresenceMask, false);
+	}
+
+	RenderResult setLegacyStateInternal(const LegacyLogicalState &state,
+		LegacyVertexFormat vertexFormat, unsigned int texturePresenceMask,
+		bool instancedConstants, const InstancedWorldAdmission *admission = 0)
 	{
 		if (!isOwner() || !m_frameOpen)
 		{
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		}
+		if (!instancedConstants) m_instancedReuseLayoutValid = false;
 		const bool hasTextures = texturePresenceMask != 0;
 		const bool useFullPipeline = hasTextures || vertexFormat ==
 			RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1;
@@ -2550,30 +2724,32 @@ public:
 			m_cachedLegacySignedTextureMask == m_boundSignedTextureMask &&
 			m_cachedLegacyVertexLayoutFlags == vertexLayoutFlags &&
 			m_cachedLegacyInputLayout == inputLayout &&
-			memcmp(m_cachedLegacyState, &state, sizeof(state)) == 0)
+			memcmp(&m_cachedLegacyState.pipeline, &state.pipeline, sizeof(state.pipeline)) == 0)
 		{
-			return RENDER_RESULT_OK;
-		}
-		if (m_pipelineStateValid && m_pipelineBound &&
-			m_cachedLegacyPipelineValid &&
-			m_cachedLegacyVertexFormat == vertexFormat &&
-			m_cachedLegacyTexturePresenceMask == texturePresenceMask &&
-			m_cachedLegacyCubeTextureMask == m_boundCubeTextureMask &&
-			m_cachedLegacySignedTextureMask == m_boundSignedTextureMask &&
-			m_cachedLegacyVertexLayoutFlags == vertexLayoutFlags &&
-			m_cachedLegacyInputLayout == inputLayout &&
-			memcmp(m_cachedLegacyPipeline, &state.pipeline,
-				sizeof(state.pipeline)) == 0)
-		{
+			// Partition the entire representation, including padding and the trailing
+			// logical texture mask. A matrix-only change need not rewrite the tail.
+			static_assert(offsetof(LegacyLogicalState, pipeline) == 0, "pipeline prefix");
+			const size_t first = sizeof(state.pipeline);
+			const size_t tail = offsetof(LegacyLogicalState, constants) +
+				offsetof(LegacyFixedFunctionConstants, textureTransforms);
+			unsigned char *cached = reinterpret_cast<unsigned char *>(&m_cachedLegacyState);
+			const unsigned char *incoming = reinterpret_cast<const unsigned char *>(&state);
+			const bool sameTail = memcmp(cached + tail, incoming + tail, sizeof(state) - tail) == 0;
+			if (sameTail && m_transformConstantsForInstancing == instancedConstants &&
+				(instancedConstants || !m_transformConstantsOrdinaryRestorePending) &&
+				memcmp(cached + first, incoming + first, tail - first) == 0)
+			{
+				return RENDER_RESULT_OK;
+			}
 			const HRESULT transformResult = updateTransformConstants(state,
-				vertexLayoutFlags, texturePresenceMask, m_boundCubeTextureMask);
+				vertexLayoutFlags, texturePresenceMask, m_boundCubeTextureMask, instancedConstants, admission);
 			if (FAILED(transformResult))
 			{
 				return TranslateResult(transformResult);
 			}
 			m_transformConstantsChanged = false;
-			cacheLegacyState(state, vertexFormat, texturePresenceMask,
-				vertexLayoutFlags, inputLayout);
+			// Only the successful publication may advance the logical snapshot.
+			memcpy(cached + first, incoming + first, (sameTail ? tail : sizeof(state)) - first);
 			return RENDER_RESULT_OK;
 		}
 		if (state.pipeline.ambientMaterialSource >
@@ -2616,11 +2792,14 @@ public:
 		{
 			return RENDER_RESULT_UNSUPPORTED;
 		}
-		const HRESULT transformResult = updateTransformConstants(state,
-			vertexLayoutFlags, texturePresenceMask, m_boundCubeTextureMask);
-		if (FAILED(transformResult))
+		const bool blendOnly = canReuseOrdinaryBlendInputs(state, vertexFormat,
+			texturePresenceMask, vertexLayoutFlags, inputLayout, instancedConstants);
+		if (!blendOnly)
 		{
-			return TranslateResult(transformResult);
+			const HRESULT transformResult = updateTransformConstants(state,
+				vertexLayoutFlags, texturePresenceMask, m_boundCubeTextureMask, instancedConstants, admission);
+			if (FAILED(transformResult))
+				return TranslateResult(transformResult);
 		}
 
 		D3D11_BLEND_DESC blendDescriptor;
@@ -2642,7 +2821,27 @@ public:
 		HRESULT result = findOrCreateBlendState(blendDescriptor, &blendState);
 		if (FAILED(result))
 		{
+			// A failed full bind leaves the previous logical snapshot live.
+			// Even a byte-identical retry can describe an unpublished pack.
+			if (!blendOnly) m_transformConstantsChanged = true;
 			return TranslateResult(result);
+		}
+
+		if (blendOnly)
+		{
+			// The existing resolver protects bound objects and reports allocation
+			// failure before this point. Keep no second, unpinned cache entry.
+			if (m_boundBlendState != blendState ||
+				memcmp(&m_boundBlendDescriptor, &blendDescriptor, sizeof(blendDescriptor)) != 0)
+			{
+				const float blendFactor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+				m_context->OMSetBlendState(blendState, blendFactor, 0xffffffffU);
+			}
+			m_boundBlendDescriptor = blendDescriptor;
+			m_boundBlendState = blendState;
+			m_cachedLegacyState.pipeline.shaderBits = state.pipeline.shaderBits;
+			memcpy(&m_cachedLegacyState.pipeline.blend, &state.pipeline.blend, sizeof(state.pipeline.blend));
+			return RENDER_RESULT_OK;
 		}
 
 		D3D11_DEPTH_STENCIL_DESC depthDescriptor;
@@ -2670,6 +2869,7 @@ public:
 		result = findOrCreateDepthState(depthDescriptor, &depthState);
 		if (FAILED(result))
 		{
+			m_transformConstantsChanged = true;
 			return TranslateResult(result);
 		}
 
@@ -2707,6 +2907,7 @@ public:
 		result = findOrCreateRasterizerState(rasterizerDescriptor, &rasterizerState);
 		if (FAILED(result))
 		{
+			m_transformConstantsChanged = true;
 			return TranslateResult(result);
 		}
 		ID3D11SamplerState *samplerStates[LEGACY_TEXTURE_STAGE_COUNT] = { 0 };
@@ -2757,6 +2958,7 @@ public:
 					&samplerStates[stage], samplerStates, stage);
 				if (FAILED(result))
 				{
+					m_transformConstantsChanged = true;
 					return TranslateResult(result);
 				}
 			}
@@ -2902,8 +3104,93 @@ public:
 	}
 
 	virtual RenderResult setLegacyStateForLayout(const LegacyLogicalState &state,
-		const LegacyVertexLayout &vertexLayout,
-		unsigned int texturePresenceMask)
+		const LegacyVertexLayout &vertexLayout, unsigned int texturePresenceMask)
+	{
+		return setLegacyStateForLayoutInternal(state, vertexLayout, texturePresenceMask, false);
+	}
+
+	virtual RenderResult setLegacyStateForInstancedDraw(const LegacyLogicalState &state,
+		const LegacyVertexLayout &vertexLayout, unsigned int texturePresenceMask)
+	{
+		if (!isOwner() || !m_frameOpen) return RENDER_RESULT_INVALID_ARGUMENT;
+		bool originalWorldAdmitted = false;
+		if (tryReuseInstancedConstants(state, vertexLayout, texturePresenceMask, &originalWorldAdmitted))
+			return RENDER_RESULT_OK;
+		if (!originalWorldAdmitted)
+		{
+		if (!useInstancedConstantDomain())
+		{
+			m_originalWorldAdmissionValid = false;
+			return setLegacyStateForLayout(state, vertexLayout, texturePresenceMask);
+		}
+		if (!supportsRigidInstancing() ||
+			(!EqualVertexLayouts(vertexLayout, rigidVertexLayout(true)) &&
+			 !EqualVertexLayouts(vertexLayout, rigidVertexLayout(false))) ||
+			state.pipeline.vertexProgram != RENDER_LEGACY_VERTEX_FIXED_FUNCTION ||
+			state.pipeline.pixelProgram != RENDER_LEGACY_PIXEL_FIXED_FUNCTION ||
+			state.pipeline.alphaTestEnable || state.pipeline.blend.blendEnable ||
+			state.pipeline.nPatchEnable) return RENDER_RESULT_UNSUPPORTED;
+		// Validate the original owner world before the pack-local normalization.
+		if (!validateOriginalInstancedWorld(state.constants.world)) return RENDER_RESULT_INVALID_ARGUMENT;
+		}
+		const size_t worldOffset = offsetof(LegacyLogicalState, constants) +
+			offsetof(LegacyFixedFunctionConstants, world);
+		const size_t worldEnd = worldOffset + sizeof(state.constants.world);
+		const size_t viewOffset = offsetof(LegacyLogicalState, constants) +
+			offsetof(LegacyFixedFunctionConstants, view);
+		const size_t viewEnd = viewOffset + sizeof(state.constants.view);
+		const unsigned char *stateBytes = reinterpret_cast<const unsigned char *>(&state);
+		const unsigned char *cached = reinterpret_cast<const unsigned char *>(&m_cachedLegacyState);
+		const bool ordinaryViewChange = m_cachedLegacyStateValid &&
+			m_cachedLegacyTexturePresenceMask == texturePresenceMask &&
+			m_cachedLegacyCubeTextureMask == m_boundCubeTextureMask &&
+			m_cachedLegacySignedTextureMask == m_boundSignedTextureMask &&
+			memcmp(cached + viewOffset, &state.constants.view, sizeof(state.constants.view)) != 0 &&
+			(originalWorldAdmitted ||
+			 (m_cachedLegacyVertexFormat == RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1 &&
+			  m_cachedLegacyInputLayout == m_instancedReuseInputLayout &&
+			  EqualVertexLayouts(m_instancedReuseLayout, vertexLayout) &&
+			  memcmp(cached, stateBytes, worldOffset) == 0)) &&
+			memcmp(cached + worldEnd, stateBytes + worldEnd, viewOffset - worldEnd) == 0 &&
+			memcmp(cached + viewEnd, stateBytes + viewEnd, sizeof(state) - viewEnd) == 0;
+		// Both sources name the CURRENT validated controls; neither publishes a proof before success.
+		const unsigned int admittedControls = originalWorldAdmitted ?
+			m_instancedPublicationControls : m_originalWorldAdmissionControls;
+		const InstancedWorldAdmission admission(state.constants.world, admittedControls);
+		m_instancedReuseLayoutValid = false;
+		RenderResult result;
+		if (ordinaryViewChange && originalWorldAdmitted)
+		{
+			const HRESULT transformResult = updateTransformConstants(state,
+				m_cachedLegacyVertexLayoutFlags, texturePresenceMask, m_boundCubeTextureMask, false);
+			if (FAILED(transformResult)) return TranslateResult(transformResult);
+			m_transformConstantsChanged = false;
+			// Strict selection proved every other logical byte and all metadata unchanged.
+			memcpy(&m_cachedLegacyState.constants.world, &state.constants.world, sizeof(state.constants.world));
+			memcpy(&m_cachedLegacyState.constants.view, &state.constants.view, sizeof(state.constants.view));
+			result = RENDER_RESULT_OK;
+		}
+		else
+		{
+			result = ordinaryViewChange ?
+				setLegacyStateForLayout(state, vertexLayout, texturePresenceMask) :
+				setLegacyStateForLayoutInternal(state, vertexLayout, texturePresenceMask, true, &admission);
+		}
+		if (result == RENDER_RESULT_OK && m_transformConstantsValid &&
+			(ordinaryViewChange || m_transformConstantsForInstancing) && !m_transformConstantsChanged)
+		{
+			if (ordinaryViewChange) m_instancedPublicationControls = admittedControls;
+			if (!ordinaryViewChange && !originalWorldAdmitted)
+				memcpy(&m_instancedReuseLayout, &vertexLayout, sizeof(vertexLayout));
+			m_instancedReuseInputLayout = m_cachedLegacyInputLayout;
+			m_instancedReuseLayoutValid = true;
+		}
+		return result;
+	}
+
+	RenderResult setLegacyStateForLayoutInternal(const LegacyLogicalState &state,
+		const LegacyVertexLayout &vertexLayout, unsigned int texturePresenceMask,
+		bool instancedConstants, const InstancedWorldAdmission *admission = 0)
 	{
 		if (!isOwner() || !m_frameOpen)
 		{
@@ -2935,8 +3222,8 @@ public:
 		m_vertexLayoutFlagsOverride = layoutFlags;
 		m_hasInputLayoutOverride = true;
 		m_inputLayoutOverride = inputLayout;
-		const RenderResult stateResult = setLegacyState(state,
-			RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1, texturePresenceMask);
+		const RenderResult stateResult = setLegacyStateInternal(state,
+			RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1, texturePresenceMask, instancedConstants, admission);
 		m_hasVertexLayoutFlagsOverride = false;
 		m_vertexLayoutFlagsOverride = 0;
 		m_hasInputLayoutOverride = false;
@@ -3061,17 +3348,22 @@ public:
 		{
 			return RENDER_RESULT_OK;
 		}
+		// Each known stage occupies at most one of the disjoint 2D/cube
+		// slots. A replacement of the same dimension cannot leave an SRV
+		// in the opposite slot. Unknown bindings still require both writes.
 		ID3D11ShaderResourceView *emptyView = 0;
 		if (isCube)
 		{
-			m_context->PSSetShaderResources(stage, 1, &emptyView);
+			if (!m_textureBindingsValid || !wasCube)
+				m_context->PSSetShaderResources(stage, 1, &emptyView);
 			m_context->PSSetShaderResources(8 + stage, 1, &slot.view);
 			m_boundCubeTextureMask |= 1U << stage;
 		}
 		else
 		{
 			m_context->PSSetShaderResources(stage, 1, &slot.view);
-			m_context->PSSetShaderResources(8 + stage, 1, &emptyView);
+			if (!m_textureBindingsValid || wasCube)
+				m_context->PSSetShaderResources(8 + stage, 1, &emptyView);
 			m_boundCubeTextureMask &= ~(1U << stage);
 		}
 		if (isSigned)
@@ -3162,8 +3454,7 @@ public:
 		return RENDER_RESULT_OK;
 	}
 
-	virtual RenderResult drawIndexed(unsigned int indexCount,
-		unsigned int startIndex, int baseVertex)
+	RenderResult validateIndexedDraw(unsigned int indexCount, unsigned int startIndex, int baseVertex)
 	{
 		rts::frame_timing::Scope validationTiming(rts::frame_timing::RendererDrawValidation);
 		if (!isOwner() || !m_frameOpen || !m_pipelineBound || !m_topologyBound ||
@@ -3307,15 +3598,92 @@ public:
 			}
 			m_indexedDrawValidation.store(validationKey);
 		}
-		const RenderResult transformResult = refreshTransformConstantsForDraw();
-		if (transformResult != RENDER_RESULT_OK)
-		{
-			return transformResult;
-		}
-		validationTiming.finish();
+		return RENDER_RESULT_OK;
+	}
+
+	virtual RenderResult drawIndexed(unsigned int indexCount, unsigned int startIndex, int baseVertex)
+	{
+		RenderResult result = validateIndexedDraw(indexCount, startIndex, baseVertex);
+		if (result != RENDER_RESULT_OK) return result;
+		result = refreshTransformConstantsForDraw();
+		if (result != RENDER_RESULT_OK) return result;
 		rts::frame_timing::Scope submissionTiming(rts::frame_timing::RendererDrawSubmit);
 		m_context->DrawIndexed(indexCount, startIndex, baseVertex);
 		return RENDER_RESULT_OK;
+	}
+
+	virtual bool supportsRigidInstancing() const
+	{
+		return m_initialized && m_instancedVertexShader && m_instanceBuffer && m_instancedInputLayout && m_instancedInputLayout32;
+	}
+
+	virtual RenderResult drawIndexedInstanced(unsigned int indexCount,
+		unsigned int startIndex, int baseVertex, const RenderMatrix4 *worlds,
+		unsigned int instanceCount)
+	{
+		if (!isOwner() || !m_frameOpen || !worlds || instanceCount < 2 ||
+			instanceCount > RENDER_RIGID_INSTANCE_MAX) return RENDER_RESULT_INVALID_ARGUMENT;
+		if (!supportsRigidInstancing()) return RENDER_RESULT_UNSUPPORTED;
+		if (!m_cachedLegacyStateValid || m_boundTopology != RENDER_PRIMITIVE_TRIANGLE_LIST ||
+			(m_boundVertexStride != 36 && m_boundVertexStride != 32)) return RENDER_RESULT_UNSUPPORTED;
+		const LegacyLogicalState &state = m_cachedLegacyState;
+		if (state.pipeline.vertexProgram != RENDER_LEGACY_VERTEX_FIXED_FUNCTION ||
+			state.pipeline.pixelProgram != RENDER_LEGACY_PIXEL_FIXED_FUNCTION ||
+			state.pipeline.alphaTestEnable || state.pipeline.blend.blendEnable ||
+			state.pipeline.nPatchEnable) return RENDER_RESULT_UNSUPPORTED;
+		bool rigidLayout = false;
+		const LegacyVertexLayout canonical = rigidVertexLayout(m_boundVertexStride == 36);
+		for (unsigned int i = 0; i < m_inputLayouts.size(); ++i)
+			if (m_inputLayouts[i].layout == m_boundInputLayout)
+				rigidLayout = EqualVertexLayouts(m_inputLayouts[i].descriptor, canonical);
+		if (!rigidLayout) return RENDER_RESULT_UNSUPPORTED;
+		ID3D11InputLayout *layout = m_boundVertexStride == 36 ? m_instancedInputLayout : m_instancedInputLayout32;
+		RenderResult result = validateIndexedDraw(indexCount, startIndex, baseVertex);
+		if (result != RENDER_RESULT_OK) return result;
+		// These records retain the exact CPU multiply and padded normal builder.
+		struct InstanceRecord { float wvp[16], wv[16], world[16], normal[12], viewNormal[12]; };
+		static_assert(sizeof(InstanceRecord) == 288, "rigid instance upload ABI");
+		InstanceRecord records[RENDER_RIGID_INSTANCE_MAX];
+		for (unsigned int i = 0; i < instanceCount; ++i)
+		{
+			if (!RigidInstancingWorldValid(worlds[i], records[i].normal)) return RENDER_RESULT_INVALID_ARGUMENT;
+			RenderMatrix4 worldView;
+			MultiplyMatrices(worlds[i].values, state.constants.view.values, worldView.values);
+			memcpy(records[i].wv, worldView.values, sizeof(records[i].wv));
+			MultiplyMatrices(worldView.values, state.constants.projection.values, records[i].wvp);
+			memcpy(records[i].world, worlds[i].values, sizeof(records[i].world));
+			BuildLegacyInverseTransposeNormalMatrix(worldView, records[i].viewNormal);
+		}
+		result = refreshTransformConstantsForDraw(m_transformConstantsForInstancing);
+		if (result != RENDER_RESULT_OK)
+			return result == RENDER_RESULT_UNSUPPORTED ? RENDER_RESULT_FAILED : result;
+		D3D11_MAPPED_SUBRESOURCE mapped = {};
+		const HRESULT upload = m_context->Map(m_instanceBuffer, 0,
+			D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+		if (FAILED(upload))
+		{
+			result = TranslateResult(upload);
+			return result == RENDER_RESULT_UNSUPPORTED ? RENDER_RESULT_FAILED : result;
+		}
+		if (mapped.pData == 0)
+		{
+			m_context->Unmap(m_instanceBuffer, 0);
+			return RENDER_RESULT_FAILED;
+		}
+		memcpy(mapped.pData, records, instanceCount * sizeof(InstanceRecord));
+		m_context->Unmap(m_instanceBuffer, 0);
+		UINT stride = sizeof(InstanceRecord), offset = 0;
+		m_context->IASetVertexBuffers(1, 1, &m_instanceBuffer, &stride, &offset);
+		m_context->IASetInputLayout(layout);
+		m_context->VSSetShader(m_instancedVertexShader, 0, 0);
+		m_context->DrawIndexedInstanced(indexCount, instanceCount, startIndex, baseVertex, 0);
+		// Restore physical bindings while keeping ordinary cache publication valid.
+		m_context->VSSetShader(m_boundVertexShader, 0, 0);
+		m_context->IASetInputLayout(m_boundInputLayout);
+		ID3D11Buffer *nullBuffer = 0; stride = offset = 0;
+		m_context->IASetVertexBuffers(1, 1, &nullBuffer, &stride, &offset);
+		result = TranslateResult(m_device->GetDeviceRemovedReason());
+		return result == RENDER_RESULT_UNSUPPORTED ? RENDER_RESULT_FAILED : result;
 	}
 
 	virtual RenderResult endFrame()
@@ -3325,12 +3693,25 @@ public:
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		}
 		m_frameOpen = false;
-		return TranslateResult(m_device->GetDeviceRemovedReason());
+		const HRESULT result = m_device->GetDeviceRemovedReason();
+		if (m_offscreenBenchmark && FAILED(result))
+			rejectOffscreenFrame(result, "end_frame");
+		return TranslateResult(result);
 	}
 
 	virtual RenderResult captureBackBuffer(void *destination,
 		size_t destinationBytes, size_t destinationRowPitch,
 		RenderFormat *format)
+	{
+		// Game screenshot requests cannot introduce readback into this mode.
+		// The separate visual diagnostic reads its selected frame internally.
+		if (m_offscreenBenchmark)
+			return RENDER_RESULT_UNSUPPORTED;
+		return captureBackBufferPixels(destination, destinationBytes, destinationRowPitch, format, false);
+	}
+
+	RenderResult captureBackBufferPixels(void *destination, size_t destinationBytes,
+		size_t destinationRowPitch, RenderFormat *format, bool resolved)
 	{
 		size_t requiredRowBytes = 0;
 		size_t requiredBytes = 0;
@@ -3338,7 +3719,9 @@ public:
 			4, &requiredRowBytes) &&
 			Checked_Multiply(destinationRowPitch, static_cast<size_t>(m_height),
 				&requiredBytes);
-		if (!isOwner() || m_frameOpen || m_swapChain == 0 || destination == 0 ||
+		const bool hasCaptureSource = m_offscreenBenchmark ?
+			m_offscreenCaptureRequested && resolved && m_renderTargetResource != 0 : m_swapChain != 0;
+		if (!isOwner() || m_frameOpen || !hasCaptureSource || destination == 0 ||
 			format == 0 || m_width == 0 || m_height == 0 || !validSize ||
 			destinationRowPitch < requiredRowBytes ||
 			destinationBytes < requiredBytes)
@@ -3346,15 +3729,24 @@ public:
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		}
 		m_gpuTiming.markReadback();
-		const RenderResult resolveResult = resolveBackBuffer();
-		if (resolveResult != RENDER_RESULT_OK)
-			return resolveResult;
-		ID3D11Texture2D *backBuffer = 0;
-		HRESULT result = m_swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D),
-			reinterpret_cast<void **>(&backBuffer));
-		if (FAILED(result))
+		if (!resolved)
 		{
-			return TranslateResult(result);
+			const RenderResult resolveResult = resolveBackBuffer();
+			if (resolveResult != RENDER_RESULT_OK)
+				return resolveResult;
+		}
+		ID3D11Texture2D *backBuffer = 0;
+		if (m_offscreenBenchmark)
+		{
+			backBuffer = static_cast<ID3D11Texture2D *>(m_renderTargetResource);
+			backBuffer->AddRef();
+		}
+		else
+		{
+			const HRESULT result = m_swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D),
+				reinterpret_cast<void **>(&backBuffer));
+			if (FAILED(result))
+				return TranslateResult(result);
 		}
 		D3D11_TEXTURE2D_DESC descriptor;
 		backBuffer->GetDesc(&descriptor);
@@ -3372,12 +3764,25 @@ public:
 		descriptor.Usage = D3D11_USAGE_STAGING;
 		descriptor.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 		ID3D11Texture2D *staging = 0;
-		result = m_device->CreateTexture2D(&descriptor, 0, &staging);
+		HRESULT result = m_device->CreateTexture2D(&descriptor, 0, &staging);
 		if (SUCCEEDED(result))
 		{
 			m_context->CopyResource(staging, backBuffer);
 			D3D11_MAPPED_SUBRESOURCE mapped;
-			result = m_context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
+			if (m_offscreenBenchmark)
+			{
+				// No Present will submit this copy. Flush once, then bound the
+				// offscreen diagnostic wait without changing ordinary screenshots.
+				m_context->Flush();
+				result = detail::MapOffscreenReadback(
+					[&] { return m_context->Map(staging, 0, D3D11_MAP_READ,
+						D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped); },
+					[] { return GetTickCount64(); }, [] { Sleep(1); }, OffscreenWaitTimeoutMs);
+			}
+			else
+			{
+				result = m_context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
+			}
 			if (SUCCEEDED(result))
 			{
 				if (mapped.pData == 0 || mapped.RowPitch < requiredRowBytes)
@@ -3652,6 +4057,168 @@ private:
 		m_transformConstantsChanged = true;
 	}
 
+	HRESULT failOffscreenBenchmark(HRESULT result, const char *reason)
+	{
+		if (SUCCEEDED(m_offscreenResult))
+		{
+			m_offscreenResult = result;
+			MarkOffscreenBenchmarkFailed();
+			fprintf(stderr, "GGC_OFFSCREEN_BENCHMARK_FAIL reason=%s hresult=0x%08lx\n",
+				reason, static_cast<unsigned long>(result));
+		}
+		return m_offscreenResult;
+	}
+
+	HRESULT rejectOffscreenFrame(HRESULT result, const char *reason)
+	{
+		result = failOffscreenBenchmark(result, reason);
+		pollOffscreenFrames(false);
+		if (m_offscreenFramePending)
+		{
+			if (!m_offscreenCaptureRequested)
+				m_presentTiming.recordOffscreenCompletion(m_offscreenSubmitted + 1,
+					0, 0, m_offscreenFrequency, result, m_width, m_height);
+			m_offscreenFramePending = false;
+		}
+		return result;
+	}
+
+	HRESULT createOffscreenQueries()
+	{
+		detail::PresentTimingClockDriver clock;
+		m_offscreenFrequency = clock.cpuFrequency();
+		if (m_offscreenFrequency == 0 || clock.clock() == 0)
+			return E_FAIL;
+		const D3D11_QUERY_DESC descriptor = { D3D11_QUERY_EVENT, 0 };
+		for (unsigned int index = 0; index < OffscreenQueueCapacity; ++index)
+		{
+			const HRESULT result = m_device->CreateQuery(&descriptor, &m_offscreenFrames[index].query);
+			if (FAILED(result))
+				return result;
+		}
+		return S_OK;
+	}
+
+	HRESULT submitOffscreenFrame()
+	{
+		if (m_offscreenPending == OffscreenQueueCapacity)
+			return rejectOffscreenFrame(E_FAIL, "completion_queue_full");
+		const HRESULT deviceResult = m_device->GetDeviceRemovedReason();
+		if (FAILED(deviceResult))
+			return rejectOffscreenFrame(deviceResult, "submit_device");
+		const uint64_t submitQpc = detail::PresentTimingClockDriver().clock();
+		if (submitQpc == 0)
+			return rejectOffscreenFrame(E_FAIL, "submit_clock");
+
+		OffscreenFrame &frame = m_offscreenFrames[
+			(m_offscreenHead + m_offscreenPending) % OffscreenQueueCapacity];
+		frame.ordinal = ++m_offscreenSubmitted;
+		frame.submitQpc = submitQpc;
+		// An event query ends after the color/depth draws, resolve, and gamma.
+		// Flush submits the command buffer because DXGI Present is absent.
+		m_context->End(frame.query);
+		m_context->Flush();
+		++m_offscreenPending;
+		m_offscreenFramePending = false;
+		if (m_offscreenCaptureRequested && m_offscreenCapture.matches(frame.ordinal))
+			return captureOffscreenFrame();
+		return S_OK;
+	}
+
+	HRESULT captureOffscreenFrame()
+	{
+		const size_t rowPitch = static_cast<size_t>(m_width) * 4;
+		const size_t byteCount = rowPitch * m_height;
+		std::vector<unsigned char> pixels;
+		try
+		{
+			pixels.resize(byteCount);
+		}
+		catch (...)
+		{
+			return failOffscreenBenchmark(E_OUTOFMEMORY, "capture_allocation");
+		}
+		RenderFormat format = RENDER_FORMAT_UNKNOWN;
+		const RenderResult result = captureBackBufferPixels(pixels.data(), byteCount, rowPitch, &format, true);
+		if (result != RENDER_RESULT_OK)
+			return failOffscreenBenchmark(TranslateInjectedFault(result), "capture_readback");
+		if (format != RENDER_FORMAT_B8G8R8A8_UNORM)
+			return failOffscreenBenchmark(DXGI_ERROR_UNSUPPORTED, "capture_format");
+		if (!m_offscreenCapture.write(pixels.data(), m_width, m_height))
+			return failOffscreenBenchmark(E_FAIL, "capture_write");
+		m_offscreenCaptureWritten = true;
+		return S_OK;
+	}
+
+	HRESULT pollOffscreenFrames(bool drain)
+	{
+		const ULONGLONG startTick = m_offscreenPending != 0 &&
+			(drain || m_offscreenPending == OffscreenQueueCapacity) ? GetTickCount64() : 0;
+		while (m_offscreenPending != 0)
+		{
+			OffscreenFrame &frame = m_offscreenFrames[m_offscreenHead];
+			HRESULT result = m_offscreenResult;
+			uint64_t completionQpc = 0;
+			if (SUCCEEDED(result))
+			{
+				BOOL completed = FALSE;
+				result = m_context->GetData(frame.query, &completed, sizeof(completed),
+					D3D11_ASYNC_GETDATA_DONOTFLUSH);
+				if (result == S_FALSE)
+				{
+					if (!drain && m_offscreenPending < OffscreenQueueCapacity)
+						return S_OK;
+					if (GetTickCount64() - startTick < OffscreenWaitTimeoutMs)
+					{
+						Sleep(0);
+						continue;
+					}
+					result = HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+				}
+				else if (result == S_OK && completed)
+				{
+					// QPC marks when the owner observed GPU completion, which
+					// can be later than when the GPU reached the event.
+					completionQpc = detail::PresentTimingClockDriver().clock();
+					if (completionQpc < frame.submitQpc)
+						result = E_FAIL;
+				}
+				else if (SUCCEEDED(result))
+					result = E_FAIL;
+				if (FAILED(result))
+				{
+					const HRESULT removed = m_device->GetDeviceRemovedReason();
+					if (FAILED(removed))
+						result = removed;
+					failOffscreenBenchmark(result, "gpu_completion");
+				}
+			}
+#if defined(_WIN64)
+			if (BenchmarkFrames().active) BenchmarkFrames().completed(result == S_OK);
+#endif
+			if (!m_offscreenCaptureRequested)
+				m_presentTiming.recordOffscreenCompletion(frame.ordinal, frame.submitQpc,
+					completionQpc, m_offscreenFrequency, result, m_width, m_height);
+			m_offscreenHead = (m_offscreenHead + 1) % OffscreenQueueCapacity;
+			--m_offscreenPending;
+		}
+		return m_offscreenResult;
+	}
+
+	void releaseOffscreenQueries()
+	{
+		for (unsigned int index = 0; index < OffscreenQueueCapacity; ++index)
+		{
+			OffscreenFrame &frame = m_offscreenFrames[index];
+			if (frame.query != 0)
+				frame.query->Release();
+			frame = OffscreenFrame();
+		}
+		m_offscreenHead = m_offscreenPending = 0;
+		m_offscreenFrequency = 0;
+		m_offscreenFramePending = false;
+	}
+
 	detail::GpuTimingFrameInfo gpuTimingFrameInfo(bool gammaApplied) const
 	{
 		detail::GpuTimingFrameInfo info;
@@ -3753,6 +4320,9 @@ private:
 		m_context->PSSetConstantBuffers(0, 1, &emptyConstantBuffer);
 		// Presentation overwrote b0; identical bytes must rebind a fresh range.
 		m_transformConstantsValid = false;
+		m_transformConstantsForInstancing = false;
+		m_instancedReuseLayoutValid = false;
+		m_originalWorldAdmissionValid = false;
 		m_transformConstantsChanged = true;
 		m_context->VSSetShader(0, 0, 0);
 		m_context->PSSetShader(0, 0, 0);
@@ -3889,9 +4459,11 @@ private:
 		return true;
 	}
 
-	RenderResult refreshTransformConstantsForDraw()
+	RenderResult refreshTransformConstantsForDraw(bool instancedConstants = false)
 	{
-		if (!m_transformConstantsChanged)
+		instancedConstants = instancedConstants && useInstancedConstantDomain();
+		if (!m_transformConstantsChanged &&
+			m_transformConstantsForInstancing == instancedConstants)
 		{
 			return RENDER_RESULT_OK;
 		}
@@ -3899,14 +4471,10 @@ private:
 		{
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		}
-		// The cached state is deliberately byte storage to avoid imposing an
-		// alignment requirement on the member.  Copy it into a typed value before
-		// handing it back to the constant-packing routine.
-		LegacyLogicalState state;
-		memcpy(&state, m_cachedLegacyState, sizeof(state));
+		const LegacyLogicalState &state = m_cachedLegacyState;
 		const HRESULT result = updateTransformConstants(state,
 			m_cachedLegacyVertexLayoutFlags,
-			m_cachedLegacyTexturePresenceMask, m_boundCubeTextureMask);
+			m_cachedLegacyTexturePresenceMask, m_boundCubeTextureMask, instancedConstants);
 		if (FAILED(result))
 		{
 			return TranslateResult(result);
@@ -3924,9 +4492,7 @@ private:
 		LegacyVertexFormat vertexFormat, unsigned int texturePresenceMask,
 		unsigned int vertexLayoutFlags, ID3D11InputLayout *inputLayout)
 	{
-		memcpy(m_cachedLegacyState, &state, sizeof(state));
-		memcpy(m_cachedLegacyPipeline, &state.pipeline,
-			sizeof(state.pipeline));
+		memcpy(&m_cachedLegacyState, &state, sizeof(state));
 		m_cachedLegacyVertexFormat = vertexFormat;
 		m_cachedLegacyTexturePresenceMask = texturePresenceMask;
 		m_cachedLegacyCubeTextureMask = m_boundCubeTextureMask;
@@ -3934,16 +4500,24 @@ private:
 		m_cachedLegacyVertexLayoutFlags = vertexLayoutFlags;
 		m_cachedLegacyInputLayout = inputLayout;
 		m_cachedLegacyStateValid = true;
-		m_cachedLegacyPipelineValid = true;
+		m_blendPublicationControls = m_transformConstantsForInstancing ? 0 : m_ordinaryPackControls;
 	}
+
+	// Only a successful full bind publishes an ordinary pack for blend reuse.
+	// Zero fails the masked-exception guard, including on non-MSVC-x64 builds.
+	unsigned int m_ordinaryPackControls = 0;
+	unsigned int m_blendPublicationControls = 0;
 
 	void invalidatePipelineBindings()
 	{
+		m_transformConstantsOrdinaryRestorePending = false;
 		m_pipelineStateValid = false;
 		m_pipelineBound = false;
 		m_cachedLegacyStateValid = false;
-		m_cachedLegacyPipelineValid = false;
 		m_transformConstantsValid = false;
+		m_transformConstantsForInstancing = false;
+		m_instancedReuseLayoutValid = false;
+		m_originalWorldAdmissionValid = false;
 		m_transformConstantsChanged = true;
 #if defined(_MSC_VER) && defined(_M_X64)
 		m_worldNormalCache.invalidate();
@@ -4358,6 +4932,31 @@ private:
 	{
 		return result;
 	}
+		result = m_device->CreateVertexShader(g_LegacyRigidInstancedVS,
+			sizeof(g_LegacyRigidInstancedVS), 0, &m_instancedVertexShader);
+		if (SUCCEEDED(result))
+		{
+			D3D11_BUFFER_DESC instanceDescriptor = {};
+			instanceDescriptor.ByteWidth = 288 * RENDER_RIGID_INSTANCE_MAX;
+			instanceDescriptor.Usage = D3D11_USAGE_DYNAMIC;
+			instanceDescriptor.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+			instanceDescriptor.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+			result = m_device->CreateBuffer(&instanceDescriptor, 0, &m_instanceBuffer);
+		}
+		if (SUCCEEDED(result)) result = createRigidInstancedInputLayout(true, &m_instancedInputLayout);
+		if (SUCCEEDED(result)) result = createRigidInstancedInputLayout(false, &m_instancedInputLayout32);
+		if (FAILED(result))
+		{
+			// Instancing is optional on a healthy device. Release the partial
+			// capability without disabling the established ordinary pipeline.
+			if (m_instancedInputLayout32) { m_instancedInputLayout32->Release(); m_instancedInputLayout32 = 0; }
+			if (m_instancedInputLayout) { m_instancedInputLayout->Release(); m_instancedInputLayout = 0; }
+			if (m_instanceBuffer) { m_instanceBuffer->Release(); m_instanceBuffer = 0; }
+			if (m_instancedVertexShader) { m_instancedVertexShader->Release(); m_instancedVertexShader = 0; }
+			const HRESULT deviceResult = m_device->GetDeviceRemovedReason();
+			if (FAILED(deviceResult)) return deviceResult;
+			if (TranslateResult(result) == RENDER_RESULT_DEVICE_REMOVED) return result;
+		}
 	result = m_device->CreatePixelShader(g_LegacyTexturedFixed1PS,
 		sizeof(g_LegacyTexturedFixed1PS), 0, &m_texturedFixed1PixelShader);
 	if (FAILED(result))
@@ -4484,14 +5083,156 @@ private:
 		return S_OK;
 	}
 
+	bool tryReuseInstancedConstants(const LegacyLogicalState &state,
+		const LegacyVertexLayout &vertexLayout, unsigned int texturePresenceMask,
+		bool *originalWorldAdmitted = 0)
+	{
+		if (originalWorldAdmitted) *originalWorldAdmitted = false;
+#if defined(_MSC_VER) && defined(_M_X64)
+		// A successful physical publication, not the mathematical memo, certifies eligibility.
+		if (!m_instancedReuseLayoutValid || !m_transformConstantsValid ||
+			m_transformConstantsChanged ||
+			m_transformConstantsOrdinaryRestorePending || !m_pipelineStateValid ||
+			!m_pipelineBound || !m_cachedLegacyStateValid ||
+			m_cachedLegacyVertexFormat != RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1 ||
+			m_cachedLegacyInputLayout != m_instancedReuseInputLayout ||
+			!supportsRigidInstancing() || !EqualVertexLayouts(m_instancedReuseLayout, vertexLayout))
+			return false;
+		const unsigned int controls = detail::ReadNormalMatrixCacheControls() & ~0x3fU;
+		if ((controls & 0x1f80U) != 0x1f80U || controls != m_instancedPublicationControls)
+			return false;
+		const size_t worldOffset = offsetof(LegacyLogicalState, constants) +
+			offsetof(LegacyFixedFunctionConstants, world);
+		const size_t worldEnd = worldOffset + sizeof(state.constants.world);
+		const unsigned char *bytes = reinterpret_cast<const unsigned char *>(&state);
+		const unsigned char *cached = reinterpret_cast<const unsigned char *>(&m_cachedLegacyState);
+		// This includes every pipeline byte and any padding before the original world.
+		if (memcmp(cached, bytes, worldOffset) != 0) return false;
+		const bool sameWorld = memcmp(cached + worldOffset,
+			&state.constants.world, sizeof(state.constants.world)) == 0;
+		if (!sameWorld && !validateOriginalInstancedWorld(state.constants.world)) return false;
+		// Local proof permits the regular setter to handle changed live constants/masks.
+		if (originalWorldAdmitted) *originalWorldAdmitted = true;
+		if (!m_transformConstantsForInstancing ||
+			m_cachedLegacyTexturePresenceMask != texturePresenceMask ||
+			m_cachedLegacyCubeTextureMask != m_boundCubeTextureMask ||
+			m_cachedLegacySignedTextureMask != m_boundSignedTextureMask ||
+			memcmp(cached + worldEnd, bytes + worldEnd, sizeof(state) - worldEnd) != 0)
+			return false;
+		if (!sameWorld)
+			memcpy(&m_cachedLegacyState.constants.world, &state.constants.world, sizeof(state.constants.world));
+		return true;
+#else
+		(void)state; (void)vertexLayout; (void)texturePresenceMask;
+		return false;
+#endif
+	}
+
+	static bool useInstancedConstantDomain()
+	{
+#if defined(_MSC_VER) && defined(_M_X64)
+		return (detail::ReadNormalMatrixCacheControls() & 0x1f80U) == 0x1f80U;
+#else
+		return false;
+#endif
+	}
+
+	bool validateOriginalInstancedWorld(const RenderMatrix4 &world)
+	{
+#if defined(_MSC_VER) && defined(_M_X64)
+		const unsigned int rawControls = detail::ReadNormalMatrixCacheControls();
+		if ((rawControls & 0x1f80U) != 0x1f80U)
+		{
+			m_originalWorldAdmissionValid = false;
+			return false;
+		}
+		// All MXCSR control bits are keyed; bits0..5 are sticky status, not controls.
+		const unsigned int controls = rawControls & ~0x3fU;
+		if (m_originalWorldAdmissionValid &&
+			m_originalWorldAdmissionControls == controls &&
+			memcmp(m_originalWorldAdmissionValues, world.values, sizeof(world.values)) == 0)
+			return true;
+		m_originalWorldAdmissionValid = false;
+		if (!RigidInstancingWorldValid(world)) return false;
+		memcpy(m_originalWorldAdmissionValues, world.values, sizeof(world.values));
+		m_originalWorldAdmissionControls = controls;
+		m_originalWorldAdmissionValid = true;
+		return true;
+#else
+		(void)world;
+		m_originalWorldAdmissionValid = false;
+		return false;
+#endif
+	}
+
 	HRESULT updateTransformConstants(const LegacyLogicalState &state,
 		unsigned int vertexLayoutFlags, unsigned int texturePresenceMask,
-		unsigned int cubeTextureMask)
+		unsigned int cubeTextureMask, bool instancedConstants = false, const InstancedWorldAdmission *admission = 0)
+	{
+		// A later descriptor lookup can fail even after constants were uploaded.
+		// Partial refreshes and failed retries must not authorize blend reuse.
+		m_blendPublicationControls = 0;
+		bool originalWorldAdmitted = false;
+#if defined(_MSC_VER) && defined(_M_X64)
+		// A stack-local proof is consumed only for the same immutable owner-call argument.
+		// Re-read controls after layout/D3D calls; no ABI-preservation assumption.
+		if (instancedConstants && admission && admission->world == &state.constants.world)
+		{
+			const unsigned int controls = detail::ReadNormalMatrixCacheControls() & ~0x3fU;
+			originalWorldAdmitted = (controls & 0x1f80U) == 0x1f80U && controls == admission->controls;
+		}
+#endif
+		if (instancedConstants && (originalWorldAdmitted || useInstancedConstantDomain()))
+		{
+			if (!originalWorldAdmitted && !validateOriginalInstancedWorld(state.constants.world)) return E_INVALIDARG;
+			// RenderMatrix4 constructs identity. No full logical state copy.
+			const RenderMatrix4 canonicalWorld;
+			return updateTransformConstantsPacked(state, vertexLayoutFlags,
+				texturePresenceMask, cubeTextureMask, true, canonicalWorld);
+		}
+		if (instancedConstants) m_originalWorldAdmissionValid = false;
+		m_instancedReuseLayoutValid = false;
+		// Centralize effective ordinary publication, including an unmasked true request.
+		if (m_transformConstantsForInstancing)
+			m_transformConstantsOrdinaryRestorePending = true;
+		return updateTransformConstantsPacked(state, vertexLayoutFlags,
+			texturePresenceMask, cubeTextureMask, false, state.constants.world);
+	}
+
+	HRESULT updateTransformConstantsPacked(const LegacyLogicalState &state,
+		unsigned int vertexLayoutFlags, unsigned int texturePresenceMask,
+		unsigned int cubeTextureMask, bool instancedConstants, const RenderMatrix4 &world)
 	{
 		rts::frame_timing::Scope packingTiming(rts::frame_timing::RendererConstantPack);
 		LegacyTransformConstants shaderConstants;
+#if defined(_MSC_VER) && defined(_M_X64)
+		detail::NormalMatrixSubgroupCache::Entry pendingWorldNormal;
+		detail::NormalMatrixSubgroupCache::Entry pendingWorldViewNormal;
+		unsigned int normalControls = 0;
+#endif
+		if (instancedConstants)
+		{
+#if defined(_MSC_VER) && defined(_M_X64)
+			normalControls = detail::ReadNormalMatrixCacheControls();
+#endif
+			// These five globals are replaced by instance records in the admitted VS,
+			// and are unused by the admitted fixed-function PS. View stays live below.
+			for (unsigned int component = 0; component < 16; ++component)
+			{
+				shaderConstants.worldView[component] = world.values[component];
+				shaderConstants.worldViewProjection[component] = world.values[component];
+			}
+			for (unsigned int component = 0; component < 12; ++component)
+			{
+				const float value = component == 0 || component == 5 || component == 10 ? 1.0f : 0.0f;
+				shaderConstants.worldNormalMatrix[component] = value;
+				shaderConstants.worldViewNormalMatrix[component] = value;
+			}
+		}
+		else
+		{
 		RenderMatrix4 worldViewMatrix;
-		MultiplyMatrices(state.constants.world.values, state.constants.view.values,
+		MultiplyMatrices(world.values, state.constants.view.values,
 			worldViewMatrix.values);
 		for (unsigned int component = 0; component < 16; ++component)
 		{
@@ -4504,19 +5245,19 @@ private:
 		// multiplies by these matrices; it must not perform a cofactor/determinant
 		// calculation for every vertex.
 #if defined(_MSC_VER) && defined(_M_X64)
-		detail::NormalMatrixSubgroupCache::Entry pendingWorldNormal;
-		detail::NormalMatrixSubgroupCache::Entry pendingWorldViewNormal;
-		const unsigned int normalControls = detail::ReadNormalMatrixCacheControls();
-		m_worldNormalCache.stage(state.constants.world,
+		normalControls = detail::ReadNormalMatrixCacheControls();
+		m_ordinaryPackControls = normalControls & ~0x3fU;
+		m_worldNormalCache.stage(world,
 			shaderConstants.worldNormalMatrix, pendingWorldNormal, normalControls);
 		m_worldViewNormalCache.stage(worldViewMatrix,
 			shaderConstants.worldViewNormalMatrix, pendingWorldViewNormal, normalControls);
 #else
-		BuildLegacyInverseTransposeNormalMatrix(state.constants.world,
+		BuildLegacyInverseTransposeNormalMatrix(world,
 			shaderConstants.worldNormalMatrix);
 		BuildLegacyInverseTransposeNormalMatrix(worldViewMatrix,
 			shaderConstants.worldViewNormalMatrix);
 #endif
+		}
 		// The legacy shader has three distinct fog equations.  The scale-fragment
 		// variant deliberately sets the fixed-function fog color to black so that
 		// the visibility factor multiplies the fragment instead of blending it
@@ -4606,12 +5347,12 @@ private:
 				textureStage.bumpEnvironmentLuminanceOffset;
 			shaderConstants.textureBumpParameters1[stage][2] = 0.0f;
 			shaderConstants.textureBumpParameters1[stage][3] = 0.0f;
-			for (unsigned int component = 0; component < 16; ++component)
-			{
-				shaderConstants.textureTransforms[stage][component] =
-					state.constants.textureTransforms[stage].values[component];
-			}
 		}
+		static_assert(offsetof(RenderMatrix4, values) == 0 &&
+			sizeof(state.constants.textureTransforms) == sizeof(shaderConstants.textureTransforms),
+			"contiguous texture matrices");
+		memcpy(shaderConstants.textureTransforms, state.constants.textureTransforms,
+			sizeof(shaderConstants.textureTransforms));
 		const unsigned int textureFactor = state.pipeline.textureFactor;
 		shaderConstants.textureFactor[0] =
 			static_cast<float>((textureFactor >> 16) & 0xffU) / 255.0f;
@@ -4623,7 +5364,7 @@ private:
 			static_cast<float>((textureFactor >> 24) & 0xffU) / 255.0f;
 		for (unsigned int component = 0; component < 16; ++component)
 		{
-			shaderConstants.world[component] = state.constants.world.values[component];
+			shaderConstants.world[component] = world.values[component];
 			shaderConstants.view[component] = state.constants.view.values[component];
 		}
 		shaderConstants.materialDiffuse[0] = state.constants.material.diffuse.x;
@@ -4724,46 +5465,36 @@ private:
 			(static_cast<unsigned int>(state.pipeline.emissiveMaterialSource) << 4);
 		shaderConstants.programParameters[3] =
 			static_cast<unsigned int>(state.pipeline.specularMaterialSource);
-		for (unsigned int constant = 0;
-			constant < LEGACY_VERTEX_CONSTANT_COUNT; ++constant)
-		{
-			const RenderFloat4 &source =
-				state.constants.vertexShaderConstants[constant];
-			shaderConstants.vertexShaderConstants[constant][0] = source.x;
-			shaderConstants.vertexShaderConstants[constant][1] = source.y;
-			shaderConstants.vertexShaderConstants[constant][2] = source.z;
-			shaderConstants.vertexShaderConstants[constant][3] = source.w;
-		}
-		for (unsigned int constant = 0;
-			constant < LEGACY_PIXEL_CONSTANT_COUNT; ++constant)
-		{
-			const RenderFloat4 &source =
-				state.constants.pixelShaderConstants[constant];
-			shaderConstants.pixelShaderConstants[constant][0] = source.x;
-			shaderConstants.pixelShaderConstants[constant][1] = source.y;
-			shaderConstants.pixelShaderConstants[constant][2] = source.z;
-			shaderConstants.pixelShaderConstants[constant][3] = source.w;
-		}
-		for (unsigned int plane = 0; plane < LEGACY_CLIP_PLANE_COUNT; ++plane)
-		{
-			const RenderFloat4 &source = state.constants.clipPlanes[plane];
-			shaderConstants.clipPlanes[plane][0] = source.x;
-			shaderConstants.clipPlanes[plane][1] = source.y;
-			shaderConstants.clipPlanes[plane][2] = source.z;
-			shaderConstants.clipPlanes[plane][3] = source.w;
-		}
+		// Preserve the full float representations, including signed zero and NaN payloads.
+		static_assert(sizeof(RenderFloat4) == 4 * sizeof(float) &&
+			offsetof(RenderFloat4, x) == 0 && offsetof(RenderFloat4, y) == sizeof(float) &&
+			offsetof(RenderFloat4, z) == 2 * sizeof(float) && offsetof(RenderFloat4, w) == 3 * sizeof(float) &&
+			sizeof(state.constants.vertexShaderConstants) == sizeof(shaderConstants.vertexShaderConstants) &&
+			sizeof(state.constants.pixelShaderConstants) == sizeof(shaderConstants.pixelShaderConstants) &&
+			sizeof(state.constants.clipPlanes) == sizeof(shaderConstants.clipPlanes), "packed float4 arrays");
+		memcpy(shaderConstants.vertexShaderConstants, state.constants.vertexShaderConstants,
+			sizeof(shaderConstants.vertexShaderConstants));
+		memcpy(shaderConstants.pixelShaderConstants, state.constants.pixelShaderConstants,
+			sizeof(shaderConstants.pixelShaderConstants));
+		memcpy(shaderConstants.clipPlanes, state.constants.clipPlanes, sizeof(shaderConstants.clipPlanes));
 		shaderConstants.clipPlaneParameters[0] =
 			state.pipeline.clipPlaneEnableMask;
 		shaderConstants.clipPlaneParameters[1] = 0;
 		shaderConstants.clipPlaneParameters[2] = 0;
 		shaderConstants.clipPlaneParameters[3] = 0;
-		if (m_transformConstantsValid && memcmp(&m_lastTransformConstants,
+		if (m_transformConstantsValid &&
+			m_transformConstantsForInstancing == instancedConstants && memcmp(&m_lastTransformConstants,
 			&shaderConstants, sizeof(shaderConstants)) == 0)
 		{
 			m_transformConstantsChanged = false;
+			if (!instancedConstants) m_transformConstantsOrdinaryRestorePending = false;
 #if defined(_MSC_VER) && defined(_M_X64)
+			if (instancedConstants) m_instancedPublicationControls = normalControls & ~0x3fU;
+			else
+			{
 			m_worldNormalCache.commit(pendingWorldNormal);
 			m_worldViewNormalCache.commit(pendingWorldViewNormal);
+			}
 #endif
 			return S_OK;
 		}
@@ -4784,6 +5515,9 @@ private:
 		if (FAILED(result))
 		{
 			m_transformConstantsValid = false;
+		m_transformConstantsForInstancing = false;
+		m_instancedReuseLayoutValid = false;
+		m_originalWorldAdmissionValid = false;
 			m_transformConstantsChanged = true;
 			return result;
 		}
@@ -4791,6 +5525,9 @@ private:
 		{
 			m_context->Unmap(constantBuffer, 0);
 			m_transformConstantsValid = false;
+		m_transformConstantsForInstancing = false;
+		m_instancedReuseLayoutValid = false;
+		m_originalWorldAdmissionValid = false;
 			m_transformConstantsChanged = true;
 			return E_FAIL;
 		}
@@ -4812,6 +5549,9 @@ private:
 				// The published slice cannot be reused with NO_OVERWRITE on retry.
 				m_transformArenaPolicy.reset();
 				m_transformConstantsValid = false;
+		m_transformConstantsForInstancing = false;
+		m_instancedReuseLayoutValid = false;
+		m_originalWorldAdmissionValid = false;
 				m_transformConstantsChanged = true;
 				return E_FAIL;
 			}
@@ -4822,11 +5562,17 @@ private:
 			m_context->PSSetConstantBuffers(0, 1, &constantBuffer);
 		}
 		m_lastTransformConstants = shaderConstants;
+		m_transformConstantsForInstancing = instancedConstants;
+		if (!instancedConstants) m_transformConstantsOrdinaryRestorePending = false;
 		m_transformConstantsValid = true;
 		m_transformConstantsChanged = true;
 #if defined(_MSC_VER) && defined(_M_X64)
+		if (instancedConstants) m_instancedPublicationControls = normalControls & ~0x3fU;
+		else
+		{
 		m_worldNormalCache.commit(pendingWorldNormal);
 		m_worldViewNormalCache.commit(pendingWorldViewNormal);
+		}
 #endif
 		return S_OK;
 	}
@@ -5033,13 +5779,30 @@ private:
 
 	HRESULT createBackBufferTargets(unsigned int width, unsigned int height)
 	{
-		if (m_swapChain == 0 || width == 0 || height == 0)
+		if ((!m_offscreenBenchmark && m_swapChain == 0) || width == 0 || height == 0)
 		{
 			return E_INVALIDARG;
 		}
 		ID3D11Texture2D *backBuffer = 0;
-		HRESULT result = m_swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D),
-			reinterpret_cast<void **>(&backBuffer));
+		HRESULT result;
+		if (m_offscreenBenchmark)
+		{
+			D3D11_TEXTURE2D_DESC descriptor = {};
+			descriptor.Width = width;
+			descriptor.Height = height;
+			descriptor.MipLevels = 1;
+			descriptor.ArraySize = 1;
+			descriptor.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+			descriptor.SampleDesc.Count = 1;
+			descriptor.Usage = D3D11_USAGE_DEFAULT;
+			descriptor.BindFlags = D3D11_BIND_RENDER_TARGET;
+			result = m_device->CreateTexture2D(&descriptor, 0, &backBuffer);
+		}
+		else
+		{
+			result = m_swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D),
+				reinterpret_cast<void **>(&backBuffer));
+		}
 		if (SUCCEEDED(result))
 		{
 			result = m_device->CreateRenderTargetView(backBuffer, 0,
@@ -5083,7 +5846,8 @@ private:
 			requestedMultisampleCount = 1;
 		}
 		for (unsigned int sampleCount = requestedMultisampleCount;
-			SUCCEEDED(result) && sampleCount >= 2; sampleCount /= 2)
+			SUCCEEDED(result) && sampleCount >= 2;
+			sampleCount = m_offscreenBenchmark ? 0 : sampleCount / 2)
 		{
 			UINT colorQualityLevels = 0;
 			UINT depthQualityLevels = 0;
@@ -5167,7 +5931,12 @@ private:
 				result = deviceResult;
 				break;
 			}
+			if (m_offscreenBenchmark)
+				result = multisampleResult;
 		}
+		if (m_offscreenBenchmark && SUCCEEDED(result) &&
+			m_multisampleCount != requestedMultisampleCount)
+			result = DXGI_ERROR_UNSUPPORTED;
 		if (FAILED(result))
 		{
 			releaseBackBufferTargets();
@@ -5589,46 +6358,36 @@ private:
 		return S_OK;
 	}
 
-	HRESULT findOrCreateInputLayout(const LegacyVertexLayout &descriptor,
-		ID3D11InputLayout **layout, unsigned int *layoutFlags)
+	static LegacyVertexLayout rigidVertexLayout(bool hasDiffuse = true)
 	{
-		if (layout == 0 || layoutFlags == 0 || descriptor.stride == 0 ||
-			descriptor.elementCount == 0 ||
-			descriptor.elementCount > LegacyVertexLayout::MAX_ELEMENT_COUNT)
+		LegacyVertexLayout descriptor;
+		descriptor.stride = 36; descriptor.elementCount = 4;
+		const LegacyVertexSemantic semantics[] = { RENDER_VERTEX_SEMANTIC_POSITION,
+			RENDER_VERTEX_SEMANTIC_NORMAL, RENDER_VERTEX_SEMANTIC_DIFFUSE,
+			RENDER_VERTEX_SEMANTIC_TEXTURE_COORDINATE };
+		const LegacyVertexDataFormat formats[] = { RENDER_VERTEX_DATA_FLOAT3,
+			RENDER_VERTEX_DATA_FLOAT3, RENDER_VERTEX_DATA_COLOR_BGRA8, RENDER_VERTEX_DATA_FLOAT2 };
+		const unsigned int offsets[] = { 0, 12, 24, 28 };
+		for (unsigned int i = 0; i < 4; ++i)
 		{
-			return E_INVALIDARG;
+			descriptor.elements[i].semantic = semantics[i];
+			descriptor.elements[i].format = formats[i];
+			descriptor.elements[i].byteOffset = offsets[i];
 		}
-		// The cache is ordered by insertion, not recent use. The last matching
-		// index avoids a linear scan for repeated layouts, but always rechecks
-		// the complete descriptor before using the current native entry.
-		if (m_lastInputLayoutIndex < m_inputLayouts.size() &&
-			EqualVertexLayouts(m_inputLayouts[m_lastInputLayoutIndex].descriptor,
-				descriptor))
+		if (!hasDiffuse)
 		{
-			InputLayoutEntry &entry = m_inputLayouts[m_lastInputLayoutIndex];
-			entry.lastUsedSerial = nextStateUseSerial();
-			*layout = entry.layout;
-			*layoutFlags = entry.layoutFlags;
-			return S_OK;
+			descriptor.stride = 32; descriptor.elementCount = 3;
+			descriptor.elements[2] = descriptor.elements[3];
+			descriptor.elements[2].byteOffset = 24;
+			descriptor.elements[3] = LegacyVertexElement();
 		}
-		for (unsigned int cached = 0; cached < m_inputLayouts.size(); ++cached)
-		{
-			if (EqualVertexLayouts(m_inputLayouts[cached].descriptor, descriptor))
-			{
-				m_inputLayouts[cached].lastUsedSerial = nextStateUseSerial();
-				m_lastInputLayoutIndex = cached;
-				*layout = m_inputLayouts[cached].layout;
-				*layoutFlags = m_inputLayouts[cached].layoutFlags;
-				return S_OK;
-			}
-		}
-		if (!evictInputLayout())
-		{
-			return E_OUTOFMEMORY;
-		}
+		return descriptor;
+	}
+
+	static HRESULT buildNativeInputElements(const LegacyVertexLayout &descriptor,
+		D3D11_INPUT_ELEMENT_DESC *nativeElements, unsigned int &nativeElementCount)
+	{
 		const bool weightedVertexInput = HasBlendVertexSemantics(descriptor);
-		D3D11_INPUT_ELEMENT_DESC nativeElements[
-			LegacyVertexLayout::MAX_ELEMENT_COUNT + LEGACY_TEXTURE_STAGE_COUNT + 6];
 		bool hasPosition = false;
 		bool hasNormal = false;
 		bool hasDiffuse = false;
@@ -5749,7 +6508,7 @@ private:
 		{
 			return E_INVALIDARG;
 		}
-		unsigned int nativeElementCount = descriptor.elementCount;
+		nativeElementCount = descriptor.elementCount;
 		if (!hasNormal)
 		{
 			if (!FitsVertexStride(descriptor, positionOffset, 3U * sizeof(float)))
@@ -5871,6 +6630,71 @@ private:
 				element.InstanceDataStepRate = 0;
 			}
 		}
+		return S_OK;
+	}
+
+	HRESULT createRigidInstancedInputLayout(bool hasDiffuse, ID3D11InputLayout **layout)
+	{
+		D3D11_INPUT_ELEMENT_DESC elements[
+			LegacyVertexLayout::MAX_ELEMENT_COUNT + LEGACY_TEXTURE_STAGE_COUNT + 24];
+		unsigned int count = 0;
+		const HRESULT result = buildNativeInputElements(rigidVertexLayout(hasDiffuse), elements, count);
+		if (FAILED(result)) return result;
+		for (unsigned int row = 0; row < 18; ++row)
+		{
+			D3D11_INPUT_ELEMENT_DESC &e = elements[count + row];
+			e.SemanticName = "INSTANCE"; e.SemanticIndex = row;
+			e.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+			e.InputSlot = 1; e.AlignedByteOffset = row * 16;
+			e.InputSlotClass = D3D11_INPUT_PER_INSTANCE_DATA; e.InstanceDataStepRate = 1;
+		}
+		return m_device->CreateInputLayout(elements, count + 18,
+			g_LegacyRigidInstancedVS, sizeof(g_LegacyRigidInstancedVS), layout);
+	}
+
+	HRESULT findOrCreateInputLayout(const LegacyVertexLayout &descriptor,
+		ID3D11InputLayout **layout, unsigned int *layoutFlags)
+	{
+		if (layout == 0 || layoutFlags == 0 || descriptor.stride == 0 ||
+			descriptor.elementCount == 0 ||
+			descriptor.elementCount > LegacyVertexLayout::MAX_ELEMENT_COUNT)
+		{
+			return E_INVALIDARG;
+		}
+		// The cache is ordered by insertion, not recent use. The last matching
+		// index avoids a linear scan for repeated layouts, but always rechecks
+		// the complete descriptor before using the current native entry.
+		if (m_lastInputLayoutIndex < m_inputLayouts.size() &&
+			EqualVertexLayouts(m_inputLayouts[m_lastInputLayoutIndex].descriptor,
+				descriptor))
+		{
+			InputLayoutEntry &entry = m_inputLayouts[m_lastInputLayoutIndex];
+			entry.lastUsedSerial = nextStateUseSerial();
+			*layout = entry.layout;
+			*layoutFlags = entry.layoutFlags;
+			return S_OK;
+		}
+		for (unsigned int cached = 0; cached < m_inputLayouts.size(); ++cached)
+		{
+			if (EqualVertexLayouts(m_inputLayouts[cached].descriptor, descriptor))
+			{
+				m_inputLayouts[cached].lastUsedSerial = nextStateUseSerial();
+				m_lastInputLayoutIndex = cached;
+				*layout = m_inputLayouts[cached].layout;
+				*layoutFlags = m_inputLayouts[cached].layoutFlags;
+				return S_OK;
+			}
+		}
+		if (!evictInputLayout())
+		{
+			return E_OUTOFMEMORY;
+		}
+		const bool weightedVertexInput = HasBlendVertexSemantics(descriptor);
+		D3D11_INPUT_ELEMENT_DESC nativeElements[
+			LegacyVertexLayout::MAX_ELEMENT_COUNT + LEGACY_TEXTURE_STAGE_COUNT + 24];
+		unsigned int nativeElementCount = 0;
+		const HRESULT elementsResult = buildNativeInputElements(descriptor, nativeElements, nativeElementCount);
+		if (FAILED(elementsResult)) return elementsResult;
 		InputLayoutEntry entry;
 		entry.descriptor = descriptor;
 		entry.layout = 0;
@@ -5955,6 +6779,38 @@ private:
 		return result;
 	}
 
+	HRESULT verifyOffscreenHardware()
+	{
+		IDXGIDevice *dxgiDevice = 0;
+		IDXGIAdapter *adapter = 0;
+		IDXGIAdapter1 *adapter1 = 0;
+		HRESULT result = m_device->QueryInterface(__uuidof(IDXGIDevice),
+			reinterpret_cast<void **>(&dxgiDevice));
+		if (SUCCEEDED(result))
+			result = dxgiDevice->GetAdapter(&adapter);
+		if (SUCCEEDED(result))
+			result = adapter->QueryInterface(__uuidof(IDXGIAdapter1),
+				reinterpret_cast<void **>(&adapter1));
+		DXGI_ADAPTER_DESC1 descriptor = {};
+		if (SUCCEEDED(result))
+			result = adapter1->GetDesc1(&descriptor);
+		if (adapter1 != 0)
+			adapter1->Release();
+		if (adapter != 0)
+			adapter->Release();
+		if (dxgiDevice != 0)
+			dxgiDevice->Release();
+		if (FAILED(result))
+			return result;
+		if ((descriptor.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0)
+			return DXGI_ERROR_UNSUPPORTED;
+		fprintf(stderr, "GGC_OFFSCREEN_BENCHMARK_ADAPTER vendor=0x%04x device=0x%04x luid=%08lx:%08lx\n",
+			descriptor.VendorId, descriptor.DeviceId,
+			static_cast<unsigned long>(descriptor.AdapterLuid.HighPart),
+			static_cast<unsigned long>(descriptor.AdapterLuid.LowPart));
+		return S_OK;
+	}
+
 	HRESULT createNativeDevice(const RenderDeviceParameters &parameters)
 	{
 		UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
@@ -5994,7 +6850,7 @@ private:
 		// diagnostics must never make the retail renderer fail to initialize when
 		// that component is absent; retry the same adapter without the flag only
 		// for the documented missing-component result.
-		if (FAILED(result) && parameters.enableDebugLayer &&
+		if (!m_offscreenBenchmark && FAILED(result) && parameters.enableDebugLayer &&
 			result == DXGI_ERROR_SDK_COMPONENT_MISSING)
 		{
 			flags &= ~static_cast<UINT>(D3D11_CREATE_DEVICE_DEBUG);
@@ -6007,7 +6863,7 @@ private:
 		{
 			selectedAdapter->Release();
 		}
-		if (FAILED(result) && parameters.adapterIndex == UINT_MAX &&
+		if (!m_offscreenBenchmark && FAILED(result) && parameters.adapterIndex == UINT_MAX &&
 			parameters.allowSoftwareFallback)
 		{
 			result = D3D11CreateDevice(0, D3D_DRIVER_TYPE_WARP, 0,
@@ -6023,6 +6879,8 @@ private:
 					&obtainedLevel, &m_context);
 			}
 		}
+		if (SUCCEEDED(result) && m_offscreenBenchmark)
+			result = verifyOffscreenHardware();
 		if (SUCCEEDED(result) && obtainedLevel != D3D_FEATURE_LEVEL_11_0)
 		{
 			releaseDeviceObjects();
@@ -6187,6 +7045,9 @@ private:
 		}
 		m_transformArenaPolicy.reset();
 		m_transformConstantsValid = false;
+		m_transformConstantsForInstancing = false;
+		m_instancedReuseLayoutValid = false;
+		m_originalWorldAdmissionValid = false;
 		if (m_presentationSampler != 0)
 		{
 			m_presentationSampler->Release();
@@ -6272,6 +7133,10 @@ private:
 			m_texturedVertexShader->Release();
 			m_texturedVertexShader = 0;
 		}
+		if (m_instancedInputLayout32) { m_instancedInputLayout32->Release(); m_instancedInputLayout32 = 0; }
+		if (m_instancedInputLayout) { m_instancedInputLayout->Release(); m_instancedInputLayout = 0; }
+		if (m_instanceBuffer) { m_instanceBuffer->Release(); m_instanceBuffer = 0; }
+		if (m_instancedVertexShader) { m_instancedVertexShader->Release(); m_instancedVertexShader = 0; }
 		if (m_texturedUnweightedVertexShader != 0)
 		{
 			m_texturedUnweightedVertexShader->Release();
@@ -6330,6 +7195,7 @@ private:
 
 	void releaseImmediateContext()
 	{
+		releaseOffscreenQueries();
 		if (m_context1 != 0)
 		{
 			m_context1->Release();
@@ -6369,6 +7235,16 @@ private:
 	ID3D11Debug *m_debugLayer;
 	bool m_debugLayerActive;
 	IDXGISwapChain1 *m_swapChain;
+	bool m_offscreenBenchmark;
+	bool m_offscreenCaptureRequested;
+	bool m_offscreenCaptureWritten;
+	bool m_offscreenFramePending;
+	HRESULT m_offscreenResult;
+	OffscreenFrame m_offscreenFrames[OffscreenQueueCapacity];
+	unsigned int m_offscreenHead, m_offscreenPending;
+	uint64_t m_offscreenFrequency;
+	uint64_t m_offscreenSubmitted;
+	detail::OffscreenBenchmarkCapture m_offscreenCapture;
 	ID3D11RenderTargetView *m_renderTarget;
 	ID3D11Resource *m_renderTargetResource;
 	ID3D11Texture2D *m_multisampleColorTexture;
@@ -6391,6 +7267,10 @@ private:
 	ID3D11InputLayout *m_positionColorLayout;
 	ID3D11VertexShader *m_texturedVertexShader;
 	ID3D11VertexShader *m_texturedUnweightedVertexShader;
+	ID3D11VertexShader *m_instancedVertexShader;
+	ID3D11Buffer *m_instanceBuffer;
+	ID3D11InputLayout *m_instancedInputLayout;
+	ID3D11InputLayout *m_instancedInputLayout32;
 	ID3D11PixelShader *m_texturedPixelShader;
 	ID3D11PixelShader *m_texturedFixed1PixelShader;
 	ID3D11PixelShader *m_texturedFixed2PixelShader;
@@ -6455,10 +7335,12 @@ private:
 	ID3D11PixelShader *m_boundPixelShader;
 	ID3D11SamplerState *m_boundSamplerStates[LEGACY_TEXTURE_STAGE_COUNT];
 	bool m_pipelineHasTextures;
-	unsigned char m_cachedLegacyState[sizeof(LegacyLogicalState)];
+	// All publications own one complete object representation. Partial updates
+	// may change constants only, so the pipeline shares this validity bit.
+	static_assert(std::is_trivially_copyable<LegacyLogicalState>::value &&
+		std::is_standard_layout<LegacyLogicalState>::value, "legacy snapshot layout");
+	LegacyLogicalState m_cachedLegacyState;
 	bool m_cachedLegacyStateValid;
-	unsigned char m_cachedLegacyPipeline[sizeof(LegacyPipelineState)];
-	bool m_cachedLegacyPipelineValid;
 	LegacyVertexFormat m_cachedLegacyVertexFormat;
 	unsigned int m_cachedLegacyTexturePresenceMask;
 	unsigned int m_cachedLegacyCubeTextureMask;
@@ -6471,6 +7353,15 @@ private:
 	detail::NormalMatrixSubgroupCache m_worldViewNormalCache;
 #endif
 	bool m_transformConstantsValid;
+	bool m_transformConstantsForInstancing;
+	bool m_transformConstantsOrdinaryRestorePending;
+	bool m_originalWorldAdmissionValid;
+	unsigned int m_originalWorldAdmissionControls;
+	float m_originalWorldAdmissionValues[16];
+	bool m_instancedReuseLayoutValid;
+	unsigned int m_instancedPublicationControls;
+	ID3D11InputLayout *m_instancedReuseInputLayout;
+	LegacyVertexLayout m_instancedReuseLayout;
 	bool m_transformConstantsChanged;
 	bool m_hasInputLayoutOverride;
 	ID3D11InputLayout *m_inputLayoutOverride;

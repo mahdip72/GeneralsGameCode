@@ -28,6 +28,8 @@
 //////////////////////////////////////////////////////////////////////////////
 
 #include "debug.h"
+#include "Renderer/OffscreenBenchmark.h"
+#include <stdio.h>
 #include "internal.h"
 #include "internal_except.h"
 #include "internal_io.h"
@@ -38,6 +40,16 @@
 #if defined(_MSC_VER) && _MSC_VER >= 1300
 #include <intrin.h>
 #endif
+
+static void AbortOffscreenDebugDialog()
+{
+  if (rts::render::IsOffscreenBenchmarkRequested())
+  {
+    fputs("GGC_OFFSCREEN_BENCHMARK_FAIL reason=legacy_debug_dialog\n", stderr);
+    fflush(stderr);
+    ExitProcess(2);
+  }
+}
 
 // a little dummy variable that makes the linker actually include
 // us...
@@ -413,6 +425,7 @@ bool Debug::AssertDone()
       /// @todo replace MessageBox with custom dialog w/ 4 options: abort, skip 1, skip all, break
 
       // now display message, wait for user input
+      AbortOffscreenDebugDialog();
       int result=MessageBox(nullptr,help,"Assertion failed",
                             MB_ABORTRETRYIGNORE|MB_ICONSTOP|MB_TASKMODAL|MB_SETFOREGROUND);
       switch(result)
@@ -689,6 +702,7 @@ bool Debug::CrashDone(bool die)
         /// @todo replace MessageBox with custom dialog w/ 4 options: abort, skip 1, skip all, break
 
         // now display message, wait for user input
+        AbortOffscreenDebugDialog();
         int result=MessageBox(nullptr,help,"Crash hit",
                               MB_ABORTRETRYIGNORE|MB_ICONSTOP|MB_TASKMODAL|MB_SETFOREGROUND);
         switch(result)
@@ -749,6 +763,7 @@ bool Debug::CrashDone(bool die)
     else
 #endif
     {
+      AbortOffscreenDebugDialog();
       MessageBox(nullptr,help,"Game crash",
                           MB_OK|MB_ICONSTOP|MB_TASKMODAL|MB_SETFOREGROUND);
       curFrameEntry=nullptr;

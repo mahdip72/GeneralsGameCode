@@ -861,6 +861,15 @@ void DynamicVBAccessClass::Allocate_DX8_Dynamic_Buffer()
 	VertexBufferOffset = g_dynamicVertexBufferOffset;
 }
 
+bool DynamicVBAccessClass::Can_Append_Sorted_Vertices(unsigned int count)
+{
+	return rts::render::IsNativeW3DBufferOwnerThread() && count != 0 &&
+		!g_dynamicSortingVertexArrayInUse && g_dynamicSortingVertexArray != nullptr &&
+		g_dynamicSortingVertexArrayOffset <= g_dynamicSortingVertexArraySize &&
+		count <= static_cast<unsigned int>(g_dynamicSortingVertexArraySize -
+			g_dynamicSortingVertexArrayOffset);
+}
+
 void DynamicVBAccessClass::Allocate_Sorting_Dynamic_Buffer()
 {
 	WWMEMLOG(MEM_RENDERER);
@@ -1727,10 +1736,21 @@ RenderResult Reset_Native_W3D_Buffer_Allocators(bool frameChanged)
 	if (g_dynamicVertexBufferInUse || g_dynamicSortingVertexArrayInUse ||
 		g_dynamicIndexBufferInUse || g_dynamicSortingIndexArrayInUse)
 		return RENDER_RESULT_INVALID_ARGUMENT;
-	if ((g_dynamicVertexBuffer != nullptr &&
-			!g_dynamicVertexBuffer->Is_Valid()) ||
-		(g_dynamicIndexBuffer != nullptr && !g_dynamicIndexBuffer->Is_Valid()))
+	const bool failedVertex = g_dynamicVertexBuffer && !g_dynamicVertexBuffer->Is_Valid();
+	const bool failedIndex = g_dynamicIndexBuffer && !g_dynamicIndexBuffer->Is_Valid();
+	if (failedVertex || failedIndex)
+	{
+		// Report the failure even at a frame boundary. Retire only unusable
+		// pools so the next frame can allocate fresh storage at offset zero.
+		if (frameChanged)
+		{
+			if (failedVertex)
+				REF_PTR_RELEASE(g_dynamicVertexBuffer);
+			if (failedIndex)
+				REF_PTR_RELEASE(g_dynamicIndexBuffer);
+		}
 		return RENDER_RESULT_FAILED;
+	}
 	DynamicVBAccessClass::_Reset(frameChanged);
 	DynamicIBAccessClass::_Reset(frameChanged);
 	return RENDER_RESULT_OK;

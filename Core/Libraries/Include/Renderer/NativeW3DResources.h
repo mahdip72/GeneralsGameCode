@@ -74,6 +74,17 @@ enum NativeW3DContentAuthority
 	NATIVE_W3D_CONTENT_GPU_RENDER_TARGET
 };
 
+// Binding metadata says nothing about the initialized byte range. The draw
+// must still acquire its exact range from the current attachment.
+struct NativeW3DBufferBinding
+{
+	NativeW3DBufferBinding() : binding(0), stride(0), authorityFailure(false) {}
+
+	unsigned int binding;
+	unsigned int stride;
+	bool authorityFailure;
+};
+
 struct NativeW3DBufferDescription
 {
 	NativeW3DBufferDescription();
@@ -226,6 +237,11 @@ public:
 	// Explicit recovery advances the buffer epoch, then restores only static
 	// ranges backed by an authoritative CPU image.
 	RenderResult RestoreStaticBuffersAfterRecovery();
+	RenderResult ValidateTextureRefresh(GpuHandle handle,
+		const TextureDescriptor &descriptor,
+		const TextureSubresourceData *subresources,
+		unsigned int subresourceCount) const;
+	RenderResult ValidateTextureCopy(GpuHandle handle) const;
 	RenderResult RefreshTexture(GpuHandle handle,
 		const TextureDescriptor &descriptor,
 		const TextureSubresourceData *subresources,
@@ -265,6 +281,9 @@ public:
 	bool RetireTexture(NativeW3DTextureHandle handle);
 	bool IsOwnerThread() const;
 	bool IsValid(GpuHandle handle) const;
+	// A live slot may have failed content. Report this separately so the
+	// buffer owner can latch it without changing command binding semantics.
+	bool QueryBufferBinding(GpuHandle handle, NativeW3DBufferBinding &binding) const;
 	// A resource handle can remain structurally live after an asynchronous
 	// upload failure.  This predicate distinguishes that failed authority from
 	// an intentionally range-authoritative dynamic buffer.
@@ -325,6 +344,8 @@ private:
 		NativeW3DTextureCleanupTicket **ticket);
 	RenderResult AcquireTextureCleanupTicket(NativeW3DTextureHandle handle,
 		bool retireOnRelease, NativeW3DTextureCleanupTicket **ticket);
+	static bool IsCleanupOwnerThread(const NativeW3DTextureCleanupTicket *ticket);
+	static bool IsCleanupOwnerThread(const NativeW3DBufferCleanupTicket *ticket);
 	static bool AddTextureTicketReference(NativeW3DTextureCleanupTicket *ticket);
 	static RenderResult ReleaseTextureCleanupTicket(
 		NativeW3DTextureCleanupTicket *ticket);

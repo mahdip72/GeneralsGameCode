@@ -5,6 +5,11 @@
 #include <cstdio>
 #include <cstring>
 
+#if defined(_WIN64)
+#include "OffscreenLaunch.h"
+#include <cstdlib>
+#endif
+
 typedef int Int;
 
 struct ParserExit
@@ -195,6 +200,84 @@ bool TestLauncherArgumentCapacityContract()
     return ok;
 }
 
+#if defined(_WIN64)
+bool TestOffscreenLauncher()
+{
+    using namespace offscreen_launcher;
+    bool ok = true;
+    const std::string target = "generalszh-check.exe";
+    const std::string defaults = " -simulationMode parallel -workerPolicy auto";
+    const std::string line = "RUN = . " + target + defaults + "\n";
+    std::wstring command;
+    ok &= Expect(!BuildCommand("", target, "-win", command) &&
+        !BuildCommand("RUN = .\n", target, "-win", command) &&
+        !BuildCommand("RUN = . other.exe" + defaults + "\n", target, "-win", command) &&
+        !BuildCommand("RUN = . " + target + "\n", target, "-win", command) &&
+        !BuildCommand(line + "RUN2 = . other.exe\n", target, "-win", command) &&
+        !BuildCommand(line + line, target, "-win", command) &&
+        !BuildCommand(line + '\0', target, "-win", command),
+        "only the complete generated RUN and defaults may select a child");
+
+    const std::string tokens = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19";
+    const std::string limit(254 - defaults.size(), 'x');
+    ok &= Expect(BuildCommand(line, target, tokens, command) &&
+        !BuildCommand(line, target, tokens + " 20", command) &&
+        BuildCommand(line, target, limit, command) &&
+        !BuildCommand(line, target, limit + "x", command) &&
+        !BuildCommand(line, target, " -win\rignored", command) &&
+        !BuildCommand(line, target, " GrabPatches", command),
+        "argument overflow, control characters and patch requests must fail closed");
+
+    std::wstring config = L"X:\\Game Folder\\launcher.exe", directory, game;
+    ok &= Expect(ResolvePaths(config, target, directory, game) &&
+        config == L"X:\\Game Folder\\launcher.lcf" && directory == L"X:\\Game Folder\\" &&
+        game == L"X:\\Game Folder\\generalszh-check.exe", "paths must be launcher-relative");
+    config = L"X:\\" + std::wstring(MAX_PATH - 17, L'x') + L"\\launcher.exe";
+    ok &= Expect(!ResolvePaths(config, target, directory, game),
+        "a fitting launcher path cannot excuse a truncated child path");
+
+    config = L"X:\\Bad\xd800\\launcher.exe";
+    ok &= Expect(!ResolvePaths(config, target, directory, game),
+        "a lone surrogate must not survive the game module path check");
+
+    // Exercise both encodings regardless of the machine's current ACP.
+    using offscreen_launcher::detail::GamePathRoundTrips;
+    constexpr UINT western = 1252;
+    ok &= Expect(GamePathRoundTrips(L"X:\\Caf\u00e9\\g.exe", western),
+        "a lossless non-ASCII game path must be accepted");
+    ok &= Expect(!GamePathRoundTrips(L"X:\\Game\uff21\\g.exe", western) &&
+        !GamePathRoundTrips(L"X:\\Game\u4e2d\\g.exe", western),
+        "best-fit and default-character mappings must not redirect game startup");
+    ok &= Expect(GamePathRoundTrips(L"X:\\Game\u4e2d\U0001f600\\g.exe", CP_UTF8),
+        "UTF-8 must preserve a representable path including a surrogate pair");
+
+    std::wstring boundary = L"X:\\Caf\u00e9\\g.exe";
+    // The accented letter costs one extra UTF-8 byte. Reserve one more for NUL.
+    boundary.insert(3, MAX_PATH - 2 - boundary.size(), L'x');
+    ok &= Expect(GamePathRoundTrips(boundary, CP_UTF8),
+        "the last available byte may hold the game path terminator");
+    boundary.insert(3, 1, L'x');
+    ok &= Expect(!GamePathRoundTrips(boundary, CP_UTF8),
+        "a fitting wide path must fail if the encoded terminator would overflow");
+
+    // A second generated LCF points back at this executable in its output directory.
+    ok &= Expect(Run(RTS_OFFSCREEN_GAME_NAME, "--offscreen-child   \"0\"") == 0 &&
+        Run(RTS_OFFSCREEN_GAME_NAME, "--offscreen-child   \"7\"") == 7 &&
+        Run(RTS_OFFSCREEN_GAME_NAME, "--offscreen-child   \"123456789\"") == 123456789,
+        "return the exact child result without retries, including the legacy update code");
+
+    wchar_t module[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(nullptr, module, MAX_PATH);
+    if (!length || length >= MAX_PATH) return false;
+    config.assign(module, length);
+    if (!ResolvePaths(config, RTS_OFFSCREEN_GAME_NAME, directory, game)) return false;
+    command = L"\"" + game + L"\" --child";
+    ok &= Expect(StartAndWait(game + L".missing", directory, command) == 3,
+        "missing absolute child must fail even with a runnable command line");
+    return ok;
+}
+#endif
+
 bool TestValidationExecutableHashParserContract()
 {
     bool ok = true;
@@ -243,6 +326,21 @@ bool TestValidationExecutableHashParserContract()
 
 int main(int argc, char *argv[])
 {
+#if defined(_WIN64)
+    if (argc == 7 && std::strcmp(argv[5], "--offscreen-child") == 0) {
+        STARTUPINFOW startup = {};
+        startup.cb = sizeof(startup);
+        GetStartupInfoW(&startup);
+        const DWORD hidden = STARTF_USESHOWWINDOW | STARTF_FORCEOFFFEEDBACK;
+        if ((startup.dwFlags & hidden) != hidden || startup.wShowWindow != SW_HIDE) return 10;
+        const auto expected = std::string(RTS_OFFSCREEN_GAME_NAME) +
+            " -simulationMode parallel -workerPolicy auto --offscreen-child   \"" + argv[6] + "\"";
+        if (expected != GetCommandLineA()) return 8;
+        const UINT quiet = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX;
+        if ((SetErrorMode(quiet) & quiet) != quiet) return 9;
+        return std::atoi(argv[6]);
+    }
+#endif
     if (argc == 2 && std::strcmp(argv[1], "--child") == 0) {
         return 7;
     }
@@ -255,6 +353,10 @@ int main(int argc, char *argv[])
     ok &= TestLauncherConfigArgumentContract(argv[1]);
     ok &= TestLauncherArgumentCapacityContract();
     ok &= TestValidationExecutableHashParserContract();
+
+#if defined(_WIN64)
+    ok &= TestOffscreenLauncher();
+#endif
 
     Process missing;
     std::strcpy(missing.command, "stage3_launcher_process_that_does_not_exist.exe");

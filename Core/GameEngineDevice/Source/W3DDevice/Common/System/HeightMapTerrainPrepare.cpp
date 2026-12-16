@@ -301,6 +301,104 @@ static bool heightMapTerrainCaptureHeight(const UnsignedByte *heightData,
 	return true;
 }
 
+#if defined(_WIN64)
+bool HeightMapTerrainWindow::capture(const UnsignedByte *source,
+	Int width, Int height, Int firstX, Int firstY, Int lastX, Int lastY,
+	Int nextX, Int nextY, Int mapBorder, bool cliffAdjustment)
+{
+	// getX/YWithOrigin produce unit steps except at the one wrap. Reject
+	// an interior wrap, a missing corner or an unaddressable map.
+	if (!source || width <= Length || height <= Length ||
+		static_cast<unsigned>(width) > UINT_MAX / static_cast<unsigned>(height) ||
+		firstX < 0 || firstY < 0 ||
+		firstX >= width - Length || firstY >= height - Length ||
+		lastX != firstX + Length - 1 || lastY != firstY + Length - 1 ||
+		nextX < 0 || nextX >= width || nextY < 0 || nextY >= height)
+		return false;
+
+	x = firstX;
+	y = firstY;
+	right = nextX < width-1 ? nextX+1 : width-1;
+	bottom = nextY < height-1 ? nextY+1 : height-1;
+	border = mapBorder;
+	adjustCliffs = cliffAdjustment;
+	for (Int r=0; r<Side; ++r)
+	{
+		const Int row = r == 0 ? (y ? y-1 : 0) :
+			(r == Side-1 ? bottom : y + (r-1));
+		const UnsignedByte *p = source + static_cast<size_t>(row) * width;
+		samples[r][0] = p[x ? x-1 : 0];
+		memcpy(samples[r]+1, p+x, Length+1);
+		samples[r][Side-1] = p[right];
+	}
+	return true;
+}
+
+bool HeightMapTerrainWindow::matches(const HeightMapTerrainWindow &other) const
+{
+	return x == other.x && y == other.y && right == other.right &&
+		bottom == other.bottom && border == other.border &&
+		adjustCliffs == other.adjustCliffs &&
+		!memcmp(samples, other.samples, sizeof(samples));
+}
+
+bool HeightMapTerrainBatch::beginCapture(unsigned width, unsigned height,
+	unsigned globalLightCount, unsigned sceneLightCount, bool deferCells)
+{
+	// A reuse hit left the old cell storage detached from the snapshot.
+	if (!m_complete && !m_snapshot.cells)
+		m_snapshot.cells = m_cells;
+
+	// Each prior synchronous run has joined, including on failure. Reuse
+	// only a verified identical layout. Preserve initialize() semantics.
+	if (!isAllocated() || !storageMetadataMatches() || width != m_width ||
+		height != m_height || globalLightCount != m_globalLightCount ||
+		sceneLightCount != m_sceneLightCount)
+	{
+		reset();
+		if (!initialize(width, height, globalLightCount, sceneLightCount))
+			return false;
+	}
+	else
+	{
+		m_complete = false;
+		if (!deferCells)
+		{
+			memset(m_cells, 0, m_cellCount * sizeof(*m_cells));
+			memset(m_output, 0xFF, m_outputCapacityBytes);
+		}
+		if (globalLightCount)
+			memset(m_globalLights, 0, globalLightCount * sizeof(*m_globalLights));
+		if (sceneLightCount)
+			memset(m_sceneLights, 0, sceneLightCount * sizeof(*m_sceneLights));
+	}
+	// Reject completion and validation of stale inputs or output on a hit.
+	if (deferCells)
+		m_snapshot.cells = 0;
+	const HeightMapTerrainRgb ambient = { 0, 0, 0 };
+	return setParameters(1.0f, 1.0f, ambient, 0, 0, 0, 0, 0);
+}
+
+bool HeightMapTerrainBatch::completeFromRetainedCells(
+	const HeightMapTerrainCellInput *cells, unsigned count)
+{
+	if (!isAllocated() || m_complete || m_snapshot.cells || !cells ||
+		cells == m_cells || count != m_cellCount)
+		return false;
+
+	m_snapshot.cells = m_cells;
+	if (!storageMetadataMatches())
+	{
+		m_snapshot.cells = 0;
+		return false;
+	}
+	memcpy(m_cells, cells, m_cellCount * sizeof(*m_cells));
+	// Re-poison before dispatch so a partial worker write cannot pass validation.
+	memset(m_output, 0xFF, m_outputCapacityBytes);
+	return markComplete();
+}
+#endif
+
 bool CaptureHeightMapTerrainCellInput(HeightMapTerrainCellInput &cell,
 	const UnsignedByte *heightData, unsigned heightWidth, unsigned heightHeight,
 	Int drawOriginX, Int drawOriginY, Int mapX, Int mapY,

@@ -3116,7 +3116,11 @@ ParticleSystem *ParticleSystemManager::findParticleSystem( ParticleSystemID id )
 	ParticleSystemIDMap::const_iterator it = m_systemMap.find(id);
 	if (it != m_systemMap.end())
 	{
+#if defined(_WIN64)
+		return *it->second;
+#else
 		return it->second;
+#endif
 	}
 
 	return nullptr;
@@ -3282,8 +3286,13 @@ void ParticleSystemManager::removeParticle( Particle *particleToRemove)
 void ParticleSystemManager::friend_addParticleSystem( ParticleSystem *particleSystemToAdd )
 {
 	DEBUG_ASSERTCRASH(particleSystemToAdd != nullptr, ("ParticleSystemManager::friend_addParticleSystem: ParticleSystem is null"));
+#if defined(_WIN64)
+	const ParticleSystemListIt node = m_allParticleSystemList.insert(m_allParticleSystemList.end(), particleSystemToAdd);
+	m_systemMap[particleSystemToAdd->getSystemID()] = node;
+#else
 	m_allParticleSystemList.push_back(particleSystemToAdd);
 	m_systemMap[particleSystemToAdd->getSystemID()] = particleSystemToAdd;
+#endif
 	++m_particleSystemCount;
 }
 
@@ -3292,6 +3301,20 @@ void ParticleSystemManager::friend_addParticleSystem( ParticleSystem *particleSy
 // ------------------------------------------------------------------------------------------------
 void ParticleSystemManager::friend_removeParticleSystem( ParticleSystem *particleSystemToRemove )
 {
+#if defined(_WIN64)
+	// A duplicate ID during load can hide an older system. Retain the pointer
+	// search and original ID-erasure semantics when the index does not match.
+	ParticleSystemIDMap::iterator entry = particleSystemToRemove
+		? m_systemMap.find(particleSystemToRemove->getSystemID()) : m_systemMap.end();
+	if (entry != m_systemMap.end() && *entry->second == particleSystemToRemove)
+	{
+		const ParticleSystemListIt node = entry->second;
+		m_systemMap.erase(entry);
+		m_allParticleSystemList.erase(node);
+		--m_particleSystemCount;
+		return;
+	}
+#endif
 	ParticleSystemListIt it = std::find(m_allParticleSystemList.begin(), m_allParticleSystemList.end(), particleSystemToRemove);
 	if (it != m_allParticleSystemList.end()) {
 		m_systemMap.erase((*it)->getSystemID());

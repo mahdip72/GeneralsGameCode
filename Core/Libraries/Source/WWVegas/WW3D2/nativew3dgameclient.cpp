@@ -10,6 +10,7 @@
 
 #include "Utility/CppMacros.h"
 #include "Renderer/LegacyColorPacking.h"
+#include "Renderer/OffscreenBenchmark.h"
 #include "Renderer/RenderGameClient.h"
 #include "Renderer/RenderGameClientNative.h"
 #include "Renderer/WindowPresentation.h"
@@ -174,7 +175,7 @@ bool IsFiniteColor(const RenderFloat4 &color)
 
 bool IsReady(IGameRenderClientNativeOwner *owner)
 {
-	return owner != 0 && owner->IsInitialized() && owner->IsOperational();
+	return owner != 0 && owner->IsReadyForRendering();
 }
 
 RenderResult Fail(IGameRenderClientNativeOwner *owner, RenderResult result)
@@ -463,10 +464,27 @@ RenderResult ResizeWindowClient(HWND window, int width, int height)
 
 } // anonymous namespace
 
+void NativeW3D2::PublishGamePendingDraws()
+{
+	rts::render::IRenderDevice *device = m_renderer.BorrowThreadedCompletionDevice();
+	if (device != 0)
+		device->PublishPendingDraws();
+}
+
 namespace rts
 {
 namespace render
 {
+
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11)
+void PublishGamePendingDraws()
+{
+	NativeGameRenderOwnerScope scope(NativeGameRenderOwnerScope::TryOwner);
+	IGameRenderClientNativeOwner *owner = scope.Get();
+	if (owner != 0)
+		owner->PublishGamePendingDraws();
+}
+#endif
 
 void ClearGameRendererStateForDestroyedOwner(
 	IGameRenderClientNativeOwner *owner)
@@ -513,7 +531,7 @@ unsigned int GetGameMSAAMode()
 {
 	NativeGameRenderOwnerScope scope;
 	IGameRenderClientNativeOwner *owner = scope.Get();
-	if (owner == 0 || !owner->IsInitialized() || !owner->IsOperational())
+	if (owner == 0 || !owner->IsReadyForRendering())
 	{
 		return g_native_multisample_mode.load(std::memory_order_acquire);
 	}
@@ -895,6 +913,7 @@ RenderResult SetGameRendererResolution(int width, int height, int bitDepth,
 {
 	if (windowed < -1 || windowed > 1)
 		return Fail(0, RENDER_RESULT_INVALID_ARGUMENT);
+	const bool offscreen = IsOffscreenBenchmarkRequested();
 
 	NativeW3D2 *aggregate = 0;
 	NativeGameRendererState previous;
@@ -921,6 +940,14 @@ RenderResult SetGameRendererResolution(int width, int height, int bitDepth,
 		// format rather than leaving a false display depth in bootstrap state.
 		bitDepth = 32;
 		targetWindowed = windowed < 0 ? previous.windowed : windowed != 0;
+		if (offscreen)
+		{
+			if (!targetWindowed || width != OffscreenBenchmarkWidth ||
+				height != OffscreenBenchmarkHeight)
+				return Fail(0, RENDER_RESULT_INVALID_ARGUMENT);
+			// The fixed offscreen target is independent of the hidden HWND.
+			resizeWindow = false;
+		}
 		g_renderer_state.transitionInProgress = true;
 	}
 

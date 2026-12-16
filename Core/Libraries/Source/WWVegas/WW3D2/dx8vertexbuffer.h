@@ -120,6 +120,9 @@ public:
 	unsigned int Get_Vertex_Buffer_Offset() const;
 	unsigned int Get_Vertex_Stride() const;
 	const void *Get_Sorted_Vertex_Data() const;
+	// Adjacent sorted draws can share one reservation only when neither
+	// allocation would need to grow (and restart) the live vertex pool.
+	static bool Can_Append_Sorted_Vertices(unsigned int count);
 #endif
 	static void _Deinit();
 	static void _Reset(bool frame_changed);

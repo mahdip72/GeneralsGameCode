@@ -40,6 +40,9 @@
 #include "Utility/CppMacros.h"
 #include "texturefilter.h"
 #include "Renderer/RenderGameClient.h"
+#if defined(_WIN64)
+#include "Renderer/LegacyRenderState.h"
+#endif
 
 const char* const TextureFilterClass::TextureFilterModeString[TEXTURE_FILTER_COUNT] = {
 	"None",
@@ -86,6 +89,29 @@ TextureFilterClass::TextureFilterClass(MipCountType mip_level_count)
 //! Apply filters (legacy)
 /*!
 */
+#if defined(_WIN64)
+bool TextureFilterClass::Matches_Billboard_Sampler(unsigned int maximumMipLevel) const
+{
+	using namespace rts::render;
+	LegacyTextureStageState stage;
+	if (!GetTrackedLegacyTextureStageIfValid(0, &stage) ||
+		!IsLegacyProjectedTextureTransformValid(stage.textureTransformCount,
+			stage.projectedCoordinates) ||
+		maximumMipLevel > GAME_TEXTURE_MAX_MIP_LEVEL_INDEX)
+		return false;
+
+	const auto &sampler = stage.sampler;
+	return sampler.minification == _MinTextureFilters[0][TextureMinFilter] &&
+		sampler.magnification == _MagTextureFilters[0][TextureMagFilter] &&
+		sampler.mipmapping == _MipMapFilters[0][MipMapFilter] &&
+		sampler.addressU == (Get_U_Addr_Mode() == TEXTURE_ADDRESS_CLAMP ?
+			RENDER_TEXTURE_ADDRESS_CLAMP : RENDER_TEXTURE_ADDRESS_WRAP) &&
+		sampler.addressV == (Get_V_Addr_Mode() == TEXTURE_ADDRESS_CLAMP ?
+			RENDER_TEXTURE_ADDRESS_CLAMP : RENDER_TEXTURE_ADDRESS_WRAP) &&
+		sampler.maximumMipLevel == maximumMipLevel;
+}
+#endif
+
 void TextureFilterClass::Apply(unsigned int stage)
 {
 	if (stage >= rts::render::LEGACY_TEXTURE_STAGE_COUNT)
@@ -98,6 +124,15 @@ void TextureFilterClass::Apply(unsigned int stage)
 		return;
 	}
 
+#if defined(_WIN64)
+	if (rts::render::TrySetGameTextureFilters(stage,
+		_MinTextureFilters[stage][TextureMinFilter],
+		_MagTextureFilters[stage][TextureMagFilter],
+		_MipMapFilters[stage][MipMapFilter],
+		Get_U_Addr_Mode() == TEXTURE_ADDRESS_CLAMP,
+		Get_V_Addr_Mode() == TEXTURE_ADDRESS_CLAMP))
+		return;
+#endif
 	rts::render::SetGameTextureStageState(stage,
 		rts::render::GAME_TEXTURE_STAGE_MINIFICATION_FILTER,
 		_MinTextureFilters[stage][TextureMinFilter]);

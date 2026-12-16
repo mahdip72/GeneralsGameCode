@@ -1203,38 +1203,6 @@ unsigned int RenderCaptureRequest::failureCount() const
 	return m_failureCount;
 }
 
-GpuHandle::GpuHandle() : m_index(UINT_MAX), m_generation(0) {}
-
-GpuHandle::GpuHandle(unsigned int index, unsigned int generation) :
-	m_index(index), m_generation(generation)
-{
-}
-
-bool GpuHandle::isValid() const
-{
-	return m_index != UINT_MAX && m_generation != 0;
-}
-
-unsigned int GpuHandle::index() const
-{
-	return m_index;
-}
-
-unsigned int GpuHandle::generation() const
-{
-	return m_generation;
-}
-
-bool GpuHandle::operator==(const GpuHandle &other) const
-{
-	return m_index == other.m_index && m_generation == other.m_generation;
-}
-
-bool GpuHandle::operator!=(const GpuHandle &other) const
-{
-	return !(*this == other);
-}
-
 struct GpuHandleAllocator::Impl
 {
 	explicit Impl(unsigned int requestedCapacity) :
