@@ -25,6 +25,7 @@
 #include "Common/PathfindQueueReplayEpoch.h"
 #include "GameClient/GameText.h"
 #include "GameLogic/AIPathfind.h"
+#include "GameLogic/FogMemory.h"
 #include "Lib/SimulationPhaseGraphOwnerAdapter.h"
 #include "XferCrcSnapshotTest.h"
 #include "GameLogic/SkirmishAIDecision.h"
@@ -4891,6 +4892,20 @@ static void TestSkirmishAITunnelRoutePolicies()
 
 static void TestSkirmishAITargetingPolicies()
 {
+	// The rendered and headless clients must agree before scoring enemy assets.
+	for (int mode = 0; mode < 2; ++mode)
+	{
+		const bool ghost = mode == 0;
+		const bool headless = !ghost;
+		CHECK(ShouldHideFoggedObject(ghost, headless, false, true, false, false));
+		CHECK(!ShouldHideFoggedObject(ghost, headless, false, true, true, false));
+		CHECK(ShouldHideFoggedObject(ghost, headless, false, true, true, true));
+		CHECK(!ShouldHideFoggedObject(ghost, headless, true, true, false, false));
+		CHECK(ShouldHideFoggedObject(ghost, headless, true, false, true, false));
+	}
+	// Default-draw objects have no fog memory in either client.
+	CHECK(!ShouldHideFoggedObject(false, false, false, true, false, false));
+
 	CHECK(IsSkirmishAIIntelEligible(true, true, false, false, false, false));
 	CHECK(IsSkirmishAIIntelEligible(true, false, true, false, false, false));
 	CHECK(!IsSkirmishAIIntelEligible(true, false, false, false, false, false));

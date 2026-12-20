@@ -4675,12 +4675,37 @@ void GameLogic::traceStage5Phase( Int phase ) const
 }
 
 // ------------------------------------------------------------------------------------------------
+// Headless playback skips GameClient::update. Remember structures seen
+// between AI queries just as the client does before each logic tick.
+static void refreshHeadlessFogMemory(Object *first)
+{
+	Int players[MAX_PLAYER_COUNT];
+	Int count = 0;
+	for (Int i = 0; i < ThePlayerList->getPlayerCount(); ++i)
+	{
+		Player *player = ThePlayerList->getNthPlayer(i);
+		if (player->getPlayerTemplate() && player->isSkirmishAIPlayer())
+			players[count++] = player->getPlayerIndex();
+	}
+	if (!count)
+		return;
+	for (Object *obj = first; obj; obj = obj->getNextObject())
+	{
+		const PartitionData *data = obj->friend_getConstPartitionData();
+		if (data && data->tracksHeadlessFogMemory())
+			for (Int i = 0; i < count; ++i)
+				obj->getShroudedStatus(players[i]);
+	}
+}
+
 /** Update all objects in the world by invoking their update() methods. */
 // ------------------------------------------------------------------------------------------------
 void GameLogic::update()
 {
 	ASSERT_GAME_THREAD("GameLogic::update");
 	validateStage5Owner("Stage5 simulation update requires the attached game thread.");
+	if (TheGlobalData->m_headless && m_objList && TheGhostObjectManager->trackAllPlayers())
+		refreshHeadlessFogMemory(m_objList);
 	USE_PERF_TIMER(GameLogic_update)
 	PROFILER_SECTION_COLOR(0x4CAF50);
 
