@@ -2955,6 +2955,20 @@ static void TestSkirmishAIRecoveryPolicies()
 
 static void TestSkirmishAIReplayEpoch()
 {
+	// The rendered and headless clients must agree before scoring enemy assets.
+	for (int mode = 0; mode < 2; ++mode)
+	{
+		const bool ghost = mode == 0;
+		const bool headless = !ghost;
+		CHECK(ShouldHideFoggedObject(ghost, headless, false, true, false, false));
+		CHECK(!ShouldHideFoggedObject(ghost, headless, false, true, true, false));
+		CHECK(ShouldHideFoggedObject(ghost, headless, false, true, true, true));
+		CHECK(!ShouldHideFoggedObject(ghost, headless, true, true, false, false));
+		CHECK(ShouldHideFoggedObject(ghost, headless, true, false, true, false));
+	}
+	// Default-draw objects have no fog memory in either client.
+	CHECK(!ShouldHideFoggedObject(false, false, false, true, false, false));
+
 	UnicodeString unmarked = L"Aug 14 2026 21:00:00";
 	CHECK(GetSkirmishAIReplayEpoch(unmarked) == SKIRMISH_AI_REPLAY_EPOCH_LEGACY);
 	CHECK(!ReplayVersionUsesSkirmishAILivenessRecovery(unmarked));
@@ -4892,20 +4906,6 @@ static void TestSkirmishAITunnelRoutePolicies()
 
 static void TestSkirmishAITargetingPolicies()
 {
-	// The rendered and headless clients must agree before scoring enemy assets.
-	for (int mode = 0; mode < 2; ++mode)
-	{
-		const bool ghost = mode == 0;
-		const bool headless = !ghost;
-		CHECK(ShouldHideFoggedObject(ghost, headless, false, true, false, false));
-		CHECK(!ShouldHideFoggedObject(ghost, headless, false, true, true, false));
-		CHECK(ShouldHideFoggedObject(ghost, headless, false, true, true, true));
-		CHECK(!ShouldHideFoggedObject(ghost, headless, true, true, false, false));
-		CHECK(ShouldHideFoggedObject(ghost, headless, true, false, true, false));
-	}
-	// Default-draw objects have no fog memory in either client.
-	CHECK(!ShouldHideFoggedObject(false, false, false, true, false, false));
-
 	CHECK(IsSkirmishAIIntelEligible(true, true, false, false, false, false));
 	CHECK(IsSkirmishAIIntelEligible(true, false, true, false, false, false));
 	CHECK(!IsSkirmishAIIntelEligible(true, false, false, false, false, false));

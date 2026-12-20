@@ -4679,6 +4679,12 @@ void GameLogic::traceStage5Phase( Int phase ) const
 // between AI queries just as the client does before each logic tick.
 static void refreshHeadlessFogMemory(Object *first)
 {
+	if (TheGameEngine->isTimeFrozen() || TheGameEngine->isGameHalted())
+		return;
+#if ENABLE_CONFIGURABLE_SHROUD
+	if (!TheGlobalData->m_shroudOn)
+		return;
+#endif
 	Int players[MAX_PLAYER_COUNT];
 	Int count = 0;
 	for (Int i = 0; i < ThePlayerList->getPlayerCount(); ++i)
