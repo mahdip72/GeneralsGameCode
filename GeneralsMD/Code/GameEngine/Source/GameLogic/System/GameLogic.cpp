@@ -4690,7 +4690,8 @@ static void refreshHeadlessFogMemory(Object *first)
 	for (Int i = 0; i < ThePlayerList->getPlayerCount(); ++i)
 	{
 		Player *player = ThePlayerList->getNthPlayer(i);
-		if (player->getPlayerTemplate() && player->isSkirmishAIPlayer())
+		if (player == ThePlayerList->getLocalPlayer() ||
+			(TheGhostObjectManager->trackAllPlayers() && player->getPlayerTemplate()))
 			players[count++] = player->getPlayerIndex();
 	}
 	if (!count)
@@ -4710,7 +4711,7 @@ void GameLogic::update()
 {
 	ASSERT_GAME_THREAD("GameLogic::update");
 	validateStage5Owner("Stage5 simulation update requires the attached game thread.");
-	if (TheGlobalData->m_headless && m_objList && TheGhostObjectManager->trackAllPlayers())
+	if (TheGlobalData->m_headless && m_objList && isInGame())
 		refreshHeadlessFogMemory(m_objList);
 	USE_PERF_TIMER(GameLogic_update)
 	PROFILER_SECTION_COLOR(0x4CAF50);
