@@ -77,6 +77,7 @@
 #include "GameLogic/PolygonTrigger.h"
 #include "GameLogic/Squad.h"
 #include "GameLogic/GhostObject.h"
+#include "GameLogic/FogMemory.h"
 
 #include "GameClient/Line2D.h"
 #include "GameClient/ControlBar.h"
@@ -2121,6 +2122,7 @@ PartitionData::PartitionData()
 	m_doneFlag = 0;
 	m_dirtyStatus = NOT_DIRTY;
 	m_lastCell = nullptr;
+	m_headlessFogMemory = FALSE;
 	for (int i = 0; i < MAX_PLAYER_COUNT; ++i)
 	{
 		m_everSeenByPlayer[i] = false;
@@ -2225,29 +2227,19 @@ ObjectShroudStatus PartitionData::getShroudedStatus(Int playerIndex)
 		else if( shroudedCells + foggedCells == m_coiInUseCount )
 		{
 			m_shroudedness[playerIndex] = OBJECTSHROUD_FOGGED;	//object is visible but fogged.
-			if (m_object && m_ghostObject)	//object does not exist for modules holding only GhostObjects
+			if (m_object && (m_ghostObject || m_headlessFogMemory))
 			{
-				//fogged but may not be visible if faction unit or faction building that has not been seen before
-				Player *player=ThePlayerList->getNthPlayer(playerIndex);
-				if (player->getRelationship(m_object->getTeam()) == NEUTRAL)
-				{	//anything neutral that moves around will not be rendered inside fog.
-					if (!m_object->isKindOf(KINDOF_IMMOBILE))
-						m_shroudedness[playerIndex] = OBJECTSHROUD_SHROUDED;
+				Player *player = ThePlayerList->getNthPlayer(playerIndex);
+				if (ShouldHideFoggedObject(m_ghostObject != nullptr, m_headlessFogMemory,
+					player->getRelationship(m_object->getTeam()) == NEUTRAL,
+					m_object->isKindOf(KINDOF_IMMOBILE), m_everSeenByPlayer[playerIndex],
+					m_object->isKindOf(KINDOF_MINE)))
+				{
+					m_shroudedness[playerIndex] = OBJECTSHROUD_SHROUDED;
 				}
-				else	//Not neutral
-				{	//enemy unit will always be shrouded unless it's a building that's already been seen by the player.  Fogged Mines are also always
-					//shroued no matter what.
-					if (!(m_object->isKindOf(KINDOF_IMMOBILE) && m_everSeenByPlayer[playerIndex]) || m_object->isKindOf(KINDOF_MINE))
-						m_shroudedness[playerIndex] = OBJECTSHROUD_SHROUDED;
-				}
-				if (m_shroudedness[playerIndex] == OBJECTSHROUD_FOGGED)
-				{	//successfully applied fog to object so check if we need to freeze it's state
-					if (m_shroudednessPrevious[playerIndex] < OBJECTSHROUD_FOGGED)
-					{	//object was not previously fogged but now is fogged.
-						//need to record its current state so that it doesn't change
-						//while fogged.
-						m_ghostObject->snapShot(playerIndex);
-					}
+				else if (m_ghostObject && m_shroudednessPrevious[playerIndex] < OBJECTSHROUD_FOGGED)
+				{
+					m_ghostObject->snapShot(playerIndex);
 				}
 			}
 		}
@@ -3569,6 +3561,7 @@ void PartitionData::attachToObject(Object* object)
 
 	// remember who contains us
 	m_object = object;
+	m_headlessFogMemory = FALSE;
 
 	// we only snapshot things that are immobile and have something to draw.  Don't need ghostobjects for others.
 	if (object->isKindOf(KINDOF_IMMOBILE))
@@ -3584,7 +3577,12 @@ void PartitionData::attachToObject(Object* object)
 			}
 		}
 		if (makeGhostObject)
+		{
+			// AI visibility uses the same sight history even when the dummy
+			// manager has no graphical snapshot to attach.
+			m_headlessFogMemory = TheGlobalData->m_headless;
 			m_ghostObject = TheGhostObjectManager->addGhostObject(object, this);
+		}
 	}
 
 	//DEBUG_LOG(("attach pd for pd %08lx obj %08lx",this,m_object));
@@ -3622,6 +3620,7 @@ void PartitionData::detachFromObject()
 
 	// no longer attached to object
 	m_object = nullptr;
+	m_headlessFogMemory = FALSE;
 	TheGhostObjectManager->removeGhostObject(m_ghostObject);
 	m_ghostObject = nullptr;
 }

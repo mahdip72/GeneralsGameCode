@@ -396,6 +396,7 @@ private:
 	ObjectShroudStatus					m_shroudedness[MAX_PLAYER_COUNT];
 	ObjectShroudStatus					m_shroudednessPrevious[MAX_PLAYER_COUNT];	///<previous frames value of m_shroudedness
 	Bool												m_everSeenByPlayer[MAX_PLAYER_COUNT];		///<whether this object has ever been seen by a given player.
+	Bool m_headlessFogMemory;
 	const PartitionCell					*m_lastCell;							///< The last cell I thought my center was in.
 
 	/**
@@ -515,6 +516,7 @@ public:
 	void invalidateShroudedStatusForPlayer(Int playerIndex);
 	void invalidateShroudedStatusForAllPlayers();
 
+	Bool tracksHeadlessFogMemory() const { return m_headlessFogMemory; }
 	ObjectShroudStatus getShroudedStatus(Int playerIndex);
 
 	Int wasSeenByAnyPlayers() const	///<check if a player in the game has seen the object but is now looking at fogged version.

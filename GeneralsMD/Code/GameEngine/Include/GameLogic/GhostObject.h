@@ -114,7 +114,7 @@ class GhostObjectManagerDummy : public GhostObjectManager
 {
 public:
 	virtual Bool isXferEnabled() const override { return FALSE; }
-	virtual void reset() override {}
+	virtual void reset() override { GhostObjectManager::reset(); }
 	virtual GhostObject *addGhostObject(Object *object, PartitionData *pd) override { return nullptr; }
 	virtual void removeGhostObject(GhostObject *mod) override {}
 	virtual void updateOrphanedObjects(int *playerIndexList, int playerIndexCount) override {}
