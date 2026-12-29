@@ -5,7 +5,15 @@
 #include "Renderer/RenderTexturePublication.h"
 #include "Renderer/RenderMatrixMath.h"
 #include "W3DDevice/GameClient/RenderTextureOperations.h"
+#include "W3DDevice/GameClient/RenderTreeTextureAtlas.h"
+#include "texturemipgenerator.h"
 #include "camera.h"
+#ifdef _WIN64
+#include "NativeW3DMeshVisibility.h"
+#if defined(RTS_ZEROHOUR)
+#include "NativeFusedMeshBounds.h"
+#endif
+#endif
 #include "dx8renderer.h"
 #include "vertmaterial.h"
 #include "shader.h"
@@ -19,6 +27,7 @@
 #include "ww3d.h"
 
 #include <cfenv>
+#include <cstddef>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -34,6 +43,551 @@ int Check(bool condition, const char *message)
 	std::fprintf(stderr, "FAIL: %s\n", message);
 	return 1;
 }
+
+#ifdef _WIN64
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+int TestMeshBoundsStream()
+{
+	using rts::render::TryTransformMeshBounds;
+	struct Restore {
+		unsigned saved = _mm_getcsr();
+		~Restore() { _mm_setcsr(saved); }
+	} restore;
+	unsigned seed = 0x581503u;
+	const auto sample = [&]() {
+		seed = seed * 1664525u + 1013904223u;
+		return static_cast<float>(seed >> 8) / 65536.0f - 128.0f;
+	};
+	const auto equal = [](const Vector3 &a, const Vector3 &b) {
+		return !std::memcmp(&a, &b, sizeof(Vector3));
+	};
+	const unsigned masked = (restore.saved | _MM_MASK_MASK) & ~(_MM_ROUND_MASK | _MM_EXCEPT_MASK);
+	const unsigned modes[] = { _MM_ROUND_NEAREST, _MM_ROUND_DOWN, _MM_ROUND_UP, _MM_ROUND_TOWARD_ZERO };
+	rts::render::MeshBoundsSlot slot = {};
+	for (unsigned mode : modes) {
+		_mm_setcsr(masked | mode);
+		for (unsigned iteration = 0; iteration < 4096; ++iteration) {
+			Matrix3D world(true);
+			Vector3 center, extent, sphere;
+			for (int axis = 0; axis < 3; ++axis) {
+				center[axis] = sample();
+				extent[axis] = std::fabs(sample());
+				sphere[axis] = sample();
+				if (iteration) {
+					for (int component = 0; component < 4; ++component)
+						world[axis][component] = sample();
+				}
+			}
+			if (iteration % 13 == 0) {
+				extent.Set(-0.0f, 0.0f, -0.0f);
+				center.Set(-0.0f, -0.0f, -0.0f);
+				sphere = center;
+				world.Set_Translation(center);
+			}
+			AABoxClass box(center, extent), expected = box;
+			SphereClass local(sphere, 2.0f);
+			SphereClass first = local;
+			AABoxClass firstBox = box;
+			if (slot.Transform(world, first, firstBox) == rts::render::MeshBoundsSlot::Declined ||
+				slot.Transform(world, local, box) != rts::render::MeshBoundsSlot::Reused ||
+				!equal(first.Center, local.Center) || !equal(firstBox.Center, box.Center) ||
+				!equal(firstBox.Extent, box.Extent))
+				return Check(false, "replacing a bounds slot preserves the complete packed result");
+			box = expected;
+			Vector3 reference = sphere;
+#ifdef ALLOW_TEMPORARIES
+			reference = world * reference;
+#else
+			world.mulVector3(reference);
+#endif
+			expected.Transform(world);
+			if (!TryTransformMeshBounds(world, sphere, box) || !equal(reference, sphere) ||
+				!equal(local.Center, reference) || !equal(firstBox.Center, expected.Center) ||
+				!equal(firstBox.Extent, expected.Extent) ||
+				!equal(expected.Center, box.Center) || !equal(expected.Extent, box.Extent))
+				return Check(false, "mesh stream reproduces the sphere and both box vectors bitwise");
+		}
+	}
+
+	Matrix3D world(true);
+	const Vector3 point(-0.0f, 1.0f, 2.0f);
+	Vector3 sphere = point;
+	AABoxClass box(point, point);
+	const auto declined = [&]() {
+		const unsigned before = _mm_getcsr();
+		return !TryTransformMeshBounds(world, sphere, box) && _mm_getcsr() == before &&
+			equal(sphere, point) && equal(box.Center, point) && equal(box.Extent, point);
+	};
+	_mm_setcsr(masked & ~_MM_MASK_INVALID);
+	if (!declined()) return Check(false, "unmasked mesh bounds retain the ordinary scalar path");
+	_mm_setcsr(masked);
+	world[0][2] = (std::numeric_limits<float>::max)();
+	if (!declined()) return Check(false, "overflow leaves both bounds and FP status untouched");
+	world[0][2] = std::numeric_limits<float>::quiet_NaN();
+	return Check(declined(), "nonfinite transforms decline before publishing either bound");
+}
+
+int TestMeshBoundsReuse()
+{
+	using Slot = rts::render::MeshBoundsSlot;
+	struct Restore {
+		unsigned saved = _mm_getcsr();
+		~Restore() { _mm_setcsr(saved); }
+	} restore;
+	Slot slot = {};
+	Matrix3D world(true);
+	SphereClass sphere(Vector3(3.5f, -1.25f, 0.0f), 4.0f);
+	AABoxClass box(Vector3(-2.0f, 1.0f, 8.0f), Vector3(1.0f, 1.25f, 2.0f));
+	const auto compare = [&](Slot::Result wanted) {
+		const unsigned before = _mm_getcsr();
+		SphereClass reference = sphere, actual = sphere;
+		AABoxClass expected = box, current = box;
+		const bool ok = rts::render::TryTransformMeshBounds(world, reference.Center, expected);
+		const unsigned after = _mm_getcsr();
+		_mm_setcsr(before);
+		return slot.Transform(world, actual, current) == wanted &&
+			ok == (wanted != Slot::Declined) && _mm_getcsr() == after &&
+			!std::memcmp(&actual, &reference, sizeof(actual)) &&
+			!std::memcmp(&current, &expected, sizeof(current));
+	};
+	const unsigned masked = (restore.saved | _MM_MASK_MASK) & ~(_MM_ROUND_MASK | _MM_EXCEPT_MASK);
+	_mm_setcsr(masked);
+	if (!compare(Slot::Computed) || !compare(Slot::Reused))
+		return Check(false, "a cold bounds slot computes once and returns exact live bounds");
+	world[0][1] = -0.0f;
+	if (!compare(Slot::Computed)) return Check(false, "matrix sign bits invalidate the slot");
+	sphere.Center.Z = -0.0f;
+	if (!compare(Slot::Computed)) return Check(false, "sphere center bits invalidate the slot");
+	sphere.Radius = 5.0f;
+	if (!compare(Slot::Computed)) return Check(false, "sphere radius changes invalidate the slot");
+	box.Extent.Y = 1.5f;
+	if (!compare(Slot::Computed)) return Check(false, "box extent changes invalidate the slot");
+	box.Center.X = 4.0f;
+	if (!compare(Slot::Computed)) return Check(false, "box center changes invalidate the slot");
+
+	// Use the very same bounds after moving a plane at the same address.
+	FrustumClass frustum;
+	for (auto &plane : frustum.Planes) plane.Set(1.0f, 0.0f, 0.0f, 100.0f);
+	for (int i = 0; i < 2; ++i) {
+		frustum.Planes[5].D = i ? 0.0f : 100.0f;
+		SphereClass currentSphere = sphere;
+		AABoxClass currentBox = box;
+		if (slot.Transform(world, currentSphere, currentBox) != Slot::Reused ||
+			rts::render::CullMeshBox(frustum, currentBox, true) != (i != 0))
+			return Check(false, "cached bounds must still use each current frustum");
+	}
+
+	world[1][0] = 1.1f;
+	const unsigned modes[] = { _MM_ROUND_NEAREST, _MM_ROUND_DOWN, _MM_ROUND_UP, _MM_ROUND_TOWARD_ZERO };
+	for (unsigned mode : modes) {
+		_mm_setcsr(masked | mode);
+		if (!compare(Slot::Computed) || !compare(Slot::Reused))
+			return Check(false, "transformed bounds, controls and sticky exceptions match the kernel");
+	}
+	_mm_setcsr(masked | _MM_ROUND_TOWARD_ZERO | _MM_EXCEPT_INVALID);
+	if (!compare(Slot::Computed) || !compare(Slot::Reused))
+		return Check(false, "a changed sticky flag cannot silently restore an old calculation");
+	_mm_setcsr(masked & ~_MM_MASK_INVALID);
+	if (!compare(Slot::Declined)) return Check(false, "unmasked exceptions decline cached results");
+	_mm_setcsr(masked);
+	world[0][0] = std::numeric_limits<float>::infinity();
+	if (!compare(Slot::Declined) || !compare(Slot::Declined))
+		return Check(false, "nonfinite bounds never enter the slot");
+	return 0;
+}
+
+int TestLiveMeshBounds()
+{
+	using namespace rts::render;
+	struct Restore {
+		unsigned saved = _mm_getcsr();
+		~Restore() { _mm_setcsr(saved); }
+	} restore;
+	// Deliberately avoid 16-byte alignment of the prepared plane rows.
+	struct alignas(16) View {
+		unsigned pad;
+		mesh_bounds::MeshFrustum planes;
+	} view;
+	static_assert(offsetof(View, planes) == 4, "Exercise unaligned camera storage");
+	Matrix3D world(true);
+	FrustumClass frustum;
+	Vector3 lo(0, 0, 0), hi(0, 0, 0);
+	SphereClass model(Vector3(1, 0, 0), 3.0f);
+	const auto compare = [&](unsigned mode) {
+		_mm_setcsr(mode);
+		// MeshGeometryClass::Get_Bounding_Box, followed by the existing
+		// separate transform, cache publication and packed frustum test.
+		SphereClass expected = model;
+		AABoxClass box((hi + lo) * 0.5f, (hi - lo) * 0.5f);
+		if (!TryTransformMeshBounds(world, expected.Center, box)) return false;
+		const bool outside = CullMeshBox(frustum, box, true, true);
+		const unsigned status = _mm_getcsr();
+
+		_mm_setcsr(mode);
+		view.planes.Prepare(frustum);
+		if (_mm_getcsr() != mode) return false;
+		const auto matches = [&](const auto &planes) {
+			_mm_setcsr(mode);
+			unsigned published = 0;
+			SphereClass actual;
+			AABoxClass output;
+			const auto result = TransformAndCullMeshBounds(planes, world, lo, hi, model.Center,
+				[&](const mesh_bounds::Transformed &bounds) {
+					bounds.Store(actual.Center, output);
+					actual.Radius = model.Radius;
+					++published;
+				});
+			return _mm_getcsr() == status && published == 1 &&
+				result == (outside ? MeshBoundsCull::Outside : MeshBoundsCull::Visible) &&
+				!std::memcmp(&expected, &actual, sizeof(actual)) && !std::memcmp(&box, &output, sizeof(output));
+		};
+#if defined(RTS_ZEROHOUR)
+		// Compare a cold calculation and a warm republish against the
+		// separate transform and plane walk, including the sticky flags.
+		using Cache = FusedMeshBounds<1>;
+		Cache cache;
+		Cache::Counts counts;
+		for (unsigned pass = 0; pass < 2; ++pass) {
+			_mm_setcsr(pass ? status : mode);
+			unsigned published = 0;
+			SphereClass actual;
+			AABoxClass output;
+			const auto result = Cache::Span(&cache).Resolve(0, view.planes, world, lo, hi, model.Center,
+				[&](const mesh_bounds::Transformed &bounds) {
+					bounds.Store(actual.Center, output);
+					actual.Radius = model.Radius;
+					++published;
+				}, &counts);
+			if (_mm_getcsr() != status || published != 1 || counts.hits != pass ||
+				result != (outside ? MeshBoundsCull::Outside : MeshBoundsCull::Visible) ||
+				std::memcmp(&expected, &actual, sizeof(actual)) || std::memcmp(&box, &output, sizeof(output)))
+				return false;
+		}
+#endif
+		return matches(frustum) && matches(view.planes);
+	};
+
+	unsigned seed = 185337u;
+	const auto sample = [&]() {
+		seed = seed * 1664525u + 1013904223u;
+		return float(seed >> 8) / 262144.0f - 32.0f;
+	};
+	for (unsigned i = 0; i < 16; ++i) {
+		const unsigned mode = _MM_MASK_MASK | ((i & 3u) << 13) | ((i & 4u) << 13) | ((i & 8u) << 3);
+		_mm_setcsr(mode);
+		world.Make_Identity();
+		for (auto &p : frustum.Planes) p.Set(1, -0.0f, 0, 100);
+		lo.Set(-0.0f, (std::numeric_limits<float>::denorm_min)(), -0.0f);
+		hi = lo;
+		for (auto &plane : frustum.Planes) {
+			plane.D = -1e-6f;
+			if (!compare(mode)) return Check(false, "live bounds preserve tangent and epsilon decisions");
+			plane.D = -2e-6f;
+			if (!compare(mode)) return Check(false, "live bounds test each current plane in place");
+			plane.D = 100;
+		}
+		lo.X = hi.X = 2;
+		frustum.Planes[4].D = 0;
+		frustum.Planes[5].N.X = (std::numeric_limits<float>::max)();
+		if (!compare(mode)) return Check(false, "fifth-plane rejection avoids sixth-plane overflow");
+		const unsigned signaling = 0x7f800001u;
+		std::memcpy(&frustum.Planes[5].D, &signaling, sizeof(signaling));
+		if (!compare(mode)) return Check(false, "preparing the unused sixth plane does no arithmetic");
+
+		for (unsigned n = 0; n < 512; ++n) {
+			for (int axis = 0; axis < 3; ++axis) {
+				lo[axis] = sample();
+				hi[axis] = lo[axis] + std::fabs(sample());
+				model.Center[axis] = sample();
+				for (int col = 0; col < 4; ++col) world[axis][col] = sample();
+			}
+			model.Radius = std::fabs(sample());
+			for (auto &plane : frustum.Planes) {
+				const float x = sample(), y = sample(), z = sample();
+				plane.Set(x, y, z, sample() * 512.0f);
+			}
+			if (!compare(mode | (n & 1u ? _MM_EXCEPT_INVALID : 0u)))
+				return Check(false, "live transforms, frustum decisions and sticky flags match both separate stages");
+		}
+	}
+
+	const auto declines = [&](unsigned mode) {
+		_mm_setcsr(mode);
+		bool published = false;
+		const auto publish = [&](const mesh_bounds::Transformed &) { published = true; };
+		return TransformAndCullMeshBounds(frustum, world, lo, hi, model.Center, publish) == MeshBoundsCull::Ordinary &&
+			!published && _mm_getcsr() == mode &&
+			TransformAndCullMeshBounds(view.planes, world, lo, hi, model.Center, publish) == MeshBoundsCull::Ordinary &&
+			!published && _mm_getcsr() == mode;
+	};
+	world.Make_Identity();
+	if (!declines(_MM_MASK_MASK & ~_MM_MASK_INVALID))
+		return Check(false, "unmasked live bounds leave publication and culling to the original path");
+	lo.X = hi.X = (std::numeric_limits<float>::max)();
+	if (!declines(_MM_MASK_MASK | _MM_EXCEPT_INEXACT))
+		return Check(false, "local min/max overflow leaves caches and flags untouched");
+	lo.X = hi.X = 1;
+	world[1][2] = std::numeric_limits<float>::quiet_NaN();
+	return Check(declines(_MM_MASK_MASK), "unordered transform keeps the ordinary bounds path");
+}
+
+#if defined(RTS_ZEROHOUR)
+int TestFusedMeshBounds()
+{
+	using namespace rts::render;
+	struct Restore {
+		unsigned saved = _mm_getcsr();
+		~Restore() { _mm_setcsr(saved); }
+	} restore;
+	_mm_setcsr(_MM_MASK_MASK);
+	using Cache = FusedMeshBounds<2>;
+	Cache cache;
+	Cache::Counts counts;
+	Matrix3D world(true);
+	FrustumClass camera;
+	for (auto &plane : camera.Planes) plane.Set(1, 0, 0, 10);
+	mesh_bounds::MeshFrustum planes;
+	planes.Prepare(camera);
+	Vector3 lo(0, -1, -1), hi(2, 1, 1);
+	SphereClass model(Vector3(1, 0, 0), 4);
+	const auto compare = [&](Cache::Span &span, unsigned id, bool hit) {
+		const unsigned before = _mm_getcsr();
+		const auto previous = counts.hits;
+		unsigned referenceWrites = 0, writes = 0;
+		SphereClass reference, actual;
+		AABoxClass box, output;
+		const auto expected = TransformAndCullMeshBounds(planes, world, lo, hi, model.Center,
+			[&](const mesh_bounds::Transformed &bounds) {
+				bounds.Store(reference.Center, box);
+				reference.Radius = model.Radius;
+				++referenceWrites;
+			});
+		const unsigned status = _mm_getcsr();
+		_mm_setcsr(before);
+		const auto result = span.Resolve(id, planes, world, lo, hi, model.Center,
+			[&](const mesh_bounds::Transformed &bounds) {
+				bounds.Store(actual.Center, output);
+				actual.Radius = model.Radius;
+				++writes;
+			}, &counts);
+		return _mm_getcsr() == status && counts.hits == previous + hit &&
+			result == expected && writes == referenceWrites &&
+			(!writes || (!std::memcmp(&reference, &actual, sizeof(actual)) && !std::memcmp(&box, &output, sizeof(output))));
+	};
+	Cache::Span off(nullptr);
+	if (!compare(off, 1, false) || counts.views) return Check(false, "disabled fused lookup uses live bounds");
+	Cache::Span first(&cache);
+	if (!compare(first, 1, false) || !compare(first, 2, false) || !compare(first, 1, true) ||
+		counts.views != 1 || counts.empty != 2)
+		return Check(false, "callback-free siblings share one exact frustum comparison");
+	model.Radius = 9;
+	Cache::Span next(&cache);
+	if (!compare(next, 1, true) || counts.views != 2 || counts.changes != 1)
+		return Check(false, "republication uses the current radius across equal views");
+	world[0][1] = -0.0f;
+	if (!compare(next, 3, false) || counts.world != 1)
+		return Check(false, "colliding IDs still compare signed zero in the world matrix");
+	lo.X = -0.0f;
+	if (!compare(next, 3, false)) return Check(false, "local minimum sign changes invalidate");
+	hi.X = 4;
+	if (!compare(next, 3, false)) return Check(false, "local maximum changes invalidate");
+	model.Center.Z = -0.0f;
+	if (!compare(next, 3, false) || counts.local != 3)
+		return Check(false, "local sphere changes invalidate at the same address");
+	_mm_setcsr(_MM_MASK_MASK | _MM_EXCEPT_INVALID);
+	if (!compare(next, 3, false) || !compare(next, 3, true) || counts.status != 1)
+		return Check(false, "an unrelated sticky bit forces a fresh bounds and cull calculation");
+	_mm_setcsr(_MM_MASK_MASK | _MM_ROUND_DOWN);
+	if (!compare(next, 3, false) || !compare(next, 3, true) || counts.status != 2)
+		return Check(false, "rounding changes invalidate even an exactly representable transform");
+	camera.Planes[5].D = -1;
+	planes.Prepare(camera);
+	Cache::Span moved(&cache);
+	if (!compare(moved, 3, false) || !compare(moved, 3, true) || counts.camera != 1 || counts.outside != 1)
+		return Check(false, "a changed sixth plane can reject and still republish on reuse");
+	_mm_setcsr(_MM_MASK_MASK & ~_MM_MASK_INVALID);
+	if (!compare(moved, 3, false) || counts.declined != 1)
+		return Check(false, "unmasked exceptions decline a previously cached result");
+	_mm_setcsr(_MM_MASK_MASK);
+	world[0][0] = std::numeric_limits<float>::infinity();
+	if (!compare(moved, 3, false) || !compare(moved, 3, false) || counts.declined != 3)
+		return Check(false, "nonfinite transforms do not publish or enter the fused cache");
+	return 0;
+}
+
+int TestMeshCameraChanges()
+{
+	using namespace rts::render;
+	struct Restore {
+		unsigned saved = _mm_getcsr();
+		~Restore() { _mm_setcsr(saved); }
+	} restore;
+	_mm_setcsr(_MM_MASK_MASK);
+	Matrix3D world(true);
+	world.Set_Translation(Vector3(0, 0, -20));
+	const Vector3 lo(-1, -1, -1), hi(1, 1, 1), sphere(0, 0, 0);
+	using Cache = FusedMeshBounds<1>;
+	Cache cache;
+	const auto check = [&](CameraClass &camera, MeshBoundsCull expected) {
+		unsigned published = 0;
+		Vector3 point;
+		AABoxClass box;
+		const auto &live = camera.Get_Frustum();
+		const auto *planes = camera.Peek_Mesh_Frustum();
+		if (!planes) return false;
+		const unsigned before = _mm_getcsr();
+		const auto result = TransformAndCullMeshBounds(*planes, world, lo, hi, sphere,
+			[&](const mesh_bounds::Transformed &bounds) {
+				bounds.Store(point, box);
+				++published;
+			});
+		const unsigned status = _mm_getcsr();
+		_mm_setcsr(before);
+		Vector3 cachedPoint;
+		AABoxClass cachedBox;
+		const auto cached = Cache::Span(&cache).Resolve(0, *planes, world, lo, hi, sphere,
+			[&](const mesh_bounds::Transformed &bounds) {
+				bounds.Store(cachedPoint, cachedBox);
+				++published;
+			}, nullptr);
+		return published == 2 && cached == result && _mm_getcsr() == status &&
+			!std::memcmp(&cachedPoint, &point, sizeof(point)) && !std::memcmp(&cachedBox, &box, sizeof(box)) &&
+			result == expected && point.Z == -20 && box.Center.Z == -20 &&
+			CullMeshBox(live, box, true, true) == (expected == MeshBoundsCull::Outside);
+	};
+	CameraClass camera;
+	if (!check(camera, MeshBoundsCull::Visible) || !check(camera, MeshBoundsCull::Visible))
+		return Check(false, "successive leaves share the live camera");
+	// A different consumer can refresh the ordinary frustum between
+	// siblings. FrustumValid by itself cannot certify the packed layout.
+	const auto callback = [&] {
+		camera.Set_Position(Vector3(500, 0, 0));
+		camera.Get_Frustum();
+	};
+	callback();
+	if (!check(camera, MeshBoundsCull::Outside))
+		return Check(false, "a callback may move and refresh the same camera");
+	camera.Set_Transform(Matrix3D(true));
+	if (camera.Peek_Mesh_Frustum()) return Check(false, "a dirty camera cannot validate a hierarchy during culling");
+	if (!check(camera, MeshBoundsCull::Visible))
+		return Check(false, "the mesh can be the first consumer after a transform change");
+	CameraClass copy(camera);
+	camera.Set_Clip_Planes(1, 10);
+	if (!check(camera, MeshBoundsCull::Outside) || !check(copy, MeshBoundsCull::Visible))
+		return Check(false, "copied cameras have independent clip planes");
+	camera = copy;
+	if (!check(camera, MeshBoundsCull::Visible))
+		return Check(false, "camera assignment replaces an already prepared view");
+
+	struct CustomCamera : CameraClass {
+		void ChangePlane() { Frustum.Planes[0].Set(1, 0, 0, -100); }
+	} custom;
+	if (!check(custom, MeshBoundsCull::Visible)) return Check(false, "custom camera starts visible");
+	custom.ChangePlane();
+	return Check(check(custom, MeshBoundsCull::Outside), "custom cameras can edit protected planes in place");
+}
+#endif
+#endif
+
+int TestMeshFrustumRejection()
+{
+	using rts::render::CullMeshBox;
+	FrustumClass frustum;
+	// Isolate each plane in turn. Tangent and epsilon-distance point
+	// boxes must be retained, even when comparing negative zero normals.
+	const float offsets[] = { -2e-6f, -1e-6f, -0.0f, 0.0f, 1e-6f, 2e-6f };
+	for (unsigned int plane = 0; plane < 6; ++plane)
+	{
+		for (unsigned int i = 0; i < 6; ++i)
+			frustum.Planes[i].Set(1.0f, 0.0f, 0.0f, 100.0f);
+		const float sign = (plane & 1) ? -1.0f : 1.0f;
+		frustum.Planes[plane].Set(sign, -0.0f, 0.0f, 0.0f);
+		for (float delta : offsets)
+		{
+			const AABoxClass point(Vector3(sign * delta, 0, 0), Vector3(0, 0, 0));
+			const bool original = CollisionMath::Overlap_Test(frustum, point) == CollisionMath::OUTSIDE;
+			if (original != (delta > 1e-6f) || CullMeshBox(frustum, point) != original ||
+				CullMeshBox(frustum, point, true) != original ||
+				CullMeshBox(frustum, point, true, true) != original)
+				return Check(false, "mesh culling preserves plane tolerance on every face");
+		}
+	}
+
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	// A fifth-plane rejection must leave an overflowing sixth plane untouched.
+	// Compare complete sticky status with the existing four-plane path.
+	struct Restore {
+		unsigned saved = _mm_getcsr();
+		~Restore() { _mm_setcsr(saved); }
+	} restore;
+	const unsigned masked = (restore.saved | _MM_MASK_MASK) & ~(_MM_ROUND_MASK | _MM_EXCEPT_MASK);
+	const unsigned modes[] = { _MM_ROUND_NEAREST, _MM_ROUND_DOWN, _MM_ROUND_UP, _MM_ROUND_TOWARD_ZERO };
+	const auto sameStatus = [&](const AABoxClass &box, unsigned control) {
+		_mm_setcsr(control);
+		const bool original = CullMeshBox(frustum, box, true);
+		const unsigned status = _mm_getcsr();
+		_mm_setcsr(control);
+		const bool actual = CullMeshBox(frustum, box, true, true);
+		const bool exact = original == actual && status == _mm_getcsr();
+		_mm_setcsr(restore.saved);
+		return exact;
+	};
+	for (unsigned i = 0; i < 5; ++i)
+		frustum.Planes[i].Set(1.0f, -0.0f, 0.0f, i == 4 ? 0.0f : 100.0f);
+	frustum.Planes[5].Set((std::numeric_limits<float>::max)(), 0, 0, 0);
+	const AABoxClass early(Vector3(2, 0, 0), Vector3(0, 0, 0));
+	for (unsigned mode : modes)
+		if (!sameStatus(early, masked | mode))
+			return Check(false, "mesh culling preserves the fifth-plane early exit");
+#endif
+	unsigned int inside = 0, outside = 0, overlapping = 0;
+	unsigned int seed = 0x7117U;
+	auto sample = [&seed]() {
+		seed = seed * 1664525U + 1013904223U;
+		return static_cast<float>(seed >> 8) / 16777216.0f;
+	};
+	for (unsigned int pass = 0; pass < 4; ++pass)
+	{
+		// Reuse one frustum address while changing orientation, camera
+		// origin, clip distances and reflection parity between passes.
+		Matrix3D camera(true);
+		if (pass & 1) camera[0][0] = -1.0f;
+		if (pass & 2)
+		{
+			camera[1][1] = 0.0f;
+			camera[1][2] = -1.0f;
+			camera[2][1] = 1.0f;
+			camera[2][2] = 0.0f;
+		}
+		camera.Set_Translation(Vector3(11.0f * pass, 6.0f, -4.0f));
+		frustum.Init(camera, Vector2(-1.1f, -0.8f), Vector2(0.9f, 0.7f),
+			0.25f + pass, 100.0f + pass * 10.0f);
+		for (unsigned int i = 0; i < 4096; ++i)
+		{
+			Vector3 center, extent;
+			for (int axis = 0; axis < 3; ++axis)
+			{
+				center[axis] = 300.0f * sample() - 150.0f;
+				extent[axis] = i % 7 == 0 ? 0.0f : 30.0f * sample();
+			}
+			const AABoxClass box(center, extent);
+			const CollisionMath::OverlapType original = CollisionMath::Overlap_Test(frustum, box);
+			if (CullMeshBox(frustum, box) != (original == CollisionMath::OUTSIDE) ||
+				CullMeshBox(frustum, box, true) != (original == CollisionMath::OUTSIDE) ||
+				CullMeshBox(frustum, box, true, true) != (original == CollisionMath::OUTSIDE))
+				return Check(false, "mesh box rejection matches full classification");
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+			if (!sameStatus(box, masked | modes[i % 4]))
+				return Check(false, "mesh culling preserves control and status under directed rounding");
+#endif
+			if (original == CollisionMath::OUTSIDE) ++outside;
+			else if (original == CollisionMath::INSIDE) ++inside;
+			else ++overlapping;
+		}
+	}
+	return Check(inside && outside && overlapping, "mesh culling fixture exercises all classifications");
+}
+#endif
 
 class InspectRender2D : public Render2DClass
 {
@@ -211,6 +765,13 @@ public:
 	unsigned int anisotropyCount = 0;
 	bool anisotropyValid = true;
 	bool rejectTextureFilters = false;
+	bool rejectTreeBarrier = false;
+	unsigned treeBarriers = 0;
+	rts::render::RenderResult FlushGameTextureDraws() override
+	{
+		++treeBarriers;
+		return rejectTreeBarrier ? rts::render::RENDER_RESULT_FAILED : rts::render::RENDER_RESULT_OK;
+	}
 	unsigned int viewportCount;
 	unsigned int commandCount;
 	unsigned int failures;
@@ -243,6 +804,21 @@ int TestTransformConvention(CameraOutputSink *sink)
 		world.values[14] == 13.0f && world.values[3] == 0.0f &&
 		world.values[7] == 0.0f && world.values[11] == 0.0f && world.values[15] == 1.0f,
 		"affine translation reaches D3D row-vector constants, preserving homogeneous w");
+#ifdef _WIN64
+	const RenderMatrix4 expectedWorld = world;
+	sink->ResetObservations();
+	{
+		GameRigidMeshScope rigid(affine);
+		rigid.Draw(&affine, sink, 5, 3, 1, 2, 7);
+	}
+	result |= Check(sink->commandCount == 2 && sink->failures == 0 &&
+		sink->commandTypes[0] == GAME_RENDER_COMMAND_SET_TRANSFORM &&
+		sink->commandSlots[0] == GAME_TRANSFORM_WORLD && sink->commandMatrixPresent[0] &&
+		std::memcmp(&sink->commandMatrices[0], &expectedWorld, sizeof(expectedWorld)) == 0 &&
+		sink->commandTypes[1] == GAME_RENDER_COMMAND_DRAW_MESH_TRIANGLES &&
+		sink->commandSlots[1] == 3,
+		"pinned mesh emits world then one ordinary draw when instancing is unsupported");
+#endif
 	// A 90-degree Z rotation followed by translation maps (2,3,5) to
 	// (4,13,18). Evaluate the row-vector operation consumed by the shader.
 	const float point[4] = { 2.0f, 3.0f, 5.0f, 1.0f };
@@ -493,6 +1069,95 @@ int TestTextureFilterSubmission(CameraOutputSink *sink)
 		"an owner rejection is reported without replaying the individual setters");
 	sink->ResetObservations();
 	return result;
+}
+
+int TestTreeAtlasDrawFailure(CameraOutputSink &sink)
+{
+	RenderTreeTextureAtlas atlas;
+	TextureClass deferred(64, 64, WW3D_FORMAT_A8R8G8B8, MIP_LEVELS_ALL,
+		TextureBaseClass::POOL_MANAGED, false, true, false);
+	const auto before = sink.treeBarriers;
+	sink.rejectTreeBarrier = true;
+	const bool failed = atlas.begin(64) && !atlas.publish(&deferred) &&
+		atlas.finish() && !atlas.publish(&deferred);
+	sink.rejectTreeBarrier = false;
+	return Check(failed && sink.treeBarriers == before + 1 && !deferred.Is_Initialized(),
+		"unfinished trees never enter the queue and a failed draw fence cannot publish a texture");
+}
+
+int TestTreeAtlasPixels(unsigned width)
+{
+	RenderTreeTextureAtlas atlas;
+	if (atlas.begin(0) || atlas.begin(32) || atlas.begin(129) || atlas.begin(4096) ||
+		!atlas.begin(width)) return Check(false, "tree atlas dimensions fit a complete power-of-two chain");
+	std::vector<unsigned char> expected(width * width * 4);
+	const unsigned char *levels[RenderTreeTextureAtlas::TileLevels] = {};
+	if (atlas.place(0, 0, levels)) return Check(false, "tree tile needs every source level");
+	std::vector<unsigned char> tile[RenderTreeTextureAtlas::TileLevels];
+	for (unsigned i = 0; i < RenderTreeTextureAtlas::TileLevels; ++i) {
+		const unsigned size = 64u >> i;
+		tile[i].resize(size * size * 4);
+		levels[i] = tile[i].data();
+	}
+	if (atlas.place(1, 0, levels) || atlas.place(64, 1, levels) ||
+		atlas.place(width, 0, levels) || atlas.place(0, ~63u, levels))
+		return Check(false, "invalid tree placement is rejected before writing pixels");
+
+	// Two neighbors, a half-tile with transparent padding, a far corner
+	// and a replacement. Every other atlas cell must stay transparent.
+	const unsigned coords[][2] = {{0, 0}, {64, 0}, {0, 64},
+		{width - 64, width - 64}, {64, 0}};
+	unsigned seed = 719;
+	for (unsigned t = 0; t < 5; ++t) {
+		const unsigned x = coords[t][0], y = coords[t][1];
+		for (unsigned row = 0; row < 64; ++row) {
+			for (unsigned col = 0; col < 64; ++col)
+				for (unsigned c = 0; c < 4; ++c) {
+					seed = 1664525U * seed + 1013904223U;
+					const unsigned char value = t == 2 && (row >= 32 || col >= 32) ?
+						0 : static_cast<unsigned char>(seed >> 24);
+					tile[0][(row * 64 + col) * 4 + c] = value;
+					expected[((y + 63 - row) * width + x + col) * 4 + c] = value;
+				}
+		}
+		// Match the per-channel integer filter in TileData::doMip.
+		for (unsigned i = 1; i < RenderTreeTextureAtlas::TileLevels; ++i) {
+			const unsigned w = 64u >> i;
+			for (unsigned j = 0; j < w * w; ++j) {
+				const unsigned base = ((j / w) * 4 * w + (j % w) * 2) * 4;
+				for (unsigned c = 0; c < 4; ++c) {
+					const unsigned char *p = levels[i - 1] + base + c;
+					tile[i][4 * j + c] = static_cast<unsigned char>(
+						(p[0] + p[4] + p[8 * w] + p[8 * w + 4] + 2) / 4);
+				}
+			}
+		}
+		if (!atlas.place(x, y, levels)) return Check(false, "place complete tree mip data");
+	}
+	if (!atlas.finish() || atlas.place(0, 0, levels) || atlas.finish())
+		return Check(false, "finished tree atlas is immutable");
+	TextureClass deferred(width, width, WW3D_FORMAT_A8R8G8B8, MIP_LEVELS_ALL,
+		TextureBaseClass::POOL_MANAGED, false, true, false);
+	if (deferred.Is_Initialized() || !atlas.publish(&deferred) ||
+		!deferred.Is_Initialized() || atlas.publish(&deferred))
+		return Check(false, "tree atlas publishes once into a new texture");
+	Apply_Render_Texture_LOD_Policy(&deferred, 2, true, 0);
+	if (deferred.Get_Effective_Native_Texture_LOD() != 2)
+		return Check(false, "prepared tree atlas retains explicit LOD");
+	for (unsigned i = 0, w = width; ; ++i, w >>= 1) {
+		const unsigned char *pixels = nullptr;
+		size_t pitch = 0, bytes = 0;
+		if (!deferred.Get_Native_Subresource_Data(i, 0, &pixels, &pitch, &bytes) ||
+			!pixels || pitch != w * 4 || bytes != expected.size() ||
+			std::memcmp(pixels, expected.data(), bytes))
+			return Check(false, "prepared tree atlas matches every boxed BGRA byte");
+		if (w == 1)
+			return Check(i + 1 == deferred.Get_Mip_Level_Count(), "full tree chain ends at 1x1");
+		std::vector<unsigned char> next(w * w);
+		if (!Generate_Texture_Mip_Level_Box(expected.data(), w * 4, w, w,
+			next.data(), w * 2, WW3D_FORMAT_A8R8G8B8)) return Check(false, "reference tree mip");
+		expected.swap(next);
+	}
 }
 
 int TestNativeTextureLOD(NativeW3D2 *owner)
@@ -1683,6 +2348,18 @@ int TestSortedFacadeAndStrip(HWND window)
 
 int main()
 {
+#ifdef _WIN64
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	if (TestMeshBoundsStream() != 0) return 1;
+	if (TestMeshBoundsReuse() != 0) return 1;
+	if (TestLiveMeshBounds() != 0) return 1;
+#if defined(RTS_ZEROHOUR)
+	if (TestFusedMeshBounds() != 0) return 1;
+	if (TestMeshCameraChanges() != 0) return 1;
+#endif
+#endif
+	if (TestMeshFrustumRejection() != 0) return 1;
+#endif
 	HWND window = CreateHiddenWindow();
 	if (window == 0)
 		return Check(false, "camera adapter fixture creates a hidden window");
@@ -1716,6 +2393,7 @@ int main()
 		result |= TestCameraClipConstruction(&sink);
 		result |= TestMaterialMapperSubmission(&sink);
 		result |= TestNativeTextureApplyBoundary(&sink);
+		result |= TestTreeAtlasDrawFailure(sink);
 		result |= TestTextureFilterSubmission(&sink);
 		result |= TestTransformConvention(&sink);
 		result |= TestShaderCacheAndDisabledAnisotropy(&sink);
@@ -1726,6 +2404,8 @@ int main()
 				lifecycle.Publish(actualOwner);
 		}
 		result |= TestNativeTextureLOD(static_cast<NativeW3D2 *>(actualOwner));
+		for (unsigned width = 512; width <= 2048; width *= 2)
+			result |= TestTreeAtlasPixels(width);
 		result |= TestNativeOffscreenFacade(window, actualOwner, &recoveryHook);
 	}
 	else

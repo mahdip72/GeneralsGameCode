@@ -108,6 +108,15 @@ public:
 	virtual LaserDrawInterface* getLaserDrawInterface() { return nullptr; }
 	virtual const LaserDrawInterface* getLaserDrawInterface() const { return nullptr; }
 
+#if RTS_ZEROHOUR && defined(_M_X64) && !defined(_M_ARM64EC)
+	const Int* getProjectileFeedbackSlots() const { return m_projectileFeedbackSlots; }
+
+private:
+	friend class W3DModelDraw;
+	// Only the model draw implementation can certify its clip callback's guard.
+	// The field lives in the same module data used by that callback.
+	const Int* m_projectileFeedbackSlots = nullptr;
+#endif
 };
 inline DrawModule::DrawModule( Thing *thing, const ModuleData* moduleData ) : DrawableModule( thing, moduleData ) { }
 inline DrawModule::~DrawModule() { }

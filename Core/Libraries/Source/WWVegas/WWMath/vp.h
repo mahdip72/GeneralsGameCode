@@ -57,6 +57,8 @@ class VectorProcessorClass
 {
 public:
 	static void Transform(Vector3* dst,const Vector3 *src, const Matrix3D& matrix, const int count);
+	static void Transform_Skin(Vector3 *dst_vert, Vector3 *dst_norm, const Vector3 *src_vert,
+		const Vector3 *src_norm, const Matrix3D &matrix, int count);
 	static void Transform(Vector4* dst,const Vector3 *src, const Matrix4x4& matrix, const int count);
 	static void Copy(unsigned *dst,const unsigned *src, const int count);
 	static void Copy(Vector2 *dst,const Vector2 *src, const int count);

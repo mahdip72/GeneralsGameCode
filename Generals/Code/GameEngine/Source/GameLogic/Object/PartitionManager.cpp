@@ -82,6 +82,7 @@
 #include "GameClient/ControlBar.h"
 
 #if defined(_WIN64)
+#include "GameLogic/PartitionContactPages.h"
 #include "GameNetwork/MultiplayerSimulationRuntimePolicy.h"
 #include "Lib/CollisionCandidateKernel.h"
 #include "Lib/FrameTimingDiagnostics.h"
@@ -992,6 +993,9 @@ PartitionManager *ThePartitionManager = nullptr;  ///< the object manager single
 
 class PartitionContactListNode : public MemoryPoolObject
 {
+#if defined(_WIN64)
+	friend struct PartitionContactPage<PartitionContactListNode>;
+#endif
 	MEMORY_POOL_GLUE_WITH_USERLOOKUP_CREATE(PartitionContactListNode, "PartitionContactListNode" )
 
 public:
@@ -1529,10 +1533,19 @@ private:
 
 	PartitionContactListNode* m_contactHash[PartitionContactList_SOCKET_COUNT];
 	PartitionContactListNode* m_contactList;
+#if defined(_WIN64)
+	typedef PartitionContactPages<PartitionContactListNode> ContactPages;
+	ContactPages m_pages;
+#endif
 
 public:
 
+#if defined(_WIN64)
+	explicit PartitionContactList(ContactPages::CreatePage create = ContactPages::Page::create)
+		: m_pages(create)
+#else
 	PartitionContactList()
+#endif
 	{
 		memset(m_contactHash, 0, sizeof(m_contactHash));
 		m_contactList = nullptr;
@@ -2706,6 +2719,18 @@ void PartitionData::addPossibleCollisions(PartitionContactList *ctList,
 				finishCollisionPerformanceBatch(performanceLedger, performanceBatch,
 					rts::performance::KERNEL_PERFORMANCE_NOT_ADMITTED);
 			}
+			else if (occupantCount < rts::COLLISION_CANDIDATE_MINIMUM_PARALLEL_INPUTS &&
+				!shadowRequested && !performanceBatch.valid() &&
+				s_partitionCollisionNativeTestHooks == nullptr &&
+				referenceLedger->runMode() == rts::performance::KERNEL_REFERENCE_DISABLED &&
+				!rts::frame_timing::IsActive())
+			{
+				// This count can only reach the serial contact loop. With no
+				// capture consumer, traverse the live cells below in the same
+				// order instead of copying every occupant and reading it back.
+				// No contact callbacks run until the entire dirty list is done.
+				rts::RecordCollisionCandidateIneligibleSlice();
+			}
 			else
 			{
 				LivePartitionCollisionWorkspace &workspace =
@@ -3729,7 +3754,13 @@ Bool PartitionContactList::addToContactList( PartitionData *obj, PartitionData *
 	}
 
 	// new hit
+#if defined(_WIN64)
+	PartitionContactListNode *ncd = m_pages.append();
+	if (!ncd)
+		ncd = newInstance(PartitionContactListNode);
+#else
 	PartitionContactListNode *ncd = newInstance(PartitionContactListNode);
+#endif
 	ncd->m_obj = obj;
 	ncd->m_other = other;
 	ncd->m_hashValue = hashValue;
@@ -3807,12 +3838,20 @@ void PartitionContactList::removeSpecificPartitionData(PartitionData* data)
 void PartitionContactList::resetContactList()
 {
 	// remove items from hash table
+#if defined(_WIN64)
+	PartitionContactListNode *end = m_pages.last();
+#else
+	PartitionContactListNode *end = nullptr;
+#endif
 	PartitionContactListNode* cdnext;
-	for (PartitionContactListNode* cd = m_contactList; cd; cd = cdnext)
+	for (PartitionContactListNode* cd = m_contactList; cd != end; cd = cdnext)
 	{
 		cdnext = cd->m_next;
 		deleteInstance(cd);
 	}
+#if defined(_WIN64)
+	m_pages.reset();
+#endif
 
 	memset(m_contactHash, 0, sizeof(m_contactHash));
 	m_contactList = nullptr;

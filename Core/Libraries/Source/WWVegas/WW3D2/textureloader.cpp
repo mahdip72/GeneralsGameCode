@@ -45,6 +45,9 @@
 #include "Lib/JobSystem.h"
 #include "Lib/PipelineExecutionPolicy.h"
 #include "Lib/RenderAssetTiming.h"
+#if defined(_WIN64) && RTS_ZEROHOUR
+#include "Lib/ProducerCpuPhaseDiagnostics.h"
+#endif
 #define RTS_ASYNC_RESOURCE_IO 1
 #include "Lib/ResourceIoPipeline.h"
 #include "Lib/ModelAssetBytes.h"
@@ -968,6 +971,9 @@ bool TextureLoadTaskClass::Is_Async_Prepare_Complete()
 
 void TextureLoadTaskClass::Wait_For_Async_Prepare()
 {
+#if defined(_WIN64) && RTS_ZEROHOUR
+	rts::producer_cpu::AssetScope textureWait(rts::producer_cpu::TexturePrepareWait, Filename);
+#endif
 	if (ResourceRequest != nullptr)
 	{
 		WWASSERT(TextureLoader::Is_DX8_Thread());
@@ -1156,6 +1162,9 @@ void TextureLoadTaskClass::Deinit()
 
 bool TextureLoadTaskClass::Begin_Load()
 {
+#if defined(_WIN64) && RTS_ZEROHOUR
+	rts::producer_cpu::AssetScope timing(rts::producer_cpu::TextureSource, Filename);
+#endif
 	WWASSERT(TextureLoader::Is_DX8_Thread());
 
 	bool loaded = false;
@@ -1282,6 +1291,9 @@ void TextureLoadTaskClass::Release_Prepare_Memory_Reservation()
 // ----------------------------------------------------------------------------
 bool TextureLoadTaskClass::Load()
 {
+#if defined(_WIN64) && RTS_ZEROHOUR
+	rts::producer_cpu::AssetScope timing(rts::producer_cpu::TextureDecode, Filename);
+#endif
 	PROFILER_SECTION_NAME("Texture.Prepare");
 
 	bool loaded = false;
@@ -1305,6 +1317,9 @@ bool TextureLoadTaskClass::Load()
 
 void TextureLoadTaskClass::End_Load()
 {
+#if defined(_WIN64) && RTS_ZEROHOUR
+	rts::producer_cpu::AssetScope timing(rts::producer_cpu::TextureCommit, Filename);
+#endif
 	WWASSERT(TextureLoader::Is_DX8_Thread());
 
 	if (LoadSucceeded && Publish_Native_Prepared_Texture())
@@ -2195,8 +2210,16 @@ bool TextureLoadTaskClass::Publish_Native_Prepared_Texture()
 		views[level].rowPitch = source.layout().rowPitch;
 	}
 	rts::render::NativeW3DSampledTextureUpload upload;
-	if (!upload.Prepare(Format, Width, Height, MipLevelCount, 1, views,
-		MipLevelCount)) return false;
+	{
+#if defined(_WIN64) && RTS_ZEROHOUR
+		rts::producer_cpu::AssetScope convert(rts::producer_cpu::TextureConvert, Filename);
+#endif
+		if (!upload.Prepare(Format, Width, Height, MipLevelCount, 1, views,
+			MipLevelCount)) return false;
+	}
+#if defined(_WIN64) && RTS_ZEROHOUR
+	rts::producer_cpu::AssetScope publish(rts::producer_cpu::TexturePublish, Filename);
+#endif
 	return Texture->Apply_Native_Texture(upload.Descriptor(),
 		upload.Subresources(), upload.SubresourceCount(), Format, true);
 }
@@ -2773,8 +2796,16 @@ bool CubeTextureLoadTaskClass::Publish_Native_Prepared_Texture()
 		}
 	}
 	rts::render::NativeW3DSampledTextureUpload upload;
-	if (!upload.Prepare(Format, Width, Height, MipLevelCount, 6, views,
-		6 * MipLevelCount)) return false;
+	{
+#if defined(_WIN64) && RTS_ZEROHOUR
+		rts::producer_cpu::AssetScope convert(rts::producer_cpu::TextureConvert, Filename);
+#endif
+		if (!upload.Prepare(Format, Width, Height, MipLevelCount, 6, views,
+			6 * MipLevelCount)) return false;
+	}
+#if defined(_WIN64) && RTS_ZEROHOUR
+	rts::producer_cpu::AssetScope publish(rts::producer_cpu::TexturePublish, Filename);
+#endif
 	return Texture->Apply_Native_Texture(upload.Descriptor(),
 		upload.Subresources(), upload.SubresourceCount(), Format, true);
 }

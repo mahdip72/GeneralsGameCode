@@ -48,6 +48,54 @@ foreach($producer in @('segline','streak')) {
     $outputs["$producer.inc"]="static MergeResult Merge_$producer(const Intersection& current, const Intersection& next, const Segment& previous, const Segment& skipped, const Segment& following, const Vector3& seed) {`n"+
         "const auto* curr_int=&current; const auto* next_int=&next; const auto* prev_seg=&previous; const auto* curr_seg=&skipped; const auto* next_seg=&following; const int edge=0; float vdp; bool new_parallel; Vector3 new_direction=seed;`n"+
         $parallelFactor+$mean+$direction+"return {new_count,new_point,new_tex_v,$rgba,new_direction,new_parallel};`n}`n"
+    if ($producer -eq 'streak') {
+        $planes=Block $text 'enum SegmentEdge' 'if (Is_Merge_Intersections())' $path 'streak-planes'
+        $strip=Block $text 'if (Is_Merge_Intersections())' '} // buildGeometry' $path 'streak-strip'
+        $outputs['streak.inc']+=@"
+static void BuildStreak(Vector3 *points, unsigned point_cnt, const float *widths,
+    const float *tex_v, const unsigned *personalities, StreakPoint *output) {
+    constexpr unsigned MAX_STREAK_POINT_BUFFER_SIZE=129;
+    const float Width=1.0f;
+    unsigned segmentIndex,intersectionIndex;
+    $parallelFactor
+    $planes
+    for(unsigned k=1;k<=point_cnt;++k) {
+        output[k].start=segment[k].StartPlane;
+        for(unsigned edge=0;edge<2;++edge) {
+            output[k].planes[edge]=segment[k].EdgePlane[edge];
+            output[k].directions[edge]=intersection[k][edge].Direction;
+            output[k].fold[edge]=intersection[k][edge].Fold;
+            output[k].parallel[edge]=intersection[k][edge].Parallel;
+        }
+    }
+}
+static void BuildStreakStrip(Vector3 *points, unsigned point_cnt, const float *widths,
+    const unsigned *personalities, bool merge, float MergeAbortFactor,
+    StreakVertex *vertices, unsigned &vnum, Vector3i *v_index_array, unsigned &triangleIndex) {
+    constexpr unsigned MAX_STREAK_POINT_BUFFER_SIZE=129;
+    const float Width=1.0f,tex_v[MAX_STREAK_POINT_BUFFER_SIZE]={},u_values[2]={0,1};
+    const auto Is_Merge_Intersections=[&]() { return merge; };
+    const auto getVertexBuffer=[&](unsigned) { return vertices; };
+    StreakVertex *vertexArray;
+    unsigned pointIndex,segmentIndex,intersectionIndex;
+    $parallelFactor
+    $planes
+    $strip
+}
+"@
+        $kernel=Block $text 'template<class AcquireVertices>' '} // buildGeometry' $path 'shared-strip-kernel'
+        $worker=Block $text 'void rts::streak::AheadPage::build(' "#endif`n`nvoid StreakRendererClass::RenderStreak" $path 'worker-strip'
+        $outputs['streak.inc']+=@"
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#define MAX_STREAK_POINT_BUFFER_SIZE 129
+$kernel
+}
+$worker
+#undef MAX_STREAK_POINT_BUFFER_SIZE
+#endif
+"@
+    }
 }
 New-Item -ItemType Directory -Path $OutputRoot -Force | Out-Null
 foreach($name in @('segline.inc','streak.inc')) {

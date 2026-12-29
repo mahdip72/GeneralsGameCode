@@ -135,6 +135,9 @@ void W3DBufferManager::freeAllSlots()
 void W3DBufferManager::freeAllBuffers()
 {
 	Int i;
+	if (!m_buffers.Release(m_W3DEmptyVertexBuffers, m_numEmptyVertexBuffersAllocated,
+		m_W3DEmptyIndexBuffers, m_numEmptyIndexBuffersAllocated))
+		return; // A nested recovery now owns these headers.
 
 	//Make sure all slots are free
 	freeAllSlots();	///<release all slots to pool.
@@ -144,7 +147,6 @@ void W3DBufferManager::freeAllBuffers()
 		W3DVertexBuffer *vb = m_W3DVertexBuffers[i];
 		while (vb)
 		{	DEBUG_ASSERTCRASH(vb->m_usedSlots == nullptr, ("Freeing Non-Empty Vertex Buffer"));
-			REF_PTR_RELEASE(vb->m_DX8VertexBuffer);
 			m_numEmptyVertexBuffersAllocated--;
 			vb=vb->m_nextVB;	//get next vertex buffer of this type
 		}
@@ -154,7 +156,6 @@ void W3DBufferManager::freeAllBuffers()
 	W3DIndexBuffer *ib = m_W3DIndexBuffers;
 	while (ib)
 	{	DEBUG_ASSERTCRASH(ib->m_usedSlots == nullptr, ("Freeing Non-Empty Index Buffer"));
-		REF_PTR_RELEASE(ib->m_DX8IndexBuffer);
 		m_numEmptyIndexBuffersAllocated--;
 		ib=ib->m_nextIB;	//get next vertex buffer of this type
 	}
@@ -162,54 +163,34 @@ void W3DBufferManager::freeAllBuffers()
 
 	DEBUG_ASSERTCRASH(m_numEmptyVertexBuffersAllocated==0, ("Failed to free all empty vertex buffers"));
 	DEBUG_ASSERTCRASH(m_numEmptyIndexBuffersAllocated==0, ("Failed to free all empty index buffers"));
+	ReAcquireResources(); // Empty pool. Allow new reservations after a map reset.
+}
+
+bool W3DBufferManager::HasValidResources() const
+{
+	// Is_Valid queries the wrapper and local authority table. No renderer
+	// completion pump, binding or command submission occurs here.
+	return m_buffers.Valid(m_W3DEmptyVertexBuffers, m_numEmptyVertexBuffersAllocated,
+		m_W3DEmptyIndexBuffers, m_numEmptyIndexBuffersAllocated);
 }
 
 void W3DBufferManager::ReleaseResources()
 {
-	for (Int i=0; i<MAX_FVF; i++)
-	{
-		W3DVertexBuffer *vb = m_W3DVertexBuffers[i];
-		while (vb)
-		{
-			REF_PTR_RELEASE(vb->m_DX8VertexBuffer);
-			vb=vb->m_nextVB;	//get next vertex buffer of this type
-		}
-	}
-
-	W3DIndexBuffer *ib = m_W3DIndexBuffers;
-	while (ib)
-	{
-		REF_PTR_RELEASE(ib->m_DX8IndexBuffer);
-		ib=ib->m_nextIB;	//get next vertex buffer of this type
-	}
+	m_buffers.Release(m_W3DEmptyVertexBuffers, m_numEmptyVertexBuffersAllocated,
+		m_W3DEmptyIndexBuffers, m_numEmptyIndexBuffersAllocated);
 }
 
 Bool W3DBufferManager::ReAcquireResources()
 {
-	for (Int i=0; i<MAX_FVF; i++)
-	{
-		W3DVertexBuffer *vb = m_W3DVertexBuffers[i];
-		while (vb)
-		{	DEBUG_ASSERTCRASH( vb->m_DX8VertexBuffer == nullptr, ("ReAcquire of existing vertex buffer"));
-			vb->m_DX8VertexBuffer=NEW_REF(DX8VertexBufferClass,(FVFTypeIndexList[vb->m_format],vb->m_size,DX8VertexBufferClass::USAGE_DEFAULT));
-			DEBUG_ASSERTCRASH( vb->m_DX8VertexBuffer, ("Failed ReAcquire of vertex buffer"));
-			if (!vb->m_DX8VertexBuffer)
-				return FALSE;
-			vb=vb->m_nextVB;	//get next vertex buffer of this type
-		}
-	}
-
-	W3DIndexBuffer *ib = m_W3DIndexBuffers;
-	while (ib)
-	{	DEBUG_ASSERTCRASH( ib->m_DX8IndexBuffer == nullptr, ("ReAcquire of existing index buffer"));
-		ib->m_DX8IndexBuffer=NEW_REF(DX8IndexBufferClass,(ib->m_size,DX8IndexBufferClass::USAGE_DEFAULT));
-		DEBUG_ASSERTCRASH( ib->m_DX8IndexBuffer, ("Failed ReAcquire of index buffer"));
-		if (!ib->m_DX8IndexBuffer)
-			return FALSE;
-		ib=ib->m_nextIB;	//get next vertex buffer of this type
-	}
-
-	return TRUE;
+	return m_buffers.Restore(m_W3DEmptyVertexBuffers, m_numEmptyVertexBuffersAllocated,
+		m_W3DEmptyIndexBuffers, m_numEmptyIndexBuffersAllocated,
+		[](const W3DVertexBuffer &vb) {
+			return NEW_REF(DX8VertexBufferClass,
+				(FVFTypeIndexList[vb.m_format], vb.m_size, DX8VertexBufferClass::USAGE_DEFAULT));
+		},
+		[](const W3DIndexBuffer &ib) {
+			return NEW_REF(DX8IndexBufferClass, (ib.m_size, DX8IndexBufferClass::USAGE_DEFAULT));
+		});
 }
 
 /**Searches through previously allocated vertex buffer slots and returns a matching type.  If none found,
@@ -218,6 +199,7 @@ Bool W3DBufferManager::ReAcquireResources()
 */
 W3DBufferManager::W3DVertexBufferSlot *W3DBufferManager::getSlot(VBM_FVF_TYPES fvfType, Int size)
 {
+	if (!m_buffers.BeginReservation()) return nullptr;
 	W3DVertexBufferSlot *vbSlot=nullptr;
 	DEBUG_ASSERTCRASH(fvfType >= 0 && fvfType < MAX_FVF, ("Invalid shadow vertex format"));
 	if (fvfType < 0 || fvfType >= MAX_FVF)
@@ -311,15 +293,20 @@ W3DBufferManager::W3DVertexBufferSlot * W3DBufferManager::allocateSlotStorage(VB
 
 	if (m_numEmptyVertexBuffersAllocated < MAX_VERTEX_BUFFERS_CREATED)
 	{
+		const Int vbSize = __max(DEFAULT_VERTEX_BUFFER_SIZE, size);
+		auto *buffer = m_buffers.Allocate([&]() {
+			return NEW_REF(DX8VertexBufferClass,
+				(FVFTypeIndexList[fvfType], vbSize, DX8VertexBufferClass::USAGE_DEFAULT));
+		});
+		if (!buffer) return nullptr;
 		m_W3DVertexBuffers[fvfType] = &m_W3DEmptyVertexBuffers[m_numEmptyVertexBuffersAllocated];
 		m_W3DVertexBuffers[fvfType]->m_nextVB=pVB;	//link to list
 		m_numEmptyVertexBuffersAllocated++;
 
 		pVB=m_W3DVertexBuffers[fvfType];	//get new list head
 
-		Int vbSize=__max(DEFAULT_VERTEX_BUFFER_SIZE,size);
-
-		pVB->m_DX8VertexBuffer=NEW_REF(DX8VertexBufferClass,(FVFTypeIndexList[fvfType],vbSize,DX8VertexBufferClass::USAGE_DEFAULT));
+		pVB->m_DX8VertexBuffer=buffer;
+		pVB->m_renderTaskList=nullptr;
 		pVB->m_format=fvfType;
 		pVB->m_startFreeIndex=size;
 		pVB->m_size=vbSize;
@@ -344,6 +331,7 @@ W3DBufferManager::W3DVertexBufferSlot * W3DBufferManager::allocateSlotStorage(VB
 */
 W3DBufferManager::W3DIndexBufferSlot *W3DBufferManager::getSlot(Int size)
 {
+	if (!m_buffers.BeginReservation()) return nullptr;
 	W3DIndexBufferSlot *ibSlot=nullptr;
 
 	//round size to next multiple of minimum slot size.
@@ -431,15 +419,18 @@ W3DBufferManager::W3DIndexBufferSlot * W3DBufferManager::allocateSlotStorage(Int
 
 	if (m_numEmptyIndexBuffersAllocated < MAX_INDEX_BUFFERS_CREATED)
 	{
+		const Int ibSize = __max(DEFAULT_INDEX_BUFFER_SIZE, size);
+		auto *buffer = m_buffers.Allocate([&]() {
+			return NEW_REF(DX8IndexBufferClass, (ibSize, DX8IndexBufferClass::USAGE_DEFAULT));
+		});
+		if (!buffer) return nullptr;
 		m_W3DIndexBuffers = &m_W3DEmptyIndexBuffers[m_numEmptyIndexBuffersAllocated];
 		m_W3DIndexBuffers->m_nextIB=pIB;	//link to list
 		m_numEmptyIndexBuffersAllocated++;
 
 		pIB=m_W3DIndexBuffers;	//get new list head
 
-		Int ibSize=__max(DEFAULT_INDEX_BUFFER_SIZE,size);
-
-		pIB->m_DX8IndexBuffer=NEW_REF(DX8IndexBufferClass,(ibSize,DX8IndexBufferClass::USAGE_DEFAULT));
+		pIB->m_DX8IndexBuffer=buffer;
 		pIB->m_startFreeIndex=size;
 		pIB->m_size=ibSize;
 		ibSlot=&m_W3DIndexBufferEmptySlots[m_numEmptyIndexSlotsAllocated];

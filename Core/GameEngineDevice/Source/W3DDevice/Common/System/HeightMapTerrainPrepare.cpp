@@ -269,38 +269,6 @@ bool ScatterPreparedHeightMapTerrainRows(
 	return true;
 }
 
-static bool heightMapTerrainCaptureHeight(const UnsignedByte *heightData,
-	unsigned heightWidth, unsigned heightHeight, Int drawOriginX,
-	Int drawOriginY, Int x, Int y, UnsignedByte *value)
-{
-	Int64 actualX;
-	Int64 actualY;
-	unsigned rowOffset;
-	unsigned index;
-	if (heightData == 0 || value == 0 || heightWidth == 0 ||
-		heightHeight == 0)
-	{
-		return false;
-	}
-	actualX = static_cast<Int64>(x) + drawOriginX;
-	actualY = static_cast<Int64>(y) + drawOriginY;
-	if (actualX < 0 || actualY < 0 ||
-		actualX >= static_cast<Int64>(heightWidth) ||
-		actualY >= static_cast<Int64>(heightHeight))
-	{
-		return false;
-	}
-	if (!heightMapTerrainPrepareCheckedMultiply(
-			static_cast<unsigned>(actualY), heightWidth, &rowOffset) ||
-		!heightMapTerrainPrepareCheckedAdd(rowOffset,
-			static_cast<unsigned>(actualX), &index))
-	{
-		return false;
-	}
-	*value = heightData[index];
-	return true;
-}
-
 #if defined(_WIN64)
 bool HeightMapTerrainWindow::capture(const UnsignedByte *source,
 	Int width, Int height, Int firstX, Int firstY, Int lastX, Int lastY,
@@ -415,76 +383,56 @@ bool CaptureHeightMapTerrainCellInput(HeightMapTerrainCellInput &cell,
 	Int leftRight[HEIGHTMAP_TERRAIN_VERTEX_COUNT];
 	Int backForward[HEIGHTMAP_TERRAIN_VERTEX_COUNT];
 	unsigned corner;
-	if (u1 == 0 || v1 == 0 || u2 == 0 || v2 == 0 || alpha == 0 ||
-		!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-			drawOriginX, drawOriginY, mapX, mapY, &heights[0]) ||
-		!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-			drawOriginX, drawOriginY, mapX + 1, mapY, &heights[1]) ||
-		!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-			drawOriginX, drawOriginY, mapX + 1, mapY + 1, &heights[2]) ||
-		!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-			drawOriginX, drawOriginY, mapX, mapY + 1, &heights[3]))
-	{
+	// Validate the footprint before reading it. The two middle rows use
+	// all four columns. The top and bottom rows need only the middle pair.
+	// Wrap/clamp can put the supplied neighbors on either side of the cell.
+	if (!heightData || !u1 || !v1 || !u2 || !v2 || !alpha ||
+		mapX == INT_MAX || mapY == INT_MAX)
 		return false;
-	}
+	const Int64 x = static_cast<Int64>(mapX) + drawOriginX;
+	const Int64 y = static_cast<Int64>(mapY) + drawOriginY;
+	const Int64 left = static_cast<Int64>(leftX) + drawOriginX;
+	const Int64 right = static_cast<Int64>(rightX) + drawOriginX;
+	const Int64 top = static_cast<Int64>(topY) + drawOriginY;
+	const Int64 bottom = static_cast<Int64>(bottomY) + drawOriginY;
+	if (x < 0 || x + 1 >= heightWidth || y < 0 || y + 1 >= heightHeight ||
+		left < 0 || left >= heightWidth || right < 0 || right >= heightWidth ||
+		top < 0 || top >= heightHeight || bottom < 0 || bottom >= heightHeight)
+		return false;
 
-	/* Re-read the exact samples used by legacy updateVB.  Keeping each
-	 * subtraction in promoted Int form prevents unsigned-byte wraparound. */
-	{
-		UnsignedByte valueA;
-		UnsignedByte valueB;
-		if (!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-			drawOriginX, drawOriginY, mapX + 1, mapY, &valueA) ||
-			!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-				drawOriginX, drawOriginY, leftX, mapY, &valueB))
-			return false;
-		leftRight[0] = static_cast<Int>(valueA) - static_cast<Int>(valueB);
-		if (!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-			drawOriginX, drawOriginY, mapX, mapY + 1, &valueA) ||
-			!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-				drawOriginX, drawOriginY, mapX, topY, &valueB))
-			return false;
-		backForward[0] = static_cast<Int>(valueA) - static_cast<Int>(valueB);
+	// Preserve the unsigned index limit even on a 64-bit host. The lower
+	// middle row bounds the upper one, but neither bounds a wrapped row.
+	const unsigned pairStart = static_cast<unsigned>(x);
+	const unsigned pairEnd = pairStart + 1;
+	const unsigned leftColumn = static_cast<unsigned>(left);
+	const unsigned rightColumn = static_cast<unsigned>(right);
+	const unsigned outer = leftColumn > rightColumn ? leftColumn : rightColumn;
+	const unsigned last = outer > pairEnd ? outer : pairEnd;
+	const UnsignedInt64 lowerOffset = static_cast<UnsignedInt64>(y + 1) * heightWidth;
+	const UnsignedInt64 topOffset = static_cast<UnsignedInt64>(top) * heightWidth;
+	const UnsignedInt64 bottomOffset = static_cast<UnsignedInt64>(bottom) * heightWidth;
+	if (lowerOffset + last > UINT_MAX || topOffset + pairEnd > UINT_MAX ||
+		bottomOffset + pairEnd > UINT_MAX)
+		return false;
 
-		if (!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-			drawOriginX, drawOriginY, rightX, mapY, &valueA) ||
-			!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-				drawOriginX, drawOriginY, mapX, mapY, &valueB))
-			return false;
-		leftRight[1] = static_cast<Int>(valueA) - static_cast<Int>(valueB);
-		if (!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-			drawOriginX, drawOriginY, mapX + 1, mapY + 1, &valueA) ||
-			!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-				drawOriginX, drawOriginY, mapX + 1, topY, &valueB))
-			return false;
-		backForward[1] = static_cast<Int>(valueA) - static_cast<Int>(valueB);
+	const UnsignedByte *lower = heightData + static_cast<unsigned>(lowerOffset);
+	const UnsignedByte *upper = lower - heightWidth;
+	const UnsignedByte *above = heightData + static_cast<unsigned>(topOffset);
+	const UnsignedByte *below = heightData + static_cast<unsigned>(bottomOffset);
+	heights[0] = upper[pairStart];
+	heights[1] = upper[pairEnd];
+	heights[2] = lower[pairEnd];
+	heights[3] = lower[pairStart];
 
-		if (!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-			drawOriginX, drawOriginY, rightX, mapY + 1, &valueA) ||
-			!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-				drawOriginX, drawOriginY, mapX, mapY + 1, &valueB))
-			return false;
-		leftRight[2] = static_cast<Int>(valueA) - static_cast<Int>(valueB);
-		if (!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-			drawOriginX, drawOriginY, mapX + 1, bottomY, &valueA) ||
-			!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-				drawOriginX, drawOriginY, mapX + 1, mapY, &valueB))
-			return false;
-		backForward[2] = static_cast<Int>(valueA) - static_cast<Int>(valueB);
-
-		if (!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-			drawOriginX, drawOriginY, mapX + 1, mapY + 1, &valueA) ||
-			!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-				drawOriginX, drawOriginY, leftX, mapY + 1, &valueB))
-			return false;
-		leftRight[3] = static_cast<Int>(valueA) - static_cast<Int>(valueB);
-		if (!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-			drawOriginX, drawOriginY, mapX, bottomY, &valueA) ||
-			!heightMapTerrainCaptureHeight(heightData, heightWidth, heightHeight,
-				drawOriginX, drawOriginY, mapX, mapY, &valueB))
-			return false;
-		backForward[3] = static_cast<Int>(valueA) - static_cast<Int>(valueB);
-	}
+	// Promote before subtraction so descending slopes remain negative.
+	leftRight[0] = static_cast<Int>(heights[1]) - upper[leftColumn];
+	leftRight[1] = static_cast<Int>(upper[rightColumn]) - heights[0];
+	leftRight[2] = static_cast<Int>(lower[rightColumn]) - heights[3];
+	leftRight[3] = static_cast<Int>(heights[2]) - lower[leftColumn];
+	backForward[0] = static_cast<Int>(heights[3]) - above[pairStart];
+	backForward[1] = static_cast<Int>(heights[2]) - above[pairEnd];
+	backForward[2] = static_cast<Int>(below[pairEnd]) - heights[1];
+	backForward[3] = static_cast<Int>(below[pairStart]) - heights[0];
 
 	for (corner = 0; corner < HEIGHTMAP_TERRAIN_VERTEX_COUNT; ++corner)
 	{

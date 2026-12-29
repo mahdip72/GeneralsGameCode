@@ -828,8 +828,40 @@ Try improving the fit to vertical surfaces like cliffs.
 	//check if there is anything to draw and fill vertex buffer
 	if (m_edgesToFlush >= 2)
 	{
+#if defined(_WIN64)
+		static_assert(sizeof(VertexFormatXYZDUV1) == 6 * sizeof(float),
+			"The packed track prefix must overwrite every vertex byte");
+		// Count the same visible modules as the writer. Render calls can
+		// contribute to m_edgesToFlush without supplying visible vertices.
+		unsigned first;
+		auto *buffer = m_vertexBuffer;
+		if (!buffer)
+		{
+			rts::render::RecordGameRenderFailure(rts::render::RENDER_RESULT_FAILED);
+			m_edgesToFlush = 0;
+			return;
+		}
+		DX8VertexBufferClass::WriteLockClass lockVtxBuffer(buffer, sizeof(VertexFormatXYZDUV1),
+			first, [this, buffer](rts::render::NativeVertexSpan &span) {
+				if (buffer != m_vertexBuffer) return false;
+				for (auto *track = m_usedModules; track; track = track->m_nextSystem)
+					if (track->m_activeEdgeCount >= 2 && track->Is_Really_Visible() &&
+						!span.AppendPairs(track->m_activeEdgeCount))
+						return false;
+				return true;
+			});
+#else
 		DX8VertexBufferClass::WriteLockClass lockVtxBuffer(m_vertexBuffer);
+#endif
 		VertexFormatXYZDUV1 *verts = (VertexFormatXYZDUV1*)lockVtxBuffer.Get_Vertex_Array();
+#if defined(_WIN64)
+		if (!verts)
+		{
+			rts::render::RecordGameRenderFailure(rts::render::RENDER_RESULT_FAILED);
+			m_edgesToFlush = 0;
+			return;
+		}
+#endif
 		trackStartIndex=0;
 
 		mod=m_usedModules;
@@ -887,6 +919,14 @@ Try improving the fit to vertical surfaces like cliffs.
 			}
 			mod = mod->m_nextSystem;
 		}
+#if defined(_WIN64)
+		if (!lockVtxBuffer.Commit() || buffer != m_vertexBuffer)
+		{
+			rts::render::RecordGameRenderFailure(rts::render::RENDER_RESULT_FAILED);
+			m_edgesToFlush = 0;
+			return;
+		}
+#endif
 	}
 
 	//draw the filled vertex buffers

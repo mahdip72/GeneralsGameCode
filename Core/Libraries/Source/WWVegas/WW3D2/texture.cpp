@@ -441,6 +441,28 @@ bool TextureBaseClass::Acquire_Native_Texture(
 	rts::render::NativeW3DGpuContentLease *gpu_lease) const
 {
 	rts::render::NativeGameRenderOwnerScope ownerScope;
+	return Acquire_Native_Texture_Under_Pin(handle, gpu_lease);
+}
+
+bool TextureBaseClass::Acquire_Native_Texture_Pinned(
+	rts::render::NativeGameRenderOwnerScope &scope,
+	rts::render::NativeW3DTextureHandle *handle) const
+{
+	// Only borrow the gate. Resolve the current storage, attachment and
+	// sampling authority even for consecutive uses of the same texture.
+#if defined(_WIN64)
+	if (!rts::render::IsPinnedNativeGameRenderOwner(scope.Get())) return false;
+#else
+	if (!scope.Get() || !rts::render::IsNativeGameRenderOwnerPinnedByCurrentThread() ||
+		scope.Get() != rts::render::GetGameRenderClientNativeOwner()) return false;
+#endif
+	return Acquire_Native_Texture_Under_Pin(handle, nullptr);
+}
+
+bool TextureBaseClass::Acquire_Native_Texture_Under_Pin(
+	rts::render::NativeW3DTextureHandle *handle,
+	rts::render::NativeW3DGpuContentLease *gpu_lease) const
+{
 	if (handle == nullptr || NativeTexture == nullptr) return false;
 	if (NativeTexture->cpuRefreshRetryPending &&
 		(!Has_Current_Native_CPU_Refresh_Retry(NativeTexture) ||
@@ -449,7 +471,7 @@ bool TextureBaseClass::Acquire_Native_Texture(
 		&NativeTexture->gpuLease : gpu_lease;
 	const bool caller_requested_generation = handle->isValid() ||
 		(gpu_lease != nullptr && gpu_lease->isValid());
-	if (NativeTexture->owner.AcquireForSampling(handle, lease) ==
+	if (NativeTexture->owner.AcquireForSamplingUnderPin(handle, lease) ==
 		rts::render::RENDER_RESULT_OK)
 	{
 		if (lease->isValid())
@@ -467,13 +489,13 @@ bool TextureBaseClass::Acquire_Native_Texture(
 		// a current GPU/registry lease; failed recovery remains unsampleable.
 		*handle = rts::render::NativeW3DTextureHandle();
 		*lease = rts::render::NativeW3DGpuContentLease();
-		return NativeTexture->owner.AcquireForSampling(handle, lease) ==
+		return NativeTexture->owner.AcquireForSamplingUnderPin(handle, lease) ==
 			rts::render::RENDER_RESULT_OK;
 	}
 	if (!Refresh_Native_CPU_Content()) return false;
 	*handle = rts::render::NativeW3DTextureHandle();
 	*lease = rts::render::NativeW3DGpuContentLease();
-	return NativeTexture->owner.AcquireForSampling(handle, lease) ==
+	return NativeTexture->owner.AcquireForSamplingUnderPin(handle, lease) ==
 		rts::render::RENDER_RESULT_OK;
 }
 
@@ -682,6 +704,15 @@ bool TextureBaseClass::Refresh_Native_CPU_Content() const
 			(void)Capture_Native_CPU_Refresh_Retry(NativeTexture);
 	}
 	return refreshed;
+}
+
+bool TextureBaseClass::Has_Stable_Native_CPU_Content() const
+{
+	rts::render::NativeGameRenderOwnerScope ownerScope;
+	return NativeTexture && !NativeTexture->gpuAuthored &&
+		!NativeTexture->cpuRefreshRetryPending && NativeTexture->cpuShadowRevision &&
+		!NativeTexture->cpuShadowRevisionExhausted &&
+		NativeTexture->owner.HasStableCpuContent();
 }
 
 bool TextureBaseClass::Get_Native_Subresource_Data(unsigned int mip_level,
@@ -1539,25 +1570,17 @@ void TextureClass::Apply_New_Surface
 /*!
 */
 #if defined(_WIN64)
-namespace
-{
-	// Scoped to a single virtual Apply. Never use this hint to reuse a
-	// native handle, suppress stage publication or bypass usage accounting.
-	thread_local const TextureClass *repeatedBillboardTexture = nullptr;
-}
-
 void TextureClass::Bind_Repeated_Billboard()
 {
-	struct ScopedHint
-	{
-		explicit ScopedHint(const TextureClass *texture) : previous(repeatedBillboardTexture)
-		{
-			repeatedBillboardTexture = texture;
-		}
-		~ScopedHint() { repeatedBillboardTexture = previous; }
-		const TextureClass *previous;
-	} hint(this);
+	ScopedBillboardHint hint(this);
 	rts::render::SetGameTexture(0, this);
+}
+
+void TextureClass::Bind_Repeated_Billboard(rts::render::NativeGameRenderOwnerScope &scope,
+	const rts::render::ThreadedRenderOwnerView **next)
+{
+	ScopedBillboardHint hint(this);
+	rts::render::SetGameTexturePinned(scope, 0, this, next);
 }
 #endif
 

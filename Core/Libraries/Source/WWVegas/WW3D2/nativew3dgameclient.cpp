@@ -9,6 +9,9 @@
 */
 
 #include "Utility/CppMacros.h"
+#if defined(_WIN64)
+#include "Renderer/ImmutableShadowBatch.h"
+#endif
 #include "Renderer/LegacyColorPacking.h"
 #include "Renderer/OffscreenBenchmark.h"
 #include "Renderer/RenderGameClient.h"
@@ -1048,6 +1051,27 @@ RenderResult SetGameRendererResolution(int width, int height, int bitDepth,
 	// also permits a concurrent shutdown once the state lock is released, so do
 	// not dereference the aggregate here when reporting the final result.
 	return Fail(0, result);
+}
+
+bool TryDrawGameImmutableShadowBatch(const ImmutableShadowDraw *draws, unsigned int count)
+{
+	NativeGameRenderOwnerScope scope;
+	IGameRenderClientNativeOwner *owner = scope.Get();
+	if (!IsReady(owner) || !ValidImmutableShadowBatch(draws, count))
+		return false;
+
+	// Only an explicit rejection before state submission permits a retry.
+	// A failure (including an earlier rigid barrier) already owns the draw.
+	bool fallback = false;
+	GameRenderCommand command;
+	InitializeCommand(&command, GAME_RENDER_COMMAND_DRAW_IMMUTABLE_SHADOW_BATCH);
+	command.value4 = count;
+	command.input = draws;
+	command.inputBytes = count * sizeof(*draws);
+	command.output = &fallback;
+	command.outputBytes = sizeof(fallback);
+	const RenderResult result = DispatchCommand(owner, command);
+	return result != RENDER_RESULT_OK || !fallback;
 }
 
 RenderResult QueueGameBackBufferCapture(

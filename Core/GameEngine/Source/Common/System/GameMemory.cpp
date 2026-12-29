@@ -53,6 +53,9 @@
 #include "Common/Errors.h"
 #include "Common/GlobalData.h"
 #include "Common/PerfTimer.h"
+#if defined(_WIN64) && RTS_ZEROHOUR
+#include "Lib/ProducerCpuPhaseDiagnostics.h"
+#endif
 #ifdef MEMORYPOOL_DEBUG
 #include "GameClient/ClientRandomValue.h"
 #endif
@@ -1657,6 +1660,11 @@ void* MemoryPool::allocateBlockDoNotZeroImplementation(DECLARE_LITERALSTRING_ARG
 		}
 		else
 		{
+#if defined(_WIN64) && RTS_ZEROHOUR
+			// This path holds the pool lock. Only sample into the bound
+			// producer's fixed ring, without allocation or log output.
+			rts::producer_cpu::Scope growth(rts::producer_cpu::PoolGrowth);
+#endif
 			createBlob(m_overflowAllocationCount); // throws on failure
 		}
 	}

@@ -113,6 +113,9 @@ RenderResult NativeW3DRenderState::AttachBackend(IRenderDevice *device,
 	}
 	m_device = device;
 	m_context = context;
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11)
+	m_ownerView.Bind(device, context);
+#endif
 	WriteAtomic(&m_backendTerminal, 0);
 	++m_backendEpoch;
 	if (m_backendEpoch == 0)
@@ -135,6 +138,9 @@ RenderResult NativeW3DRenderState::ReplaceContext(IRenderContext *context)
 		return RENDER_RESULT_INVALID_ARGUMENT;
 	}
 	m_context = context;
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11)
+	m_ownerView.Bind(m_device, context);
+#endif
 	++m_backendEpoch;
 	if (m_backendEpoch == 0)
 	{
@@ -164,6 +170,9 @@ RenderResult NativeW3DRenderState::DetachBackend(bool allowBoundResourceTables)
 	{
 		return RENDER_RESULT_INVALID_ARGUMENT;
 	}
+#ifdef _WIN64
+	m_ownerView = {};
+#endif
 	m_context = 0;
 	m_device = 0;
 	++m_generation;
@@ -207,7 +216,12 @@ void NativeW3DRenderState::UnregisterResourceTable()
 
 RenderResult NativeW3DRenderState::BeginShutdown()
 {
-	return m_cleanup.Close();
+	const RenderResult result = m_cleanup.Close();
+#ifdef _WIN64
+	// Owned shutdown may delete the queue before DetachBackend.
+	if (result == RENDER_RESULT_OK) m_ownerView = {};
+#endif
+	return result;
 }
 
 RenderResult NativeW3DRenderState::EnqueueCleanup(NativeW3DOwnerCommand command,

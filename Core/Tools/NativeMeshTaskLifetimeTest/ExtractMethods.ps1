@@ -52,8 +52,46 @@ $path='Core/Libraries/Source/WWVegas/WW3D2/nativew3dmeshrenderer.cpp'
 $text=([IO.File]::ReadAllText((Join-Path $MeshSourceRoot $path))).Replace("`r`n","`n")
 New-Item -ItemType Directory -Force -Path $OutputRoot | Out-Null
 $task=(Extract-Method $text '^class PolyRenderTaskClass\s*:' $path).TrimEnd()+";`n"
-[IO.File]::WriteAllText((Join-Path $OutputRoot 'mesh-task-class.inc'),$task,$utf8)
 $body=''
+if ($MeshSourceRoot -ne $SourceRoot -and !$text.Contains('DX8TextureCategoryClass::Retire_Rigid_Task(')) {
+    # An explicitly supplied historical implementation may predate idle nodes.
+    $task+="#define LEGACY_MESH_TASK_FIXTURE 1`n"
+} else {
+    $body+="#ifdef _WIN64`n"
+    if ($text.Contains('DX8TextureCategoryClass::Rigid_Task_Limit(')) {
+        $task+="#define MESH_TASK_STREAM_FIXTURE 1`n"
+        $body+=Extract-Method $text '^unsigned int DX8TextureCategoryClass::Rigid_Task_Limit\(' $path
+    } elseif ($MeshSourceRoot -eq $SourceRoot) { throw 'Missing rigid stream policy' }
+    $body+=Extract-Method $text '^void DX8TextureCategoryClass::Retire_Rigid_Task\(' $path
+    $body+=Extract-Method $text '^void DX8TextureCategoryClass::Clear_Idle_Tasks\(' $path
+    $body+="#endif`n"
+}
+$header='Core/Libraries/Source/WWVegas/WW3D2/dx8renderer.h'
+$visibility=Extract-Method (Read-Source $header) '^\s*void Add_Visible_Texture_Category\(' $header
+if ($text.Contains('DX8SkinFVFCategoryContainer::Finish_Skin_Submission(')) {
+    $task+="#ifdef RTS_HAS_MESH_TASK_PAGE`n#define MESH_SKIN_CONTAINER_FIXTURE 1`n"
+    $task+=(Extract-Method $text '^class MatPassTaskClass\s*:' $path).TrimEnd()+";`n#endif`n"
+    $body+="#ifdef MESH_SKIN_CONTAINER_FIXTURE`n"
+    $body+=(Extract-Method $text '^struct DeferredSkinBatch$' $path).TrimEnd()+";`n"
+    $body+=(Extract-Method $text '^struct PendingSkinSubmission$' $path).TrimEnd()+";`n"
+    $body+=Extract-Method $text '^DX8SkinFVFCategoryContainer::~DX8SkinFVFCategoryContainer\(' $path
+    $body+=Extract-Method $text '^void DX8SkinFVFCategoryContainer::Reset\(' $path
+    $body+=Extract-Method $text '^bool DX8SkinFVFCategoryContainer::Registered_Skin\(' $path
+    $body+=Extract-Method $text '^const unsigned short \*DX8SkinFVFCategoryContainer::Skin_Links\(' $path
+    foreach($method in @('DX8FVFCategoryContainer::Add_Visible_Material_Pass',
+            'DX8FVFCategoryContainer::Render_Procedural_Material_Passes',
+            'DX8SkinFVFCategoryContainer::Release_Skins_Until',
+            'DX8SkinFVFCategoryContainer::Finish_Skin_Submission',
+            'DX8SkinFVFCategoryContainer::Cancel_Skin_Submission',
+            'DX8SkinFVFCategoryContainer::clearVisibleSkinList',
+            'DX8SkinFVFCategoryContainer::Add_Visible_Skin',
+            'DX8SkinFVFCategoryContainer::Render')) {
+        $body+=Extract-Method $text ("^void "+$method+'\(') $path
+    }
+    $body+="#endif`n"
+} elseif ($MeshSourceRoot -eq $SourceRoot) { throw 'Missing native skin container retirement' }
+[IO.File]::WriteAllText((Join-Path $OutputRoot 'mesh-task-visibility.inc'),$visibility,$utf8)
+[IO.File]::WriteAllText((Join-Path $OutputRoot 'mesh-task-class.inc'),$task,$utf8)
 foreach($pattern in @('^void DX8TextureCategoryClass::Add_Render_Task\(', '^void DX8TextureCategoryClass::Render\(', '^void DX8TextureCategoryClass::Clear_Render_List\(', '^void DX8RigidFVFCategoryContainer::Render\(')) {
     $body+=Extract-Method $text $pattern $path
 }

@@ -17,8 +17,10 @@ inline int SelectRawAnimationFrame0(float frame)
 	// native phases need the enclosing interval. The bound also excludes
 	// NaN/infinity and unsafe integer casts; unsupported and negative phases
 	// retain the historical expression below, without new validation policy.
+	// For this nonnegative, representable range truncation is floor. Skip
+	// the intermediate floorf on each translation and rotation sample.
 	if (frame >= 0.0f && frame < static_cast<float>(INT_MAX))
-		return static_cast<int>(WWMath::Floor(frame));
+		return static_cast<int>(frame);
 #endif
 	return static_cast<int>(WWMath::Float_To_Long(frame - 0.499999f));
 }

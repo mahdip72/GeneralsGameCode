@@ -1,6 +1,7 @@
 // Executes the exact header helpers called by W3DModelDraw::handleWeaponFireFX.
 // Arbitrary history records avoid a copied model/fire/recoil-state oracle.
 #include "W3DDevice/GameClient/Module/WeaponFireRecoil.h"
+#include "../../../GeneralsMD/Code/GameEngine/Include/GameClient/ProjectileClipFeedback.h"
 #include <cstdio>
 #include <vector>
 
@@ -27,6 +28,56 @@ bool Same(const History &a, const History &b)
 History Active()
 {
 	History h; h.token = 123; h.shift = 7.5f; h.rate = -0.75f; return h;
+}
+
+struct ClipDraw
+{
+	int id;
+	const int *slots;
+	std::vector<int> *calls;
+	int lookups;
+	int *enable;
+	ClipDraw **replace;
+	ClipDraw *replacement;
+
+	const int *getProjectileFeedbackSlots() const { return slots; }
+	ClipDraw *getObjectDrawInterface() { ++lookups; return id ? this : 0; }
+	void updateProjectileClipStatus(unsigned remaining, unsigned maximum, int slot)
+	{
+		CHECK(remaining == 2 && maximum == 5);
+		calls->push_back(id);
+		if (enable) *enable = 1 << slot;
+		if (replace) *replace = replacement;
+	}
+};
+
+void TestLiveClipFeedback()
+{
+	std::vector<int> calls;
+	int off = 0, lateMask = 0, secondary = 2;
+	ClipDraw disabled = {1, &off, &calls, 0, 0, 0, 0};
+	ClipDraw noInterface = {0, 0, &calls, 0, 0, 0, 0};
+	ClipDraw late = {2, &lateMask, &calls, 0, 0, 0, 0};
+	ClipDraw replacement = {3, &secondary, &calls, 0, 0, 0, 0};
+	ClipDraw unknown = {4, 0, &calls, 0, &lateMask, 0, &replacement};
+	ClipDraw *modules[] = {&disabled, &noInterface, &unknown, &late, &disabled, 0};
+	unknown.replace = &modules[4];
+	rts::DispatchProjectileClips<ClipDraw>(modules, 2, 5, 1, 3);
+	CHECK(disabled.lookups == 0 && noInterface.lookups == 1);
+	CHECK(calls.size() == 3 && calls[0] == 4 && calls[1] == 2 && calls[2] == 3);
+
+	// Same ammo, different live mask and module list. Never cache a prior call.
+	modules[2] = &late;
+	modules[3] = &replacement;
+	modules[4] = 0;
+	lateMask = 1;
+	calls.clear();
+	rts::DispatchProjectileClips<ClipDraw>(modules, 2, 5, 1, 3);
+	CHECK(calls.size() == 1 && calls[0] == 3);
+	CHECK(late.lookups == 1 && replacement.lookups == 2);
+	rts::DispatchProjectileClips<ClipDraw>(modules, 2, 5, -1, 3);
+	rts::DispatchProjectileClips<ClipDraw>(modules, 2, 5, 3, 3);
+	CHECK(disabled.lookups == 2 && noInterface.lookups == 4);
 }
 
 void TestIndexAndSlot()
@@ -179,6 +230,7 @@ void TestSharedCountsIndependentInstancesAndPostCallbackPreparation()
 
 int main()
 {
+	TestLiveClipFeedback();
 	TestIndexAndSlot();
 	TestLazyGrowthHistoryAndShrink();
 	TestInvalidAdmissionPreservesState();

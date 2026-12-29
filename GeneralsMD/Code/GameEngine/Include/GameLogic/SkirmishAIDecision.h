@@ -491,6 +491,29 @@ inline bool IsSkirmishAIOffensiveTargetObjectEligible(
 		!sold && !unattackable && !inert && !projectile && !mine;
 }
 
+// This is a boolean existence query, never a target selection. No pointer
+// or eligibility decision survives a call. An ID can disappear, change
+// owners, or be reused during load, and lookup can precede registration.
+template<class World, class ObjectType, class ID, class Eligible>
+bool HasSkirmishTargetWithHint(World *world, ObjectType *first, ID &hint,
+	ID invalid, Eligible eligible)
+{
+	if (first && hint != invalid) {
+		ObjectType *candidate = world->findObjectByID(hint);
+		if (candidate && candidate->getID() == hint &&
+			candidate->isInList(&first) && eligible(candidate))
+			return true;
+	}
+	for (ObjectType *object = first; object; object = object->getNextObject()) {
+		if (eligible(object)) {
+			hint = object->getID();
+			return true;
+		}
+	}
+	hint = invalid;
+	return false;
+}
+
 inline int GetSkirmishAISupplyCollectorDemand(
 	int aggregateDesired, int usableAssigned, bool collectorQueued)
 {

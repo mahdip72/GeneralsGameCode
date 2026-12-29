@@ -3,6 +3,7 @@
 #include "dx8indexbuffer.h"
 
 #include "nativew3dbuffercompat.h"
+#include "NativeQuadPack.h"
 #include "nativew3dbufferowner.h"
 #include "Renderer/LegacyColorPacking.h"
 #include "WWDebug/wwmemlog.h"
@@ -12,6 +13,7 @@
 #include "WWMath/vector4.h"
 
 #include <new>
+#include <cstddef>
 
 namespace
 {
@@ -37,6 +39,25 @@ static bool g_dynamicIndexBufferInUse = false;
 static DX8IndexBufferClass *g_dynamicIndexBuffer = nullptr;
 static unsigned short g_dynamicIndexBufferSize = DEFAULT_IB_SIZE;
 static unsigned short g_dynamicIndexBufferOffset = 0;
+
+// Protect the pool even during a create/release callback. Only a successfully
+// retained buffer transfers responsibility for clearing the flag to the access
+// destructor. A failed allocation or exception leaves the pool available.
+template<class Buffer>
+struct PendingPoolClaim
+{
+	bool &busy;
+	Buffer *&retained;
+
+	PendingPoolClaim(bool &flag, Buffer *&target) : busy(flag), retained(target)
+	{
+		busy = true;
+	}
+	~PendingPoolClaim()
+	{
+		if (!retained) busy = false;
+	}
+};
 
 static const FVFInfoClass g_dynamicFvfInfo(dynamic_fvf_type);
 static int g_vertexBufferCount = 0;
@@ -177,6 +198,16 @@ VertexBufferClass::WriteLockClass::WriteLockClass(
 		WWASSERT(0);
 		break;
 	}
+}
+
+void VertexBufferClass::WriteLockClass::Lock_Vertex_Update(rts::render::NativeVertexUpdate &update)
+{
+	if (!rts::render::IsNativeW3DBufferOwnerThread()) return;
+	WWASSERT(VertexBuffer != nullptr && !VertexBuffer->Engine_Refs());
+	VertexBuffer->Add_Ref();
+	if (VertexBuffer->Type() != BUFFER_TYPE_DX8) return;
+	auto *owner = static_cast<DX8VertexBufferClass *>(VertexBuffer)->NativeBuffer;
+	Locked = owner && owner->LockVertexUpdate(update, &Vertices) == rts::render::RENDER_RESULT_OK;
 }
 
 VertexBufferClass::WriteLockClass::~WriteLockClass()
@@ -415,6 +446,14 @@ bool DX8VertexBufferClass::Unlock_Buffer()
 	return changed;
 }
 
+const unsigned char *DX8VertexBufferClass::Peek_Dynamic_Prefix(unsigned int stride,
+	unsigned int count, rts::render::GpuHandle *validated) const
+{
+	if (!validated) return nullptr;
+	*validated = rts::render::GpuHandle();
+	return NativeBuffer ? NativeBuffer->PeekDynamicPrefix(stride, count, validated) : nullptr;
+}
+
 bool DX8VertexBufferClass::Lock_Buffer_For_Full_Overwrite(size_t byteOffset,
 	size_t byteCount, int flags, void **data)
 {
@@ -461,6 +500,26 @@ void DX8VertexBufferClass::Create_Vertex_Buffer(UsageType usage)
 		delete NativeBuffer;
 		NativeBuffer = nullptr;
 	}
+}
+
+bool DX8VertexBufferClass::Can_Preserve_Default_Vertices(unsigned int stride, unsigned int count) const
+{
+	return NativeBuffer && NativeBuffer->CanPreserveDefaultVertices(stride, count);
+}
+
+bool DX8VertexBufferClass::Update_Terrain_Light(const rts::render::NativeTerrainLightUpdate &update,
+	rts::render::NativeTerrainLightReceipt &receipt)
+{
+	if (!rts::render::IsNativeW3DBufferOwnerThread() || !NativeBuffer || Engine_Refs() ||
+		Type() != BUFFER_TYPE_DX8 || FVF_Info().Get_FVF() != DX8_FVF_XYZDUV2 ||
+		FVF_Info().Get_FVF_Size() != update.stride ||
+		FVF_Info().Get_Diffuse_Offset() != update.diffuseOffset)
+		return false;
+	Add_Ref();
+	const bool ok = NativeBuffer->UpdateTerrainLight(update, receipt) == rts::render::RENDER_RESULT_OK;
+	if (ok && receipt.submitted) Mark_Changed();
+	Release_Ref();
+	return ok;
 }
 
 bool DX8VertexBufferClass::Acquire_Native_Vertex_Buffer(unsigned int stride,
@@ -781,6 +840,8 @@ DynamicVBAccessClass::DynamicVBAccessClass(unsigned type_, unsigned fvf,
 
 DynamicVBAccessClass::~DynamicVBAccessClass()
 {
+	// A rejected request owns neither the cursor nor the active reservation.
+	if (!VertexBuffer) return;
 	const bool valid = Is_Valid();
 	if (Type == BUFFER_TYPE_DYNAMIC_DX8)
 	{
@@ -828,15 +889,10 @@ void DynamicVBAccessClass::_Deinit()
 void DynamicVBAccessClass::Allocate_DX8_Dynamic_Buffer()
 {
 	WWMEMLOG(MEM_RENDERER);
-	if (!rts::render::IsNativeW3DBufferOwnerThread() || VertexCount == 0)
-	{
-		VertexBuffer = nullptr;
-		VertexBufferOffset = 0;
-		g_dynamicVertexBufferInUse = false;
+	if (!rts::render::IsNativeW3DBufferOwnerThread() || !VertexCount ||
+		g_dynamicVertexBufferInUse)
 		return;
-	}
-	WWASSERT(!g_dynamicVertexBufferInUse);
-	g_dynamicVertexBufferInUse = true;
+	PendingPoolClaim<VertexBufferClass> claim(g_dynamicVertexBufferInUse, VertexBuffer);
 	if (VertexCount > g_dynamicVertexBufferSize)
 	{
 		REF_PTR_RELEASE(g_dynamicVertexBuffer);
@@ -870,28 +926,80 @@ bool DynamicVBAccessClass::Can_Append_Sorted_Vertices(unsigned int count)
 			g_dynamicSortingVertexArrayOffset);
 }
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+bool rts::render::CanPackSortedStreak(unsigned vertices, unsigned indices)
+{
+	// A single command pin can cover the CPU writes only when neither
+	// reservation can release or allocate a buffer. Ordinary admission
+	// still acquires each range and owns its generation and cursor.
+	return DynamicVBAccessClass::Can_Append_Sorted_Vertices(vertices) &&
+		indices && !g_dynamicSortingIndexArrayInUse && g_dynamicSortingIndexArray &&
+		g_dynamicSortingIndexArrayOffset <= g_dynamicSortingIndexArraySize &&
+		indices <= static_cast<unsigned>(g_dynamicSortingIndexArraySize - g_dynamicSortingIndexArrayOffset);
+}
+#endif
+
+DynamicVBAccessClass::BillboardStream::BillboardStream(unsigned int count)
+{
+	// Fail without side effects. The ordinary reservation owns all growth,
+	// rollover, and error paths. The shared FVF's size and type are mutable.
+	const FVFInfoClass &format = g_dynamicFvfInfo;
+	if (count % 4 || !Can_Append_Sorted_Vertices(count) ||
+		g_dynamicSortingVertexArraySize != g_dynamicSortingVertexArray->Get_Vertex_Count() ||
+		!g_dynamicSortingVertexArray->VertexBuffer ||
+		format.Get_FVF() != dynamic_fvf_type ||
+		format.Get_FVF_Size() != sizeof(VertexFormatXYZNDUV2) ||
+		format.Get_Location_Offset() != offsetof(VertexFormatXYZNDUV2, x) ||
+		format.Get_Normal_Offset() != offsetof(VertexFormatXYZNDUV2, nx) ||
+		format.Get_Diffuse_Offset() != offsetof(VertexFormatXYZNDUV2, diffuse) ||
+		format.Get_Tex_Offset(0) != offsetof(VertexFormatXYZNDUV2, u1) ||
+		format.Get_Tex_Offset(1) != offsetof(VertexFormatXYZNDUV2, u2))
+		return;
+	g_dynamicSortingVertexArrayInUse = true;
+	REF_PTR_SET(Buffer, g_dynamicSortingVertexArray);
+	First = g_dynamicSortingVertexArrayOffset;
+	Count = static_cast<unsigned short>(count);
+	Write = Buffer->VertexBuffer + First;
+}
+
+void DynamicVBAccessClass::BillboardStream::Commit()
+{
+	if (!Write) return;
+	Buffer->Mark_Changed_Range(First, Count,
+		First ? NATIVE_BUFFER_LOCK_NO_OVERWRITE : NATIVE_BUFFER_LOCK_DISCARD);
+	Write = nullptr;
+}
+
+const VertexFormatXYZNDUV2 *DynamicVBAccessClass::BillboardStream::Committed_Data() const
+{
+	// Live renderer readiness can call out between Commit and the draw.
+	if (!Buffer || Write || !rts::render::IsNativeW3DBufferOwnerThread() ||
+		g_dynamicFvfInfo.Get_FVF() != dynamic_fvf_type ||
+		g_dynamicFvfInfo.Get_FVF_Size() != sizeof(VertexFormatXYZNDUV2))
+		return nullptr;
+	return Buffer->Get_Vertex_Data() + First;
+}
+
+DynamicVBAccessClass::BillboardStream::~BillboardStream()
+{
+	if (!Buffer) return;
+	Commit();
+	g_dynamicSortingVertexArrayInUse = false;
+	// Mirror the general access destructor even if a callback reset the cursor.
+	g_dynamicSortingVertexArrayOffset += Count;
+	REF_PTR_RELEASE(Buffer);
+}
+
 void DynamicVBAccessClass::Allocate_Sorting_Dynamic_Buffer()
 {
 	WWMEMLOG(MEM_RENDERER);
-	if (!rts::render::IsNativeW3DBufferOwnerThread() || VertexCount == 0 ||
-		g_dynamicSortingVertexArrayOffset > 65535U -
-			static_cast<unsigned int>(VertexCount))
-	{
-		VertexBuffer = nullptr;
-		VertexBufferOffset = 0;
-		g_dynamicSortingVertexArrayInUse = false;
+	if (!rts::render::IsNativeW3DBufferOwnerThread() || !VertexCount ||
+		g_dynamicSortingVertexArrayInUse)
 		return;
-	}
-	WWASSERT(!g_dynamicSortingVertexArrayInUse);
-	g_dynamicSortingVertexArrayInUse = true;
 	const unsigned newVertexCount = g_dynamicSortingVertexArrayOffset + VertexCount;
 	if (newVertexCount > 65535U)
-	{
-		VertexBuffer = nullptr;
-		VertexBufferOffset = 0;
-		g_dynamicSortingVertexArrayInUse = false;
 		return;
-	}
+	PendingPoolClaim<VertexBufferClass> claim(g_dynamicSortingVertexArrayInUse, VertexBuffer);
 	if (newVertexCount > g_dynamicSortingVertexArraySize)
 	{
 		REF_PTR_RELEASE(g_dynamicSortingVertexArray);
@@ -950,6 +1058,12 @@ const void *DynamicVBAccessClass::Get_Sorted_Vertex_Data() const
 
 DynamicVBAccessClass::WriteLockClass::WriteLockClass(
 	DynamicVBAccessClass *dynamicAccess)
+	: WriteLockClass(dynamicAccess, false)
+{
+}
+
+DynamicVBAccessClass::WriteLockClass::WriteLockClass(
+	DynamicVBAccessClass *dynamicAccess, bool fullOverwrite)
 	: DynamicVBAccess(dynamicAccess), Vertices(nullptr), Locked(false)
 {
 	if (!rts::render::IsNativeW3DBufferOwnerThread())
@@ -972,18 +1086,23 @@ DynamicVBAccessClass::WriteLockClass::WriteLockClass(
 	switch (DynamicVBAccess->Get_Type())
 	{
 	case BUFFER_TYPE_DYNAMIC_DX8:
+	{
 		WWASSERT(g_dynamicVertexBuffer != nullptr);
-		Locked = static_cast<DX8VertexBufferClass *>(
-			DynamicVBAccess->VertexBuffer)->Lock_Native_Buffer(
-				static_cast<size_t>(DynamicVBAccess->VertexBufferOffset) *
-					DynamicVBAccess->VertexBuffer->FVF_Info().Get_FVF_Size(),
-				static_cast<size_t>(DynamicVBAccess->Get_Vertex_Count()) *
-					DynamicVBAccess->VertexBuffer->FVF_Info().Get_FVF_Size(),
-				NATIVE_BUFFER_LOCK_NO_SYSTEM_LOCK |
-					(!DynamicVBAccess->VertexBufferOffset ?
-					NATIVE_BUFFER_LOCK_DISCARD : NATIVE_BUFFER_LOCK_NO_OVERWRITE),
-				reinterpret_cast<void **>(&Vertices));
+		DX8VertexBufferClass *buffer = static_cast<DX8VertexBufferClass *>(
+			DynamicVBAccess->VertexBuffer);
+		const size_t stride = buffer->FVF_Info().Get_FVF_Size();
+		const size_t offset = DynamicVBAccess->VertexBufferOffset * stride;
+		const size_t bytes = DynamicVBAccess->Get_Vertex_Count() * stride;
+		const int flags = NATIVE_BUFFER_LOCK_NO_SYSTEM_LOCK |
+			(!DynamicVBAccess->VertexBufferOffset ?
+				NATIVE_BUFFER_LOCK_DISCARD : NATIVE_BUFFER_LOCK_NO_OVERWRITE);
+		void *data = nullptr;
+		Locked = fullOverwrite ?
+			buffer->Lock_Buffer_For_Full_Overwrite(offset, bytes, flags, &data) :
+			buffer->Lock_Native_Buffer(offset, bytes, flags, &data);
+		Vertices = static_cast<VertexFormatXYZNDUV2 *>(data);
 		break;
+	}
 	case BUFFER_TYPE_DYNAMIC_SORTING:
 		Vertices = static_cast<SortingVertexBufferClass *>(
 			DynamicVBAccess->VertexBuffer)->VertexBuffer +
@@ -996,9 +1115,38 @@ DynamicVBAccessClass::WriteLockClass::WriteLockClass(
 	}
 }
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+VertexFormatXYZNDUV2 *DX8VertexBufferClass::Try_Begin_Skin_Page(
+	const void *staging, size_t offset, size_t bytes)
+{
+	return NativeBuffer ? reinterpret_cast<VertexFormatXYZNDUV2 *>(
+		NativeBuffer->TryBeginSkinPage(staging, offset, bytes)) : nullptr;
+}
+
+bool DX8VertexBufferClass::Commit_Skin_Page()
+{
+	return NativeBuffer && NativeBuffer->UnlockImpl(true) == rts::render::RENDER_RESULT_OK;
+}
+
+VertexFormatXYZNDUV2 *DynamicVBAccessClass::WriteLockClass::Try_Begin_Skin_Page()
+{
+	if (!Locked || SkinPage || !Vertices || !DynamicVBAccess ||
+		DynamicVBAccess->Get_Type() != BUFFER_TYPE_DYNAMIC_DX8 ||
+		DynamicVBAccess->Get_Vertex_Stride() != sizeof(VertexFormatXYZNDUV2))
+		return nullptr;
+	auto *buffer = static_cast<DX8VertexBufferClass *>(DynamicVBAccess->VertexBuffer);
+	auto *page = buffer->Try_Begin_Skin_Page(Vertices,
+		DynamicVBAccess->VertexBufferOffset * sizeof(VertexFormatXYZNDUV2),
+		DynamicVBAccess->VertexCount * sizeof(VertexFormatXYZNDUV2));
+	SkinPage = page != nullptr;
+	return page;
+}
+#endif
+
 DynamicVBAccessClass::WriteLockClass::~WriteLockClass()
 {
-	if (!rts::render::IsNativeW3DBufferOwnerThread())
+	// Commit consumes the lock, including a failed native unlock.
+	if (!Locked || !rts::render::IsNativeW3DBufferOwnerThread())
 	{
 		return;
 	}
@@ -1007,8 +1155,11 @@ DynamicVBAccessClass::WriteLockClass::~WriteLockClass()
 
 bool DynamicVBAccessClass::WriteLockClass::Commit()
 {
+	// The reservation and its bounds are fixed for this lock. The native
+	// owner must consume it even if an earlier upload has since failed.
 	if (!Locked || DynamicVBAccess == nullptr ||
-		!DynamicVBAccess->Is_Valid())
+		(DynamicVBAccess->Get_Type() != BUFFER_TYPE_DYNAMIC_DX8 &&
+			!DynamicVBAccess->Is_Valid()))
 		return false;
 	const unsigned int changeFlags = !DynamicVBAccess->VertexBufferOffset ?
 		NATIVE_BUFFER_LOCK_DISCARD : NATIVE_BUFFER_LOCK_NO_OVERWRITE;
@@ -1016,6 +1167,14 @@ bool DynamicVBAccessClass::WriteLockClass::Commit()
 	switch (DynamicVBAccess->Get_Type())
 	{
 	case BUFFER_TYPE_DYNAMIC_DX8:
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		if (SkinPage)
+		{
+			changed = static_cast<DX8VertexBufferClass *>(DynamicVBAccess->VertexBuffer)->Commit_Skin_Page();
+			SkinPage = false;
+			break;
+		}
+#endif
 		changed = Locked && static_cast<DX8VertexBufferClass *>(
 			DynamicVBAccess->VertexBuffer)->Unlock_Native_Buffer();
 		break;
@@ -1380,6 +1539,14 @@ bool DX8IndexBufferClass::Unlock_Buffer()
 	return changed;
 }
 
+const unsigned char *DX8IndexBufferClass::Peek_Dynamic_Prefix(unsigned int stride,
+	unsigned int count, rts::render::GpuHandle *validated) const
+{
+	if (!validated) return nullptr;
+	*validated = rts::render::GpuHandle();
+	return native_buffer ? native_buffer->PeekDynamicPrefix(stride, count, validated) : nullptr;
+}
+
 bool DX8IndexBufferClass::Lock_Buffer_For_Full_Overwrite(size_t byteOffset,
 	size_t byteCount, int flags, void **data)
 {
@@ -1474,6 +1641,8 @@ DynamicIBAccessClass::DynamicIBAccessClass(unsigned short type_,
 
 DynamicIBAccessClass::~DynamicIBAccessClass()
 {
+	// A rejected request owns neither the cursor nor the active reservation.
+	if (!IndexBuffer) return;
 	const bool valid = Is_Valid();
 	REF_PTR_RELEASE(IndexBuffer);
 	if (Type == BUFFER_TYPE_DYNAMIC_DX8)
@@ -1613,8 +1782,10 @@ DynamicIBAccessClass::WriteLockClass::~WriteLockClass()
 
 bool DynamicIBAccessClass::WriteLockClass::Commit()
 {
+	// As for dynamic vertices, failed native locks still need an Unlock.
 	if (!Locked || DynamicIBAccess == nullptr ||
-		!DynamicIBAccess->Is_Valid())
+		(DynamicIBAccess->Get_Type() != BUFFER_TYPE_DYNAMIC_DX8 &&
+			!DynamicIBAccess->Is_Valid()))
 		return false;
 	const unsigned int changeFlags = !DynamicIBAccess->IndexBufferOffset ?
 		NATIVE_BUFFER_LOCK_DISCARD : NATIVE_BUFFER_LOCK_NO_OVERWRITE;
@@ -1643,15 +1814,10 @@ bool DynamicIBAccessClass::WriteLockClass::Commit()
 void DynamicIBAccessClass::Allocate_DX8_Dynamic_Buffer()
 {
 	WWMEMLOG(MEM_RENDERER);
-	if (!rts::render::IsNativeW3DBufferOwnerThread() || IndexCount == 0)
-	{
-		IndexBuffer = nullptr;
-		IndexBufferOffset = 0;
-		g_dynamicIndexBufferInUse = false;
+	if (!rts::render::IsNativeW3DBufferOwnerThread() || !IndexCount ||
+		g_dynamicIndexBufferInUse)
 		return;
-	}
-	WWASSERT(!g_dynamicIndexBufferInUse);
-	g_dynamicIndexBufferInUse = true;
+	PendingPoolClaim<IndexBufferClass> claim(g_dynamicIndexBufferInUse, IndexBuffer);
 	if (IndexCount > g_dynamicIndexBufferSize)
 	{
 		REF_PTR_RELEASE(g_dynamicIndexBuffer);
@@ -1677,25 +1843,13 @@ void DynamicIBAccessClass::Allocate_DX8_Dynamic_Buffer()
 void DynamicIBAccessClass::Allocate_Sorting_Dynamic_Buffer()
 {
 	WWMEMLOG(MEM_RENDERER);
-	if (!rts::render::IsNativeW3DBufferOwnerThread() || IndexCount == 0 ||
-		g_dynamicSortingIndexArrayOffset > 65535U -
-			static_cast<unsigned int>(IndexCount))
-	{
-		IndexBuffer = nullptr;
-		IndexBufferOffset = 0;
-		g_dynamicSortingIndexArrayInUse = false;
+	if (!rts::render::IsNativeW3DBufferOwnerThread() || !IndexCount ||
+		g_dynamicSortingIndexArrayInUse)
 		return;
-	}
-	WWASSERT(!g_dynamicSortingIndexArrayInUse);
-	g_dynamicSortingIndexArrayInUse = true;
 	const unsigned newIndexCount = g_dynamicSortingIndexArrayOffset + IndexCount;
 	if (newIndexCount > 65535U)
-	{
-		IndexBuffer = nullptr;
-		IndexBufferOffset = 0;
-		g_dynamicSortingIndexArrayInUse = false;
 		return;
-	}
+	PendingPoolClaim<IndexBufferClass> claim(g_dynamicSortingIndexArrayInUse, IndexBuffer);
 	if (newIndexCount > g_dynamicSortingIndexArraySize)
 	{
 		REF_PTR_RELEASE(g_dynamicSortingIndexArray);

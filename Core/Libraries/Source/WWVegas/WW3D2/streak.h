@@ -131,6 +131,10 @@ class StreakLineClass : public RenderObjClass
 		// Render Object Interface - Rendering
 		/////////////////////////////////////////////////////////////////////////////
 		virtual void					Render( RenderInfoClass & rinfo ) override;
+#if defined(_WIN64)
+		void Render_Particle_Line(RenderInfoClass &rinfo, ParticlePublicationLane *lane,
+										const rts::streak::AheadCandidate *ahead = nullptr);
+#endif
 
 		/////////////////////////////////////////////////////////////////////////////
 		// Render Object Interface - Bounding Volumes
@@ -161,6 +165,10 @@ class StreakLineClass : public RenderObjClass
 		///////////////////////////////////////////////////////////////////////////////////////////////////////////////
 		virtual bool					Cast_Ray(RayCollisionTestClass & raytest) override;
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+		bool Try_Set_Particle_Points(unsigned count, const Vector3 *positions,
+			const float *sizes, const Vector4 *colors, unsigned *personalities);
+#endif
 		void	Set_LocsWidthsColors( unsigned int num_points,
 																Vector3 *locs,
 																float *widths = nullptr,
@@ -175,7 +183,12 @@ class StreakLineClass : public RenderObjClass
 		void	Set_Colors(unsigned int num_points, Vector4 *colors);
 
 		void 								Render_Seg_Line(RenderInfoClass & rinfo);
-		void 								Render_Streak_Line(RenderInfoClass & rinfo);
+		void 								Render_Streak_Line(RenderInfoClass & rinfo
+#if defined(_WIN64)
+											, ParticlePublicationLane *lane = nullptr,
+											const rts::streak::AheadCandidate *ahead = nullptr
+#endif
+											);
 
 	private:
 

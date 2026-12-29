@@ -963,6 +963,107 @@ private:
 	unsigned *m_invocationCount;
 };
 
+#if !defined(_MSC_VER) || _MSC_VER >= 1300
+class RadarPrepareRangeStorageProbe : public RadarPrepareRowWork
+{
+public:
+	RadarPrepareRangeStorageProbe(unsigned *begins, unsigned *ends,
+		unsigned char *values, unsigned capacity)
+		: m_begins(begins), m_ends(ends), m_values(values),
+		  m_capacity(capacity)
+	{
+	}
+
+	virtual unsigned minimumRowsPerTask() const { return 6; }
+
+	virtual bool executeRows(unsigned rowBegin, unsigned rowEnd)
+	{
+		if (rowBegin >= rowEnd || rowEnd > m_capacity)
+			return false;
+		for (unsigned row = rowBegin; row < rowEnd; ++row)
+		{
+			m_begins[row] = rowBegin;
+			m_ends[row] = rowEnd;
+			m_values[row] = static_cast<unsigned char>(row * 3 + 1);
+		}
+		return true;
+	}
+
+private:
+	unsigned *m_begins;
+	unsigned *m_ends;
+	unsigned char *m_values;
+	unsigned m_capacity;
+};
+
+static int testPrepareServiceInlineAndHeapRanges()
+{
+	const char *testName = "testPrepareServiceInlineAndHeapRanges";
+	const unsigned sizes[] = { 7, 13, 19, 53 };
+	const unsigned counts[] = { 1, 2, 3, 8 };
+	unsigned begins[64];
+	unsigned ends[64];
+	unsigned char values[64];
+	RadarPrepareRangeStorageProbe work(begins, ends, values, 64);
+	RadarTerrainPrepareService service;
+	rts::JobSystem &system = rts::JobSystem::instance();
+	rts::JobSystemConfig config;
+	config.workerCount = 2;
+	config.queueCapacity = 16;
+	config.scratchBytesPerWorker = 4096;
+	config.pinWorkers = false;
+
+	system.shutdown();
+	CHECK(testName, system.start(config));
+	CHECK(testName, system.workerCount() == 2);
+	CHECK(testName, service.initialize(2, 16));
+	CHECK(testName, service.tryAcquire(10));
+	for (unsigned fixture = 0; fixture < sizeof(sizes) / sizeof(sizes[0]);
+		++fixture)
+	{
+		const unsigned begin = 3;
+		const unsigned end = begin + sizes[fixture];
+		const unsigned count = counts[fixture];
+		unsigned cursor = begin;
+		bool ranParallel = false;
+		memset(begins, 0xFF, sizeof(begins));
+		memset(ends, 0xFF, sizeof(ends));
+		memset(values, 0xFF, sizeof(values));
+		CHECK(testName, rts::JobSystem::chooseRangeCount(sizes[fixture],
+			work.minimumRowsPerTask(), system.workerCount()) == count);
+		CHECK(testName, service.runRows(&work, begin, end, &ranParallel));
+		CHECK(testName, ranParallel == (count > 1));
+		for (unsigned range = 0; range < count; ++range)
+		{
+			const unsigned rangeEnd = cursor + sizes[fixture] / count +
+				(range < sizes[fixture] % count ? 1 : 0);
+			for (unsigned row = cursor; row < rangeEnd; ++row)
+			{
+				CHECK(testName, begins[row] == cursor);
+				CHECK(testName, ends[row] == rangeEnd);
+				CHECK(testName, values[row] ==
+					static_cast<unsigned char>(row * 3 + 1));
+			}
+			cursor = rangeEnd;
+		}
+		CHECK(testName, cursor == end);
+		for (unsigned row = 0; row < 64; ++row)
+		{
+			if (row < begin || row >= end)
+			{
+				CHECK(testName, begins[row] == static_cast<unsigned>(-1));
+				CHECK(testName, ends[row] == static_cast<unsigned>(-1));
+				CHECK(testName, values[row] == 0xFF);
+			}
+		}
+	}
+	service.release(10);
+	service.shutdown();
+	system.shutdown();
+	return 0;
+}
+#endif
+
 static int testOneWorkerUsesSingleReferenceRange()
 {
 	const char *testName = "testOneWorkerUsesSingleReferenceRange";
@@ -1535,6 +1636,9 @@ int main()
 	result |= testAdaptiveRowSplitUsesAllAvailableCapacity();
 	result |= testPrepareServiceSuccessfulLeaseAndRows();
 	result |= testPrepareServiceGenericRowWork();
+#if !defined(_MSC_VER) || _MSC_VER >= 1300
+	result |= testPrepareServiceInlineAndHeapRanges();
+#endif
 	result |= testOneWorkerUsesSingleReferenceRange();
 	result |= testPrepareServiceGenericRowWorkFailureJoinsTasks();
 	result |= testPrepareServiceFailedStartupUsesSerialOracle();

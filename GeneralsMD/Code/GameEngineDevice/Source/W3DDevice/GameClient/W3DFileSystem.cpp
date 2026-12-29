@@ -47,6 +47,7 @@
 #include "Common/LocalFileSystem.h"
 #if !defined(_MSC_VER) || _MSC_VER >= 1300
 #include "Lib/ResourceIoPipeline.h"
+#include "Lib/ProducerCpuPhaseDiagnostics.h"
 #endif
 #include "Common/GlobalData.h"
 #include "Common/MapObject.h"
@@ -54,6 +55,36 @@
 #include "W3DDevice/GameClient/W3DFileSystem.h"
 
 #include <io.h>
+#if defined(_WIN64) && RTS_ZEROHOUR && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && \
+	(defined(_CPPRTTI) || defined(__cpp_rtti))
+#include "Lib/NativePerformance.h"
+#include "Win32Device/Common/Win32BIGFileSystem.h"
+#include "Win32Device/Common/Win32LocalFileSystem.h"
+#include <cstdlib>
+#include <typeinfo>
+
+// Called after an existence cache miss, separately for each candidate.
+// Custom providers can have observable callbacks or change mounts on a probe.
+bool GameFileClass::Can_Probe_Archive_First()
+{
+	if (!rts::performance::UseNativeDefaults()) return false;
+	static const bool enabled = rts::performance::IsOne(std::getenv("RTS_ART_LOOKUP"));
+	return enabled && TheLocalFileSystem && TheArchiveFileSystem &&
+		typeid(*TheLocalFileSystem) == typeid(Win32LocalFileSystem) &&
+		typeid(*TheArchiveFileSystem) == typeid(Win32BIGFileSystem);
+}
+#endif
+
+Bool GameFileClass::Candidate_Exists(bool art) const
+{
+#if defined(_WIN64) && RTS_ZEROHOUR && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && \
+	(defined(_CPPRTTI) || defined(__cpp_rtti))
+	if (art) return TheFileSystem->queryFileExistence(m_filePath, 0, &GameFileClass::Can_Probe_Archive_First);
+#else
+	(void)art;
+#endif
+	return TheFileSystem->doesFileExist(m_filePath);
+}
 
 // DEFINES ////////////////////////////////////////////////////////////////////////////////////////
 
@@ -155,14 +186,17 @@ static GameFileType getFileType( char const *filename )
 	First we look in Language subfolders so that our Perforce	build can handle files that have
 	been localized but were in Generals.
 
-	Then we do the normal TheFileSystem lookup.  In there it does LocalFile (Art/Textures) then it does
-	big files (which internally are also Art/Textures).
+	Then we check the standard art path. Either source can establish existence.
+	Opening the selected path always tries the loose file before the BIG archives.
 
 	Finally we try UserData.
 */
 //-------------------------------------------------------------------------------------------------
 char const * GameFileClass::Set_Name( char const *filename )
 {
+#if defined(_WIN64)
+	rts::producer_cpu::Scope resolve(rts::producer_cpu::ArtResolvePath);
+#endif
 
 	if( Is_Open() )
 		Close();
@@ -189,8 +223,9 @@ char const * GameFileClass::Set_Name( char const *filename )
 
 	}
 
-	// see if the file exists
-	m_fileExists = TheFileSystem->doesFileExist( m_filePath );
+	// Probe localization and ordinary art in their original order.
+	const bool art = fileType != FILE_TYPE_COMPLETELY_UNKNOWN;
+	m_fileExists = Candidate_Exists(art);
 
 
 
@@ -217,8 +252,7 @@ char const * GameFileClass::Set_Name( char const *filename )
 		else
 			strlcpy(m_filePath, filename, ARRAY_SIZE(m_filePath));
 
-		// see if the file exists
-		m_fileExists = TheFileSystem->doesFileExist( m_filePath );
+		m_fileExists = Candidate_Exists(art);
 	}
 
 
@@ -388,6 +422,9 @@ int  GameFileClass::Open(int rights)
 		return(false);
 	}
 
+#if defined(_WIN64)
+	rts::producer_cpu::Scope open(rts::producer_cpu::ArtOpen);
+#endif
 	m_theFile = TheFileSystem->openFile( m_filePath, File::READ | File::BINARY );
 
 	return (m_theFile != nullptr);

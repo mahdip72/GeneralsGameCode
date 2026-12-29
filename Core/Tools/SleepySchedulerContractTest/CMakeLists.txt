@@ -34,17 +34,49 @@ foreach(_title IN ITEMS Generals GeneralsMD)
         message(FATAL_ERROR "${_title} no longer contains the expected native sleepy paths")
     endif()
 
+    sleepy_section("${_text}" "UnsignedInt candidateCount = 0;" "UnsignedInt outputCopies = 2;" _count)
+    sleepy_section("${_text}" "UnsignedInt captured = 0;" "if (captured == 0)" _capture)
     set(_generated "${CMAKE_CURRENT_BINARY_DIR}/${_title}")
+    file(GENERATE OUTPUT "${_generated}/PhysicsCandidates.inc"
+        CONTENT "${_count}\n${_capture}\n")
     file(GENERATE OUTPUT "${_generated}/SleepyProduction.inc"
         CONTENT "${_methods}\nvoid GameLogic::collectAndErase(Object* currentObject)\n{\n${_destroy}\n}\n")
     string(TOLOWER "${_title}" _name)
     set(_target "core_sleepy_scheduler_${_name}_tests")
-    add_executable(${_target} SleepySchedulerContractTest.cpp
-        "${_generated}/SleepyProduction.inc")
-    target_include_directories(${_target} PRIVATE "${_generated}")
+    add_executable(${_target} SleepySchedulerContractTest.cpp PhysicsCandidateTest.cpp
+        "${_generated}/SleepyProduction.inc" "${_generated}/PhysicsCandidates.inc")
+    target_include_directories(${_target} PRIVATE "${_generated}" "${CMAKE_SOURCE_DIR}/Core/GameEngine/Include")
     target_compile_definitions(${_target} PRIVATE DIRECT_UPDATEMODULE_ACCESS)
     set_target_properties(${_target} PROPERTIES CXX_STANDARD 17
         CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
     add_test(NAME ${_target} COMMAND ${_target})
     set_tests_properties(${_target} PROPERTIES TIMEOUT 60)
+
+    if(_title STREQUAL "GeneralsMD" AND MSVC AND (CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64"
+            OR CMAKE_GENERATOR_PLATFORM STREQUAL "x64"
+            OR (NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")))
+        target_compile_definitions(${_target} PRIVATE TEST_ZH_UPDATE_STREAM RTS_ZEROHOUR=1)
+        set(_horde "${CMAKE_SOURCE_DIR}/Core/Libraries/Include/Lib/HordeObjectComputationIslandAdapter.inl")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_horde}")
+        file(READ "${_horde}" _adapter)
+        sleepy_section("${_adapter}" "UnsignedInt scheduledPriority(" "struct PreparedHordeState" heap)
+        sleepy_section("${_adapter}" "Bool captureContiguousHordePrefix(" "Bool ensurePreparedStorage(" prefix)
+        sleepy_section("${_adapter}" "Bool ConsumeHordeObjectComputationIsland(GameLogic *logic,"
+            "const rts::SimulationMergedCommand *merged =" horde_guard)
+        sleepy_section("${_text}" "Bool consumePhysicsIntegrationPrefix(GameLogic *logic,"
+            "Object *rootOwner =" physics_guard)
+        sleepy_section("${_text}" "UpdateSleepTime sleepLen = UPDATE_SLEEP_NONE;"
+            "// else defer it till next frame and re-push it" dispatch)
+        string(REPLACE "zh_update::stream()" "active" prefix "${prefix}")
+        configure_file(UpdateStreamTest.cpp.in "${_generated}/UpdateStream.cpp" @ONLY)
+        add_executable(core_update_stream_generalsmd_tests "${_generated}/UpdateStream.cpp")
+        target_include_directories(core_update_stream_generalsmd_tests PRIVATE
+            "${CMAKE_SOURCE_DIR}/Core/GameEngine/Include"
+            "${CMAKE_SOURCE_DIR}/Core/Libraries/Include"
+            "${CMAKE_SOURCE_DIR}/GeneralsMD/Code/GameEngine/Source/GameLogic/System")
+        target_compile_definitions(core_update_stream_generalsmd_tests PRIVATE DIRECT_UPDATEMODULE_ACCESS)
+        target_compile_features(core_update_stream_generalsmd_tests PRIVATE cxx_std_17)
+        add_test(NAME core_update_stream_generalsmd_tests COMMAND core_update_stream_generalsmd_tests)
+        set_tests_properties(core_update_stream_generalsmd_tests PROPERTIES TIMEOUT 30)
+    endif()
 endforeach()

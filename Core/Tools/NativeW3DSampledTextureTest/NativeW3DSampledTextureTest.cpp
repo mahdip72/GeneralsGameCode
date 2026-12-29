@@ -6,6 +6,10 @@
 #include <algorithm>
 #include <chrono>
 #include "surfaceblit.h"
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC) && !defined(__clang__)
+#define RTS_TEST_DXT_ROWS
+#include "Lib/NativePerformance.h"
+#endif
 
 bool SurfaceBlit_Convert_Pixel_Reference(const unsigned char *, int,
 	unsigned int, unsigned int, WW3DFormat, std::vector<unsigned char> *);
@@ -275,6 +279,39 @@ std::vector<unsigned char> SourceBytes(WW3DFormat format, unsigned width,
 	return source;
 }
 
+#if defined(RTS_TEST_DXT_ROWS)
+int TestDxtRows()
+{
+	// Exercise both endpoint orders, equality and every selector in each
+	// row. Start with an unaligned source and no padding after the last block.
+	constexpr unsigned width = 256, height = 16;
+	constexpr unsigned pitch = width / 4 * 8 + 5;
+	std::vector<unsigned char> bytes(1 + pitch * (height / 4) - 5);
+	std::vector<unsigned char> expected, actual;
+	for (unsigned order = 0; order < 3; ++order)
+	{
+		for (unsigned i = 0; i < 256; ++i)
+		{
+			auto *block = bytes.data() + 1 + (i / 64) * pitch + (i % 64) * 8;
+			const unsigned short low = static_cast<unsigned short>(i * 113);
+			const unsigned short high = static_cast<unsigned short>(65535 - i * 61);
+			const unsigned short a = order == 0 ? high : low;
+			const unsigned short b = order == 1 ? high : low;
+			std::memcpy(block, &a, 2);
+			std::memcpy(block + 2, &b, 2);
+			for (unsigned row = 0; row < 4; ++row)
+				block[4 + row] = static_cast<unsigned char>(i + row * 71);
+		}
+		if (!SurfaceBlit_Convert_Pixel_Reference(bytes.data() + 1, pitch, width, height,
+			WW3D_FORMAT_DXT1, &expected) ||
+			!SurfaceBlit_Convert_To_A8R8G8B8(bytes.data() + 1, pitch, width, height,
+				WW3D_FORMAT_DXT1, &actual) || actual != expected)
+			return Check(false, "all BC1 row selectors preserve exact BGRA and alpha bytes");
+	}
+	return 0;
+}
+#endif
+
 int TestConversionDifferential()
 {
 	const WW3DFormat formats[] = { WW3D_FORMAT_A8R8G8B8, WW3D_FORMAT_DXT1,
@@ -536,7 +573,12 @@ int TestTypedPublicationFallbackAndRecovery()
 
 int main(int argc, char **argv)
 {
+#if defined(RTS_TEST_DXT_ROWS)
+	rts::performance::SelectZeroHourDefaults();
+	const int differential = TestConversionDifferential() | TestDxtRows();
+#else
 	const int differential = TestConversionDifferential();
+#endif
 	if (argc == 2 && std::strcmp(argv[1], "--benchmark-conversion") == 0)
 		return differential | BenchmarkConversion();
 	return TestDxtAndPackedPixelParity() |

@@ -5,6 +5,7 @@
 #include "W3DDevice/Common/ShadowDecalTransform.h"
 #include "W3DDevice/Common/RadarTerrainPrepare.h"
 #include "W3DDevice/Common/ProjectedShadowQueuePolicy.h"
+#include "W3DDevice/Common/ProjectedDecalRows.h"
 #include "WWMath/matrix3d.h"
 
 #include <stdio.h>
@@ -475,6 +476,218 @@ static int invalidAndReuse()
 	return 0;
 }
 
+#if defined(RTS_HAS_PROJECTED_DECAL_ROWS)
+struct DecalRoot
+{
+	DecalRoot() : parent(0) {}
+	virtual ~DecalRoot() {}
+	const DecalRoot *Get_Container() const { return parent; }
+	const DecalRoot *parent;
+};
+struct DecalMesh : DecalRoot {};
+struct DecalHierarchy : DecalRoot {};
+struct DecalSubclass : DecalMesh {};
+
+struct DecalMap
+{
+	int columns, rows, pitch;
+	std::vector<UnsignedByte> heights, flips;
+	DecalMap(int width, int height) : columns(width), rows(height),
+		pitch((width + 7) / 8), heights(width * height), flips(pitch * height) {}
+	bool getProjectedDecalTerrain(int left, int top, int width, int height,
+		ProjectedDecalTerrain &terrain)
+	{
+		return terrain.select(left, top, width, height, &heights[0],
+			static_cast<int>(heights.size()), columns, rows, &flips[0], pitch);
+	}
+};
+
+// Finish each rectangle exactly on both map edges and both ring limits.
+// The first four vertices/six indices stand in for already queued work.
+static int checkProjectedDecalRows(int width, int height, int left)
+{
+	const int top = 1, border = 12;
+	const int vertexCount = width * height;
+	const int indexCount = (width - 1) * (height - 1) * 6;
+	const int vc = ProjectedDecalUploadRange::VertexCapacity - vertexCount;
+	const int ic = ProjectedDecalUploadRange::IndexCapacity - indexCount;
+	DecalMap map(left + width, top + height);
+	const Vector3 origin(-7.25f, 15.75f, 0.0f);
+	const Vector3 uAxis(0.0173f, -0.0245f, 0.0f);
+	const Vector3 vAxis(-0.0245f, -0.0173f, -0.0f);
+	const Real scale = 10.0f, zScale = scale / 16.0f, bias = 0.01f * scale;
+	for (int pass = 0; pass < 2; ++pass)
+	{
+		// Same source addresses with different live heights, flip bits and tint.
+		for (size_t i = 0; i < map.heights.size(); ++i)
+			map.heights[i] = static_cast<UnsignedByte>(i * 37 + pass * 91);
+		for (size_t i = 0; i < map.flips.size(); ++i)
+			map.flips[i] = static_cast<UnsignedByte>((i * 73 + 0x81) ^ (pass * 255));
+		const unsigned color = pass ? 0x7FA01234u : 0xFFA05555u;
+		const int base = pass ? vc : 4;
+		ProjectedDecalUploadRange range;
+		CHECK(range.append(vc - 4, 4, ic - 6, 6));
+		std::vector<ProjectedTerrainGridVertex> actual(vertexCount + 5);
+		std::vector<UnsignedShort> indices(indexCount + 7, 0xAAAA);
+		memset(&actual[0], 0xA5, actual.size() * sizeof(actual[0]));
+		std::vector<ProjectedTerrainGridVertex> expected = actual;
+		std::vector<UnsignedShort> expectedIndices = indices;
+		CHECK(rts::decal::Append(map, left, top, width, height, border,
+			scale, zScale, bias, origin, uAxis, vAxis, 0.325f, 0.776f,
+			color, base, vc, ic, range, &actual[0], &indices[0]));
+		CHECK(range.firstVertex == vc - 4 && range.vertexCount == vertexCount + 4 &&
+			range.firstIndex == ic - 6 && range.indexCount == indexCount + 6);
+		for (int y = top; y < top + height; ++y)
+		{
+			for (int x = left; x < left + width; ++x)
+			{
+				const int i = (y - top) * width + x - left;
+				const Vector3 p((x - border) * scale, (y - border) * scale,
+					map.heights[y * map.columns + x] * zScale + bias);
+				ProjectedTerrainGridVertex &out = expected[4 + i];
+				out.x = p.X;
+				out.y = p.Y;
+				out.z = p.Z;
+				out.diffuse = color;
+				out.u = Vector3::Dot_Product(uAxis, p - origin) + 0.325f;
+				out.v = Vector3::Dot_Product(vAxis, p - origin) + 0.776f;
+				if (y == top + height - 1 || x == left + width - 1) continue;
+				const bool flip = (map.flips[y * map.pitch + x / 8] & (1 << (x % 8))) != 0;
+				const int first = base + i, next = first + width;
+				const int normal[] = { first, next + 1, next, first, first + 1, next + 1 };
+				const int reversed[] = { first + 1, next, first, first + 1, next + 1, next };
+				const int cell = (y - top) * (width - 1) + x - left;
+				for (int k = 0; k < 6; ++k)
+					expectedIndices[6 + cell * 6 + k] =
+						static_cast<UnsignedShort>(flip ? reversed[k] : normal[k]);
+			}
+		}
+		CHECK(!memcmp(&expected[0], &actual[0], actual.size() * sizeof(actual[0])));
+		CHECK(expectedIndices == indices);
+	}
+	return 0;
+}
+
+static int projectedDecalRows()
+{
+	// A mirrored unit decal is admitted for the detailed preflight even
+	// though its small clipped grid can be handled in ordinary staging.
+	CHECK(ProjectedTerrainGridMayReachParallelThreshold(25.0f, -25.0f, 10.0f));
+	DecalMesh mesh;
+	DecalHierarchy hierarchy;
+	DecalSubclass subclass;
+	CHECK((rts::decal::PlainRoot<DecalMesh, DecalHierarchy>(static_cast<DecalRoot *>(0))));
+#if defined(_CPPRTTI) || defined(__cpp_rtti)
+	CHECK((rts::decal::PlainRoot<DecalMesh, DecalHierarchy>(static_cast<DecalRoot *>(&mesh))));
+	CHECK((rts::decal::PlainRoot<DecalMesh, DecalHierarchy>(static_cast<DecalRoot *>(&hierarchy))));
+#endif
+	mesh.parent = &hierarchy;
+	CHECK((!rts::decal::PlainRoot<DecalMesh, DecalHierarchy>(static_cast<DecalRoot *>(&mesh))));
+	CHECK((!rts::decal::PlainRoot<DecalMesh, DecalHierarchy>(static_cast<DecalRoot *>(&subclass))));
+	for (int bit = 0; bit < 8; ++bit)
+		for (int width = 2; width <= 17; ++width)
+			CHECK(checkProjectedDecalRows(width, 2 + bit, bit) == 0);
+	CHECK(checkProjectedDecalRows(104, 104, 23) == 0);
+
+	DecalMap map(4, 4);
+	ProjectedDecalTerrain terrain;
+	CHECK(!map.getProjectedDecalTerrain(-1, 0, 4, 4, terrain));
+	CHECK(!map.getProjectedDecalTerrain(0, 1, 4, 4, terrain));
+	CHECK(!terrain.select(0, 0, 4, 4, 0, 16, 4, 4, &map.flips[0], 1));
+	CHECK(!terrain.select(0, 0, 4, 4, &map.heights[0], 16, 4, 4, 0, 1));
+	CHECK(!terrain.select(0, 0, 4, 4, &map.heights[0], 15, 4, 4, &map.flips[0], 1));
+	CHECK(!terrain.select(0, 0, 4, 4, &map.heights[0], 16, 4, 4, &map.flips[0], 2));
+	ProjectedDecalUploadRange range;
+	ProjectedTerrainGridVertex vertices[16];
+	UnsignedShort indices[54];
+	memset(vertices, 0, sizeof(vertices));
+	memset(indices, 0, sizeof(indices));
+	const Vector3 zero(0.0f, 0.0f, 0.0f);
+	for (int fault = 0; fault < 6; ++fault)
+	{
+		const int vc = fault == 0 ? 32753 : (fault == 1 ? -1 : 0);
+		const int ic = fault == 2 ? 65482 : (fault == 3 ? -1 : 0);
+		CHECK(!rts::decal::Append(map, fault == 5 ? 1 : 0, 0, 4, 4, 0, 10.0f, 0.625f, 0.1f,
+			zero, zero, zero, 0.5f, 0.5f, 0xFFFFFFFFu, fault == 4 ? 32753 : 0,
+			vc, ic, range, vertices, indices));
+		CHECK(!range.vertexCount && !range.indexCount && !vertices[0].diffuse && !indices[1]);
+	}
+	// An unmasked exception must decline before modifying either the
+	// staged prefix or the next free bytes. Restore MXCSR before CHECK.
+	ProjectedDecalUploadRange prefix;
+	CHECK(prefix.append(7, 4, 9, 6));
+	vertices[0].diffuse = 0xA5644321u;
+	indices[1] = 0x4321u;
+	const unsigned savedMode = _mm_getcsr();
+	_mm_setcsr(savedMode & ~(_MM_MASK_INVALID | _MM_EXCEPT_MASK));
+	const bool wrote = rts::decal::Append(map, 0, 0, 3, 3, 0, 10.0f, 0.625f, 0.1f,
+		zero, zero, zero, 0.5f, 0.5f, 0xFFFFFFFFu, 4, 11, 15, prefix, vertices, indices);
+	_mm_setcsr(savedMode);
+	CHECK(!wrote && prefix.firstVertex == 7 && prefix.firstIndex == 9 &&
+		prefix.vertexCount == 4 && prefix.indexCount == 6);
+	CHECK(vertices[0].diffuse == 0xA5644321u && indices[1] == 0x4321u &&
+		!vertices[4].diffuse && !indices[7]);
+
+	// The last dot-product term distinguishes these two signed-zero results.
+	const Real positive = 0.0f, negative = -0.0f;
+	const Vector3 uAxis(negative, negative, positive), vAxis(negative, negative, negative);
+	CHECK(rts::decal::Append(map, 0, 0, 4, 4, 0, 10.0f, 0.625f, 0.1f,
+		zero, uAxis, vAxis, negative, negative, 0xFFFFFFFFu, 0, 0, 0,
+		range, vertices, indices));
+	CHECK(!memcmp(&vertices[15].u, &positive, sizeof(Real)));
+	CHECK(!memcmp(&vertices[15].v, &negative, sizeof(Real)));
+	return 0;
+}
+#endif
+
+struct TestDecalWriter
+{
+	int writes, firstVertex, firstIndex, vertexCount, indexCount, failAt;
+	explicit TestDecalWriter(int fault = 0) : writes(0), firstVertex(0), firstIndex(0),
+		vertexCount(0), indexCount(0), failAt(fault) {}
+	bool vertices(int start, int count)
+	{
+		firstVertex = start;
+		vertexCount = count;
+		return ++writes != failAt;
+	}
+	bool indices(int start, int count)
+	{
+		firstIndex = start;
+		indexCount = count;
+		return ++writes != failAt;
+	}
+};
+
+static int projectedDecalUploadRanges()
+{
+	ProjectedDecalUploadRange range;
+	TestDecalWriter writer;
+	CHECK(range.publish(writer) && !writer.writes);
+	for (int i = 0; i < 512; ++i)
+		CHECK(range.append(4 * i, 4, 42 + 6 * i, 6));
+	CHECK(!range.append(2048, 4, 0, 6));
+	CHECK(!range.append(0, 4, 3114, 6));
+	CHECK(range.publish(writer) && writer.writes == 2);
+	CHECK(writer.firstVertex == 0 && writer.firstIndex == 42 &&
+		writer.vertexCount == 2048 && writer.indexCount == 3072);
+	CHECK(!range.append(0, 4, 65530, 6));
+	CHECK(!range.append(32765, 4, 0, 6));
+	CHECK(!range.append(-1, 4, 0, 6));
+	CHECK(!range.append(0, 4, 0, 5));
+	CHECK(range.append(32764, 4, 0, 6));
+	CHECK(range.publish(writer) && writer.firstVertex == 32764 && !writer.firstIndex);
+	for (int fault = 1; fault <= 2; ++fault)
+	{
+		TestDecalWriter failed(fault);
+		CHECK(range.append(0, 104 * 104, 0, 103 * 103 * 6));
+		CHECK(!range.publish(failed) && failed.writes == fault);
+		CHECK(range.publish(failed) && failed.writes == fault);
+		CHECK(!range.indexCount && !range.vertexCount);
+	}
+	return 0;
+}
+
 static int projectedShadowQueueFallbackPolicy()
 {
 	CHECK(!ProjectedShadowQueueAttemptCompleted(
@@ -559,6 +772,10 @@ int main(int argc, char **argv)
 	rts_test::PrintTestCapacityLane(localCapacity);
 	CHECK(prepareTreeZeroAngleRegression() == 0);
 	CHECK(projectedShadowQueueFallbackPolicy() == 0);
+	CHECK(projectedDecalUploadRanges() == 0);
+#if defined(RTS_HAS_PROJECTED_DECAL_ROWS)
+	CHECK(projectedDecalRows() == 0);
+#endif
 	CHECK(projectedTerrainSingleRangePolicy() == 0);
 	const unsigned workers[] = { 1, 2, 4, 8, 16, 0 };
 	unsigned worker;

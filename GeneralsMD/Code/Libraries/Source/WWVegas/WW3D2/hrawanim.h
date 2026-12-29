@@ -40,6 +40,9 @@
 
 #include "WWLib/always.h"
 #include "WW3D2/hanim.h"
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+#include "WW3D2/NativeRawPose.h"
+#endif
 
 class MotionChannelClass;
 class BitChannelClass;
@@ -106,7 +109,19 @@ public:
 	virtual bool							Has_Z_Translation (int pividx) override;
 	virtual bool							Has_Rotation (int pividx) override;
 	virtual bool							Has_Visibility (int pividx) override;
-	NodeMotionStruct				*Get_Node_Motion_Array() {return NodeMotion;}
+	NodeMotionStruct *Get_Node_Motion_Array()
+	{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		// A writable channel can escape for the rest of this load.
+		PoseSource.Invalidate();
+#endif
+		return NodeMotion;
+	}
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	const rts::animation::RawPoseSource &Pose_Source() const { return PoseSource; }
+	const rts::animation::RawPoseSample *Sample_Pose(int count, float frame,
+		rts::animation::PoseScratch *scratch = nullptr);
+#endif
 	virtual int					Class_ID()	const override { return CLASSID_HRAWANIM; }
 
 private:
@@ -119,6 +134,9 @@ private:
 	float							FrameRate;
 
 	NodeMotionStruct *		NodeMotion;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	rts::animation::RawPoseSource PoseSource;
+#endif
 
 	void Free();
 	bool read_channel(ChunkLoadClass & cload,MotionChannelClass * * newchan,bool pre30);

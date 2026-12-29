@@ -79,7 +79,7 @@ bool XAudio2PcmVoice::isValidChunk(const AudioPcmChunk &chunk)
 	if (chunk.frameCount > (std::numeric_limits<std::size_t>::max)() / PCM_BYTES_PER_FRAME) {
 		return false;
 	}
-	return chunk.data.size() == static_cast<std::size_t>(chunk.frameCount) * PCM_BYTES_PER_FRAME;
+	return chunk.byteSize() == static_cast<std::size_t>(chunk.frameCount) * PCM_BYTES_PER_FRAME;
 }
 
 std::uint64_t XAudio2PcmVoice::encodeCallbackIdentity(std::uint64_t token,
@@ -175,15 +175,16 @@ XAudio2PcmVoice::Slot *XAudio2PcmVoice::findNextPendingSlot()
 	return next;
 }
 
-void XAudio2PcmVoice::reclaimCompletedSlots()
+XAudio2PcmVoice::SlotState XAudio2PcmVoice::reclaimIfComplete(Slot &slot)
 {
-	for (Slot &slot : m_slots) {
-		if (slot.state.load(std::memory_order_acquire) == SlotState::SUBMITTED
-			&& callbackIdentityState(slot.callbackIdentity.load(std::memory_order_acquire))
-				== CALLBACK_STATE_COMPLETE) {
-			clearSlot(slot);
-		}
+	const SlotState state = slot.state.load(std::memory_order_acquire);
+	if (state == SlotState::SUBMITTED
+		&& callbackIdentityState(slot.callbackIdentity.load(std::memory_order_acquire))
+			== CALLBACK_STATE_COMPLETE) {
+		clearSlot(slot);
+		return SlotState::FREE;
 	}
+	return state;
 }
 
 bool XAudio2PcmVoice::hasSubmittedOldSlot() const
@@ -228,10 +229,13 @@ void XAudio2PcmVoice::fail(HRESULT error)
 	m_failed.store(true, std::memory_order_release);
 }
 
-bool XAudio2PcmVoice::checkExternalFailure()
+bool XAudio2PcmVoice::checkExternalFailure(bool readErrorFirst)
 {
 	HRESULT callbackError = S_OK;
-	if (consumeCallbackError(callbackError)) {
+	// There is one consumer. A clean acquire load observes the same empty
+	// latch as exchange(false) without writing a callback's cache line.
+	if ((!readErrorFirst || m_callbackError.load(std::memory_order_acquire))
+		&& consumeCallbackError(callbackError)) {
 		fail(callbackError);
 		return true;
 	}
@@ -250,11 +254,48 @@ void XAudio2PcmVoice::service()
 		return;
 	}
 
-	reclaimCompletedSlots();
+	for (Slot &slot : m_slots) reclaimIfComplete(slot);
+	serviceAfterReclaim(true);
+}
+
+bool XAudio2PcmVoice::serviceAndMeasure(std::size_t &buffers, std::size_t &bytes,
+	std::size_t *slotEnd) noexcept
+{
+	if (!isOpen()) return false;
+	// Only the process owner can change occupancy. Submission changes a
+	// pending slot to submitted, and callbacks publish identity, not FREE.
+	// Even a completion during a backend call stays charged until reclaim.
+	buffers = bytes = 0;
+	bool pending = false;
+	// The owner restores the full range before any insertion. No other
+	// operation can fill a FREE slot, even during a reset or callback.
+	const std::size_t end = slotEnd ? *slotEnd : SLOT_COUNT;
+	std::size_t liveEnd = 0;
+	for (std::size_t i = 0; i < end; ++i) {
+		Slot &slot = m_slots[i];
+		const SlotState state = reclaimIfComplete(slot);
+		if (state == SlotState::FREE) continue;
+		liveEnd = i + 1; // Holes below this slot still need a scan.
+		++buffers;
+		// submitLocked stores the validated immutable byte count in the
+		// native buffer for both pending and submitted slots.
+		bytes += slotEnd ? slot.buffer.AudioBytes : slot.chunk.byteSize();
+		pending |= state == SlotState::PENDING;
+	}
+	if (slotEnd) *slotEnd = liveEnd;
+	serviceAfterReclaim(pending, slotEnd != nullptr);
+	// Same empty observation as the sole FIFO consumer. A nonempty FIFO
+	// still goes through bounded delivery before any status is published.
+	const auto read = m_completionRead.load(std::memory_order_relaxed);
+	return read == m_completionWrite.load(std::memory_order_acquire);
+}
+
+void XAudio2PcmVoice::serviceAfterReclaim(bool mayHavePending, bool readErrorFirst)
+{
 	if (m_failed.load(std::memory_order_acquire)) {
 		return;
 	}
-	if (checkExternalFailure()) {
+	if (checkExternalFailure(readErrorFirst)) {
 		return;
 	}
 
@@ -288,7 +329,7 @@ void XAudio2PcmVoice::service()
 
 	// Pause/stop is persistent owner intent, including before the first native
 	// submission. Reclaim callbacks and service reset barriers without restarting.
-	if (m_paused) {
+	if (m_paused || !mayHavePending) {
 		return;
 	}
 
@@ -390,11 +431,15 @@ bool XAudio2PcmVoice::isFailed() const noexcept
 	return m_failed.load(std::memory_order_acquire);
 }
 
+bool XAudio2PcmVoice::readyLocked() const noexcept
+{
+	return isOpen() && !isFailed() && !m_resetPending;
+}
+
 bool XAudio2PcmVoice::isDrained() const noexcept
 {
 	std::lock_guard<std::mutex> lock(m_mutex);
-	if (!m_open.load(std::memory_order_acquire)
-		|| m_failed.load(std::memory_order_acquire) || m_resetPending) {
+	if (!readyLocked()) {
 		return false;
 	}
 	for (const Slot &slot : m_slots) {
@@ -408,12 +453,17 @@ bool XAudio2PcmVoice::isDrained() const noexcept
 void XAudio2PcmVoice::getBufferedState(std::size_t &buffers, std::size_t &bytes) const noexcept
 {
 	std::lock_guard<std::mutex> lock(m_mutex);
+	getBufferedStateLocked(buffers, bytes);
+}
+
+void XAudio2PcmVoice::getBufferedStateLocked(std::size_t &buffers, std::size_t &bytes) const noexcept
+{
 	buffers = 0;
 	bytes = 0;
 	for (const Slot &slot : m_slots) {
 		if (slot.state.load(std::memory_order_acquire) != SlotState::FREE) {
 			++buffers;
-			bytes += slot.chunk.data.size();
+			bytes += slot.chunk.byteSize();
 		}
 	}
 }
@@ -607,8 +657,8 @@ AudioPcmSubmitResult XAudio2PcmVoice::submitLocked(
 	slot->generation = slot->chunk.generation;
 	slot->sequence = slot->chunk.sequence;
 	slot->buffer = {};
-	slot->buffer.AudioBytes = static_cast<UINT32>(slot->chunk.data.size());
-	slot->buffer.pAudioData = slot->chunk.data.data();
+	slot->buffer.AudioBytes = static_cast<UINT32>(slot->chunk.byteSize());
+	slot->buffer.pAudioData = slot->chunk.bytes();
 	if (++m_nextCallbackToken >= (1ULL << (64 - CALLBACK_STATE_BITS))) {
 		m_nextCallbackToken = 1;
 	}
@@ -640,8 +690,7 @@ AudioPcmSubmitResult XAudio2PcmVoice::submitRetained(AudioPcmChunk &chunk)
 bool XAudio2PcmVoice::canAccept(std::size_t submissions) const noexcept
 {
 	std::lock_guard<std::mutex> lock(m_mutex);
-	if (!m_open.load(std::memory_order_acquire)
-		|| m_failed.load(std::memory_order_acquire) || m_resetPending) {
+	if (!readyLocked()) {
 		return false;
 	}
 	std::size_t freeSlots = 0;

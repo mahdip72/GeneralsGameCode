@@ -124,6 +124,29 @@ public:
 		}
 	}
 
+#if defined(_WIN64) && defined(_M_X64)
+	// SparseMatchFinder orders the *lowest* differing index first, with
+	// unset before set. Masking each word also makes to_ullong safe for
+	// flag sets wider than 64 bits, regardless of the bitset representation.
+	bool precedesByBitIndex(const BitFlags& that) const
+	{
+		const std::bitset<NUMBITS> mask(~0ULL);
+		auto left = m_bits;
+		auto right = that.m_bits;
+		for (size_t base = 0; base < NUMBITS; base += 64)
+		{
+			const auto a = (left & mask).to_ullong();
+			const auto b = (right & mask).to_ullong();
+			const auto changed = a ^ b;
+			if (changed)
+				return (b & (changed & (0ULL - changed))) != 0;
+			left >>= 64;
+			right >>= 64;
+		}
+		return false;
+	}
+#endif
+
 	Bool operator==(const BitFlags& that) const
 	{
 		return m_bits == that.m_bits;

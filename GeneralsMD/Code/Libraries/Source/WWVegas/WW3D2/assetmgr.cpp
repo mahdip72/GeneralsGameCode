@@ -78,6 +78,10 @@
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 #include "assetmgr.h"
+#if defined(_WIN64)
+#include "Lib/ProducerCpuPhaseDiagnostics.h"
+#include "WW3D2/ParticleSlots.h"
+#endif
 #include <assert.h>
 
 #include "WWLib/bittype.h"
@@ -579,6 +583,9 @@ void WW3DAssetManager::Create_Asset_List(DynamicVectorClass<StringClass> & model
  *=============================================================================================*/
 bool WW3DAssetManager::Load_3D_Assets( const char * filename )
 {
+#if defined(_WIN64)
+	rts::producer_cpu::AssetScope modelLoad(rts::producer_cpu::ModelFileLoad, filename);
+#endif
 	bool result = false;
 
 	FileClass * file = _TheFileFactory->Get_File( filename );
@@ -614,6 +621,9 @@ bool WW3DAssetManager::Load_3D_Assets(FileClass & w3dfile)
 		return false;
 	}
 
+#if defined(_WIN64)
+	rts::producer_cpu::Scope parse(rts::producer_cpu::ModelParse);
+#endif
 	ChunkLoadClass cload(&w3dfile);
 
 	while (cload.Open_Chunk()) {
@@ -1046,11 +1056,29 @@ TextureClass * WW3DAssetManager::Get_Texture
 	/*
 	** Bail if the user isn't really asking for anything
 	*/
+#if defined(_WIN64)
+	const size_t length = filename ? strlen(filename) : 0;
+	if (length == 0)
+#else
 	if ((filename == nullptr) || (strlen(filename) == 0))
+#endif
 	{
 		return nullptr;
 	}
 
+#if defined(_WIN64)
+	// Unknown-format hits need no format assertion. A miss still takes the
+	// ordinary creation path with the requested mip and reduction policies.
+	if (texture_format == WW3D_FORMAT_UNKNOWN && type == TextureBaseClass::TEX_REGULAR &&
+		rts::render::ParticleSlotsEnabled())
+	{
+		if (TextureClass *hit = rts::render::FindParticleTexture(TextureHash, filename, length))
+		{
+			hit->Add_Ref();
+			return hit;
+		}
+	}
+#endif
 	StringClass lower_case_name(filename,true);
 	_strlwr(lower_case_name.Peek_Buffer());
 
@@ -1068,6 +1096,9 @@ TextureClass * WW3DAssetManager::Get_Texture
 	*/
 	if (!tex)
 	{
+#if defined(_WIN64)
+		rts::producer_cpu::AssetScope textureMiss(rts::producer_cpu::TextureCacheMiss, filename);
+#endif
 		if (type==TextureBaseClass::TEX_REGULAR)
 		{
 			tex = NEW_REF (TextureClass, (lower_case_name, nullptr, mip_level_count, texture_format, allow_compression, allow_reduction));

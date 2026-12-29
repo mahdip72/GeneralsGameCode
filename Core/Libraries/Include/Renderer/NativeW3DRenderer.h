@@ -2,6 +2,10 @@
 #define RTS_RENDERER_NATIVEW3DRENDERER_H
 
 #include "Renderer/RendererDevice.h"
+#if defined(RTS_RENDERER_HAS_D3D11)
+#include "Renderer/NativeW3DRenderState.h"
+#include "Renderer/ThreadedRenderDevice.h"
+#endif
 
 #include <Utility/stdint_adapter.h>
 
@@ -16,7 +20,11 @@ class NativeW3DRenderState;
 class NativeW3DRecoveryTestAccess;
 class NativeLine3DRenderContext;
 class ThreadedSortedDrawBatch;
+class ThreadedRenderOwnerView;
+struct DeferredSortedSprites;
+class ThreadedDeferredSprites;
 struct ThreadedRenderFrameCompletion;
+enum class FrameOutputPolicy;
 struct ThreadedRenderMetrics;
 // Native facade inputs are intentionally logical and handle-based.  Game code
 // never receives a backend COM pointer or a legacy-adapter header.
@@ -60,6 +68,41 @@ struct NativeDrawPacket
 	unsigned int minimumVertexIndex;
 	int baseVertex;
 	bool indexed;
+};
+
+#ifdef _WIN64
+// Borrow only during one callback-free comparison or resident packet write.
+// A context epoch alone cannot prove bindings across logical state setters.
+struct NativeMeshBindings
+{
+	GpuHandle vertexBuffer;
+	GpuHandle indexBuffer;
+	const GpuHandle (&textures)[LEGACY_TEXTURE_STAGE_COUNT];
+	unsigned int vertexStride;
+	unsigned int vertexOffset;
+	unsigned int indexOffset;
+	RenderFormat indexFormat;
+	RenderVertexFormat vertexFormat;
+	const RenderVertexLayout &vertexLayout;
+};
+#endif
+
+// Sorted draws reference the current transient uploads. Capture both handles
+// before admission and normalize the source offsets without rewriting a packet.
+struct NativeW3DSortedUpload
+{
+	GpuHandle vertex;
+	GpuHandle index;
+};
+
+// Synchronous producer views. One span never crosses the sorter's next
+// publication boundary. The range replaces the four scratch packet fields.
+struct NativeW3DSortedRunView
+{
+	enum { Capacity = 64 };
+	const LegacyLogicalState *state;
+	const NativeDrawPacket *packet;
+	unsigned int vertexOffset, vertexCount, startIndex, indexCount;
 };
 
 // Only retain texture slots across a caller-defined sequence with no
@@ -249,6 +292,27 @@ public:
 	RenderResult SubmitInstanced(const NativeW3DResources &resources,
 		const LegacyLogicalState &state, const NativeDrawPacket &packet,
 		const RenderMatrix4 *worlds, unsigned int instanceCount);
+	bool SupportsRigidRanges() const;
+	// Ordered indexed triangle lists with common bindings. The first range
+	// and world must match the shared packet and logical state exactly.
+	RenderResult SubmitRigidRanges(const NativeW3DResources &resources,
+		const LegacyLogicalState &state, const NativeDrawPacket &packet,
+		const RenderMatrix4 *worlds, const RenderRigidRange *ranges, unsigned int count);
+	bool SupportsLitRigidRanges() const;
+	// Range zero uses state. Later runs replace only ambient and the light
+	// slots. The caller may release all three arrays when this call returns.
+	RenderResult SubmitLitRigidRanges(const NativeW3DResources &resources,
+		const LegacyLogicalState &state, const NativeDrawPacket &packet,
+		const RenderMatrix4 *worlds, const RenderRigidRange *ranges, unsigned int count,
+		const RenderRigidLightRun *runs, unsigned int runCount);
+#if defined(_WIN64)
+	RenderResult SubmitImmutableShadowVolumes(const NativeW3DResources &resources,
+		const LegacyLogicalState &state, const GpuHandle *textures,
+		const ImmutableShadowDraw *draws, unsigned int count);
+#endif
+	RenderResult SubmitShadowVolumes(const NativeW3DResources &resources,
+		const LegacyLogicalState &state, const NativeDrawPacket &packet,
+		const RenderShadowVolume *volumes, unsigned int count);
 	RenderResult SubmitInstancedExternal(const NativeW3DResources &resources,
 		const LegacyLogicalState &state, const NativeDrawPacket &packet,
 		const RenderMatrix4 *worlds, unsigned int instanceCount);
@@ -312,20 +376,98 @@ private:
 	// A pinned aggregate may borrow this producer-owned device to poll
 	// completions or publish pending commands. End the borrow before lifecycle or callbacks.
 	IRenderDevice *BorrowThreadedCompletionDevice() const;
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11)
+	// A miss precedes validation and submission. A handled draw, including
+	// an error, must never be repeated through the ordinary packet path.
+	bool TryWriteMesh(const NativeW3DResources &resources, const LegacyLogicalState &state,
+		const NativeMeshBindings &bindings, const RenderRigidRange &range, RenderResult &result);
+	// Return the same affinity result as resources.IsOwnerThread(). A
+	// non-null view belongs to that table's currently open render state.
+	// Verify the facade separately, after checking the pin. Consume before
+	// any callback, flush or completion service.
+	static bool CheckCommandOwner(const NativeW3DResources &resources,
+		const ThreadedRenderOwnerView *&view);
+	bool SharesCommandOwner(const ThreadedRenderOwnerView *view) const
+	{
+		return m_state && view == &m_state->m_ownerView;
+	}
+	// The native aggregate supplies the same timing scope as IsInitialized.
+	// Read live affinity, acceptance and backend state on every request.
+	bool OwnerBackendReady() const
+	{
+		return m_state && m_state->IsBackendReady();
+	}
+	// Only for one callback-free sequence. Queue admission and the backend
+	// binding can change only on this owner thread. The four queue fields
+	// below must still be read anew at every original command boundary.
+	const ThreadedRenderOwnerView *BorrowMeshOwnerView() const
+	{
+		if (!m_state || !m_state->IsOperational() || !m_state->m_ownerView.operational)
+			return nullptr;
+		return &m_state->m_ownerView;
+	}
+	// Facade readiness and command admission make separate observations.
+	// The caller has checked open ownership and the attached view.
+	static bool OwnerViewOperational(const ThreadedRenderOwnerView &view)
+	{
+		return view.operational->load(std::memory_order_acquire);
+	}
+	static bool PollOwnerView(const ThreadedRenderOwnerView &view, bool requireRigid)
+	{
+		return !*view.waiting && !view.completions->load(std::memory_order_seq_cst) &&
+			OwnerViewOperational(view) &&
+			(!requireRigid || view.rigid->load(std::memory_order_acquire));
+	}
+#endif
+	bool ReadyWithoutThreadedService(bool requireRigid = false) const
+	{
+#if defined(RTS_RENDERER_HAS_D3D11)
+		// Prove current owner affinity and open admission before borrowing
+		// anything. As in poll(), a wait or publication requires full service.
+		if (!m_state || !m_state->IsOperational()) return false;
+#ifdef _WIN64
+		const auto &view = m_state->m_ownerView;
+		if (view.operational) return PollOwnerView(view, requireRigid);
+#endif
+		return ThreadedCompletionQueueEmpty(m_state->m_device) && m_state->m_device->isOperational() &&
+			(!requireRigid || m_state->m_device->supportsRigidInstancing());
+#else
+		(void)requireRigid;
+		return false;
+#endif
+	}
 	bool HasRecoverableOwnedDevice() const;
 	void RecordFrameFailure(RenderResult result);
+	RenderResult EndFrameInternal(bool present, FrameOutputPolicy policy);
 	RenderResult SetViewportInternal(const RenderViewport &viewport,
 		bool requireFacadeFrame);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	bool PrepareDeferredSprites(NativeW3DResources &resources,
+		const NativeW3DSortedUpload &upload, ThreadedDeferredSprites &transaction);
+	RenderResult SubmitPreparedSprites(NativeW3DResources &resources,
+		ThreadedDeferredSprites &transaction);
+#endif
+	// A short successful prefix is an optimization miss. The caller resumes
+	// ordinary submission at the first unaccepted run, including on zero.
+	RenderResult TrySubmitSortedRuns(const NativeW3DResources &resources,
+		const NativeW3DSortedUpload &upload, const NativeW3DSortedRunView *runs,
+		unsigned int count, NativeW3DTextureBindingCache &textures,
+		NativeW3DSortedBatchBindingCache &bindings, ThreadedSortedDrawBatch &batch,
+		unsigned int &accepted);
 	RenderResult SubmitInternal(const NativeW3DResources &resources,
 		const LegacyLogicalState &state, const NativeDrawPacket &packet,
 		bool requireFacadeFrame,
 		NativeW3DTextureBindingCache *textureBindingCache,
 		NativeW3DSortedBatchBindingCache *sortedBatchBindingCache,
-		ThreadedSortedDrawBatch *sortedDraws = 0);
+		ThreadedSortedDrawBatch *sortedDraws = 0,
+		const NativeW3DSortedUpload *sortedUpload = 0,
+		const RenderShadowVolume *volumes = 0, unsigned int volumeCount = 0);
 	RenderResult SubmitInstancedInternal(const NativeW3DResources &resources,
 		const LegacyLogicalState &state, const NativeDrawPacket &packet,
 		const RenderMatrix4 *worlds, unsigned int instanceCount,
-		bool requireFacadeFrame);
+		bool requireFacadeFrame, const RenderRigidRange *ranges = 0,
+		const RenderRigidLightRun *runs = 0, unsigned int runCount = 0,
+		unsigned int certifiedWorlds = 0);
 	RenderResult AttachBorrowedState(NativeW3DRenderState *state);
 	RenderResult DetachBorrowedState();
 	// Destruction can be initiated by a worker, but the backend and its

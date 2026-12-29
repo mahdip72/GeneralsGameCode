@@ -8,7 +8,7 @@ The generator extracts the entire production category `Render` method, each
 title's material facade and helpers, its distinct mapper methods, material
 accessors, renderer enum declarations, and the native material command case.
 Method extraction must be unique and balanced; ambiguous/truncated source fails
-the build. Generated files and the 24-fragment SHA256 receipt live exclusively
+the build. Generated files and the per-title SHA256 receipt live exclusively
 in the target's binary directory; all source dependencies are explicit.
 The complete actual `LegacyRenderState.cpp` supplies state tracking/copies.
 
@@ -24,3 +24,11 @@ state, restoration for following ordinary/sorted meshes, later mutation
 durability, nonlinear mapper custom-UV refusal, facade refusal and pending/disabled task
 handling. The pre-existing sorted-first branch is intentionally unchanged:
 this repair does not add per-instance override semantics to sorted meshes.
+
+The Zero Hour x64 release tests exercise the opt-in `RTS_TREAD_MATERIAL=1`
+path with the mapper stream both enabled and disabled. They check the eight
+stage inputs, the order of the draw and reset, mutation during a material
+poll, refusal without retry, and fallback for a derived or additional mapper.
+Default and disabled runs require the same material and UV results with zero
+recipe uses. The sampled mesh CSV columns `tread_bases`, `tread_resets` and
+`tread_restores` count recipe selections, including refused commands.

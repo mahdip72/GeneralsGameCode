@@ -116,8 +116,11 @@ foreach($pattern in @('^bool IsOperationalOwner\(','^void InitializeCommand\(',
 }
 $ownerPath='Core/Libraries/Source/WWVegas/WW3D2/nativew3d2.cpp'
 $owner=Read-Source $ownerPath
+$helpers+=Extract-Method $owner '^const rts::render::NativeDrawPacket \*SortedSpriteDeclaration\(' $ownerPath
 $helpers+=Extract-Method $owner '^bool CheckedGameSizeMultiply\(' $ownerPath
 $helpers+=Extract-Method $owner '^bool IsFiniteGameFloat\(' $ownerPath
+$helpers+=Extract-Method $owner '^bool IsFiniteGameMatrixValues\(' $ownerPath
+$helpers+=Extract-Method $owner '^bool IsFiniteGameMatrix\(' $ownerPath
 Put-Generated 'command-helpers.inc' $helpers
 $facade=''
 foreach($pattern in @('^RenderResult DrawGameSortedIndexedTrianglesUP\(',
@@ -129,10 +132,12 @@ foreach($pattern in @('^RenderResult DrawGameSortedIndexedTrianglesUP\(',
 }
 Put-Generated 'command-facade.inc' $facade
 $case=Extract-Case $owner 'GAME_RENDER_COMMAND_DRAW_SORTED_INDEXED_TRIANGLES_UP' 'GAME_RENDER_COMMAND_DRAW_PRIMITIVE_UP' $ownerPath
+$queue=Extract-Method $owner '^rts::render::RenderResult NativeW3D2::QueueGameSortedIndexedUP\(' $ownerPath
 # The wrapper is a modeled admission/owner carrier, not the NativeW3D2 ABI.
-Put-Generated 'owner-sorted.inc' ("RenderResult FixtureOwner::ExecuteSortedCase(const GameRenderCommand &command)`n{`n switch(command.type) {`n"+
+Put-Generated 'owner-sorted.inc' ($queue.Replace('NativeW3D2::QueueGameSortedIndexedUP','FixtureOwner::QueueGameSortedIndexedUP')+
+    "RenderResult FixtureOwner::ExecuteSortedCase(const GameRenderCommand &command)`n{`n switch(command.type) {`n"+
     $case+"default: break;`n}`ninvalid_command:`n RecordGameFailure(RENDER_RESULT_INVALID_ARGUMENT);`n return RENDER_RESULT_INVALID_ARGUMENT;`n}`n")
-if($receipts.Count -ne 20){throw "Unexpected extraction coverage: $($receipts.Count) fragments"}
+if($receipts.Count -ne 24){throw "Unexpected extraction coverage: $($receipts.Count) fragments"}
 Put-Generated 'extraction-receipt.json' ([ordered]@{schema='native-linegroup-actual-source-v1';
     source_root=$SourceRoot;linegroup_source_root=$LineGroupSourceRoot;fragments=$receipts.ToArray()}|ConvertTo-Json -Depth 6)
 Write-Output "Extracted $($receipts.Count) actual source fragments"

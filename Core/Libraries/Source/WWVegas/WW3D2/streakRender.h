@@ -48,6 +48,10 @@ class RenderInfoClass;
 class SphereClass;
 struct W3dEmitterLinePropertiesStruct;
 struct VertexFormatXYZUV1;
+#if defined(_WIN64)
+struct ParticlePublicationLane;
+namespace rts { namespace streak { struct AheadCandidate; } }
+#endif
 
 // The maximum allowable level of subdivision. This should be no more than 7 to avoid increasing
 // the chunk buffer size too much
@@ -134,7 +138,11 @@ public:
 								Vector4 * colors,
 								float * widths,
 								const SphereClass & obj_sphere,
-								unsigned int *personalities);
+								unsigned int *personalities
+#if defined(_WIN64)
+								, ParticlePublicationLane *lane = nullptr, const rts::streak::AheadCandidate *ahead = nullptr
+#endif
+								);
 
 private:
 

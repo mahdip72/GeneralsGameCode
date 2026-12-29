@@ -146,8 +146,12 @@ namespace
 {
 enum
 {
-	WATER_TRAPEZOID_MAX_JOBS = 256,
-	WATER_TRAPEZOID_MIN_ITEMS_PER_JOB = 256
+	WATER_TRAPEZOID_MIN_ITEMS_PER_JOB = 256,
+	// chooseRangeCount caps each nonempty batch at the number of whole ranges
+	// (at least one). Both maxima exceed the minimum range size.
+	WATER_TRAPEZOID_MAX_JOBS =
+		WATER_POLYGON_MAX_VERTICES / WATER_TRAPEZOID_MIN_ITEMS_PER_JOB +
+		(WATER_POLYGON_MAX_INDICES / 6) / WATER_TRAPEZOID_MIN_ITEMS_PER_JOB
 };
 
 /* One render owner reuses this bounded CRT storage across trapezoid draws.
@@ -157,7 +161,8 @@ class WaterTrapezoidScratch
 {
 public:
 	WaterTrapezoidScratch()
-		: m_vertices(0), m_indices(0), m_vertexCapacity(0), m_indexCapacity(0) {}
+		: m_vertices(0), m_indices(0), m_vertexCapacity(0), m_indexCapacity(0),
+		  m_indexUCount(0), m_preparedRectangles(0) {}
 	~WaterTrapezoidScratch()
 	{
 		free(m_indices);
@@ -195,8 +200,23 @@ public:
 			free(m_indices);
 			m_indices = indices;
 			m_indexCapacity = indexCount;
+			invalidateIndices();
 		}
 		return true;
+	}
+
+	// The six indices for a cell depend only on its offset and row stride.
+	// A shorter grid with the same stride uses a prefix of the joined output.
+	bool hasIndices(const WaterPolygonSnapshot &snapshot) const
+	{
+		return snapshot.uCount == m_indexUCount &&
+			snapshot.rectangleCount <= m_preparedRectangles;
+	}
+	void invalidateIndices() { m_preparedRectangles = 0; }
+	void commitIndices(const WaterPolygonSnapshot &snapshot)
+	{
+		m_indexUCount = snapshot.uCount;
+		m_preparedRectangles = snapshot.rectangleCount;
 	}
 
 	WaterPolygonVertex *vertices() { return m_vertices; }
@@ -215,6 +235,8 @@ private:
 	unsigned short *m_indices;
 	unsigned m_vertexCapacity;
 	unsigned m_indexCapacity;
+	unsigned m_indexUCount;
+	unsigned m_preparedRectangles;
 	Real m_sinTable[WATER_POLYGON_FAST_SIN_TABLE_SIZE];
 };
 
@@ -279,13 +301,20 @@ static bool prepareWaterTrapezoidParallel(const WaterPolygonSnapshot &snapshot,
 		return false;
 	const unsigned vertexJobCount = rts::JobSystem::chooseRangeCount(
 		vertexCount, WATER_TRAPEZOID_MIN_ITEMS_PER_JOB, system.workerCount());
-	const unsigned indexJobCount = rts::JobSystem::chooseRangeCount(
-		snapshot.rectangleCount, WATER_TRAPEZOID_MIN_ITEMS_PER_JOB,
-		system.workerCount());
+	unsigned indexJobCount = 0;
+	if (!scratch.hasIndices(snapshot))
+	{
+		// A cancelled or failed batch may overwrite just part of the old grid.
+		scratch.invalidateIndices();
+		indexJobCount = rts::JobSystem::chooseRangeCount(snapshot.rectangleCount,
+			WATER_TRAPEZOID_MIN_ITEMS_PER_JOB, system.workerCount());
+	}
 	const unsigned jobCount = vertexJobCount + indexJobCount;
 	if (jobCount == 0 || jobCount > WATER_TRAPEZOID_MAX_JOBS)
 		return false;
 
+	if (!snapshot.wavy)
+		scratch.captureSinTable(&_FastSinTable[0]);
 	rts::JobSubmission submissions[WATER_TRAPEZOID_MAX_JOBS];
 	rts::JobHandle handles[WATER_TRAPEZOID_MAX_JOBS];
 	const rts::JobGroup group = system.createGroup();
@@ -329,6 +358,8 @@ static bool prepareWaterTrapezoidParallel(const WaterPolygonSnapshot &snapshot,
 	}
 	if (!system.wait(group) || group.failed() || group.wasCancelled())
 		return false;
+	if (indexJobCount != 0)
+		scratch.commitIndices(snapshot);
 	return true;
 }
 }
@@ -3590,8 +3621,7 @@ void WaterRenderObjClass::drawTrapezoidWater(Vector3 points[4])
 	waterSnapshot.flatColumnScale = 1.0f/(Real)(uCount-1);
 	waterSnapshot.flatSinScale = static_cast<Real>(SIN_TABLE_SIZE) /
 		(2.0f * WWMATH_PI);
-	s_waterTrapezoidScratch.captureSinTable(&_FastSinTable[0]);
-	waterSnapshot.flatSinTable = s_waterTrapezoidScratch.sinTable();
+	waterSnapshot.flatSinTable = waterSnapshot.wavy ? 0 : s_waterTrapezoidScratch.sinTable();
 	waterParallelPrepared = prepareWaterTrapezoidParallel(
 		waterSnapshot, s_waterTrapezoidScratch, waterParallelAttempted);
 	if (waterParallelAttempted && !waterParallelPrepared)

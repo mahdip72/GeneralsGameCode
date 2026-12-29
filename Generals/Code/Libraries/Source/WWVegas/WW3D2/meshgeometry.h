@@ -136,6 +136,22 @@ public:
 	const TriIndex*			Get_Polygon_Array()										{ return get_polys(); }
 	Vector3 *					Get_Vertex_Array()										{ WWASSERT(Vertex); return Vertex->Get_Array(); }
 	const Vector3 *			Get_Vertex_Normal_Array();
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	// Match the serial deformation inputs without creating bone links or
+	// forcing a recomputation through Get_Vertex_Normal_Array().
+	bool Peek_Skin_Inputs(const Vector3 *&positions, const Vector3 *&normals, const uint16 *&links) const
+	{
+#if (OPTIMIZE_VNORMS)
+		return false;
+#else
+		if (!Vertex || !VertexNorm || !VertexBoneLink) return false;
+		positions = Vertex->Get_Array();
+		normals = VertexNorm->Get_Array();
+		links = VertexBoneLink->Get_Array();
+		return positions && normals && links;
+#endif
+	}
+#endif
 	const Vector4 *			Get_Plane_Array(bool create = true);
 	void							Compute_Plane(int pidx,PlaneClass * set_plane) const;
 	const uint32 *				Get_Vertex_Shade_Index_Array(bool create = true)	{ return get_shade_indices(create); }

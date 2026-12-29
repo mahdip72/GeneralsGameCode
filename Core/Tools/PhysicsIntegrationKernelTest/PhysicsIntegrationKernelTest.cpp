@@ -6,6 +6,10 @@
 #include "Lib/PhysicsIntegrationKernel.h"
 #include "Lib/JobFloatingPointState.h"
 #include "Lib/JobSystem.h"
+#if defined(_WIN64) && defined(_M_X64) && !defined(_M_ARM64EC)
+#include "Lib/OwnerPhysicsPrefixes.h"
+#define RTS_TEST_OWNER_PHYSICS
+#endif
 #if defined(_WIN64)
 #include "Lib/KernelPerformanceDiagnostics.h"
 #include "Lib/KernelPerformanceReference.h"
@@ -38,6 +42,14 @@
 #if defined(RTS_BUILD_CORE_EXTRAS)
 extern "C" void rts_job_system_set_test_fault(unsigned fault,
 	unsigned occurrence);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#define RTS_TEST_PHYSICS_RETIREMENT
+extern "C" void rts_job_system_set_test_pause_mask(unsigned pauseMask);
+extern "C" unsigned rts_job_system_test_handle_arrivals();
+extern "C" bool rts_job_system_wait_for_test_pause(unsigned pausePoint,
+	unsigned timeoutMilliseconds);
+extern "C" void rts_job_system_release_test_pause(unsigned pausePoint);
+#endif
 #endif
 
 namespace
@@ -460,6 +472,135 @@ void TestBoundedOwnerIndexWithAdversarialSparseIDs()
 		&entries[0], count));
 }
 
+#if defined(_WIN64)
+void TestOwnerLookupParity(unsigned count, bool collide)
+{
+	std::vector<rts::PhysicsIntegrationSnapshot> snapshots(count);
+	std::vector<rts::PhysicsIntegrationOwnerIndexEntry> reference(count);
+	std::vector<rts::PhysicsIntegrationOwnerIndexEntry> storage(count + 1);
+	storage[count].objectID = storage[count].batchIndex = ~0u;
+	unsigned id = 0;
+	for (unsigned i = 0; i < count; ++i)
+	{
+		snapshots[i] = MakeSnapshot(i);
+		if (collide)
+		{
+			// Target the last slot to exercise wrap-around, the 32nd
+			// probe and a full sorted rebuild on the 33rd collision.
+			do { ++id; } while (((static_cast<unsigned long long>(
+				id * 2654435769u) * (2 * count)) >> 32) != 2 * count - 1);
+			snapshots[i].objectID = id;
+		}
+		else
+			snapshots[i].objectID = ~0u - i * (count == 512 ? 1u : 8192u);
+	}
+	const auto original = snapshots;
+	rts::PhysicsIntegrationOwnerLookup lookup;
+	assert(rts::BuildPhysicsIntegrationOwnerIndex(snapshots.data(), count, reference.data(), count));
+	assert(lookup.build(snapshots.data(), count, storage.data(), count));
+	if (collide && count == 32)
+	{
+		// Exactly 32 fit. A silent regression to always sorting must fail.
+		assert(storage[count - 1].batchIndex == 1 && storage[0].objectID == 2);
+	}
+	if (collide && count > 32)
+		assert(SameBytes(storage.data(), reference.data(),
+			static_cast<unsigned>(count * sizeof(storage[0]))));
+	auto check = [&](unsigned key)
+	{
+		unsigned actual = ~0u, expected = ~0u;
+		assert(lookup.find(key, &actual) == rts::FindPhysicsIntegrationOwnerIndex(
+			reference.data(), count, key, &expected));
+		assert(actual == expected);
+	};
+	for (unsigned i = count; i > 0; --i)
+	{
+		check(original[i - 1].objectID);
+		check(original[i - 1].objectID ^ 0x80000000u);
+	}
+	check(0);
+	check(~0u);
+	assert(!lookup.find(snapshots[0].objectID, nullptr));
+	assert(SameBytes(snapshots.data(), original.data(),
+		static_cast<unsigned>(count * sizeof(snapshots[0]))));
+
+	unsigned index = ~0u;
+	assert(!lookup.build(snapshots.data(), count, storage.data(), count - 1));
+	assert(!lookup.find(original[0].objectID, &index));
+	if (count > 1)
+	{
+		snapshots.back().objectID = snapshots.front().objectID;
+		assert(!lookup.build(snapshots.data(), count, storage.data(), count));
+		assert(!lookup.find(original[0].objectID, &index));
+	}
+	snapshots.back().objectID = 0;
+	assert(!lookup.build(snapshots.data(), count, storage.data(), count));
+	assert(!lookup.build(nullptr, count, storage.data(), count));
+	assert(!lookup.build(snapshots.data(), count, nullptr, count));
+	assert(!lookup.build(snapshots.data(), 0, storage.data(), count));
+	assert(!lookup.build(snapshots.data(), rts::PHYSICS_INTEGRATION_MAXIMUM_SNAPSHOTS + 1,
+		storage.data(), ~0u));
+	assert(storage[count].objectID == ~0u && storage[count].batchIndex == ~0u);
+}
+
+#if defined(_M_X64) || defined(__x86_64__)
+void TestPackedPhysicsValidation()
+{
+	const unsigned saved = _mm_getcsr();
+	// Exercise subnormals without DAZ or FTZ and mask signaling NaNs.
+	_mm_setcsr((saved | _MM_MASK_MASK) & ~(0x40u | _MM_FLUSH_ZERO_MASK));
+	auto snapshot = MakeSnapshot(0);
+	snapshot.directionY = 0.0f;
+	rts::PhysicsIntegrationOutput output;
+	assert(rts::ComputePhysicsIntegrationPrefix(snapshot, output));
+	assert(output.pitchRate != 0 && output.yawRate != 0 && output.rollRate != 0);
+	unsigned first;
+	assert(rts::PhysicsIntegrationSnapshotsEqual(snapshot, snapshot, &first) && first == 41);
+	assert(rts::PhysicsIntegrationOutputsEqual(output, output, &first) && first == 29);
+	assert(rts::ValidatePhysicsIntegrationCommit(snapshot, snapshot, output, true, true, true));
+	assert(rts::PhysicsIntegrationOutputsEqual(output, output));
+
+	const unsigned values[] = {
+		0u, 0x80000000u, 1u, 0x80000001u, 0x007fffffu, 0x00800000u,
+		0x7f7fffffu, 0xff7fffffu, 0x7f800000u, 0xff800000u, 0x7fc12345u, 0xff800001u
+	};
+	for (unsigned field = 0; field < 41; ++field)
+	{
+		auto current = snapshot;
+		auto bytes = reinterpret_cast<unsigned char *>(&current) + field * 4;
+		bytes[3] ^= 0x80; // Includes the +0 to -0 change in directionY.
+		assert(!rts::PhysicsIntegrationSnapshotsEqual(snapshot, current));
+		assert(!rts::PhysicsIntegrationSnapshotsEqual(snapshot, current, &first) && first == field);
+		assert(!rts::ValidatePhysicsIntegrationCommit(snapshot, current, output, true, true, true));
+		if (field < 8) continue;
+		for (unsigned bits : values)
+		{
+			memcpy(bytes, &bits, sizeof(bits));
+			const bool finite = (bits & 0x7fffffffu) < 0x7f800000u;
+			assert(rts::ValidatePhysicsIntegrationSnapshot(current) ==
+				(finite && current.mass != 0.0f));
+		}
+	}
+	for (unsigned field = 0; field < 29; ++field)
+	{
+		auto changed = output;
+		auto bytes = reinterpret_cast<unsigned char *>(&changed) + field * 4;
+		bytes[3] ^= 0x80;
+		assert(!rts::PhysicsIntegrationOutputsEqual(output, changed));
+		assert(!rts::PhysicsIntegrationOutputsEqual(output, changed, &first) && first == field);
+		if (field < 8) continue;
+		for (unsigned bits : values)
+		{
+			memcpy(bytes, &bits, sizeof(bits));
+			assert(rts::ValidatePhysicsIntegrationOutput(snapshot, changed) ==
+				((bits & 0x7fffffffu) < 0x7f800000u));
+		}
+	}
+	_mm_setcsr(saved);
+}
+#endif
+#endif
+
 void TestDampingFlagAndSleepyHeapParity()
 {
 	rts::PhysicsIntegrationSnapshot zeroDamping = MakeSnapshot(41);
@@ -630,6 +771,83 @@ void TestOwnerCommitGateMutationDestructionAndReset()
 		true, true, false));
 }
 
+#if defined(RTS_TEST_OWNER_PHYSICS)
+void TestOwnerPhysicsPrefixes()
+{
+	using namespace rts::owner_physics;
+	assert(!Options::read(true, nullptr, "1").enabled);
+	assert(!Options::read(true, "10", "1").enabled);
+	assert(!Options::read(false, "1", "1").enabled);
+	const Options local = Options::read(true, "1", nullptr);
+	assert(local.allows(true, false, true, false, false));
+	assert(!local.allows(true, true, true, false, false));
+	assert(!Options::read(true, "1", "10").allows(true, true, true, false, false));
+	const Options replay = Options::read(true, "1", "1");
+	assert(replay.allows(true, true, true, false, false));
+	assert(!replay.allows(false, false, true, false, false));
+	assert(!replay.allows(true, false, false, false, false));
+	assert(!replay.allows(true, false, true, true, false));
+	assert(!replay.allows(true, false, true, false, true));
+
+	// The live and replay pilots do not inherit permission from one another
+	// or from the older owner-batch switch. Reuse wins a conflicting request.
+	assert(!local.direct && !replay.direct);
+	assert(!Options::read(true, nullptr, nullptr, nullptr, "1").direct);
+	assert(!Options::read(true, nullptr, nullptr, "10", "1").direct);
+	assert(!Options::read(false, nullptr, nullptr, "1", "1").direct);
+	const Options both = Options::read(true, "1", nullptr, "1", "1");
+	assert(both.enabled && !both.direct);
+	const Options live = Options::read(true, nullptr, "1", "1", nullptr);
+	assert(!live.enabled && live.direct);
+	assert(live.selectDirect(true, false, false, true, false, false) == DirectMode::Local);
+	assert(live.selectDirect(true, true, false, true, false, false) == DirectMode::Off);
+	assert(live.selectDirect(true, true, true, true, false, false) == DirectMode::Off);
+	assert(Options::read(true, nullptr, nullptr, "1", "10").selectDirect(
+		true, true, false, true, false, false) == DirectMode::Off);
+	const Options qualification = Options::read(true, nullptr, nullptr, "1", "1");
+	for (unsigned mask = 0; mask != 64; ++mask)
+	{
+		const bool offline = (mask & 1) != 0, playback = (mask & 2) != 0;
+		const bool headless = (mask & 4) != 0, parallel = (mask & 8) != 0;
+		const bool shadow = (mask & 16) != 0, observing = (mask & 32) != 0;
+		DirectMode expected = DirectMode::Off;
+		if (mask == 9) expected = DirectMode::Local;
+		if (mask == 11 || mask == 15) expected = DirectMode::Replay;
+		assert(qualification.selectDirect(offline, playback, headless, parallel, shadow, observing) == expected);
+		assert(both.selectDirect(offline, playback, headless, parallel, shadow, observing) == DirectMode::Off);
+	}
+
+	const unsigned count = 2 * rts::PHYSICS_INTEGRATION_DEFAULT_MINIMUM_GRAIN;
+	std::vector<rts::PhysicsIntegrationSnapshot> snapshots(count);
+	std::vector<rts::PhysicsIntegrationOutput> outputs(count);
+	for (unsigned i = 0; i < count; ++i) snapshots[i] = MakeSnapshot(i);
+	const auto original = snapshots;
+	FillSentinel(outputs);
+	const auto sentinel = outputs;
+	assert(!prepare(snapshots.data(), count, outputs.data(), 1));
+	assert(!prepare(snapshots.data(), count - 1, outputs.data(), 2));
+	assert(SameBytes(outputs.data(), sentinel.data(), count * sizeof(outputs[0])));
+	const unsigned mxcsr = _mm_getcsr();
+	assert(prepare(snapshots.data(), count, outputs.data(), 2));
+	assert(_mm_getcsr() == mxcsr);
+	assert(SameBytes(snapshots.data(), original.data(), count * sizeof(snapshots[0])));
+	for (unsigned i = 0; i < count; ++i)
+	{
+		rts::PhysicsIntegrationOutput oracle;
+		assert(ComputeIndependentLegacyOracle(snapshots[i], oracle));
+		assert(SameBytes(&outputs[i], &oracle, sizeof(oracle)));
+		auto changed = snapshots[i];
+		++changed.physicsGeneration;
+		assert(!rts::ValidatePhysicsIntegrationCommit(snapshots[i], changed, outputs[i], true, true, true));
+	}
+	// Failure after writes to private storage cannot publish a partial batch.
+	snapshots.back().mass = 0;
+	const unsigned beforeFailure = _mm_getcsr();
+	assert(!prepare(snapshots.data(), count, outputs.data(), 2));
+	assert(_mm_getcsr() == beforeFailure);
+}
+#endif
+
 void RunWorkerCount(unsigned workerCount)
 {
 	rts::JobSystem &jobs = rts::JobSystem::instance();
@@ -693,6 +911,13 @@ void RunWorkerCount(unsigned workerCount)
 			metrics.distinctPhysicalWorkers <= actualWorkerCount);
 		assert(metrics.peakConcurrentPhysicalWorkers != 0 &&
 			metrics.peakConcurrentPhysicalWorkers <= actualWorkerCount);
+#if defined(RTS_TEST_OWNER_PHYSICS)
+		std::vector<rts::PhysicsIntegrationOutput> ownerOutputs(count);
+		const auto before = jobs.metrics();
+		assert(rts::owner_physics::prepare(snapshots.data(), count, ownerOutputs.data(), actualWorkerCount));
+		assert(SameBytes(outputs.data(), ownerOutputs.data(), count * sizeof(outputs[0])));
+		assert(jobs.metrics().submittedJobCount == before.submittedJobCount);
+#endif
 		for (unsigned index = 0; index != count; ++index)
 		{
 			assert(SameBytes(&outputs[index], &expected[index],
@@ -929,6 +1154,158 @@ void TestTransactionalFailurePaths()
 	jobs.shutdown();
 	assert(jobs.unregisterCurrentThread(rts::JOB_OWNER_GAME));
 }
+
+#if defined(RTS_TEST_PHYSICS_RETIREMENT)
+struct PhysicsRetirementProbe
+{
+	enum : unsigned
+	{
+		afterGroup = 256,
+		afterHandle = 2048,
+		retirement = 262144,
+		allPauses = afterGroup | afterHandle | retirement
+	};
+	using Clock = std::chrono::steady_clock;
+	Clock::time_point waitStarted, retirementStarted, cancelled;
+	rts::JobMetricCounter initialExecuted = 0;
+	bool ready = false, entered = false, retired = false;
+	unsigned cancellations = 0, validations = 0, publications = 0;
+
+	static void beforeWait(void *opaque)
+	{
+		auto &probe = *static_cast<PhysicsRetirementProbe *>(opaque);
+		auto &jobs = rts::JobSystem::instance();
+		const auto deadline = Clock::now() + std::chrono::seconds(2);
+		// Wait for both handles to publish, not just the first pause or the
+		// last callback. Neither worker can retire the group before release.
+		do
+		{
+			if (rts_job_system_test_handle_arrivals() == 2 &&
+				jobs.metrics().executedJobCount == probe.initialExecuted + 2)
+			{
+				probe.ready = jobs.outstandingJobCount() == 2;
+				break;
+			}
+			std::this_thread::yield();
+		} while (Clock::now() < deadline);
+		if (!probe.ready) rts_job_system_release_test_pause(allPauses);
+		probe.waitStarted = Clock::now();
+	}
+
+	static void afterCancel(void *opaque)
+	{
+		auto &probe = *static_cast<PhysicsRetirementProbe *>(opaque);
+		probe.cancelled = Clock::now();
+		++probe.cancellations;
+		rts_job_system_release_test_pause(afterHandle);
+	}
+
+	static void observe(void *opaque, rts::PhysicsIntegrationTestEvent event,
+		unsigned, unsigned, unsigned, unsigned, bool, rts::PhysicsIntegrationOutput *)
+	{
+		auto &probe = *static_cast<PhysicsRetirementProbe *>(opaque);
+		if (event == rts::PHYSICS_INTEGRATION_TEST_OWNER_VALIDATION) ++probe.validations;
+		if (event == rts::PHYSICS_INTEGRATION_TEST_PUBLICATION) ++probe.publications;
+	}
+
+	void control(bool recover)
+	{
+		// A forced timeout goes directly through afterCancel to afterGroup.
+		// Bound both handshakes so a missing hook cannot strand the owner.
+		if (rts_job_system_wait_for_test_pause(retirement | afterGroup, 5000))
+		{
+			entered = rts_job_system_wait_for_test_pause(retirement, 0);
+			retirementStarted = Clock::now();
+			// Recovery observes the final decrement before resuming the owner.
+			// Expiry holds both successful handles until cancellation instead.
+			rts_job_system_release_test_pause(recover ? afterHandle : retirement);
+			retired = rts_job_system_wait_for_test_pause(afterGroup, 5000);
+		}
+		rts_job_system_release_test_pause(allPauses);
+	}
+};
+
+enum PhysicsRetirementCase { RecoverRetirement, ExpireRetirement, ForceTimeout };
+
+void TestPhysicsRetirement(PhysicsRetirementCase scenario)
+{
+	const bool recover = scenario == RecoverRetirement;
+	const bool forced = scenario == ForceTimeout;
+	const unsigned count = 64;
+	std::vector<rts::PhysicsIntegrationSnapshot> input(count);
+	std::vector<rts::PhysicsIntegrationOutput> output(count), scratch(count), expected(count);
+	for (unsigned i = 0; i != count; ++i)
+	{
+		input[i] = MakeSnapshot(i);
+		assert(rts::ComputePhysicsIntegrationPrefix(input[i], expected[i]));
+	}
+	FillSentinel(output);
+	const auto sentinel = output;
+
+	auto &jobs = rts::JobSystem::instance();
+	rts::JobSystemConfig config;
+	config.workerCount = 2;
+	config.queueCapacity = 16;
+	config.scratchBytesPerWorker = 64 * 1024;
+	config.pinWorkers = false;
+	assert(jobs.start(config));
+	assert(jobs.registerCurrentThread(rts::JOB_OWNER_GAME));
+	const auto before = jobs.metrics();
+	PhysicsRetirementProbe probe;
+	probe.initialExecuted = before.executedJobCount;
+	rts::PhysicsIntegrationTestHooks hooks;
+	hooks.context = &probe;
+	hooks.beforeWait = PhysicsRetirementProbe::beforeWait;
+	hooks.afterCancel = PhysicsRetirementProbe::afterCancel;
+	hooks.observe = PhysicsRetirementProbe::observe;
+	// Exercise the normal 8 ms deadline and an explicit, longer work budget.
+	if (!recover) hooks.physicalWaitMilliseconds = 32;
+	rts::PhysicsIntegrationOptions options;
+	options.minimumGrain = count / 2;
+	options.testHooks = &hooks;
+	if (forced) options.testFault = rts::PHYSICS_INTEGRATION_TEST_PHYSICAL_WAIT_TIMEOUT;
+	rts::PhysicsIntegrationMetrics metrics;
+	rts::PhysicsIntegrationBatchResult result;
+	{
+		struct Pauses
+		{
+			std::thread controller;
+			~Pauses()
+			{
+				if (controller.joinable()) controller.join();
+				rts_job_system_set_test_pause_mask(0);
+			}
+		} pauses;
+		rts_job_system_set_test_pause_mask(PhysicsRetirementProbe::allPauses);
+		pauses.controller = std::thread(&PhysicsRetirementProbe::control, &probe, recover);
+		result = rts::PreparePhysicsIntegrationPrefixes(input.data(), count,
+			output.data(), count, scratch.data(), count, options, &metrics);
+	}
+	const auto after = jobs.metrics();
+	assert(probe.ready && probe.retired && probe.entered == !forced);
+	if (!forced)
+	{
+		const unsigned workBudget = recover ? 8 : hooks.physicalWaitMilliseconds;
+		assert(probe.retirementStarted - probe.waitStarted >= std::chrono::milliseconds(workBudget));
+		if (!recover)
+			assert(probe.cancelled - probe.retirementStarted >= std::chrono::milliseconds(16));
+	}
+	assert(result == (recover ? rts::PHYSICS_INTEGRATION_PARALLEL : rts::PHYSICS_INTEGRATION_CANCELLED));
+	assert(probe.validations == (recover ? 1U : 0U) && probe.publications == probe.validations);
+	assert(probe.cancellations == (recover ? 0U : 1U) && metrics.serialFallbacks == probe.cancellations);
+	assert(after.serialFallbackCount == before.serialFallbackCount + probe.cancellations);
+	assert(after.cancelledJobCount == before.cancelledJobCount && after.failedJobCount == before.failedJobCount);
+	assert(after.submittedJobCount == before.submittedJobCount + 2 &&
+		after.executedJobCount == before.executedJobCount + 2 && after.ownerHelpCount == before.ownerHelpCount);
+	assert(metrics.submittedJobs == 2 && metrics.completedJobs == 2 &&
+		metrics.physicalWorkerJobs == 2 && metrics.distinctPhysicalWorkers == 2 && metrics.ownerHelpedJobs == 0);
+	assert(jobs.outstandingJobCount() == 0 && jobs.pendingOwnerCompletionCount() == 0);
+	assert(SameBytes(scratch.data(), expected.data(), count * sizeof(scratch[0])));
+	assert(SameBytes(output.data(), recover ? expected.data() : sentinel.data(), count * sizeof(output[0])));
+	jobs.shutdown();
+	assert(jobs.unregisterCurrentThread(rts::JOB_OWNER_GAME));
+}
+#endif
 
 void TestBelowGrainSlicesAreNotSchedulerFallbacks()
 {
@@ -1838,6 +2215,9 @@ int main(int argc, char **argv)
 	_CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
 #endif
 	TestScalarByteAndFieldParity();
+#if defined(RTS_TEST_OWNER_PHYSICS)
+	TestOwnerPhysicsPrefixes();
+#endif
 #if defined(_WIN32) && !defined(_WIN64) && \
 	(!defined(_MSC_VER) || _MSC_VER >= 1300) && \
 	((defined(_MSC_VER) && defined(_M_IX86)) || \
@@ -1846,12 +2226,28 @@ int main(int argc, char **argv)
 #endif
 	TestLoadedTransportMassUsesLegacyOracle();
 	TestBoundedOwnerIndexWithAdversarialSparseIDs();
+#if defined(_WIN64)
+	TestOwnerLookupParity(1, false);
+	TestOwnerLookupParity(512, false);
+	TestOwnerLookupParity(rts::PHYSICS_INTEGRATION_MAXIMUM_SNAPSHOTS, false);
+	TestOwnerLookupParity(32, true);
+	TestOwnerLookupParity(33, true);
+	TestOwnerLookupParity(64, true);
+#if defined(_M_X64) || defined(__x86_64__)
+	TestPackedPhysicsValidation();
+#endif
+#endif
 	TestDampingFlagAndSleepyHeapParity();
 	TestOwnerGenerationAndHeapValidationFields();
 	TestOwnerCommitGateMutationDestructionAndReset();
 	TestWorkerCountsAndOwnerFloatingPointState(localCapacity);
 	TestShadowWorkAtTwoAndSixteenWorkers(localCapacity);
 	TestTransactionalFailurePaths();
+#if defined(RTS_TEST_PHYSICS_RETIREMENT)
+	TestPhysicsRetirement(RecoverRetirement);
+	TestPhysicsRetirement(ExpireRetirement);
+	TestPhysicsRetirement(ForceTimeout);
+#endif
 	TestBelowGrainSlicesAreNotSchedulerFallbacks();
 	TestPolicyIneligibleIsDistinctFromSafetyFallback();
 	TestInvalidAndNonfiniteInputDoesNotPublish();

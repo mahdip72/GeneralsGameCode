@@ -294,6 +294,22 @@ struct Render2DSentenceTestAccess
 			device.PresentCount() == presents + 2 && device.CreationAttempts() == start + 7 &&
 			first->Num_Refs() == 1 && last->Num_Refs() == 1,
 			"healthy cached renders issue no new atlas uploads");
+		if (published)
+		{
+			NativeW3DTextureHandle ordinary, pinned;
+			NativeGameRenderOwnerScope scope;
+			result |= Check(scope.Get() == &owner &&
+				published->Acquire_Native_Texture(&ordinary) &&
+				published->Acquire_Native_Texture_Pinned(scope, &pinned) &&
+				pinned.isValid() && pinned.resource == ordinary.resource &&
+				pinned.attachmentGeneration == ordinary.attachmentGeneration,
+				"sampling under the caller pin resolves the current atlas generation");
+			pinned.attachmentGeneration = ordinary.attachmentGeneration == 1 ? 2 : 1;
+			result |= Check(!published->Acquire_Native_Texture_Pinned(scope, &pinned) &&
+				!pinned.isValid() && published->Acquire_Native_Texture_Pinned(scope, &pinned) &&
+				pinned.attachmentGeneration == ordinary.attachmentGeneration,
+				"a caller pin cannot authorize a stale generation or block a fresh retry");
+		}
 		sentence.Reset();
 
 		Queue(sentence, middle);

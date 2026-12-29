@@ -106,6 +106,12 @@ int main()
 			static_cast<int>(WWMath::Float_To_Long(negative[i] - .499999f)),
 			"unchanged negative legacy edge");
 #if defined(_WIN64)
+	// Cover the transition to integral-only binary32 values and the largest
+	// representable phase below the selector's signed conversion bound.
+	failures += CheckPhase(-0.0f, 0);
+	failures += CheckPhase(AdjacentPositiveFloat(8388608.0f, false), 8388607);
+	failures += CheckPhase(8388608.0f, 8388608);
+	failures += CheckPhase(AdjacentPositiveFloat(static_cast<float>(INT_MAX), false), 2147483520);
 	for (i = 0; i < 2; ++i) {
 		failures += CheckHelixPhase(i, 0, 0);
 		failures += CheckHelixPhase(i, 8.25f, -186.42857142857143);

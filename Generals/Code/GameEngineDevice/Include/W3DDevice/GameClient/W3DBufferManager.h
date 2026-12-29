@@ -32,6 +32,7 @@
 #include "Lib/BaseType.h"
 #include "WW3D2/dx8vertexbuffer.h"
 #include "WW3D2/dx8indexbuffer.h"
+#include "Renderer/ShadowBufferRecovery.h"
 
 // TheSuperHackers @info The max sizes correspond to a number of vertices and indices of a mesh casting shadows
 // in the scene. The more vertices the meshes are supposed to have, the higher these limits need to be.
@@ -141,6 +142,7 @@ public:
 	void releaseSlot(W3DIndexBufferSlot *vbSlot);	///<return slot to pool
 	void freeAllSlots();	///<release all slots to pool.
 	void freeAllBuffers();	///<release all vertex buffers to pool.
+	bool HasValidResources() const;
 	void ReleaseResources();	///<release D3D/W3D resources.
 	Bool ReAcquireResources();	///<reaquire D3D/W3D resources.
 	///allows iterating over vertex buffers used by manager.  Input of nullptr to get first.
@@ -153,6 +155,8 @@ public:
 	static Int getDX8Format(VBM_FVF_TYPES format);	///<translates our vertex format into D3D equivalent
 
 protected:
+	rts::StaticShadowBuffers<DX8VertexBufferClass, DX8IndexBufferClass,
+		MAX_VERTEX_BUFFERS_CREATED, MAX_INDEX_BUFFERS_CREATED> m_buffers;
 
 	///holds previously allocated slots that are free to fill again.
 	W3DVertexBufferSlot *m_W3DVertexBufferSlots[MAX_FVF][MAX_VB_SIZES];

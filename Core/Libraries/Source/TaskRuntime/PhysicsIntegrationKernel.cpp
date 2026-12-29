@@ -9,6 +9,11 @@
 #include "Lib/JobSystem.h"
 
 #include <float.h>
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+#include <stddef.h>
+#include <emmintrin.h>
+#define RTS_PHYSICS_PACKED_VALIDATION
+#endif
 #include <math.h>
 #include <new>
 #if defined(_WIN64)
@@ -236,6 +241,40 @@ void rotateZ(float *matrix, float theta)
 	}
 }
 
+#if defined(RTS_PHYSICS_PACKED_VALIDATION)
+// These records contain only eight 32-bit identity/flag fields followed
+// by 33 or 21 IEEE binary32 values. Exact byte equality includes signed
+// zero. Keep the scalar path for first-difference diagnostics.
+static_assert(sizeof(unsigned) == 4 && sizeof(float) == 4 &&
+	offsetof(PhysicsIntegrationSnapshot, matrix) == 32 && sizeof(PhysicsIntegrationSnapshot) == 164 &&
+	offsetof(PhysicsIntegrationOutput, matrix) == 32 && sizeof(PhysicsIntegrationOutput) == 116,
+	"Physics validation needs contiguous fields without padding");
+
+template<class Record>
+inline bool allNormalOrZero(const Record &record)
+{
+	// Integer tests do not alter MXCSR. Defer every non-finite or subnormal
+	// input to the original ordered comparisons, including their FP flags.
+	const unsigned char *bytes = reinterpret_cast<const unsigned char *>(&record);
+	const __m128i magnitude = _mm_set1_epi32(0x7fffffff);
+	const __m128i maximum = _mm_set1_epi32(0x7f7fffff);
+	const __m128i minimum = _mm_set1_epi32(0x00800000);
+	__m128i unusual = _mm_setzero_si128();
+	for (size_t offset = offsetof(Record, matrix); offset < sizeof(Record); offset += 16)
+	{
+		// The last group overlaps the previous one instead of overreading.
+		const size_t start = offset > sizeof(Record) - 16 ? sizeof(Record) - 16 : offset;
+		__m128i bits;
+		memcpy(&bits, bytes + start, 16);
+		const __m128i absolute = _mm_and_si128(bits, magnitude);
+		const __m128i outside = _mm_or_si128(_mm_cmpgt_epi32(absolute, maximum),
+			_mm_cmpgt_epi32(minimum, absolute));
+		unusual = _mm_or_si128(unusual, _mm_and_si128(outside, absolute));
+	}
+	return _mm_movemask_epi8(_mm_cmpeq_epi32(unusual, _mm_setzero_si128())) == 0xffff;
+}
+#endif
+
 bool validSnapshot(const PhysicsIntegrationSnapshot &snapshot)
 {
 	const unsigned supportedFlags =
@@ -248,8 +287,12 @@ bool validSnapshot(const PhysicsIntegrationSnapshot &snapshot)
 		PHYSICS_INTEGRATION_UPDATE_EVER_RUN |
 		PHYSICS_INTEGRATION_WAS_AIRBORNE_LAST_FRAME;
 	if (snapshot.objectID == 0 || snapshot.mass == 0.0f ||
-		(snapshot.flags & ~supportedFlags) != 0 ||
-		!finiteFloats(snapshot.matrix, PHYSICS_INTEGRATION_MATRIX_FLOATS) ||
+		(snapshot.flags & ~supportedFlags) != 0)
+		return false;
+#if defined(RTS_PHYSICS_PACKED_VALIDATION)
+	if (allNormalOrZero(snapshot)) return true;
+#endif
+	if (!finiteFloats(snapshot.matrix, PHYSICS_INTEGRATION_MATRIX_FLOATS) ||
 		!finiteFloats(snapshot.position, PHYSICS_INTEGRATION_VECTOR_FLOATS) ||
 		!finiteFloats(snapshot.acceleration, PHYSICS_INTEGRATION_VECTOR_FLOATS) ||
 		!finiteFloats(snapshot.velocity, PHYSICS_INTEGRATION_VECTOR_FLOATS))
@@ -267,6 +310,9 @@ bool validSnapshot(const PhysicsIntegrationSnapshot &snapshot)
 
 bool validOutputValues(const PhysicsIntegrationOutput &output)
 {
+#if defined(RTS_PHYSICS_PACKED_VALIDATION)
+	if (allNormalOrZero(output)) return true;
+#endif
 	const float scalarValues[] = {
 		output.yawRate, output.rollRate, output.pitchRate
 	};
@@ -1161,6 +1207,100 @@ bool FindPhysicsIntegrationOwnerIndex(
 	return true;
 }
 
+#if defined(_WIN64)
+namespace
+{
+// Each entry has room for two one-based ordinals. Recheck the full ID
+// in the sealed batch, never a fingerprint or a mutable object pointer.
+template<class Entry>
+inline auto &ownerSlot(Entry *entries, unsigned slot)
+{
+	return (slot & 1) ? entries[slot >> 1].batchIndex : entries[slot >> 1].objectID;
+}
+
+inline unsigned firstOwnerSlot(unsigned objectID, unsigned slots)
+{
+	// Mix in 32 bits before mapping to [0, slots), including sparse IDs
+	// with identical low bits. slots <= 2 * 65536.
+	const unsigned mixed = objectID * 2654435769u;
+	return static_cast<unsigned>((static_cast<unsigned long long>(mixed) * slots) >> 32);
+}
+
+enum { MaximumOwnerProbes = 32 };
+}
+#endif
+
+bool PhysicsIntegrationOwnerLookup::build(const PhysicsIntegrationSnapshot *snapshots,
+	unsigned count, PhysicsIntegrationOwnerIndexEntry *entries, unsigned capacity)
+{
+	m_count = 0;
+	m_snapshots = 0;
+	m_entries = entries;
+#if defined(_WIN64)
+	if (!snapshots || !entries || !count || count > PHYSICS_INTEGRATION_MAXIMUM_SNAPSHOTS ||
+		capacity < count)
+		return false;
+	const unsigned slots = count * 2;
+	memset(entries, 0, count * sizeof(*entries));
+	unsigned i = 0;
+	for (; i < count; ++i)
+	{
+		const unsigned id = snapshots[i].objectID;
+		if (!id) return false;
+		unsigned slot = firstOwnerSlot(id, slots);
+		unsigned probe = 0;
+		for (; probe < MaximumOwnerProbes; ++probe)
+		{
+			unsigned &ordinal = ownerSlot(entries, slot);
+			if (!ordinal)
+			{
+				ordinal = i + 1;
+				break;
+			}
+			if (snapshots[ordinal - 1].objectID == id) return false;
+			if (++slot == slots) slot = 0;
+		}
+		if (probe == MaximumOwnerProbes) break;
+	}
+	if (i == count)
+	{
+		m_snapshots = snapshots;
+		m_count = count;
+		return true;
+	}
+	// Bound adversarial collisions. Rebuild the entire original sorted
+	// index, including duplicate rejection, before admitting any jobs.
+#endif
+	if (!BuildPhysicsIntegrationOwnerIndex(snapshots, count, entries, capacity)) return false;
+	m_count = count;
+	return true;
+}
+
+bool PhysicsIntegrationOwnerLookup::find(unsigned objectID, unsigned *batchIndex) const
+{
+	if (!m_count || !objectID || !batchIndex) return false;
+#if defined(_WIN64)
+	if (m_snapshots)
+	{
+		const unsigned slots = m_count * 2;
+		unsigned slot = firstOwnerSlot(objectID, slots);
+		for (unsigned probe = 0; probe < MaximumOwnerProbes; ++probe)
+		{
+			const unsigned ordinal = ownerSlot(m_entries, slot);
+			if (!ordinal || ordinal > m_count) return false;
+			if (m_snapshots[ordinal - 1].objectID == objectID)
+			{
+				*batchIndex = ordinal - 1;
+				return true;
+			}
+			if (++slot == slots) slot = 0;
+		}
+		return false;
+	}
+#endif
+	return FindPhysicsIntegrationOwnerIndex(m_entries, m_count, objectID, batchIndex);
+}
+
 PhysicsIntegrationBatchResult PreflightPhysicsIntegrationPrefixes()
 {
 	JobSystem &jobs = JobSystem::instance();
@@ -1359,8 +1499,16 @@ PhysicsIntegrationBatchResult PreparePhysicsIntegrationPrefixes(
 		if (options.testHooks != 0 && options.testHooks->beforeWait != 0)
 			options.testHooks->beforeWait(options.testHooks->context);
 #endif
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+		// Keep the work timeout. Only fully successful handles can use a bounded
+		// wait for scheduler retirement, never owner execution or partial output.
+		physicalFenceCompleted = !forcePhysicalTimeout &&
+			jobs.waitForBatchWithoutOwnerHelp(group, physicalCompletionTimeoutMilliseconds,
+				handles, rangeCount, 16);
+#else
 		physicalFenceCompleted = !forcePhysicalTimeout &&
 			jobs.waitWithoutOwnerHelp(group, physicalCompletionTimeoutMilliseconds);
+#endif
 		if (!physicalFenceCompleted)
 		{
 			jobs.cancel(group);
@@ -1484,6 +1632,9 @@ PhysicsIntegrationBatchResult PreparePhysicsIntegrationPrefixes(
 bool PhysicsIntegrationSnapshotsEqual(const PhysicsIntegrationSnapshot &left,
 	const PhysicsIntegrationSnapshot &right, unsigned *firstField)
 {
+#if defined(RTS_PHYSICS_PACKED_VALIDATION)
+	if (!firstField) return memcmp(&left, &right, sizeof(left)) == 0;
+#endif
 	unsigned field = 0;
 #define PHYSICS_COMPARE_VALUE(member) \
 	do { if (left.member != right.member) { if (firstField != 0) *firstField = field; return false; } ++field; } while (0)
@@ -1550,6 +1701,9 @@ bool PhysicsIntegrationSnapshotsEqual(const PhysicsIntegrationSnapshot &left,
 bool PhysicsIntegrationOutputsEqual(const PhysicsIntegrationOutput &left,
 	const PhysicsIntegrationOutput &right, unsigned *firstField)
 {
+#if defined(RTS_PHYSICS_PACKED_VALIDATION)
+	if (!firstField) return memcmp(&left, &right, sizeof(left)) == 0;
+#endif
 	unsigned field = 0;
 #define PHYSICS_COMPARE_OUTPUT_VALUE(member) \
 	do { if (left.member != right.member) { if (firstField != 0) *firstField = field; return false; } ++field; } while (0)

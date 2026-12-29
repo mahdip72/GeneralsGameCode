@@ -29,6 +29,9 @@
 #pragma once
 
 #include "Lib/BaseType.h"
+#if defined(_WIN64)
+#include "GameLogic/NativeBehaviorIndex.h"
+#endif
 
 #include "Common/Geometry.h"
 #include "Common/Snapshot.h"
@@ -785,6 +788,9 @@ private:
 	Bool													m_singleUseCommandUsed;
 	Bool													m_isReceivingDifficultyBonus;
 
+#if defined(_WIN64)
+	rts::NativeBehaviorIndex<CollideModuleInterface> m_behaviorIndex;
+#endif
 };
 
 // deleteInstance is not meant to be used with Object in order to require the use of TheGameLogic->destroyObject()

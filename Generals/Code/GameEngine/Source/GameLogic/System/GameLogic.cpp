@@ -561,7 +561,7 @@ void prepareImmutableSpatialQueryCollection(
 struct PreparedPhysicsIntegrationBatch
 {
 	PreparedPhysicsIntegrationBatch()
-		: owners(nullptr), ownerIndex(nullptr), snapshots(nullptr), outputs(nullptr),
+		: owners(nullptr), snapshots(nullptr), outputs(nullptr),
 		  scratch(nullptr), count(0), committed(0), storageBytes(0), storageCapacityBytes(0),
 		  storageAllocations(0), ready(FALSE)
 #if defined(_WIN64)
@@ -615,7 +615,7 @@ struct PreparedPhysicsIntegrationBatch
 #endif
 
 	PhysicsBehavior **owners;
-	rts::PhysicsIntegrationOwnerIndexEntry *ownerIndex;
+	rts::PhysicsIntegrationOwnerLookup ownerLookup;
 	rts::PhysicsIntegrationSnapshot *snapshots;
 	rts::PhysicsIntegrationOutput *outputs;
 	rts::PhysicsIntegrationOutput *scratch;
@@ -680,8 +680,19 @@ Bool preparePhysicsIntegrationBatch(GameLogic *logic,
 #endif
 
 	UnsignedInt candidateCount = 0;
+#if defined(_WIN64)
+	// The heap is unchanged between this census and snapshot capture.
+	// Keep the original heap ordinals for the common case. A larger batch
+	// uses the full second scan, with the same admission and storage limits.
+	enum { candidateIndexCapacity = 2048 };
+	UnsignedInt candidateIndices[candidateIndexCapacity];
+#endif
 	for (UnsignedInt countIndex = 0; countIndex != sleepyUpdates.size(); ++countIndex)
 	{
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+		if (!logic->getSleepyPriorities().mayBeDue(countIndex, now, PHASE_PHYSICS))
+			continue;
+#endif
 		UpdateModulePtr update = sleepyUpdates[countIndex];
 		if (update == nullptr || update->friend_getNextCallFrame() > now ||
 			update->friend_getNextCallPhase() != PHASE_PHYSICS)
@@ -691,6 +702,10 @@ Bool preparePhysicsIntegrationBatch(GameLogic *logic,
 		if (physics == nullptr || physics != update ||
 			physics->getModuleNameKey() != physicsNameKey)
 			continue;
+#if defined(_WIN64)
+		if (candidateCount < candidateIndexCapacity)
+			candidateIndices[candidateCount] = countIndex;
+#endif
 		++candidateCount;
 	}
 	if (candidateCount == 0 ||
@@ -725,7 +740,8 @@ Bool preparePhysicsIntegrationBatch(GameLogic *logic,
 		logic->getPhysicsIntegrationStorage());
 	batch.owners = reinterpret_cast<PhysicsBehavior **>(storage);
 	storage += candidateCount * sizeof(PhysicsBehavior *);
-	batch.ownerIndex = reinterpret_cast<rts::PhysicsIntegrationOwnerIndexEntry *>(storage);
+	rts::PhysicsIntegrationOwnerIndexEntry *ownerIndex =
+		reinterpret_cast<rts::PhysicsIntegrationOwnerIndexEntry *>(storage);
 	storage += candidateCount * sizeof(rts::PhysicsIntegrationOwnerIndexEntry);
 	batch.snapshots = reinterpret_cast<rts::PhysicsIntegrationSnapshot *>(storage);
 	storage += candidateCount * sizeof(rts::PhysicsIntegrationSnapshot);
@@ -743,8 +759,16 @@ Bool preparePhysicsIntegrationBatch(GameLogic *logic,
 #endif
 
 	UnsignedInt captured = 0;
+#if defined(_WIN64)
+	const Bool indexed = candidateCount <= candidateIndexCapacity;
+	const UnsignedInt captureCount = indexed ? candidateCount : static_cast<UnsignedInt>(sleepyUpdates.size());
+	for (UnsignedInt index = 0; index != captureCount; ++index)
+	{
+		const UnsignedInt captureIndex = indexed ? candidateIndices[index] : index;
+#else
 	for (UnsignedInt captureIndex = 0; captureIndex != sleepyUpdates.size(); ++captureIndex)
 	{
+#endif
 		UpdateModulePtr update = sleepyUpdates[captureIndex];
 		if (update == nullptr || update->friend_getNextCallFrame() > now ||
 			update->friend_getNextCallPhase() != PHASE_PHYSICS)
@@ -762,8 +786,7 @@ Bool preparePhysicsIntegrationBatch(GameLogic *logic,
 	}
 	if (captured == 0)
 		return FALSE;
-	if (!rts::BuildPhysicsIntegrationOwnerIndex(batch.snapshots, captured,
-		batch.ownerIndex, candidateCount))
+	if (!batch.ownerLookup.build(batch.snapshots, captured, ownerIndex, candidateCount))
 	{
 		rts::RecordPhysicsIntegrationUnexpectedFallback();
 		return FALSE;
@@ -858,8 +881,7 @@ Bool consumePhysicsIntegrationPrefix(GameLogic *logic,
 
 	const UnsignedInt objectID = static_cast<UnsignedInt>(rootOwner->getID());
 	UnsignedInt entry = 0;
-	if (!rts::FindPhysicsIntegrationOwnerIndex(batch.ownerIndex, batch.count,
-		objectID, &entry))
+	if (!batch.ownerLookup.find(objectID, &entry))
 		return FALSE;
 	PhysicsBehavior *physics = rootOwner->getPhysics();
 	if (physics == nullptr || physics != update || batch.owners[entry] != physics)
@@ -1337,6 +1359,9 @@ void GameLogic::reset()
 		(*it)->friend_setIndexInLogic(-1);
 	}
 	m_sleepyUpdates.clear();
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+	m_sleepyPriorities.invalidate();
+#endif
 	m_curUpdateModule = nullptr;
 
 	m_isScoringEnabled = TRUE;
@@ -3528,6 +3553,9 @@ Int GameLogic::rebalanceParentSleepyUpdate(Int i)
 		m_sleepyUpdates[i] = a;
 		m_sleepyUpdates[parent] = b;
 
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+		m_sleepyPriorities.set(i, a->friend_getPriority());
+#endif
 		a->friend_setIndexInLogic(i);
 		b->friend_setIndexInLogic(parent);
 
@@ -3535,6 +3563,9 @@ Int GameLogic::rebalanceParentSleepyUpdate(Int i)
 		parent = ((parent+1)>>1)-1;
 	}
 
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+	m_sleepyPriorities.set(i, m_sleepyUpdates[i]->friend_getPriority());
+#endif
 	return i;
 }
 
@@ -3546,33 +3577,7 @@ Int GameLogic::rebalanceChildSleepyUpdate(Int i)
 	DEBUG_ASSERTCRASH(i >= 0 && i < m_sleepyUpdates.size(), ("bad sleepy idx"));
 
 #if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
-	// Promote children along the original swap path. Only the final slot
-	// needs the displaced module and its index. Ties still choose the left
-	// child and a tie with the displaced module still ends the descent.
-	const Int size = static_cast<Int>(m_sleepyUpdates.size());
-	// remakeSleepyUpdate starts at size / 2, including zero for an empty heap.
-	if (i >= size / 2)
-		return i;
-	const Int start = i;
-	UpdateModulePtr moving = m_sleepyUpdates[i];
-	const UnsignedInt priority = moving->friend_getPriority();
-	while (i < size / 2)
-	{
-		Int child = 2 * i + 1;
-		UpdateModulePtr best = m_sleepyUpdates[child];
-		if (child + 1 < size && isLowerPriority(best, m_sleepyUpdates[child + 1]))
-			best = m_sleepyUpdates[++child];
-		if (priority <= best->friend_getPriority())
-			break;
-		m_sleepyUpdates[i] = best;
-		best->friend_setIndexInLogic(i);
-		i = child;
-	}
-	if (i != start)
-	{
-		m_sleepyUpdates[i] = moving;
-		moving->friend_setIndexInLogic(i);
-	}
+	i = m_sleepyPriorities.siftDown(m_sleepyUpdates, i);
 #else
 // this function gets the brunt of the work (we frequently
 // balance down, not up), so this one is hand-unrolled for
@@ -3655,7 +3660,10 @@ void GameLogic::rebalanceSleepyUpdate(Int i)
 {
 	USE_PERF_TIMER(SleepyMaintenance)
 
-	i = rebalanceParentSleepyUpdate(i);
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+	if (i != 0)
+#endif
+		i = rebalanceParentSleepyUpdate(i);
 	i = rebalanceChildSleepyUpdate(i);
 }
 
@@ -3664,6 +3672,10 @@ void GameLogic::remakeSleepyUpdate()
 {
 	USE_PERF_TIMER(SleepyMaintenance)
 
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+	m_sleepyPriorities.invalidate();
+	m_sleepyPriorities.extend(m_sleepyUpdates);
+#endif
 	Int parent = m_sleepyUpdates.size() / 2;
   while (true)
 	{
@@ -4634,6 +4646,9 @@ void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 	}
 #endif
 
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+	m_sleepyPriorities.extend(m_sleepyUpdates);
+#endif
 	PreparedPhysicsIntegrationBatch physicsBatch;
 	Bool physicsBatchAttempted = FALSE;
 	PreparedHordeObjectComputationIsland hordeObjectBatch;
@@ -4641,6 +4656,7 @@ void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 #if defined(_WIN64)
 	Bool immutableSpatialArenaCaptured = FALSE;
 	UnsignedInt immutableSpatialPreparedOrdinal = 0;
+	UnsignedInt immutableSpatialPolicyEpoch = 0;
 #endif
 	{
 		while (!m_sleepyUpdates.empty())
@@ -4660,6 +4676,12 @@ void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 				break;
 			}
 			#if defined(_WIN64)
+			// A scalar owner can invalidate the policy decision even if the
+			// next predicted owner still matches. Recheck the remaining heap
+			// through normal admission. Never retry a prepared or failed batch.
+			if (immutableSpatialArenaCaptured && immutableSpatialPolicyEpoch != 0 &&
+				immutableSpatialPolicyEpoch != GetLiveImmutableSpatialCollectionEpoch())
+				s_immutableSpatialQueries.clear();
 			if (immutableSpatialArenaCaptured &&
 				(s_immutableSpatialQueries.empty() ||
 				immutableSpatialPreparedOrdinal >=
@@ -4714,6 +4736,7 @@ void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 			{
 				immutableSpatialArenaCaptured = TRUE;
 				immutableSpatialPreparedOrdinal = 0;
+				immutableSpatialPolicyEpoch = 0;
 				s_immutableSpatialHeap.clear();
 				s_immutableSpatialQueries.clear();
 				if (rts::ShouldPrepareLiveSimulationKernelOffThread(
@@ -4764,8 +4787,12 @@ void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 						}
 					}
 					else
+					{
 						PublishLiveImmutableSpatialNoCaptureState(preflight,
 							ThePartitionManager, now);
+						if (preflight == LIVE_IMMUTABLE_SPATIAL_COLLECTION_POLICY_FALLBACK)
+							immutableSpatialPolicyEpoch = GetLiveImmutableSpatialCollectionEpoch();
+					}
 				}
 				s_immutableSpatialHeap.clear();
 			}
@@ -4804,6 +4831,12 @@ void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 
 			// else defer it till next frame and re-push it
 				u->friend_setNextCallFrame(now + sleepLen);
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+				// An update can wake another module or insert one before it.
+				// Preserve the original root rebalance even if u moved.
+				if (u->friend_getIndexInLogic() != 0)
+					m_sleepyPriorities.set(u->friend_getIndexInLogic(), u->friend_getPriority());
+#endif
 			#if defined(_WIN64)
 				if (immutableSpatialArenaCaptured)
 				{
@@ -6683,6 +6716,9 @@ void GameLogic::loadPostProcess()
 		(*it)->friend_setIndexInLogic(-1);
 	}
 	m_sleepyUpdates.clear();
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+	m_sleepyPriorities.invalidate();
+#endif
 #ifdef ALLOW_NONSLEEPY_UPDATES
 	m_normalUpdates.clear();
 #else

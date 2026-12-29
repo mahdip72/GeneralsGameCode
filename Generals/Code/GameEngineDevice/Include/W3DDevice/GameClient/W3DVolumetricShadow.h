@@ -86,6 +86,7 @@ protected:
 
 		// to render the stencil buffer polygon to the screen
 		void renderStencilShadows();
+		void retireStaticSlots();
 
 		W3DVolumetricShadow *m_shadowList;
 		W3DVolumetricShadowRenderTask *m_dynamicShadowVolumesToRender;
@@ -156,7 +157,7 @@ class W3DVolumetricShadow	: public Shadow
 
 		// shadow volume access
 		void constructVolume( Vector3 *lightPos, Real shadowExtrudeDistance, Int volumeIndex, Int meshIndex );
-		void constructVolumeVB( Vector3 *lightPosObject,Real shadowExtrudeDistance, Int volumeIndex, Int meshIndex );
+		bool constructVolumeVB( Vector3 *lightPosObject,Real shadowExtrudeDistance, Int volumeIndex, Int meshIndex );
 		Bool allocateShadowVolume( Int volumeIndex, Int meshIndex );  // allocate mem
 		void deleteShadowVolume( Int volumeIndex );  // delete all volume data
 		void resetShadowVolume( Int volumeIndex, Int meshIndex );  // reset shadow volume

@@ -159,7 +159,7 @@ class W3DTreeBuffer : public Snapshot
 
 	public:
 			/// Create texture.
-			W3DTreeTextureClass(unsigned width, unsigned height);
+			W3DTreeTextureClass(unsigned width, unsigned height, bool prepared);
 
 			// just use default destructor. ~TerrainTextureClass();
 	public:
@@ -279,6 +279,7 @@ protected:
 #if 0 // sort is no longer used and messes up the order. jba [6/6/2003]
 	void sort( Int iterations );								 ///< Performs partial bubble sort.
 #endif
+	void releaseSourceTiles();
 	void updateTexture();
 
 	Int  getPartitionBucket(const Coord3D &pos) const;

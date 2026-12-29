@@ -40,8 +40,23 @@
 //#define ENABLE_CATEGORY_LOG
 //#define ENABLE_STRIPING
 
+#include <memory>
+#ifdef _WIN64
+#include <optional>
+#include <cstdlib>
+#include <type_traits>
+#include <utility>
+#include <vector>
+#endif
 #include "Utility/CppMacros.h"
+#include "Lib/NativePerformance.h"
 #include "Lib/FrameTimingDiagnostics.h"
+#include "Renderer/MeshProfile.h"
+#ifdef RTS_HAS_MESH_PROFILE
+#include "Lib/ProducerCpuPhaseDiagnostics.h"
+#include "NativeMeshSchedule.h"
+#include <cstdio>
+#endif
 #include "dx8renderer.h"
 #include "dx8polygonrenderer.h"
 #include "dx8vertexbuffer.h"
@@ -64,6 +79,410 @@
 #include "stripoptimizer.h"
 #include "meshgeometry.h"
 #include "mapper.h"
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+#include "htree.h"
+#include "NativeMeshVisit.h"
+#include "NativeSkinReuse.h"
+#include "NativeSkinPacking.h"
+#ifdef RTS_HAS_MESH_TASK_PAGE
+#include "NativeSkinLinks.h"
+#endif
+#include "NativeSkinBatch.h"
+#if defined(RTS_HAS_SKIN_STREAM)
+#include "NativeSkinStream.h"
+#if (defined(_CPPRTTI) || defined(__cpp_rtti)) && !defined(_M_ARM64EC)
+#define RTS_SKIN_AHEAD_IMPL
+#include "NativeSkinAhead.h"
+#if defined(RTS_HAS_MESH_PROFILE) && defined(RTS_HAS_MESH_TASK_PAGE) && defined(RTS_HAS_POSE_WIDE)
+#define RTS_HAS_SKIN_SPANS 1
+#include "NativeSkinSpans.h"
+#endif
+#include "hlod.h"
+#include <typeinfo>
+#endif
+#endif
+static rts::render::NativeSkinReuse<> skinReuse;
+static_assert(sizeof(VertexFormatXYZNDUV2) == rts::render::NativeSkinReuse<>::PackedSize,
+	"Skin reuse requires the original XYZNDUV2 packing");
+#endif
+
+#ifdef RTS_HAS_MESH_PROFILE
+namespace rts::mesh_profile {
+namespace {
+// No per-scope producer ring records or in-frame I/O. Join by QPC containment
+// in scene_player_mesh_flush and producer_frame, since logic frame IDs repeat.
+struct Capture
+{
+	static constexpr unsigned capacity = 4096;
+	Row rows[capacity];
+	unsigned long long flushes = 0, samples = 0;
+	unsigned seed = 1;
+	bool inside = false;
+	long long frequency;
+	char path[MAX_PATH + 96];
+
+	explicit Capture(const producer_cpu::State &state) : frequency(state.frequency)
+	{
+		std::snprintf(path, sizeof(path), "%s\\mesh-profile-%lu-%lu.csv",
+			state.directory, GetCurrentProcessId(), state.owner);
+	}
+
+	~Capture()
+	{
+		if (!samples) return;
+		FILE *file = std::fopen(path, "wx");
+		if (!file) {
+			OutputDebugStringA("Mesh profile export could not create its CSV.\n");
+			return;
+		}
+		std::fprintf(file, "ordinal,frame,begin_qpc,end_qpc,qpc_frequency,valid,"
+			"other_qpc,rigid_other_qpc,rigid_setup_qpc,rigid_continuation_qpc,batch_emit_qpc,"
+			"skin_other_qpc,skin_pack_qpc,skin_commit_qpc,skin_categories_qpc,"
+			"ordinary_world_qpc,material_override_qpc,override_draw_qpc,"
+			"rigid_categories,continuations,emissions,skin_pages,total_flushes,overwritten,"
+			"ordinary_worlds,tread_attempts,tread_published,tread_lights_only,"
+			"material_overrides,mapped_overrides,alpha_overrides,override_draws,"
+			"tread_bases,tread_resets,tread_restores\n");
+		const auto first = samples > capacity ? samples - capacity : 0;
+		for (auto i = first; i < samples; ++i) {
+			const Row &r = rows[i % capacity];
+			std::fprintf(file, "%llu,%u,%lld,%lld,%lld,%u", r.ordinal, r.frame, r.begin,
+				r.last, frequency, unsigned(r.valid));
+			for (auto ticks : r.ticks) std::fprintf(file, ",%lld", ticks);
+			std::fprintf(file, ",%u,%u,%u,%u,%llu,%llu", r.calls[Setup], r.calls[Continuation],
+				r.calls[Emission], r.calls[Packing], flushes, first);
+			std::fprintf(file, ",%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n", r.calls[OrdinaryWorld],
+				r.treadAttempts, r.treadPublished, r.treadLightsOnly, r.calls[MaterialOverride],
+				r.mappedOverrides, r.alphaOverrides, r.calls[OverrideDraw],
+				r.treadBases, r.treadResets, r.treadRestores);
+		}
+		const bool failed = std::ferror(file) != 0;
+		if (std::fclose(file) || failed)
+			OutputDebugStringA("Mesh profile export failed.\n");
+	}
+};
+
+#if defined(RTS_HAS_SKIN_STREAM)
+#define RTS_HAS_SKIN_PAGE_PROFILE 1
+// Time the actual streamed writer before attempting a hypothetical deferred
+// capture. One row per sampled locked page, exported after the game loop.
+struct SkinPage
+{
+	using Probe = render::SkinSnapshotProbe;
+	struct SampleRow {
+		unsigned long long ordinal;
+		unsigned frame, vertices, streamed, fresh, mode, model, pose, eligible, hits, bones, failures;
+		bool direct, valid;
+		long long begin, end, streamTicks, eligibleTicks, captureTicks, replayTicks;
+		render::SkinEligibilitySample admission;
+	};
+	struct Trace {
+		static constexpr unsigned capacity = 4096;
+		SampleRow rows[capacity];
+		Probe probe;
+		unsigned long long pages = 0, samples = 0;
+		unsigned seed = 7919;
+		bool inside = false;
+		long long frequency;
+		char path[MAX_PATH + 96];
+		const bool eligibility;
+		Trace(const producer_cpu::State &state, bool gpu) : frequency(state.frequency), eligibility(gpu)
+		{
+			std::snprintf(path, sizeof(path), "%s\\skin-%s-%lu-%lu.csv",
+				state.directory, gpu ? "eligibility" : "profile", GetCurrentProcessId(), state.owner);
+		}
+		~Trace()
+		{
+			if (!samples) return;
+			FILE *file = std::fopen(path, "wx");
+			if (!file) { OutputDebugStringA("Skin profile CSV could not be created.\n"); return; }
+			std::fprintf(file, "ordinal,frame,begin_qpc,end_qpc,qpc_frequency,valid,direct,vertices,"
+				"stream_vertices,fresh_vertices,mode_reject_vertices,model_reject_vertices,pose_reject_vertices,"
+				"eligible_vertices,static_hit_vertices,copied_bones,parity_failures,stream_qpc,eligible_stream_qpc,"
+				"capture_qpc,replay_qpc,total_pages,overwritten");
+			if (eligibility) std::fprintf(file,
+				",sorted,deferred_or_untracked,split,procedural,extra_pass,special_state,stream_meshes,capture_attempts,"
+				"rounding_reject_vertices,source_insertions,inserted_vertices,evictions,ready_meshes,hit_meshes,"
+				"plain_ready_vertices,whole_page_candidate,palette_bytes,hit_capture_qpc,miss_capture_qpc,"
+				"hit_writer_qpc,empty_pair_qpc,reuse_restored_vertices,reuse_capture_vertices");
+			std::fputc('\n', file);
+			const auto first = samples > capacity ? samples - capacity : 0;
+			for (auto i = first; i < samples; ++i) {
+				const auto &r = rows[i % capacity];
+				std::fprintf(file, "%llu,%u,%lld,%lld,%lld,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,"
+					"%lld,%lld,%lld,%lld,%llu,%llu", r.ordinal, r.frame, r.begin, r.end, frequency,
+					unsigned(r.valid), unsigned(r.direct), r.vertices, r.streamed, r.fresh, r.mode, r.model,
+					r.pose, r.eligible, r.hits, r.bones, r.failures, r.streamTicks, r.eligibleTicks,
+					r.captureTicks, r.replayTicks, pages, first);
+				if (eligibility) {
+					const auto &a = r.admission;
+					std::fprintf(file, ",%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%lld,%lld,%lld,%lld,%u,%u",
+						unsigned(a.sorted), unsigned(a.deferred), unsigned(a.split), unsigned(a.procedural),
+						unsigned(a.extraPass), unsigned(a.specialState), a.streamedMeshes, a.attempts,
+						a.rounded, a.insertions, a.insertedVertices, a.evictions, a.readyMeshes, a.hitMeshes,
+						a.plainVertices, unsigned(a.WholePage(r.vertices, r.direct, r.valid, r.failures)),
+						r.bones * 48u, a.hitCapture, a.missCapture, a.hitWriter, a.emptyPair, a.restored, a.reuseCapture);
+				}
+				std::fputc('\n', file);
+			}
+			const bool failed = std::ferror(file) != 0;
+			if (std::fclose(file) || failed) OutputDebugStringA("Skin profile CSV write failed.\n");
+		}
+		SampleRow *active = nullptr;
+	};
+
+	Trace *trace = nullptr;
+	SampleRow *row = nullptr;
+	static long long Clock()
+	{
+		LARGE_INTEGER now;
+		return QueryPerformanceCounter(&now) ? now.QuadPart : -1;
+	}
+
+	explicit SkinPage(bool direct)
+	{
+		static const bool enabled = performance::IsOne(std::getenv("RTS_SKIN_PROFILE"));
+#ifdef RTS_HAS_SKIN_SPANS
+		static const bool gpu = performance::IsOne(std::getenv("RTS_SKIN_ELIGIBILITY"));
+#else
+		constexpr bool gpu = false;
+#endif
+		if (!enabled && !gpu) return;
+		const auto *state = producer_cpu::Selected();
+		if (!state || state->hitchTrace) return;
+		static Trace data(*state, gpu);
+		if (data.inside) {
+			if (data.active) data.active->valid = false;
+			return;
+		}
+		trace = &data;
+		trace->inside = true;
+		++data.pages;
+		if (!Sample(data.seed)) return;
+		row = data.active = &data.rows[data.samples++ % Trace::capacity];
+		*row = {};
+		row->ordinal = data.pages;
+		row->frame = state->frame;
+		row->direct = direct;
+		data.probe.Reset();
+		row->begin = Clock();
+		row->valid = row->begin >= 0;
+		if (gpu) {
+			const auto end = Clock();
+			if (end < row->begin) row->valid = false;
+			else row->admission.emptyPair = end - row->begin;
+		}
+	}
+
+	~SkinPage()
+	{
+		if (!trace) return;
+		if (row) {
+			row->end = Clock();
+			if (!row->vertices || row->end < row->begin || row->streamed > row->vertices) row->valid = false;
+		}
+		trace->active = nullptr;
+		trace->inside = false;
+	}
+
+	__declspec(noinline) void Observe(MeshClass *leaf, const HTreeClass &tree, const render::SkinInputs &inputs, int count,
+		const VertexFormatXYZNDUV2 *verts, unsigned before, long long start, bool fresh)
+	{
+		const unsigned after = _mm_getcsr();
+		const auto packed = Clock();
+		auto &r = *row;
+		if (start < r.begin || packed < start) r.valid = false;
+		r.streamed += count;
+		r.streamTicks += packed - start;
+		if (trace->eligibility) ++r.admission.streamedMeshes;
+		if (!fresh || !r.direct) return;
+		r.fresh += count;
+		auto &probe = trace->probe;
+		const auto status = probe.Prepare(tree, inputs, count, before, trace->eligibility);
+		const auto captured = Clock();
+		if (captured < packed) r.valid = false;
+		r.captureTicks += captured - packed;
+#ifdef RTS_HAS_SKIN_SPANS
+		if (trace->eligibility) {
+			// Never call a custom getter or perform FP comparisons on untrusted
+			// bits. These checks are outside both measured intervals.
+			const auto plain = [&] {
+				if (status != Probe::Ready || !leaf->Is_Attached_Plain_Mesh()) return false;
+				auto *parent = leaf->Get_Container();
+				auto *model = leaf->Peek_Model();
+				return parent && typeid(*parent) == typeid(HLodClass) && !parent->Get_Container() &&
+					model && model->Get_Flag(MeshModelClass::SKIN) && !model->Get_Flag(MeshGeometryClass::SORT) &&
+					!model->Get_Flag(MeshModelClass::ORIENTED) && !model->Get_Flag(MeshModelClass::ALIGNED) &&
+					std::bit_cast<unsigned>(leaf->Get_ObjectScale()) == 0x3f800000u &&
+					std::bit_cast<unsigned>(leaf->Get_Alpha_Override()) == 0x3f800000u &&
+					!leaf->MeshClass::Get_User_Data();
+			};
+			r.admission.Record(probe, status, count, captured - packed, packed - start, plain());
+			if (status == Probe::Rounding) return;
+		}
+#else
+		(void)leaf;
+#endif
+		if (status == Probe::Mode) { r.mode += count; return; }
+		if (status == Probe::Model) { r.model += count; return; }
+		if (status == Probe::Pose) { r.pose += count; return; }
+		r.eligible += count;
+		if (probe.hit) r.hits += count;
+		r.bones += probe.bones;
+		r.eligibleTicks += packed - start;
+		const auto replayStart = trace->eligibility ? Clock() : captured;
+		_mm_setcsr(before);
+		const bool ok = probe.Replay();
+		const auto replayed = _mm_getcsr();
+		_mm_setcsr(after);
+		const auto done = Clock();
+		if (replayStart < captured || done < replayStart) r.valid = false;
+		r.replayTicks += done - replayStart;
+		if (!ok || before != after || replayed != after || memcmp(verts, probe.output, count * sizeof(*verts)))
+			++r.failures;
+	}
+};
+#endif
+
+#ifdef RTS_HAS_SKIN_SPANS
+// The producer samples entire locked pages, including the obstacles between
+// runnable ranges. Never retain an unfinished, nested or failed page.
+struct SkinSpanPage
+{
+	using Probe = render::SkinSpanProbe;
+	struct Trace {
+		Probe pending;
+		Probe::Counts rows[Probe::Kinds]{};
+		unsigned long long pages = 0, samples = 0, invalid = 0, clockTicks = 0;
+		unsigned seed = 11717;
+		bool inside = false;
+		long long frequency;
+		char path[MAX_PATH + 96];
+		explicit Trace(const producer_cpu::State &state) : frequency(state.frequency)
+		{
+			std::snprintf(path, sizeof(path), "%s\\skin-spans-%lu-%lu.csv",
+				state.directory, GetCurrentProcessId(), state.owner);
+		}
+		~Trace()
+		{
+			if (!pages) return;
+			FILE *file = std::fopen(path, "wx");
+			if (!file) { OutputDebugStringA("Skin span CSV could not be created.\n"); return; }
+			std::fprintf(file, "kind,spans,meshes,vertices,max_meshes,max_vertices,writer_qpc,"
+				"two_lane_budget_qpc,qpc_frequency,total_pages,sampled_pages,invalid_pages,empty_pair_qpc\n");
+			const char *names[] = {"under_1024", "1024", "2048", "4096", "8192", "16384", "32768",
+				"indirect", "deferred", "other_writer", "custom", "scratch_growth", "reuse",
+				"inputs", "group_insert", "nan_replay"};
+			static_assert(sizeof(names) / sizeof(*names) == Probe::Kinds);
+			for (unsigned i = 0; i < Probe::Kinds; ++i) {
+				const auto &r = rows[i];
+				std::fprintf(file, "%s,%llu,%llu,%llu,%u,%u,%llu,%llu,%lld,%llu,%llu,%llu,%llu\n",
+					names[i], r.spans, r.meshes, r.vertices, r.maxMeshes, r.maxVertices,
+					r.writer, r.split, frequency, pages, samples, invalid, clockTicks);
+			}
+			const bool failed = std::ferror(file) != 0;
+			if (std::fclose(file) || failed) OutputDebugStringA("Skin span CSV write failed.\n");
+		}
+	};
+
+	Trace *trace = nullptr;
+	Probe *sample = nullptr;
+	Probe::Mesh mesh{};
+	Probe::Kind blocked = Probe::Kinds;
+	long long overhead = 0;
+	bool committed = false;
+
+	SkinSpanPage(bool direct, bool fresh, bool other, const render::NativeSkinStream *stream)
+	{
+		static const bool enabled = performance::IsOne(std::getenv("RTS_SKIN_SPANS"));
+		if (!enabled) return;
+		const auto *state = producer_cpu::Selected();
+		if (!state || state->hitchTrace) return;
+		static Trace data(*state);
+		if (data.inside) {
+			data.pending.valid = false;
+			return;
+		}
+		trace = &data;
+		data.inside = true;
+		++data.pages;
+		if (!Sample(data.seed)) return;
+		sample = &data.pending;
+		sample->Reset(SkinPage::Clock);
+		other = other || !stream || !stream->HasGroups() ||
+			stream->HasPalette() || stream->HasRuns() || stream->HasBands();
+		blocked = !direct ? Probe::Indirect : !fresh ? Probe::Deferred : other ? Probe::OtherWriter : Probe::Kinds;
+		const auto start = sample->clock();
+		const auto stop = sample->clock();
+		if (start < 0 || stop < start) sample->valid = false;
+		else overhead = stop - start;
+	}
+
+	void Begin(MeshClass *leaf, int count, bool room)
+	{
+		mesh = {sample, unsigned(count)};
+		if (blocked != Probe::Kinds) return mesh.Reject(blocked);
+		if (!room) return mesh.Reject(Probe::Growth);
+		// Check before the virtual tree getter. Only an exact, top-level
+		// HLOD has a known read-only implementation throughout the run.
+		auto *parent = leaf->Get_Container();
+		if (!leaf->Is_Attached_Plain_Mesh() || !parent || typeid(*parent) != typeid(HLodClass) ||
+			parent->Get_Container()) mesh.Reject(Probe::Custom);
+	}
+
+	~SkinSpanPage()
+	{
+		if (!trace) return;
+		if (sample) {
+			++trace->samples;
+			if (!committed || !sample->valid) ++trace->invalid;
+			else {
+				sample->Drain();
+				for (unsigned i = 0; i < Probe::Kinds; ++i) trace->rows[i].Add(sample->rows[i]);
+				trace->clockTicks += overhead;
+			}
+		}
+		trace->inside = false;
+	}
+};
+#endif
+
+struct Flush
+{
+	Capture *owner = nullptr;
+	Flush()
+	{
+		auto *state = producer_cpu::Selected();
+		if (!state || state->hitchTrace) return;
+		static const bool enabled = performance::IsOne(std::getenv("RTS_MESH_PROFILE"));
+		if (!enabled) return;
+		static Capture capture(*state);
+		// Never sample nested work independently, even if the outer flush
+		// was skipped. A sampled outer bracket is marked unusable.
+		if (capture.inside) {
+			if (active) active->valid = false;
+			return;
+		}
+		owner = &capture;
+		capture.inside = true;
+		++capture.flushes;
+		if (!Sample(capture.seed)) return;
+		auto &row = capture.rows[capture.samples++ % Capture::capacity];
+		row.Start([]() -> Row::Tick {
+			LARGE_INTEGER now;
+			return QueryPerformanceCounter(&now) ? now.QuadPart : -1;
+		}, capture.flushes, state->frame);
+	}
+	~Flush()
+	{
+		if (!owner) return;
+		if (active) active->Stop();
+		owner->inside = false;
+	}
+};
+}
+}
+#endif
 
 /*
 ** Global Instance of the DX8MeshRender
@@ -141,18 +560,30 @@ class PolyRenderTaskClass : public AutoPoolClass<PolyRenderTaskClass, 256>
 {
 public:
 	PolyRenderTaskClass(DX8PolygonRendererClass * p_renderer,MeshClass * p_mesh) :
-		Renderer(p_renderer),
-		Mesh(p_mesh),
 		NextVisible(nullptr)
 	{
-		WWASSERT(Renderer != nullptr);
-		WWASSERT(Mesh != nullptr);
+		Bind(p_renderer, p_mesh);
+	}
+
+	void Bind(DX8PolygonRendererClass *renderer, MeshClass *mesh)
+	{
+		WWASSERT(renderer && mesh);
+		Renderer = renderer;
+		Mesh = mesh;
 		Mesh->Add_Ref();
+	}
+
+	MeshClass *Detach()
+	{
+		MeshClass *mesh = Mesh;
+		Mesh = nullptr;
+		Renderer = nullptr;
+		return mesh;
 	}
 
 	~PolyRenderTaskClass()
 	{
-		Mesh->Release_Ref();
+		if (Mesh) Mesh->Release_Ref();
 	}
 
 	DX8PolygonRendererClass *	Peek_Polygon_Renderer()							{ return Renderer; }
@@ -213,6 +644,116 @@ private:
 
 DEFINE_AUTO_POOL(MatPassTaskClass, 256);
 
+#ifdef RTS_HAS_MESH_TASK_PAGE
+// Callback-only records. Keep the old parent and model alive so pointer
+// equality cannot accept a different allocation. A polygon is only an
+// identity hint until found in the live model registration.
+struct DeferredSkinBatch
+{
+	using Parent = decltype(std::declval<MeshClass &>().Get_Container());
+	struct Binding {
+		MeshClass *mesh;
+		Parent parent;
+		MeshModelClass *model;
+		const HTreeClass *tree;
+		std::vector<unsigned short> links;
+		bool admitted = false;
+		bool joinedAsDeferred = false;
+	};
+	struct Task {
+		const void *key;
+		MeshClass *mesh;
+		DX8PolygonRendererClass *polygon;
+		DX8TextureCategoryClass *category;
+		unsigned long long registration;
+	};
+	std::vector<Binding> skins;
+	std::vector<Task> tasks;
+	DX8SkinFVFCategoryContainer *owner = nullptr;
+
+	~DeferredSkinBatch()
+	{
+		for (auto &b : skins) {
+			b.mesh->Release_Ref();
+			if (b.model) b.model->Release_Ref();
+			if (b.parent) b.parent->Release_Ref();
+		}
+	}
+
+	Binding *Find(MeshClass *mesh)
+	{
+		for (auto &b : skins) if (b.mesh == mesh) return &b;
+		return nullptr;
+	}
+	void Capture(MeshClass *mesh)
+	{
+		if (Find(mesh)) return;
+		auto *parent = mesh->Get_Container();
+		auto *model = mesh->Peek_Model();
+		skins.push_back({mesh, parent, model, nullptr, {}});
+		mesh->Add_Ref();
+		if (model) model->Add_Ref();
+		if (parent) parent->Add_Ref();
+		if (!parent || !model) return;
+		const auto *tree = parent->Get_HTree();
+		const auto *links = DX8SkinFVFCategoryContainer::Skin_Links(model);
+		// Get_HTree is virtual. Find the record again after possible reentry.
+		auto *b = Find(mesh);
+		if (!tree || !links || !b) return;
+		b->tree = tree;
+		b->links.assign(links, links + model->Get_Vertex_Count());
+	}
+	bool Matches(const Binding &b) const
+	{
+		if (!b.tree || b.links.empty() || b.mesh->Get_Container() != b.parent ||
+			b.mesh->Peek_Model() != b.model || b.parent->Get_HTree() != b.tree ||
+			b.mesh->Get_Container() != b.parent || b.mesh->Peek_Model() != b.model ||
+			!b.model->Get_Flag(MeshModelClass::SKIN) ||
+			b.model->Get_Vertex_Count() != static_cast<int>(b.links.size()) ||
+			!owner->Registered_Skin(b.model, nullptr, nullptr)) return false;
+		const auto *links = DX8SkinFVFCategoryContainer::Skin_Links(b.model);
+		if (!links || memcmp(links, b.links.data(), b.links.size() * sizeof(*links))) return false;
+		if (!rts::render::ValidSkinLinks(links, static_cast<int>(b.links.size()), b.tree->Num_Pivots()))
+			return false;
+		for (const auto &t : tasks) {
+			if (t.mesh != b.mesh || !t.category) continue;
+			if (!owner->Registered_Skin(b.model, t.polygon, t.category) || !t.registration ||
+				t.registration != t.category->skinRegistration) return false;
+		}
+		return true;
+	}
+	bool Accepts(const void *key, MeshClass *mesh, const void *polygon, DX8TextureCategoryClass *category)
+	{
+		for (const auto &t : tasks) {
+			if (t.key != key) continue;
+			auto *b = Find(mesh);
+			if (t.mesh != mesh || !b || !b->admitted || t.category != category || t.polygon != polygon)
+				return false;
+			if (!Matches(*b)) b->admitted = false;
+			return b->admitted;
+		}
+		return true; // Ordinary fresh task.
+	}
+};
+
+// Calls made while the current VB is being filled, drawn or cancelled
+// belong to the next flush. Keep membership on a separate list so even
+// a previously invisible category cannot draw against this page.
+struct PendingSkinSubmission
+{
+	TextureCategoryList categories[DX8FVFCategoryContainer::MAX_PASSES];
+	MatPassTaskClass *first = nullptr, *last = nullptr;
+	DeferredSkinBatch *previous = nullptr;
+	std::unique_ptr<DeferredSkinBatch> next;
+	DeferredSkinBatch &Next()
+	{
+		if (!next) next = std::make_unique<DeferredSkinBatch>();
+		return *next;
+	}
+	bool closing = false;
+};
+#endif
+
 
 // ----------------------------------------------------------------------------
 
@@ -268,6 +809,16 @@ DX8TextureCategoryClass::DX8TextureCategoryClass(
 
 DX8TextureCategoryClass::~DX8TextureCategoryClass()
 {
+#ifdef RTS_HAS_MESH_TASK_PAGE
+	while (nextSkinTasks) {
+		auto *task = nextSkinTasks;
+		nextSkinTasks = task->Get_Next_Visible();
+		delete task;
+	}
+	// Growth failure and callback submissions can leave linked-only work.
+	if (taskPage.Any() || (render_task_head && rts::performance::UseNativeDefaults()))
+		Clear_Render_List();
+#endif
 	// Unregistering the mesh where polygon renderers are connected to kills all polygon renderers
 	while (DX8PolygonRendererClass* p_renderer=PolygonRendererList.Get_Head()) {
 		TheDX8MeshRenderer.Unregister_Mesh_Type(p_renderer->Get_Mesh_Model_Class());
@@ -280,15 +831,97 @@ DX8TextureCategoryClass::~DX8TextureCategoryClass()
 	REF_PTR_RELEASE(material);
 
 	DEBUG_ASSERTCRASH(render_task_head == nullptr, ("~DX8TextureCategoryClass: Leaking render tasks"));
+#ifdef _WIN64
+	Clear_Idle_Tasks();
+#endif
 }
+
+#ifdef _WIN64
+// Long categories spill a 32-node cache every frame. Both returning a node
+// to AutoPool and fetching it again acquire the shared pool lock. Grow only
+// to observed demand, keeping at most 512 empty nodes (12 KiB on x64).
+unsigned int DX8TextureCategoryClass::Rigid_Task_Limit()
+{
+	static const unsigned int limit = [] {
+		const char *value = rts::performance::Option("RTS_RIGID_STREAM");
+		return value && value[0] == '1' && !value[1] ? 512u : 32u;
+	}();
+	return limit;
+}
+
+// Cache only empty nodes on the category owner. Every visible task still
+// acquires its own mesh reference and releases it at the original unlink.
+void DX8TextureCategoryClass::Retire_Rigid_Task(PolyRenderTaskClass *task)
+{
+	if (idleRigidCount == idleRigidLimit)
+	{
+		delete task;
+		return;
+	}
+	MeshClass *mesh = task->Detach();
+	task->Set_Next_Visible(idleRigidTasks);
+	idleRigidTasks = task;
+	++idleRigidCount;
+	// Reentrant release can reuse the node. Do not touch it afterwards.
+	mesh->Release_Ref();
+}
+
+void DX8TextureCategoryClass::Clear_Idle_Tasks()
+{
+	while (idleRigidTasks)
+	{
+		PolyRenderTaskClass *task = idleRigidTasks;
+		idleRigidTasks = task->Get_Next_Visible();
+		delete task;
+	}
+	idleRigidCount = 0;
+}
+#endif
 
 void DX8TextureCategoryClass::Add_Render_Task(DX8PolygonRendererClass * p_renderer,MeshClass * p_mesh)
 {
-	PolyRenderTaskClass * new_prt = new PolyRenderTaskClass(p_renderer,p_mesh);
+#ifdef RTS_HAS_MESH_TASK_PAGE
+	if (auto *pending = container->pendingSkins) {
+		if (pending->closing) return;
+		std::unique_ptr<PolyRenderTaskClass> task(new PolyRenderTaskClass(p_renderer, p_mesh));
+		pending->Next().tasks.push_back({task.get(), p_mesh, p_renderer, this, skinRegistration});
+		pending->categories[pass].Add(this);
+		task->Set_Next_Visible(nextSkinTasks);
+		nextSkinTasks = task.release();
+		return;
+	}
+	// All linked nodes precede all page entries, even if allocation fails
+	// midway or a material or release callback prepends during traversal.
+	if (rts::render::MeshTaskPageEnabled()) {
+		if (!render_task_head && !renderingList && !clearingList && taskPage.Push(p_renderer, p_mesh)) {
+			++renderListEpoch;
+			container->Add_Visible_Texture_Category(this, pass, idleRigidLimit > 32);
+			return;
+		}
+		if (auto *stats = rts::render::MeshTaskPageCounts::Current()) ++stats->linked;
+	}
+#endif
+	PolyRenderTaskClass *new_prt;
+#ifdef _WIN64
+	if (idleRigidTasks)
+	{
+		new_prt = idleRigidTasks;
+		idleRigidTasks = new_prt->Get_Next_Visible();
+		--idleRigidCount;
+		new_prt->Bind(p_renderer, p_mesh);
+	}
+	else
+#endif
+		new_prt = new PolyRenderTaskClass(p_renderer,p_mesh);
 	new_prt->Set_Next_Visible(render_task_head);
 	render_task_head = new_prt;
+	++renderListEpoch;
 
+#ifdef _WIN64
+	container->Add_Visible_Texture_Category(this, pass, idleRigidLimit > 32);
+#else
 	container->Add_Visible_Texture_Category(this,pass);
+#endif
 }
 
 void DX8TextureCategoryClass::Add_Polygon_Renderer(DX8PolygonRendererClass* p_renderer,DX8PolygonRendererClass* add_after_this)
@@ -308,6 +941,9 @@ void DX8TextureCategoryClass::Add_Polygon_Renderer(DX8PolygonRendererClass* p_re
 
 void DX8TextureCategoryClass::Remove_Polygon_Renderer(DX8PolygonRendererClass* p_renderer)
 {
+#ifdef RTS_HAS_MESH_TASK_PAGE
+	if (skinRegistration) ++skinRegistration;
+#endif
 	PolygonRendererList.Remove(p_renderer);
 	p_renderer->Set_Texture_Category(nullptr);
 	if (PolygonRendererList.Peek_Head() == nullptr) {
@@ -332,6 +968,18 @@ void DX8FVFCategoryContainer::Remove_Texture_Category(DX8TextureCategoryClass* t
 
 void DX8FVFCategoryContainer::Add_Visible_Material_Pass(MaterialPassClass * pass,MeshClass * mesh)
 {
+#ifdef RTS_HAS_MESH_TASK_PAGE
+	if (pendingSkins) {
+		if (pendingSkins->closing) return;
+		std::unique_ptr<MatPassTaskClass> owned(new MatPassTaskClass(pass, mesh));
+		pendingSkins->Next().tasks.push_back({owned.get(), mesh, nullptr, nullptr, 0});
+		auto *task = owned.release();
+		if (pendingSkins->last) pendingSkins->last->Set_Next_Visible(task);
+		else pendingSkins->first = task;
+		pendingSkins->last = task;
+		return;
+	}
+#endif
 	MatPassTaskClass * new_mpr = new MatPassTaskClass(pass,mesh);
 
 	if (visible_matpass_head == nullptr) {
@@ -358,7 +1006,12 @@ void DX8FVFCategoryContainer::Render_Procedural_Material_Passes()
 
 		MeshClass * mesh = mpr->Peek_Mesh();
 
-		if (mesh->Get_Base_Vertex_Offset() == VERTEX_BUFFER_OVERFLOW)	//check if this mesh is valid
+		bool valid = true;
+#ifdef RTS_HAS_MESH_TASK_PAGE
+		if (pendingSkins && pendingSkins->previous)
+			valid = pendingSkins->previous->Accepts(mpr, mesh, nullptr, nullptr);
+#endif
+		if (valid && mesh->Get_Base_Vertex_Offset() == VERTEX_BUFFER_OVERFLOW)	//check if this mesh is valid
 		{	//skip this mesh so it gets rendered later after vertices are filled in.
 	        last_mpr = mpr;
 			mpr = mpr->Get_Next_Visible();
@@ -366,7 +1019,7 @@ void DX8FVFCategoryContainer::Render_Procedural_Material_Passes()
 			continue;
 		}
 
-		mpr->Peek_Mesh()->Render_Material_Pass(mpr->Peek_Material_Pass(),index_buffer);
+		if (valid) mesh->Render_Material_Pass(mpr->Peek_Material_Pass(),index_buffer);
 		MatPassTaskClass * next_mpr = mpr->Get_Next_Visible();
 
 		// remove from list, then delete
@@ -460,7 +1113,13 @@ void DX8TextureCategoryClass::Log(bool only_visible)
 			prtc = prtc->Get_Next_Visible();
 		}
 
-		if (prtc != nullptr) {
+		bool visible = prtc != nullptr;
+#ifdef RTS_HAS_MESH_TASK_PAGE
+		if (!visible) taskPage.VisitPending([&](const auto &task) {
+			if (task.Peek_Polygon_Renderer() == p_renderer) visible = true;
+		});
+#endif
+		if (visible) {
 			WWDEBUG_SAY(("+"));
 			p_renderer->Log();
 		} else {
@@ -858,7 +1517,9 @@ void DX8RigidFVFCategoryContainer::Log(bool only_visible)
 
 void DX8RigidFVFCategoryContainer::Render()
 {
-	if (!Anything_To_Render()) return;
+	if (!Anything_To_Render() || renderingCategories) return;
+	renderingCategories = true;
+	struct EndRender { bool &busy; ~EndRender() { busy = false; } } end{renderingCategories};
 	AnythingToRender=false;
 
 	rts::render::SetGameVertexBuffer(vertex_buffer);
@@ -869,6 +1530,18 @@ void DX8RigidFVFCategoryContainer::Render()
 		SNAPSHOT_SAY(("Pass: %d",p));
 		while (DX8TextureCategoryClass * tex = visible_texture_category_list[p].Remove_Head()) {
 			tex->Render();
+			if (AnythingToRender) {
+				// A callback submitted more work. Visit the current list once,
+				// in order. Further prepends remain registered for the next
+				// flush, even when a callback keeps requeuing its own category.
+				TextureCategoryListIterator pending(&visible_texture_category_list[p]);
+				while (!pending.Is_Done()) {
+					auto *category = pending.Peek_Obj();
+					pending.Remove_Current_Object();
+					if (category->Anything_To_Render()) category->Render();
+				}
+				break;
+			}
 		}
 	}
 
@@ -1370,6 +2043,9 @@ DX8SkinFVFCategoryContainer::DX8SkinFVFCategoryContainer(bool sorting)
 
 DX8SkinFVFCategoryContainer::~DX8SkinFVFCategoryContainer()
 {
+#ifdef RTS_HAS_MESH_TASK_PAGE
+	if (rts::performance::UseNativeDefaults()) Cancel_Skin_Submission();
+#endif
 }
 
 // ----------------------------------------------------------------------------
@@ -1403,6 +2079,9 @@ void DX8SkinFVFCategoryContainer::Log(bool only_visible)
 
 void DX8SkinFVFCategoryContainer::Render()
 {
+#ifdef RTS_HAS_MESH_TASK_PAGE
+	if (pendingSkins) return;
+#endif
 	rts::frame_timing::Scope skinTiming(rts::frame_timing::RendererSkinRender);
 	SNAPSHOT_SAY(("DX8SkinFVFCategoryContainer::Render()"));
 	if (!Anything_To_Render()) {
@@ -1411,6 +2090,35 @@ void DX8SkinFVFCategoryContainer::Render()
 	}
 	AnythingToRender=false;
 
+#ifdef RTS_HAS_MESH_TASK_PAGE
+	std::optional<PendingSkinSubmission> pending;
+	if (rts::performance::UseNativeDefaults()) pendingSkins = &pending.emplace();
+	struct Finish {
+		DX8SkinFVFCategoryContainer *owner;
+		~Finish() { if (owner->pendingSkins) owner->Finish_Skin_Submission(); }
+	} finish{this};
+	if (pendingSkins && deferredSkins) {
+		pendingSkins->previous = deferredSkins;
+		// Only now may an old callback submission join the current chain.
+		// Failures never change somebody else's intrusive link or offset.
+		for (auto it = deferredSkins->skins.rbegin(); it != deferredSkins->skins.rend(); ++it) {
+			auto *mesh = it->mesh;
+			if (!deferredSkins->Matches(*it)) continue;
+			if (mesh->Peek_Next_Visible_Skin() || mesh == VisibleSkinTail) {
+				for (auto *live = VisibleSkinHead; live; live = live->Peek_Next_Visible_Skin())
+					if (live == mesh) { it->admitted = true; break; }
+				continue;
+			}
+			mesh->Add_Ref();
+			if (VisibleSkinTail) VisibleSkinTail->Set_Next_Visible_Skin(mesh);
+			else VisibleSkinHead = mesh;
+			VisibleSkinTail = mesh;
+			VisibleVertexCount += static_cast<unsigned>(it->links.size());
+			it->joinedAsDeferred = it->admitted = true;
+		}
+	}
+	if (pendingSkins && !VisibleVertexCount) return;
+#endif
 	rts::render::SetGameVertexBuffer(static_cast<const VertexBufferClass *>(nullptr));	// Free up the reference to the current vertex buffer
 														// (in case it is the dynamic, which may have to be resized)
 
@@ -1432,21 +2140,125 @@ void DX8SkinFVFCategoryContainer::Render()
 
 	MeshClass * mesh = VisibleSkinHead;
 	MeshClass * remainingMesh = VisibleSkinHead;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	// Only an offset-zero dynamic lock selects DISCARD. NO_OVERWRITE may
+	// retain earlier bytes in an unused suffix, so keep its seeded lock.
+	const bool overwriteDiscard = !sorting && !dynamic_buffer_failed &&
+		vb.Get_Vertex_Buffer_Offset() == 0 && vb.Get_Vertex_Count() == maxVertexCount &&
+		vb.Get_Vertex_Stride() == sizeof(VertexFormatXYZNDUV2);
+	static const bool batchSkins = [] {
+		const char *value = rts::performance::Option("RTS_NATIVE_SKIN_BATCH");
+		return value && value[0] == '1' && !value[1];
+	}();
+	static const bool directSkins = [] {
+		const char *value = rts::performance::Option("RTS_SKIN_POSE");
+		return value && value[0] == '1' && !value[1];
+	}();
+#endif
 	while (!dynamic_buffer_failed && renderedVertexCount < VisibleVertexCount)
 	{	mesh = remainingMesh;
-		{	DynamicVBAccessClass::WriteLockClass l(&vb);
+#ifdef RTS_HAS_MESH_TASK_PAGE
+		const unsigned beforePage = renderedVertexCount;
+#endif
+		{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+			DynamicVBAccessClass::WriteLockClass l(&vb, overwriteDiscard);
+#else
+			DynamicVBAccessClass::WriteLockClass l(&vb);
+#endif
 			VertexFormatXYZNDUV2 * dest_verts = l.Get_Formatted_Vertex_Array();
 			if (!l.Is_Locked() || dest_verts == nullptr) {
 				dynamic_buffer_failed = true;
 				break;
 			}
+#ifdef RTS_HAS_MESH_PROFILE
+			// One interval per locked page, including validation, deformation,
+			// packing and batch completion, never one timer per mesh or vertex.
+			rts::mesh_profile::Scope packTiming(rts::mesh_profile::Packing);
+#endif
 			unsigned vertex_offset=0;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+			// The direct destination is private to this scope. All jobs finish
+			// and the logical zero tail is restored before Commit, even on unwind.
+			// The owner declines overlaps, gaps and unavailable upload pages.
+			auto *direct = directSkins && !sorting && vb.Get_Vertex_Count() == maxVertexCount ?
+				l.Try_Begin_Skin_Page() : nullptr;
+			if (direct) dest_verts = direct;
+			rts::render::SkinDiscardTail tail(dest_verts, (overwriteDiscard || direct) ? maxVertexCount : 0,
+				vertex_offset);
+			const unsigned left = VisibleVertexCount - renderedVertexCount;
+			rts::render::NativeSkinBatch batch(batchSkins && !sorting &&
+				vb.Get_Vertex_Count() == maxVertexCount && vb.Get_Vertex_Stride() == sizeof(*dest_verts),
+				dest_verts, left < maxVertexCount ? left : maxVertexCount);
+#if defined(RTS_HAS_SKIN_STREAM)
+			auto *stream = !sorting && vb.Get_Vertex_Count() == maxVertexCount &&
+				vb.Get_Vertex_Stride() == sizeof(*dest_verts) ? rts::render::NativeSkinStream::Current() : nullptr;
+			if (stream) stream->BeginPage();
+#ifdef RTS_HAS_SKIN_PAGE_PROFILE
+			rts::mesh_profile::SkinPage profile(direct != nullptr);
+#ifdef RTS_HAS_SKIN_SPANS
+			if (profile.row && profile.trace->eligibility) {
+				auto &a = profile.row->admission;
+				a.sorted = sorting;
+				a.deferred = !pendingSkins || pendingSkins->previous;
+				a.split = VisibleVertexCount > maxVertexCount;
+				a.procedural = visible_matpass_head != nullptr;
+				for (unsigned pass = 1; pass < passes; ++pass)
+					if (!visible_texture_category_list[pass].Is_Empty()) a.extraPass = true;
+				a.specialState = DX8TextureCategoryClass::m_gForceMultiply ||
+					DX8RendererDebugger::Is_Enabled() || WW3D::Is_Snapshot_Activated();
+			}
+#endif
+#endif
+#if defined(RTS_SKIN_AHEAD_IMPL)
+			auto *ahead = !sorting && vb.Get_Vertex_Count() == maxVertexCount &&
+				vb.Get_Vertex_Stride() == sizeof(*dest_verts) ? rts::render::NativeSkinAhead::Current() : nullptr;
+#ifdef RTS_HAS_SKIN_SPANS
+			using Span = rts::render::SkinSpanProbe;
+			rts::mesh_profile::SkinSpanPage spans(direct != nullptr, pendingSkins && !pendingSkins->previous,
+				ahead || profile.row, stream);
+#endif
+#endif
+#endif
+#endif
 			remainingMesh = nullptr;
 
 			while (mesh != nullptr) {
 
 				MeshModelClass * mmc = mesh->Peek_Model();
+#ifdef RTS_HAS_MESH_TASK_PAGE
+				const HTreeClass *checkedTree = nullptr;
+				if (pendingSkins && pendingSkins->previous) {
+					auto *b = pendingSkins->previous->Find(mesh);
+					if (b && (b->joinedAsDeferred || b->admitted)) {
+						if (b->admitted && !pendingSkins->previous->Matches(*b))
+							b->admitted = false;
+						if (b->admitted) {
+							checkedTree = b->tree;
+						} else if (b->joinedAsDeferred) {
+							// An earlier page may have rejected this binding during
+							// draw. Retire only this span, once, as it leaves the list.
+							if (!remainingMesh) VisibleVertexCount -= static_cast<unsigned>(b->links.size());
+							mesh = mesh->Peek_Next_Visible_Skin();
+							continue;
+						}
+						// A shared fresh span still uses its live binding below.
+					}
+				}
+				// Fresh and retained submissions both need a live hierarchy.
+				if (pendingSkins && (!mmc || !mesh->Get_Container() || !mmc->Get_Flag(MeshModelClass::SKIN))) {
+					dynamic_buffer_failed = true;
+					break;
+				}
+#endif
 				int mesh_vertex_count=mmc->Get_Vertex_Count();
+#ifdef RTS_HAS_MESH_TASK_PAGE
+				if (pendingSkins && (mesh_vertex_count <= 0 || unsigned(mesh_vertex_count) >
+						VisibleVertexCount - renderedVertexCount)) {
+					dynamic_buffer_failed = true;
+					break;
+				}
+#endif
 				//'Generals' mod to deal with cases where not all meshes fit in VB.
 				if (vertex_offset+mesh_vertex_count > maxVertexCount || remainingMesh)
 				{	//flag mesh so we know it didn't fit in the vertex buffer
@@ -1456,6 +2268,43 @@ void DX8SkinFVFCategoryContainer::Render()
 					mesh = mesh->Peek_Next_Visible_Skin();	//skip rendering this mesh
 					continue;
 				}
+#if defined(RTS_HAS_SKIN_STREAM)
+				const unsigned short *checkedStreamLinks = nullptr;
+#ifdef RTS_HAS_SKIN_SPANS
+				if (spans.sample) spans.Begin(mesh, mesh_vertex_count, _TempVertexBuffer.Length() >= mesh_vertex_count &&
+					_TempNormalBuffer.Length() >= mesh_vertex_count);
+#endif
+#endif
+#ifdef RTS_HAS_MESH_TASK_PAGE
+				if (pendingSkins && !checkedTree) {
+					auto *parent = mesh->Get_Container();
+					checkedTree = parent->Get_HTree();
+					if (!checkedTree || mesh->Get_Container() != parent || mesh->Peek_Model() != mmc ||
+						mmc->Get_Vertex_Count() != mesh_vertex_count) {
+						dynamic_buffer_failed = true;
+						break;
+					}
+					const auto *links = Skin_Links(mmc);
+					if (!rts::render::ValidSkinLinks(links, mesh_vertex_count, checkedTree->Num_Pivots())) {
+						dynamic_buffer_failed = true;
+						break;
+					}
+#if defined(RTS_HAS_SKIN_STREAM)
+					// For an exact mesh Get_Num_Polys is just a model read.
+					// Keep the second scan for deferred work, custom getters
+					// and any scratch growth that can call the allocator.
+					if (!pendingSkins->previous && mesh->Is_Attached_Plain_Mesh() &&
+						_TempVertexBuffer.Length() >= mesh_vertex_count && _TempNormalBuffer.Length() >= mesh_vertex_count)
+						checkedStreamLinks = links;
+#if defined(RTS_SKIN_AHEAD_IMPL)
+					// Only a fresh retained chain may be inspected ahead. This
+					// changes no admission checks or reads on the actual visit.
+					if (checkedStreamLinks && stream && stream->HasWindow())
+						stream->WarmFollowing<HLodClass>(mesh, VisibleSkinTail);
+#endif
+#endif
+				}
+#endif
 
 
 		// If this assert hits, a skinned mesh has probably been added to the scene more than once.
@@ -1474,12 +2323,93 @@ void DX8SkinFVFCategoryContainer::Render()
 
 				VertexFormatXYZNDUV2* verts=dest_verts+vertex_offset;
 
+				bool packed = false;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+				using SkinCache = rts::render::NativeSkinReuse<>;
+				SkinCache::Decision reuse = SkinCache::Bypass;
+				rts::render::SkinInputs inputs = {nullptr, nullptr, nullptr, uv0, uv1, diffuse};
+				unsigned long long pose = 0;
+#endif
 				{
 					rts::frame_timing::Scope skinDeformationTiming(rts::frame_timing::RendererSkinDeformation);
-					mesh->Get_Deformed_Vertices(loc,norm);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+					// Keep the parallel deformation path and its ownership unchanged.
+					if (mesh_vertex_count > 0 && mesh_vertex_count < 1024) {
+						const HTreeClass *tree =
+#ifdef RTS_HAS_MESH_TASK_PAGE
+							checkedTree ? checkedTree :
+#endif
+							mesh->Get_Container()->Get_HTree();
+						pose = tree ? tree->Skin_Pose_Id() : 0;
+						if (tree && mmc->Peek_Skin_Inputs(inputs.Positions, inputs.Normals, inputs.Links)) {
+							reuse = skinReuse.Probe(mesh, pose, mesh_vertex_count, inputs, verts);
+#if defined(RTS_HAS_SKIN_STREAM)
+							if (stream) stream->Observe(reuse);
+#ifdef RTS_HAS_SKIN_PAGE_PROFILE
+							if (profile.row && profile.trace->eligibility) {
+								if (reuse == SkinCache::Restored) profile.row->admission.restored += mesh_vertex_count;
+								if (reuse == SkinCache::Capture) profile.row->admission.reuseCapture += mesh_vertex_count;
+							}
+#endif
+#ifdef RTS_HAS_SKIN_SPANS
+							if (spans.mesh.page) {
+								if (reuse != SkinCache::Bypass) spans.mesh.Reject(Span::Reuse);
+								else if (!pose || !checkedStreamLinks || checkedStreamLinks != inputs.Links)
+									spans.mesh.Reject(Span::Inputs);
+							}
+#endif
+#endif
+							// Fused writing is measured wholly in the deformation
+							// scope. Only the separate staging path needs packing.
+							// Cache captures must be complete before Store. Only a
+							// bypass has no further consumer until this page commits.
+							packed = reuse == SkinCache::Restored ||
+								(batchSkins && reuse == SkinCache::Bypass &&
+									batch.Queue(*tree, inputs, mesh_vertex_count, vertex_offset)) ||
+#if defined(RTS_SKIN_AHEAD_IMPL)
+								(ahead && ahead->Copy(*tree, pose, inputs, mesh_vertex_count, verts)) ||
+#endif
+#if defined(RTS_HAS_SKIN_STREAM)
+								(stream && [&] {
+#ifdef RTS_HAS_SKIN_SPANS
+									if (spans.mesh.page)
+										return stream->TryPackLive(*tree, inputs, mesh_vertex_count, verts,
+											checkedStreamLinks, &spans.mesh);
+#endif
+#ifdef RTS_HAS_SKIN_PAGE_PROFILE
+									if (profile.row) {
+										const auto before = _mm_getcsr();
+										const auto start = profile.Clock();
+										if (!stream->TryPackLive(*tree, inputs, mesh_vertex_count, verts,
+											checkedStreamLinks)) return false;
+										profile.Observe(mesh, *tree, inputs, mesh_vertex_count, verts, before, start,
+											reuse == SkinCache::Bypass && checkedStreamLinks &&
+											(!profile.trace->eligibility || checkedStreamLinks == inputs.Links));
+										return true;
+									}
+#endif
+									return stream->TryPackLive(*tree, inputs, mesh_vertex_count, verts, checkedStreamLinks);
+								}()) ||
+#endif
+								rts::render::TryPackSerialSkin(*tree, inputs, mesh_vertex_count, verts);
+						}
+					}
+#endif
+#ifdef RTS_HAS_SKIN_SPANS
+					// A configured batch can decline small pages. Count the actual
+					// writer selected for this mesh, including queue acceptance.
+					if (spans.mesh.page) spans.mesh.Reject(packed ? Span::OtherWriter : Span::Inputs);
+#endif
+					if (!packed) {
+#ifdef RTS_HAS_MESH_TASK_PAGE
+						if (checkedTree) mmc->get_deformed_vertices(loc, norm, checkedTree);
+						else
+#endif
+						mesh->Get_Deformed_Vertices(loc,norm);
+					}
 				}
 
-				{
+				if (!packed) {
 					rts::frame_timing::Scope skinPackingTiming(rts::frame_timing::RendererSkinPacking);
 					for (int v=0;v<mesh_vertex_count;++v) {
 						verts[v].x=(*loc)[0];
@@ -1516,23 +2446,61 @@ void DX8SkinFVFCategoryContainer::Render()
 						loc++;
 						norm++;
 					}
-
 				}
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+				if (reuse == SkinCache::Capture) {
+					rts::frame_timing::Scope cachePackingTiming(rts::frame_timing::RendererSkinPacking);
+					skinReuse.Store(mesh, pose, mesh_vertex_count, inputs, verts);
+				}
+#endif
 				mesh->Set_Base_Vertex_Offset(vertex_offset);
 				vertex_offset+=mesh_vertex_count;
 				renderedVertexCount += mesh_vertex_count;
 
 				mesh = mesh->Peek_Next_Visible_Skin();
 			}
+#ifdef RTS_HAS_MESH_TASK_PAGE
+			if (dynamic_buffer_failed) break;
+#endif
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+			if (batchSkins) {
+				rts::frame_timing::Scope batchTiming(rts::frame_timing::RendererSkinDeformation);
+				batch.Finish();
+			}
+#endif
 			{
+#ifdef RTS_HAS_MESH_PROFILE
+				packTiming.Finish();
+				rts::mesh_profile::Scope commitTiming(rts::mesh_profile::Commit);
+#endif
 				rts::frame_timing::Scope skinCommitTiming(rts::frame_timing::RendererSkinCommit);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+				tail.Finish();
+#endif
 				if (!l.Commit()) {
 					dynamic_buffer_failed = true;
 					break;
 				}
+#ifdef RTS_HAS_SKIN_PAGE_PROFILE
+				if (profile.row) profile.row->vertices = vertex_offset;
+#ifdef RTS_HAS_SKIN_SPANS
+				if (spans.sample) spans.committed = spans.sample->accounted == vertex_offset && vertex_offset;
+#endif
+#endif
 			}
 		}
 
+#ifdef RTS_HAS_MESH_TASK_PAGE
+		if (pendingSkins) {
+			// A single oversized mesh or a changed count cannot advance
+			// this VB. Never replay earlier ranges against a reused page.
+			if (renderedVertexCount == beforePage) {
+				dynamic_buffer_failed = true;
+				break;
+			}
+			Release_Skins_Until(remainingMesh);
+		}
+#endif
 		SNAPSHOT_SAY(("Set vb: %x ib: %x",&vb.FVF_Info(),index_buffer));
 
 		if (!rts::render::SetGameVertexBuffer(vb)) {
@@ -1543,6 +2511,9 @@ void DX8SkinFVFCategoryContainer::Render()
 
 		//Flush the meshes which fit in the vertex buffer, applying all texture variations
 		{
+#ifdef RTS_HAS_MESH_PROFILE
+			rts::mesh_profile::Scope categoryTiming(rts::mesh_profile::Categories);
+#endif
 			rts::frame_timing::Scope skinDrawCategoriesTiming(rts::frame_timing::RendererSkinDrawCategories);
 			for (unsigned pass=0;pass<passes;++pass) {
 				SNAPSHOT_SAY(("Pass: %d",pass));
@@ -1558,6 +2529,9 @@ void DX8SkinFVFCategoryContainer::Render()
 		}
 	}
 
+#ifdef RTS_HAS_MESH_TASK_PAGE
+	if (pendingSkins) return; // Finish drains failed work and publishes callback submissions.
+#endif
 	//remove all the rendered data from queues
 	for (unsigned pass=0;pass<passes;++pass) {
 		while (DX8TextureCategoryClass * tex = visible_texture_category_list[pass].Remove_Head()) {
@@ -1582,6 +2556,91 @@ bool DX8SkinFVFCategoryContainer::Check_If_Mesh_Fits(MeshModelClass* mmc)
 	return false;
 }
 
+#ifdef RTS_HAS_MESH_TASK_PAGE
+bool DX8SkinFVFCategoryContainer::Registered_Skin(MeshModelClass *model, const void *polygon, const void *category) const
+{
+	auto *first = model->PolygonRendererList.Peek_Head();
+	if (!first || !first->Get_Texture_Category() || first->Get_Texture_Category()->Get_Container() != this)
+		return false;
+	if (!polygon) return true;
+	DX8PolygonRendererListIterator live(&model->PolygonRendererList);
+	while (!live.Is_Done()) {
+		auto *renderer = live.Peek_Obj();
+		if (renderer == polygon)
+			return renderer->Get_Texture_Category() == category && renderer->Get_Mesh_Model_Class() == model;
+		live.Next();
+	}
+	return false;
+}
+
+const unsigned short *DX8SkinFVFCategoryContainer::Skin_Links(MeshModelClass *model)
+{
+	const int count = model->Get_Vertex_Count();
+	if (count <= 0 || count > 65535 || !model->VertexBoneLink || model->VertexBoneLink->Get_Count() < count)
+		return nullptr;
+	return model->VertexBoneLink->Get_Array();
+}
+
+void DX8SkinFVFCategoryContainer::Release_Skins_Until(MeshClass *remaining)
+{
+	// The intrusive queue owns one reference until the current range
+	// is prepared. Unlink before any draw can drop the last task ref.
+	while (VisibleSkinHead != remaining) {
+		MeshClass *mesh = VisibleSkinHead;
+		VisibleSkinHead = mesh->Peek_Next_Visible_Skin();
+		if (!VisibleSkinHead) VisibleSkinTail = nullptr;
+		mesh->Set_Next_Visible_Skin(nullptr);
+		mesh->Release_Ref();
+	}
+}
+
+void DX8SkinFVFCategoryContainer::Finish_Skin_Submission()
+{
+	// A failed allocation, lock, commit or bind invalidates every undrawn
+	// range. Retire both kinds of tasks before making new work visible.
+	Release_Skins_Until(nullptr);
+	VisibleVertexCount = 0;
+	for (unsigned pass = 0; pass < passes; ++pass) {
+		while (auto *category = visible_texture_category_list[pass].Remove_Head())
+			if (category->Anything_To_Render()) category->Clear_Render_List();
+	}
+	while (visible_matpass_head) {
+		auto *task = visible_matpass_head;
+		visible_matpass_head = task->Get_Next_Visible();
+		delete task;
+	}
+
+	auto &next = *pendingSkins;
+	next.previous = nullptr;
+	delete deferredSkins;
+	deferredSkins = nullptr;
+	visible_matpass_head = next.first;
+	visible_matpass_tail = next.last;
+	AnythingToRender = next.first != nullptr;
+	for (unsigned pass = 0; pass < passes; ++pass) {
+		while (auto *category = next.categories[pass].Remove_Head()) {
+			// Both category order and polygon order are already LIFO.
+			category->render_task_head = category->nextSkinTasks;
+			category->nextSkinTasks = nullptr;
+			++category->renderListEpoch;
+			visible_texture_category_list[pass].Add_Tail(category);
+			AnythingToRender = true;
+		}
+	}
+	deferredSkins = next.next.release();
+	if (deferredSkins) deferredSkins->owner = this;
+	pendingSkins = nullptr;
+}
+
+void DX8SkinFVFCategoryContainer::Cancel_Skin_Submission()
+{
+	PendingSkinSubmission cancel;
+	cancel.closing = true;
+	pendingSkins = &cancel;
+	Finish_Skin_Submission();
+}
+#endif
+
 void DX8SkinFVFCategoryContainer::clearVisibleSkinList()
 {
 	while (VisibleSkinHead != nullptr)
@@ -1597,6 +2656,15 @@ void DX8SkinFVFCategoryContainer::clearVisibleSkinList()
 
 void DX8SkinFVFCategoryContainer::Add_Visible_Skin(MeshClass * mesh)
 {
+#ifdef RTS_HAS_MESH_TASK_PAGE
+	if (pendingSkins) {
+		if (pendingSkins->closing) return;
+		// A callback can submit the very same mesh that still belongs to
+		// the active chain. Wait for validation at the next flush.
+		pendingSkins->Next().Capture(mesh);
+		return;
+	}
+#endif
 	if (mesh->Peek_Next_Visible_Skin() != nullptr || mesh == VisibleSkinTail)
 	{
 		DEBUG_CRASH(("Mesh %s is already a visible skin, and we tried to add it again... please notify Mark W or Steven J immediately!",mesh->Get_Name()));
@@ -1604,9 +2672,30 @@ void DX8SkinFVFCategoryContainer::Add_Visible_Skin(MeshClass * mesh)
 	}
 	if (VisibleSkinHead == nullptr)
 		VisibleSkinTail = mesh;
+#ifdef RTS_HAS_MESH_TASK_PAGE
+	if (rts::performance::UseNativeDefaults()) mesh->Add_Ref();
+#endif
 	mesh->Set_Next_Visible_Skin(VisibleSkinHead);
 	VisibleSkinHead = mesh;
 	VisibleVertexCount += mesh->Peek_Model()->Get_Vertex_Count();
+#if defined(RTS_SKIN_AHEAD_IMPL)
+	// Snapshot only published exact meshes. No validation, lazy generation
+	// or virtual calls here: the live consumer still runs all of them.
+	auto *ahead = !sorting ? rts::render::NativeSkinAhead::Current() : nullptr;
+	if (!ahead || !mesh->Is_Attached_Plain_Mesh()) return;
+	auto *parent = mesh->Get_Container();
+	if (!parent || typeid(*parent) != typeid(HLodClass)) return;
+	const auto *tree = static_cast<HLodClass *>(parent)->Animatable3DObjClass::Get_HTree();
+	const auto pose = tree ? tree->Skin_Pose_Id() : 0;
+	if (!pose) return;
+	auto *model = mesh->Peek_Model();
+	rts::render::SkinInputs inputs = {};
+	if (!model->Peek_Skin_Inputs(inputs.Positions, inputs.Normals, inputs.Links)) return;
+	inputs.UV0 = model->Get_UV_Array_By_Index(0);
+	inputs.UV1 = model->Get_UV_Array_By_Index(1);
+	inputs.Diffuse = model->Get_Color_Array(0, false);
+	ahead->Gather(*tree, pose, inputs, model->Get_Vertex_Count());
+#endif
 }
 
 
@@ -1614,6 +2703,10 @@ void DX8SkinFVFCategoryContainer::Add_Visible_Skin(MeshClass * mesh)
 
 void DX8SkinFVFCategoryContainer::Reset()
 {
+#ifdef RTS_HAS_MESH_TASK_PAGE
+	if (rts::performance::UseNativeDefaults()) Cancel_Skin_Submission();
+	else
+#endif
 	clearVisibleSkinList();
 
 	for (unsigned pass=0;pass<passes;++pass) {
@@ -1847,6 +2940,16 @@ unsigned DX8TextureCategoryClass::Add_Mesh(
 
 void DX8TextureCategoryClass::Render()
 {
+	// A nested render must not replay this draw or replace its material.
+	if (renderingList || clearingList) return;
+	renderingList = true;
+	struct EndRender { bool &busy; ~EndRender() { busy = false; } } end{renderingList};
+#if defined(RTS_HAS_MESH_PROFILE) && defined(RTS_HAS_MESH_TASK_PAGE)
+	rts::mesh_schedule::Category schedule;
+#endif
+#ifdef RTS_HAS_MESH_PROFILE
+	rts::mesh_profile::Scope setupTiming(rts::mesh_profile::Setup);
+#endif
 	// A category/pass is an encounter-order boundary, before its material or
 	// mapper callbacks can mutate the logical state used by a saved prefix.
 	if (rts::render::FlushGameRigidDraws() != rts::render::RENDER_RESULT_OK)
@@ -1854,6 +2957,36 @@ void DX8TextureCategoryClass::Render()
 		Clear_Render_List();
 		return;
 	}
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	const bool directLeaves = rts::render::MeshTemplatesEnabled();
+	const bool meshLanes = rts::render::MeshLanesEnabled();
+	const bool meshStream = rts::render::MeshStreamEnabled();
+	const bool meshVisit = rts::render::MeshVisitEnabled();
+#if !defined(_M_ARM64EC) && !defined(RTS_DEBUG) && !defined(WWDEBUG)
+#ifdef RTS_HAS_TREAD_MATERIAL
+	static const bool treadStream = rts::render::GameMapperStream::TreadStreamEnabled();
+	static const bool treadMaterial = treadStream || rts::performance::IsOne(std::getenv("RTS_TREAD_MATERIAL"));
+	std::optional<rts::render::LegacyVertexMaterialState> treadBase;
+#else
+	constexpr bool treadStream = false;
+#endif
+	static const bool treadWorld = rts::performance::IsOne(std::getenv("RTS_TREAD_WORLD")) ||
+		(treadStream && rts::performance::IsOne(rts::performance::Option("RTS_TREAD_WORLD")));
+#endif
+	const bool rigidLanes = rts::render::RigidLanesEnabled();
+	const bool categoryStream = rigidLanes && directLeaves && rts::render::CategoryStreamEnabled();
+	const bool materialStream = categoryStream && rts::render::MaterialStreamEnabled();
+	const bool categoryRanges = materialStream && rts::render::CategoryRangesEnabled();
+	std::optional<rts::render::GameRigidMeshScope> rigidRun;
+	// Cover the first task (including singletons) during category setup.
+	// Material callbacks can change the list, so fetch its head again below.
+	if (render_task_head)
+		render_task_head->Peek_Mesh()->Prefetch_Native_Lighting();
+#ifdef RTS_HAS_MESH_TASK_PAGE
+	else if (auto *first = taskPage.Head())
+		first->Peek_Mesh()->Prefetch_Native_Lighting();
+#endif
+#endif
 	#ifdef WWDEBUG
 	if (!WW3D::Expose_Prelit()) {
 	#endif
@@ -1897,29 +3030,401 @@ void DX8TextureCategoryClass::Render()
 	}
 
 
-	bool renderTasksRemaining=false;
+#ifdef RTS_HAS_MESH_PROFILE
+	setupTiming.Finish();
+#endif
+	listCleared = false;
+	const unsigned int listEpoch = renderListEpoch;
+#if defined(RTS_HAS_MESH_PROFILE) && defined(RTS_HAS_MESH_TASK_PAGE)
+	if (schedule.probe) {
+		auto &sample = *schedule.probe->row;
+		if (container && container->pendingSkins) ++sample.skins;
+		if (render_task_head) ++sample.linked;
+	}
+#endif
 
-	PolyRenderTaskClass * prt = render_task_head;
-	PolyRenderTaskClass * last_prt = nullptr;
+	// Light/world commands and mesh release can change user data. Always
+	// read it at the original call site, including both override queries.
+	const auto userData = [&](MeshClass *mesh) {
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		if (directLeaves && mesh->Is_Attached_Plain_Mesh())
+			return mesh->MeshClass::Get_User_Data();
+#endif
+		return mesh->Get_User_Data();
+	};
+	const auto rigidModel = [](MeshModelClass *model) {
+		return model->Get_Pass_Count() == 1 &&
+			!model->Get_Flag(MeshModelClass::SKIN) &&
+			!model->Get_Flag(MeshModelClass::ALIGNED) &&
+			!model->Get_Flag(MeshModelClass::ORIENTED) &&
+			!model->Get_Flag(MeshGeometryClass::SORT);
+	};
+	const auto plainOverrides = [&](MeshClass *mesh) {
+		return mesh->Get_ObjectScale() == 1.0f && mesh->Get_Alpha_Override() == 1.0f &&
+			userData(mesh) == nullptr;
+	};
 
+	// Both queues use the same live material, state and callback path. The
+	// linked prefix also handles the entire category when paging is off.
+	struct Links {
+		DX8TextureCategoryClass &Owner;
+		using Task = PolyRenderTaskClass;
+		using Held = std::unique_ptr<Task>;
+		Task *Head() const { return Owner.render_task_head; }
+		Task *Next(Task *task) const { return task->Get_Next_Visible(); }
+		Held Take(Task *task, Task *last, Task *next)
+		{
+			if (last) last->Set_Next_Visible(next);
+			else Owner.render_task_head = next;
+			return Held(task);
+		}
+		void Restore(Held &active, Task *, Task *&last, Task *next)
+		{
+			if (!last && Head() != next) {
+				last = Head();
+				while (Next(last) != next) last = Next(last);
+			}
+			if (last) last->Set_Next_Visible(active.release());
+			else Owner.render_task_head = active.release();
+		}
+#ifdef _WIN64
+		bool HasRoom() const { return Owner.idleRigidCount < Owner.idleRigidLimit; }
+		void Retire(Held &active, bool recycle)
+		{
+			if (recycle) Owner.Retire_Rigid_Task(active.release());
+			else active.reset();
+		}
+#endif
+	} links{*this};
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	bool skippedSkin = false;
+#endif
+	const auto renderQueue = [&](auto &queue) {
+	auto *prt = queue.Head();
+	decltype(prt) last_prt = nullptr;
+#ifdef RTS_HAS_MESH_TASK_PAGE
+	std::optional<rts::render::GameRigidMeshScope> skinRun;
+	const bool skinSubmit = !std::is_same_v<decltype(queue), Links &> && container &&
+		container->pendingSkins && meshVisit && directLeaves && meshStream && rts::render::SkinSubmitEnabled();
+#endif
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	if (directLeaves && prt && queue.Next(prt))
+		queue.Next(prt)->Peek_Mesh()->Prefetch_Native_Lighting();
+#endif
 	while (prt) {
+		bool lightsApplied = false;
+#ifdef RTS_HAS_MESH_TASK_PAGE
+		bool skinFlushed = false;
+#endif
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		using LaneResult = rts::render::GameRigidMeshScope::LaneResult;
+		std::optional<LaneResult> resume;
+		// Only keepRun below can bring a pin to this point. The preceding
+		// append and non-final release made no calls out, so the category,
+		// material and shader checks still hold. Do not cross a skin page.
+		if (categoryStream && rigidRun && !skippedSkin && queue.HasRoom() &&
+			!m_gForceMultiply && pass == 0 && !WW3D::Is_Snapshot_Activated()) {
+#ifdef RTS_HAS_MESH_PROFILE
+			rts::mesh_profile::Scope continuationTiming(rts::mesh_profile::Continuation);
+#endif
+			// Only reuse within this uninterrupted continuation. Even the
+			// first leaf is checked afresh, since the previous task could
+			// have called virtual getters before joining the rigid lane.
+			MeshModelClass *lastModel = nullptr;
+			// A vehicle can alternate several polygons in this category.
+			// Remember only the rigid-model and non-strip range checks, for
+			// exactly this uninterrupted run. A decline ends the run before
+			// any service, virtual call or potentially final release.
+			struct RangeSlot {
+				MeshModelClass *model;
+				DX8PolygonRendererClass *polygon;
+				decltype(std::declval<DX8PolygonRendererClass &>().Get_Rigid_Range()) range;
+			};
+			RangeSlot ranges[8];
+			unsigned occupied = 0;
+			rts::render::GameRigidMeshScope::CategoryRun run;
+			run.category = this;
+#ifdef RTS_HAS_MESH_TASK_PAGE
+			// A first continuation can establish the view. At least one
+			// subsequent task is needed to write through it.
+			const bool writer = !std::is_same_v<decltype(queue), Links &> &&
+				queue.Next(prt) && rts::render::RigidRunWriterEnabled();
+			if constexpr (!std::is_same_v<decltype(queue), Links &>)
+				run.page = queue.StartRigidPage(writer) || writer;
+#endif
+			auto *materialStats = materialStream ? rts::render::MaterialStreamCounts::Current() : nullptr;
+#ifdef RTS_HAS_MESH_TASK_PAGE
+			auto *planStats = materialStats ? rts::render::MeshTaskPageCounts::Current() : nullptr;
+#endif
+			const auto append = [&](auto *task, [[maybe_unused]] auto writeRun) {
+					MeshClass *leaf = task->Peek_Mesh();
+					if (!rts::render::MeshLaneHierarchyReady(leaf) || leaf->Num_Refs() <= 1) return false;
+					auto *model = leaf->Peek_Model();
+					const bool sameModel = materialStream && model == lastModel;
+					DX8PolygonRendererClass *polygon = task->Peek_Polygon_Renderer();
+					const bool samePolygon = materialStream && polygon == run.geometry;
+					const unsigned slot = rts::render::CategoryRangeSlot(polygon);
+					const bool hit = categoryRanges && !samePolygon && (occupied & (1u << slot)) &&
+						ranges[slot].polygon == polygon && ranges[slot].model == model;
+					if ((!sameModel && !hit && !rigidModel(model)) || leaf->Get_ObjectScale() != 1.0f ||
+						leaf->Get_Alpha_Override() != 1.0f || leaf->MeshClass::Get_User_Data()) return false;
+					const unsigned base = leaf->Get_Base_Vertex_Offset();
+					if (base == VERTEX_BUFFER_OVERFLOW || static_cast<int>(base) < 0) return false;
+					// Only index fields survive a prior visit. The live model,
+					// overrides and base were checked above, even on a plan hit.
+					if (!samePolygon) {
+						decltype(polygon->Get_Rigid_Range()) range;
+						if (hit) range = ranges[slot].range;
+						else {
+#ifdef RTS_HAS_MESH_TASK_PAGE
+							rts::render::CategoryPlanSlot *plan = nullptr;
+							if constexpr (!std::is_same_v<decltype(queue), Links &>)
+								if (materialStream) plan = queue.PlanFor(task);
+							if (plan) {
+								bool reused;
+								if (!plan->Resolve(*polygon, range, reused)) return false;
+								if (planStats) {
+									++planStats->planReads;
+									planStats->planHits += reused;
+								}
+							} else
+#endif
+							{
+								if (polygon->Is_Strip()) return false;
+								range = polygon->Get_Rigid_Range();
+							}
+						}
+						if (categoryRanges && !hit) {
+							ranges[slot] = {model, polygon, range};
+							occupied |= 1u << slot;
+						}
+						run.geometry = polygon;
+						run.startIndex = range.startIndex;
+						run.triangles = range.triangles;
+						run.minVertex = range.minVertex;
+						run.vertices = range.vertices;
+					}
+#ifdef RTS_HAS_MESH_TASK_PAGE
+					if (run.page) {
+						if constexpr (!std::is_same_v<decltype(queue), Links &>) {
+							if constexpr (decltype(writeRun)::value) queue.WarmRigidPage(task);
+							else queue.WarmRigidPage();
+						}
+					} else
+#endif
+					if (auto *next = queue.Next(task))
+						if (auto *ahead = queue.Next(next))
+							ahead->Peek_Mesh()->Prefetch_Native_Lighting();
+					auto *lights = leaf->Get_Lighting_Environment();
+					bool identity;
+					// MeshLaneHierarchyReady proved the clean, plain-parent case.
+					// All reads since then are direct and cannot dirty the parent.
+					const Matrix3D &world = leaf->Get_Transform_No_Validity_Check(identity);
+					Matrix3D unit;
+					if (identity) unit.Make_Identity();
+					run.baseVertex = base;
+					if (materialStats) {
+						++materialStats->candidates;
+						if (sameModel) ++materialStats->sameModel;
+						if (samePolygon) ++materialStats->samePolygon;
+						if (hit) ++materialStats->rangeHits;
+					}
+					LaneResult result;
+#ifdef RTS_HAS_MESH_TASK_PAGE
+					if constexpr (decltype(writeRun)::value)
+						result = rigidRun->TryRunDraw(lights, identity ? unit : world, lightsApplied, run);
+					else
+#endif
+						result = rigidRun->TryCategoryDraw(lights, identity ? unit : world, lightsApplied, run);
+					if (result == LaneResult::Appended) {
+						if (materialStream) lastModel = model;
+						lightsApplied = false;
+						return true;
+					}
+					resume = result;
+					return false;
+				};
+			const auto consume = [&] {
+				const auto ordinary = [&](auto *task) { return append(task, std::false_type{}); };
+				if constexpr (std::is_same_v<decltype(queue), Links &>)
+					return rts::render::ConsumeCategoryRun(render_task_head,
+						idleRigidTasks, idleRigidCount, idleRigidLimit, ordinary);
+				else {
+#ifdef RTS_HAS_MESH_TASK_PAGE
+					if (writer)
+						return queue.ConsumeRun([&](auto *task) { return append(task, std::true_type{}); });
+#endif
+					return queue.Consume(ordinary);
+				}
+			};
+#if defined(RTS_HAS_MESH_PROFILE) && defined(RTS_HAS_MESH_TASK_PAGE)
+			const auto measure = schedule.probe && !std::is_same_v<decltype(queue), Links &>;
+			const auto begin = measure ? schedule.probe->clock() : 0;
+#endif
+			const unsigned retired = consume();
+#if defined(RTS_HAS_MESH_PROFILE) && defined(RTS_HAS_MESH_TASK_PAGE)
+			if constexpr (!std::is_same_v<decltype(queue), Links &>) {
+				if (measure) schedule.Run(begin, prt, retired, queue.Head() != nullptr,
+					resume.has_value(), resume == LaneResult::World);
+			}
+#endif
+#ifdef RTS_HAS_MESH_TASK_PAGE
+			if (run.page) {
+				const unsigned direct = run.FinishPage(*rigidRun);
+				if (auto *stats = rts::render::MeshTaskPageCounts::Current()) {
+					stats->direct += direct;
+					if (writer) {
+						++stats->writerRuns;
+						stats->writerAppended += retired;
+						stats->writerDirect += direct;
+					}
+				}
+			}
+#endif
+			if (auto *stats = rts::render::CategoryStreamCounts::Current()) {
+				++stats->runs;
+				stats->appended += retired;
+				if (resume == LaneResult::World) ++stats->worlds;
+				else if (resume == LaneResult::Declined) {
+					++stats->declined;
+					if (lightsApplied) ++stats->lightsOnly;
+				}
+			}
+			prt = queue.Head();
+			if (!prt) {
+				rigidRun.reset();
+				break;
+			}
+		}
+#endif
+
+		// Only pending work belongs to the queue. Keep this task's mesh
+		// reference alive through virtual getters, device service and draw.
+		auto *next_prt = queue.Next(prt);
+		auto active = queue.Take(prt, last_prt, next_prt);
 
 		/*
 		** Dig out the parameters for this render task
 		*/
 		DX8PolygonRendererClass * renderer = prt->Peek_Polygon_Renderer();
 		MeshClass * mesh = prt->Peek_Mesh();
+		const auto currentTask = [&] {
+#ifdef RTS_HAS_MESH_TASK_PAGE
+			if (container->pendingSkins && container->pendingSkins->previous)
+				return container->pendingSkins->previous->Accepts(prt, mesh, renderer, this);
+#endif
+			return true;
+		};
+		if (!currentTask()) {
+#ifdef RTS_HAS_MESH_TASK_PAGE
+			skinRun.reset();
+#endif
+			active.reset();
+			if (renderListEpoch != listEpoch) break;
+			prt = next_prt;
+			continue;
+		}
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		// The tasks hold strong mesh references. Warm only embedded storage
+		// and do not carry a future task across any callback. Prime the first
+		// pair after material setup, then look two tasks ahead on long runs.
+		if (!resume && next_prt && renderListEpoch == listEpoch) {
+			auto *next = next_prt;
+			if (directLeaves) next = queue.Next(next);
+			if (next) next->Peek_Mesh()->Prefetch_Native_Lighting();
+		}
+		// Never carry a pin into a virtual user-data query or a snapshot.
+		if (rigidRun && (!mesh->Is_Attached_Plain_Mesh() || WW3D::Is_Snapshot_Activated()))
+			rigidRun.reset();
+#endif
+#ifdef RTS_HAS_MESH_TASK_PAGE
+		// Only the page owns a detachable slot. Take it before a draw can
+		// service completions, clear the list or prepend another task.
+		if (skinSubmit) {
+			using Result = rts::render::GameRigidMeshScope::SkinResult;
+			const auto trySkin = [&] {
+				// If a nested submission throws, release the pin before the
+				// detached task's destructor can call back into the owner.
+				struct ReleasePin {
+					std::optional<rts::render::GameRigidMeshScope> &run;
+					bool keep = false;
+					~ReleasePin() { if (!keep) run.reset(); }
+				} release{skinRun};
+				if (rigidRun || resume || skippedSkin || pass || m_gForceMultiply ||
+					!container->pendingSkins || container->pendingSkins->closing || container->pendingSkins->previous ||
+					WW3D::Is_Snapshot_Activated() || DX8RendererDebugger::Is_Enabled() ||
+					!rts::render::MeshLaneHierarchyReady(mesh) || mesh->Num_Refs() <= 1)
+					return Result::Bypass;
+				auto *model = mesh->Peek_Model();
+				const unsigned base = mesh->Get_Base_Vertex_Offset();
+				if (!model || !model->Get_Flag(MeshModelClass::SKIN) ||
+					model->Get_Flag(MeshModelClass::ALIGNED) || model->Get_Flag(MeshModelClass::ORIENTED) ||
+					model->Get_Flag(MeshGeometryClass::SORT) || base == VERTEX_BUFFER_OVERFLOW ||
+					static_cast<int>(base) < 0) return Result::Bypass;
+				// Probe overrides before the barrier without raising any FP
+				// exceptions on values the ordinary path has yet to inspect.
+				const auto unit = [](float value) {
+					unsigned bits;
+					std::memcpy(&bits, &value, sizeof(bits));
+					return bits == 0x3f800000U;
+				};
+				if (!unit(mesh->Get_ObjectScale()) || !unit(mesh->Get_Alpha_Override()) ||
+					mesh->MeshClass::Get_User_Data()) return Result::Bypass;
+
+				auto *stats = rts::render::MeshTaskPageCounts::Current();
+				if (stats) ++(skinRun ? stats->skinContinued : stats->skinStarts);
+				if (!skinRun) skinRun.emplace();
+				auto result = skinRun->PrepareSkin(mesh->Get_Lighting_Environment(), lightsApplied);
+				if (result == Result::World) {
+					// Only now read the polygon. A declined barrier or poll could
+					// still replace the model before the ordinary draw.
+					if (renderer->Is_Strip()) {
+						skinRun.reset();
+						renderer->Render(base);
+						result = Result::Submitted;
+					} else {
+						const auto range = renderer->Get_Rigid_Range();
+						result = skinRun->SubmitSkin(base, range.startIndex, range.triangles,
+							range.minVertex, range.vertices);
+					}
+				}
+				if (stats) {
+					if (result == Result::Written) ++stats->skinWritten;
+					else if (result == Result::Submitted) ++stats->skinSubmitted;
+					else if (result == Result::Flushed) ++stats->skinFlushed;
+					else ++stats->skinBypass;
+				}
+				if (result != Result::Bypass) {
+					if (auto *visits = rts::render::MeshVisitCounts::Current()) {
+						++visits->skin;
+						if (result != Result::Flushed) ++visits->published;
+						else if (lightsApplied) ++visits->lightOnly;
+					}
+				}
+				release.keep = result == Result::Written && next_prt;
+				return result;
+			};
+			const auto result = trySkin();
+			if (result == Result::Submitted || result == Result::Written) {
+				// Submitted may have serviced callbacks. Re-read the live scale
+				// and retire only the separately held reference after a clear.
+				if (mesh->Get_ObjectScale() != 1.0f) {
+					skinRun.reset();
+					rts::render::SetGameRenderState(rts::render::GAME_RENDER_STATE_NORMALIZE_NORMALS, 0);
+				}
+				queue.Retire(active, true);
+				if (renderListEpoch != listEpoch) break;
+				prt = next_prt;
+				continue;
+			}
+			skinFlushed = result == Result::Flushed;
+		}
+#endif
 		// The first native lane accepts only ordinary rigid, single-pass opaque
 		// material with no mapper or title override. Final eligibility is checked
 		// again against the complete resolved draw/state, after existing setup.
-		const bool rigidTask = !m_gForceMultiply && pass == 0 &&
-			mesh->Peek_Model()->Get_Pass_Count() == 1 &&
-			!mesh->Peek_Model()->Get_Flag(MeshModelClass::SKIN) &&
-			!mesh->Peek_Model()->Get_Flag(MeshModelClass::ALIGNED) &&
-			!mesh->Peek_Model()->Get_Flag(MeshModelClass::ORIENTED) &&
-			!mesh->Peek_Model()->Get_Flag(MeshGeometryClass::SORT) &&
-			mesh->Get_ObjectScale() == 1.0f && mesh->Get_Alpha_Override() == 1.0f &&
-			mesh->Get_User_Data() == nullptr && vmaterial != nullptr &&
+		const bool rigidTask = !m_gForceMultiply && pass == 0 && rigidModel(mesh->Peek_Model()) &&
+			plainOverrides(mesh) && vmaterial != nullptr &&
 			vmaterial->Peek_Mapper(0) == nullptr &&
 			vmaterial->Peek_Mapper(1) == nullptr &&
 			theShader.Get_Alpha_Test() == ShaderClass::ALPHATEST_DISABLE &&
@@ -1930,23 +3435,53 @@ void DX8TextureCategoryClass::Render()
 			&& !WW3D::Expose_Prelit()
 			#endif
 			;
+		bool failed = false;
 		if (!rigidTask || mesh->Get_Base_Vertex_Offset() == VERTEX_BUFFER_OVERFLOW)
 		{
-			if (rts::render::FlushGameRigidDraws() != rts::render::RENDER_RESULT_OK)
-			{
-				Clear_Render_List();
-				return;
-			}
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+			rigidRun.reset();
+#endif
+#ifdef RTS_HAS_MESH_TASK_PAGE
+			if (!skinFlushed)
+#endif
+				failed = rts::render::FlushGameRigidDraws() != rts::render::RENDER_RESULT_OK;
 		}
 
-		if (mesh->Get_Base_Vertex_Offset() == VERTEX_BUFFER_OVERFLOW)	//check if this mesh is valid
-		{	//skip this mesh so it gets rendered later after vertices are filled in.
+		if (failed || mesh->Get_Base_Vertex_Offset() == VERTEX_BUFFER_OVERFLOW)
+		{
+			// Restore the original slot for a later skin page or an ordered
+			// failure drain. A clear invalidated both saved neighbors.
+			if (!listCleared) queue.Restore(active, prt, last_prt, next_prt);
+			if (failed) {
+				Clear_Render_List();
+				return false;
+			}
+			if (renderListEpoch != listEpoch) break;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+			skippedSkin = true;
+#endif
 			last_prt = prt;
-			prt = prt->Get_Next_Visible();
-			renderTasksRemaining = true;
+			prt = next_prt;
+			continue;
+		}
+		if (!currentTask()) {
+			active.reset();
+			if (renderListEpoch != listEpoch) break;
+			prt = next_prt;
 			continue;
 		}
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		// A diagnostic callback can change live properties too. Keep the
+		// original log calls and property reads throughout a snapshot.
+		const bool laneCandidate = (rigidLanes || meshLanes) && rigidTask && !WW3D::Is_Snapshot_Activated();
+		// An emptied task has no geometry or lighting state. A concrete
+		// skinned leaf may reuse that storage, never the rigid draw path.
+		const bool recycleTask = rigidTask || (meshStream && mesh->Is_Attached_Plain_Mesh() &&
+			mesh->Peek_Model() && mesh->Peek_Model()->Get_Flag(MeshModelClass::SKIN));
+#elif defined(_WIN64)
+		const bool recycleTask = rigidTask;
+#endif
 		SNAPSHOT_SAY(("mesh = %s",mesh->Get_Name()));
 
 		#ifdef WWDEBUG
@@ -2004,10 +3539,136 @@ void DX8TextureCategoryClass::Render()
 		** If the user is not installing LightEnvironmentClasses, we leave the lighting render
 		** states untouched.  This way they can set a couple global lights that affect the entire scene.
 		*/
-		LightEnvironmentClass * lenv = mesh->Get_Lighting_Environment();
+		auto *lenv = mesh->Get_Lighting_Environment();
+#ifdef _WIN64
+		std::optional<rts::render::GameRigidMeshScope> rigidMesh;
+#endif
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		// An ordinary rigid leaf on a clean root has no transform callback.
+		// A successful lane has not called out between the live task checks,
+		// lighting, and world publication. Draw can still service completions.
+		bool laneDrawn = false;
+		bool keepRun = false;
+		if (resume) {
+			// The prefix is published and this task unlinked. Only now may
+			// drawing service completions, clear the queue or prepend work.
+			// Declined may already have published lights. Never retry either.
+			laneDrawn = *resume == LaneResult::World;
+			if (laneDrawn) renderer->Render_Rigid(*rigidRun, mesh->Get_Base_Vertex_Offset(), this);
+			else rigidRun.reset();
+		} else if (laneCandidate && !renderer->Is_Strip() &&
+			static_cast<int>(mesh->Get_Base_Vertex_Offset()) >= 0 &&
+			rts::render::MeshLaneHierarchyReady(mesh)) {
+			bool identity;
+			const Matrix3D &current = mesh->Get_Transform_No_Validity_Check(identity);
+			Matrix3D unit;
+			if (identity) unit.Make_Identity();
+			if (rigidLanes) {
+				using Result = rts::render::GameRigidMeshScope::LaneResult;
+				if (!rigidRun) rigidRun.emplace();
+				const auto range = renderer->Get_Rigid_Range();
+				const unsigned int base = mesh->Get_Base_Vertex_Offset();
+				const auto result = rigidRun->TryLaneDraw(lenv, identity ? unit : current,
+					lightsApplied, renderer, this, base, range.startIndex, range.triangles,
+					range.minVertex, range.vertices);
+				if (result == Result::World)
+					renderer->Render_Rigid(*rigidRun, base, this);
+				laneDrawn = result != Result::Declined;
+				if (!laneDrawn) rigidRun.reset();
+#ifndef RTS_DEBUG
+				// Emission, completion service, debug reference accounting and
+				// final release can call out. Only a cached, non-final retire
+				// on the callback-free append path can share the pin.
+				keepRun = result == Result::Appended && queue.HasRoom() &&
+					mesh->Num_Refs() > 1 && next_prt;
+#endif
+			} else if (!rigidMesh.emplace().TryLane(lenv, identity ? unit : current, lightsApplied))
+				rigidMesh.reset();
+		} else rigidRun.reset();
+		if (laneDrawn || rigidMesh) {
+			if (rigidMesh) renderer->Render_Rigid(*rigidMesh, mesh->Get_Base_Vertex_Offset(), this);
+			if (mesh->Get_ObjectScale() != 1.0f)
+			{
+				keepRun = false;
+				rts::render::SetGameRenderState(rts::render::GAME_RENDER_STATE_NORMALIZE_NORMALS, 0);
+			}
+			if (!keepRun) rigidRun.reset();
+		} else
+#endif
+		{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		// Skin vertices are already in world space. Recheck the live leaf
+		// after the non-rigid flush, where completions can replace its model.
+		// Only skip Get_Transform when its validation cannot call out.
+#ifdef RTS_HAS_MESH_PROFILE
+		rts::mesh_profile::Scope worldTiming(rts::mesh_profile::OrdinaryWorld, !rigidTask);
+#endif
+		bool worldPublished = false;
+		if (meshVisit &&
+#ifdef RTS_HAS_MESH_TASK_PAGE
+			!skinFlushed &&
+#endif
+			!rigidTask && !m_gForceMultiply && mesh->Peek_Model() &&
+			mesh->Peek_Model()->Get_Flag(MeshModelClass::SKIN) &&
+			!mesh->Peek_Model()->Get_Flag(MeshModelClass::ALIGNED) &&
+			!mesh->Peek_Model()->Get_Flag(MeshModelClass::ORIENTED) &&
+			!mesh->Peek_Model()->Get_Flag(MeshGeometryClass::SORT) &&
+			mesh->Get_ObjectScale() == 1.0f && !DX8RendererDebugger::Is_Enabled() &&
+			!WW3D::Is_Snapshot_Activated() &&
+			#ifdef WWDEBUG
+			!WW3D::Expose_Prelit() &&
+			#endif
+			rts::render::MeshLaneHierarchyReady(mesh)) {
+			Matrix3D unit;
+			unit.Make_Identity();
+			// Release this pin before material callbacks or the ordinary draw.
+			// A declined world can still have published the light environment.
+			worldPublished = rts::render::GameRigidMeshScope().TryLane(lenv, unit, lightsApplied);
+			if (auto *stats = rts::render::MeshVisitCounts::Current()) {
+				++stats->skin;
+				if (worldPublished) ++stats->published;
+				else if (lightsApplied) ++stats->lightOnly;
+			}
+		}
+#if !defined(_M_ARM64EC) && !defined(RTS_DEBUG) && !defined(WWDEBUG)
+		// A tread's UV override rules out a rigid batch, but its world and
+		// lights can still use the ordinary clean-leaf proof. Do not query
+		// user data early or carry the pin into mapper or draw callbacks.
+		else if (treadWorld && meshVisit && !rigidTask && !lightsApplied &&
+#ifdef RTS_HAS_MESH_TASK_PAGE
+			!skinFlushed && !container->pendingSkins &&
+#endif
+			!m_gForceMultiply && pass == 0 && !DX8RendererDebugger::Is_Enabled() &&
+			!WW3D::Is_Snapshot_Activated() && rts::render::MeshLaneHierarchyReady(mesh) &&
+			mesh->Peek_Model() && rigidModel(mesh->Peek_Model())) {
+			// The scalar path reads scale only after publishing lights and
+			// world. Probe its bits without raising floating point exceptions.
+			const float scale = mesh->Get_ObjectScale();
+			unsigned bits;
+			std::memcpy(&bits, &scale, sizeof(bits));
+			if (bits == 0x3f800000U) {
+				bool identity;
+				const Matrix3D &current = mesh->Get_Transform_No_Validity_Check(identity);
+				Matrix3D unit;
+				if (identity) unit.Make_Identity();
+				worldPublished = rts::render::GameRigidMeshScope().TryLane(
+					lenv, identity ? unit : current, lightsApplied);
+#ifdef RTS_HAS_MESH_PROFILE
+				if (auto *row = worldTiming.Sampled()) {
+					++row->treadAttempts;
+					if (worldPublished) ++row->treadPublished;
+					else if (lightsApplied) ++row->treadLightsOnly;
+				}
+#endif
+			}
+		}
+#endif
+		if (!worldPublished)
+#endif
+		{
 		if (lenv != nullptr) {
 			SNAPSHOT_SAY(("LightEnvironment, lights: %d",lenv->Get_Light_Count()));
-			rts::render::SetGameLightEnvironment(lenv);
+			if (!lightsApplied) rts::render::SetGameLightEnvironment(lenv);
 		}
 		else {
 			SNAPSHOT_SAY(("No light environment"));
@@ -2016,8 +3677,8 @@ void DX8TextureCategoryClass::Render()
 		/*
 		** Support for ALIGNED and ORIENTED camera modes
 		*/
-		const Matrix3D* world_transform = &mesh->Get_Transform();
-		bool identity=mesh->Is_Transform_Identity();
+		bool identity;
+		const Matrix3D* world_transform = &mesh->Get_Transform(identity);
 		Matrix3D tmp_world;
 
 		if (mesh->Peek_Model()->Get_Flag(MeshModelClass::ALIGNED)) {
@@ -2055,12 +3716,24 @@ void DX8TextureCategoryClass::Render()
 
 		if (identity) {
 			SNAPSHOT_SAY(("Set_World_Identity"));
-			{ Matrix3D identity; identity.Make_Identity(); rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_WORLD, identity); };
+			tmp_world.Make_Identity();
+			world_transform = &tmp_world;
 		}
 		else {
 			SNAPSHOT_SAY(("Set_World_Transform"));
+		}
+#ifdef _WIN64
+		// Resolve lights and validate the hierarchy before pinning. No task
+		// pointer or render object is retained by the scope.
+		if (rigidTask && !renderer->Is_Strip())
+			rigidMesh.emplace(*world_transform);
+		else
+#endif
 			rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_WORLD, *world_transform);
 		}
+#ifdef RTS_HAS_MESH_PROFILE
+		worldTiming.Finish();
+#endif
 
 		if (mesh->Get_ObjectScale() != 1.0f)
 			rts::render::SetGameRenderState(
@@ -2070,15 +3743,19 @@ void DX8TextureCategoryClass::Render()
 		** Render mesh using either sorting or immediate pipeline
 		*/
 		//(gth) this if statement's contents are not tabbed to avoid perforce merge problems...
-		if (!DX8RendererDebugger::Is_Enabled() || !mesh->Is_Disabled_By_Debugger()) {
+		if (currentTask() && (!DX8RendererDebugger::Is_Enabled() || !mesh->Is_Disabled_By_Debugger())) {
 
 		if ((!!mesh->Peek_Model()->Get_Flag(MeshGeometryClass::SORT)) && WW3D::Is_Sorting_Enabled()) {
-			renderer->Render_Sorted(mesh->Get_Base_Vertex_Offset(),mesh->Get_Bounding_Sphere());
+			const auto &sphere = mesh->Get_Bounding_Sphere();
+			if (currentTask()) renderer->Render_Sorted(mesh->Get_Base_Vertex_Offset(),sphere);
 		} else {
 			//non-transparent mesh that will be rendered immediately.  Okay to adjust the shader/material
 			//if necessary
-			if (mesh->Get_Alpha_Override() != 1.0 || (mesh->Get_User_Data() && *(int *)mesh->Get_User_Data() == RenderObjClass::USER_DATA_MATERIAL_OVERRIDE))
+			if (mesh->Get_Alpha_Override() != 1.0 || (userData(mesh) && *(int *)userData(mesh) == RenderObjClass::USER_DATA_MATERIAL_OVERRIDE))
 			{	//mesh has material override of some kind
+#ifdef RTS_HAS_MESH_PROFILE
+				rts::mesh_profile::Scope overrideTiming(rts::mesh_profile::MaterialOverride);
+#endif
 				//adjust the opacity of this model
 				float oldOpacity=vmaterial->Get_Opacity();
 				Vector3 oldDiffuse;
@@ -2092,12 +3769,21 @@ void DX8TextureCategoryClass::Render()
 					oldMapper->Set_LastUsedSyncTime(WW3D::Get_Sync_Time());	//make sure zero time passes for the mapper.
 					oldMapper->Get_Current_UV_Offset(oldUVOffset);
 					oldMapper->Set_Current_UV_Offset(matOverride->customUVOffset);
+#ifdef RTS_HAS_MESH_PROFILE
+					if (auto *row = overrideTiming.Sampled()) ++row->mappedOverrides;
+#endif
 				}
 				else
 					oldMapper=nullptr;
 
+#ifdef RTS_HAS_TREAD_MATERIAL
+				bool tread = false;
+#endif
 				if (mesh->Get_Alpha_Override() != 1.0)
 				{
+#ifdef RTS_HAS_MESH_PROFILE
+					if (auto *row = overrideTiming.Sampled()) ++row->alphaOverrides;
+#endif
 					if (mesh->Is_Additive())
 					{	//additvie blended mesh can't switch to alpha or we will get a black outline.
 						//so adjust diffuse color instead.
@@ -2110,7 +3796,12 @@ void DX8TextureCategoryClass::Render()
 					rts::render::ApplyGameRenderStateChanges();
 					rts::render::SetGameRenderState(rts::render::GAME_RENDER_STATE_ALPHA_REFERENCE, static_cast<unsigned int>(static_cast<float>(0x60) * mesh->Get_Alpha_Override()));
 
-					renderer->Render(mesh->Get_Base_Vertex_Offset());
+					if (currentTask()) {
+#ifdef RTS_HAS_MESH_PROFILE
+						rts::mesh_profile::Scope drawTiming(rts::mesh_profile::OverrideDraw);
+#endif
+						renderer->Render(mesh->Get_Base_Vertex_Offset());
+					}
 
 					rts::render::SetGameRenderState(rts::render::GAME_RENDER_STATE_ALPHA_REFERENCE, 0x60);
 					vmaterial->Set_Opacity(oldOpacity);	//restore previous value
@@ -2119,23 +3810,70 @@ void DX8TextureCategoryClass::Render()
 				}
 				else
 				{
-					rts::render::SetGameMaterial(vmaterial);
-					renderer->Render(mesh->Get_Base_Vertex_Offset());
+#ifdef RTS_HAS_TREAD_MATERIAL
+					// Keep the original user-data reads and UV/sync patch above.
+					// A plain attached mesh has no virtual additive callback.
+					if (treadMaterial && oldMapper && !m_gForceMultiply && pass == 0 &&
+						mesh->Is_Attached_Plain_Mesh() && !mesh->MeshClass::Is_Additive() &&
+						mesh->Get_ObjectScale() == 1.0f && mesh->Peek_Model() && rigidModel(mesh->Peek_Model()) &&
+						theShader.Get_Alpha_Test() == ShaderClass::ALPHATEST_DISABLE &&
+						theShader.Get_Src_Blend_Func() == ShaderClass::SRCBLEND_ONE &&
+						theShader.Get_Dst_Blend_Func() == ShaderClass::DSTBLEND_ZERO &&
+						!DX8RendererDebugger::Is_Enabled() && !WW3D::Is_Snapshot_Activated())
+					{
+						if (!treadBase) treadBase.emplace();
+						tread = rts::render::SetGameTreadMaterial(vmaterial, *treadBase);
+						if (auto *row = overrideTiming.Sampled(); row && tread) ++row->treadBases;
+					}
+					else
+#endif
+						rts::render::SetGameMaterial(vmaterial);
+					if (currentTask()) {
+#ifdef RTS_HAS_MESH_PROFILE
+						rts::mesh_profile::Scope drawTiming(rts::mesh_profile::OverrideDraw);
+#endif
+						renderer->Render(mesh->Get_Base_Vertex_Offset());
+					}
 				}
 
 				if (oldMapper)	//did we override the uv offset?
 				{	oldMapper->Set_LastUsedSyncTime(oldUVOffsetSyncTime);
 					oldMapper->Set_Current_UV_Offset(oldUVOffset);
 				}
-				rts::render::SetGameMaterial(nullptr);	//force a reset of vertex material since we secretly changed opacity
-				rts::render::SetGameMaterial(vmaterial);	//restore previous material.
+#ifdef RTS_HAS_TREAD_MATERIAL
+				if (tread)
+				{
+					// The draw may have cleared the list. Do not inspect the mesh
+					// again. Each publication samples its own live material state.
+					const bool reset = rts::render::SetGameTreadMaterial(nullptr, *treadBase);
+					const bool restored = rts::render::SetGameTreadMaterial(vmaterial, *treadBase);
+					if (auto *row = overrideTiming.Sampled()) {
+						row->treadResets += reset;
+						row->treadRestores += restored;
+					}
+				}
+				else
+#endif
+				{
+					rts::render::SetGameMaterial(nullptr);	//force a reset of vertex material since we secretly changed opacity
+					rts::render::SetGameMaterial(vmaterial);	//restore previous material.
+				}
 			}
 		else
 		{
 			// Scope only the original ordinary callback, never repeat callbacks
 			// or inspect a future task to find a matching geometry.
-			rts::render::GameRigidDrawHintScope rigidScope(rigidTask, renderer, this);
-			renderer->Render(mesh->Get_Base_Vertex_Offset());
+#ifdef _WIN64
+			// Read the draw range after the world command has serviced any
+			// pending completions. Leave exceptional offsets on the old path.
+			if (rigidMesh && static_cast<int>(mesh->Get_Base_Vertex_Offset()) >= 0)
+				renderer->Render_Rigid(*rigidMesh, mesh->Get_Base_Vertex_Offset(), this);
+			else
+#endif
+			{
+				rts::render::GameRigidDrawHintScope rigidScope(rigidTask, renderer, this);
+				if (currentTask()) renderer->Render(mesh->Get_Base_Vertex_Offset());
+			}
 		}
 		}
 
@@ -2143,42 +3881,65 @@ void DX8TextureCategoryClass::Render()
 			rts::render::SetGameRenderState(
 				rts::render::GAME_RENDER_STATE_NORMALIZE_NORMALS, 0);
         }
-
-		/*
-		** Move to the next render task.  Note that the delete should be fast because prt's are pooled
-		*/
-		PolyRenderTaskClass * next_prt = prt->Get_Next_Visible();
-
-		// remove from list, then delete
-		if (last_prt == nullptr) {
-		   render_task_head = next_prt;
-		} else {
-		  last_prt->Set_Next_Visible(next_prt);
 		}
 
-		delete prt;
+#ifdef _WIN64
+		rigidMesh.reset(); // Release before task destruction can run callbacks.
+		queue.Retire(active, recycleTask);
+#else
+		active.reset();
+#endif
+		// A callback can prepend work, clear the tail or reuse the node.
+		if (renderListEpoch != listEpoch) break;
 		prt = next_prt;
 	}
+	WWASSERT(renderListEpoch != listEpoch || last_prt || !queue.Head());
+	return true;
+	};
+	if (render_task_head && !renderQueue(links)) return;
+#ifdef RTS_HAS_MESH_TASK_PAGE
+	if (renderListEpoch == listEpoch && taskPage.Any()) {
+		// Rejoin any skipped skin prefix before a final service callback
+		// or exceptional exit. A nested clear has already merged and drained.
+		struct MergePage {
+			decltype(DX8TextureCategoryClass::taskPage) &Page;
+			~MergePage() { Page.Merge(); }
+		} merge{taskPage};
+		if (!renderQueue(taskPage)) return;
+	}
+#endif
 
 	if (rts::render::FlushGameRigidDraws() != rts::render::RENDER_RESULT_OK)
 	{
 		Clear_Render_List();
 		return;
 	}
-	if (!renderTasksRemaining)
-	{
-		WWASSERT(!render_task_head);
-		Clear_Render_List();
-	}
+#if defined(RTS_HAS_MESH_PROFILE) && defined(RTS_HAS_MESH_TASK_PAGE)
+	if (schedule.probe) schedule.finished = renderListEpoch == listEpoch && !listCleared;
+#endif
 }
 
 void DX8TextureCategoryClass::Clear_Render_List()
 {
-	while (render_task_head != nullptr)
+	if (clearingList) return; // The outer drain already owns all remaining nodes.
+	clearingList = true;
+	struct EndClear { bool &busy; ~EndClear() { busy = false; } } end{clearingList};
+	listCleared = true;
+	++renderListEpoch;
+#ifdef RTS_HAS_MESH_TASK_PAGE
+	taskPage.Merge();
+#endif
+	while (Anything_To_Render())
 	{
-		PolyRenderTaskClass* next = render_task_head->Get_Next_Visible();
-		delete render_task_head;
-		render_task_head = next;
+#ifdef RTS_HAS_MESH_TASK_PAGE
+		if (!render_task_head) {
+			taskPage.ClearOne();
+			continue;
+		}
+#endif
+		PolyRenderTaskClass* task = render_task_head;
+		render_task_head = task->Get_Next_Visible();
+		delete task;
 	}
 }
 
@@ -2253,6 +4014,9 @@ static void Add_Rigid_Mesh_To_Container(FVFCategoryList* container_list,unsigned
 
 void DX8MeshRendererClass::Unregister_Mesh_Type(MeshModelClass* mmc)
 {
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	mmc->PolygonTemplate.Invalidate();
+#endif
 	while (DX8PolygonRendererClass* n=mmc->PolygonRendererList.Remove_Head()) {
 		delete n;
 	}
@@ -2394,7 +4158,15 @@ void DX8MeshRendererClass::Flush()
 
 	WWPROFILE("DX8MeshRenderer::Flush");
 	if (!camera) return;
+#ifdef RTS_HAS_MESH_PROFILE
+	rts::mesh_profile::Flush meshTiming;
+#endif
 	Log_Statistics_String(true);
+#if defined(RTS_SKIN_AHEAD_IMPL)
+	// The rigid pass remains on the owner. A late skin job keeps its
+	// private page until retirement and never holds up this flush.
+	rts::render::NativeSkinAhead::Flush skinAhead(rts::render::NativeSkinAhead::Current());
+#endif
 
 	/*
 	** Render the FVF categories.  Note that it is critical that skins be
@@ -2406,13 +4178,21 @@ void DX8MeshRendererClass::Flush()
 	** in solving this for skins)
 	*/
 	{
+#ifdef RTS_HAS_MESH_PROFILE
+		rts::mesh_profile::Scope rigidTiming(rts::mesh_profile::Rigid);
+#endif
 		rts::frame_timing::Scope rigidFVFRenderTiming(rts::frame_timing::RendererRigidFVFRender);
 		for (i=0;i<texture_category_container_lists_rigid.Count();++i) {
 			Render_FVF_Category_Container_List(*texture_category_container_lists_rigid[i]);
 		}
 	}
 
-	Render_FVF_Category_Container_List(*texture_category_container_list_skin);
+	{
+#ifdef RTS_HAS_MESH_PROFILE
+		rts::mesh_profile::Scope skinTiming(rts::mesh_profile::Skin);
+#endif
+		Render_FVF_Category_Container_List(*texture_category_container_list_skin);
+	}
 
 	{
 		rts::frame_timing::Scope decalRenderTiming(rts::frame_timing::RendererDecalRender);
@@ -2490,6 +4270,9 @@ static void Invalidate_FVF_Category_Container_List(FVFCategoryList& list)
 void DX8MeshRendererClass::Invalidate( bool shutdown)
 {
 	WWMEMLOG(MEM_RENDERER);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	skinReuse.Clear();
+#endif
 	_RegisteredMeshList.Reset_List();
 
 	for (int i=0;i<texture_category_container_lists_rigid.Count();++i) {

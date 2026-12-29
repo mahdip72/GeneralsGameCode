@@ -64,11 +64,21 @@
 #include "ww3d.h"
 
 #if defined(_WIN64)
+#include <cstdint>
 #include "Lib/ParallelSkinning.h"
 #include "Lib/PipelineExecutionPolicy.h"
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#include "NativeBonePilot.h"
+#include "NativePosePage.h"
+#if defined(RTS_HAS_POSE_WIDE)
+#include "NativePoseWide.h"
+#endif
+#endif
 
 namespace
 {
+constexpr int MinParallelPivots = 64;
+
 void Copy_Pose_Matrix(const Matrix3D &source, rts::SkinningMatrix &destination)
 {
 	for (int row = 0; row != 3; ++row)
@@ -81,8 +91,8 @@ bool HTreeClass::Try_Parallel_Update(const Matrix3D &root, HAnimClass *motion0,
 	float frame0, HAnimClass *motion1, float frame1, float blend, int mode)
 {
 	// Captured controls can affect descendants and stay entirely on the owner.
-	// The common small-skeleton path also retains the original allocation-free loop.
-	if (!rts::UseParallelPipelines() || NumPivots < 64 || NumPivots > 16384 ||
+	// Small trees bypass this snapshot path at the call site.
+	if (NumPivots > 16384 || !rts::UseParallelPipelines() ||
 		rts::JobSystem::instance().isWorkerThread() ||
 		!rts::JobSystem::instance().ensureStarted() ||
 		rts::JobSystem::instance().workerCount() < 2) return false;
@@ -183,6 +193,7 @@ bool HTreeClass::Try_Parallel_Update(const Matrix3D &root, HAnimClass *motion0,
 			rootSnapshot, &result[0], options))) return false;
 		// A hierarchy becomes visible only after every parent/child job is done.
 		// No snapshot or result can escape the animation frame that produced it.
+		Invalidate_Applied_Pose();
 		for (int index = 0; index != NumPivots; ++index)
 		{
 			for (int row = 0; row != 3; ++row)
@@ -493,6 +504,9 @@ bool HTreeClass::read_pivots(ChunkLoadClass & cload,bool pre30)
  *=============================================================================================*/
 void HTreeClass::Free()
 {
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	AppliedPose = rts::animation::AppliedTreePose();
+#endif
 	delete[] Pivot;
 	Pivot = nullptr;
 	NumPivots = 0;
@@ -665,7 +679,37 @@ bool HTreeClass::Simple_Evaluate_Pivot
 void HTreeClass::Base_Update(const Matrix3D & root)
 {
 #if defined(_WIN64)
-	if (Try_Parallel_Update(root, nullptr, 0, nullptr, 0, 0, 0)) return;
+	if (NumPivots >= MinParallelPivots && Try_Parallel_Update(root, nullptr, 0, nullptr, 0, 0, 0)) return;
+#endif
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	unsigned long long reuseBasis;
+	const auto changed = AppliedPose.PendingBase(root, Pivot[0].Transform, reuseBasis);
+#if !defined(_M_ARM64EC)
+	if (rts::animation::BaseWalkEnabled()) {
+		const auto lines = rts::animation::HintBaseWalk(Pivot, NumPivots, changed, [](std::uintptr_t line) {
+			_mm_prefetch(reinterpret_cast<const char *>(line), _MM_HINT_T0);
+		});
+		if (auto *stats = rts::animation::PoseLaneCounters::WorldTrace()) {
+			if (!changed) ++stats->BaseHits;
+			else if (changed != rts::animation::AppliedTreePose::All) ++stats->BaseSparse;
+			else ++stats->BaseFull;
+			stats->BaseWalks += lines != 0;
+			stats->BaseLines += lines;
+		}
+	}
+#endif
+	if (!changed) return;
+	AppliedPose.InvalidateResult();
+	if (changed != rts::animation::AppliedTreePose::All) {
+		rts::animation::ApplyRawPose<true>(Pivot, NumPivots, ScaleFactor, nullptr, 0, changed);
+		AppliedPose.Record(nullptr, 0, Pivot, NumPivots, changed);
+		return;
+	}
+	if (reuseBasis) {
+		rts::animation::ApplyTranslatedBase(Pivot, NumPivots, root, reuseBasis);
+		AppliedPose.Record(nullptr, 0, Pivot, NumPivots);
+		return;
+	}
 #endif
 	PivotClass *pivot;
 
@@ -677,11 +721,18 @@ void HTreeClass::Base_Update(const Matrix3D & root)
 		pivot = &Pivot[piv_idx];
 
 		assert(pivot->Parent != nullptr);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		rts::animation::MultiplyPose(pivot->Parent->Transform, pivot->BaseTransform, pivot->Transform);
+#else
 		Matrix3D::Multiply(pivot->Parent->Transform, pivot->BaseTransform, &(pivot->Transform));
+#endif
 		pivot->IsVisible = 1;
 
 		if (pivot->Is_Captured()) pivot->Capture_Update();
 	}
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	AppliedPose.Record(nullptr, 0, Pivot, NumPivots);
+#endif
 }
 
 /***********************************************************************************************
@@ -699,7 +750,19 @@ void HTreeClass::Base_Update(const Matrix3D & root)
 void HTreeClass::Anim_Update(const Matrix3D & root,HAnimClass * motion,float frame)
 {
 #if defined(_WIN64)
-	if (Try_Parallel_Update(root, motion, frame, nullptr, 0, 0, 1)) return;
+	if (NumPivots >= MinParallelPivots && Try_Parallel_Update(root, motion, frame, nullptr, 0, 0, 1)) return;
+#endif
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	HRawAnimClass *raw = motion->Class_ID() == HAnimClass::CLASSID_HRAWANIM ?
+		static_cast<HRawAnimClass *>(motion) : nullptr;
+	const auto changed = raw ? AppliedPose.Pending(&raw->Pose_Source(), frame, root, Pivot[0].Transform) :
+		rts::animation::AppliedTreePose::All;
+	if (!changed) return;
+#if !defined(_M_ARM64EC)
+	auto *page = rts::animation::PosePageWindow::ForPivots();
+	const auto previous = page ? AppliedPose.ResultId() : 0;
+#endif
+	AppliedPose.InvalidateResult();
 #endif
 	PivotClass *pivot;
 	Matrix3D mtx;
@@ -708,6 +771,62 @@ void HTreeClass::Anim_Update(const Matrix3D & root,HAnimClass * motion,float fra
 	Pivot[0].IsVisible = true;
 
 	int num_anim_pivots = motion->Get_Num_Pivots ();
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	if (raw) {
+		const int count = MIN(NumPivots, num_anim_pivots);
+		// Warm the live pivot array while the local keys are being sampled.
+		// Never touch a future object's data or walk sparse control updates.
+		if (count >= 5 && NumPivots < MinParallelPivots &&
+			(changed == rts::animation::AppliedTreePose::All ||
+			 changed == rts::animation::AppliedTreePose::AllChildren) &&
+			rts::animation::PackedPoseKeysEnabled()) {
+			// The last transform row can occupy a line between Transform
+			// and IsVisible. Hint each spanned line once, using addresses
+			// within this allocation even when the first pivot is unaligned.
+			constexpr std::uintptr_t line = 64;
+			const auto first = reinterpret_cast<std::uintptr_t>(&Pivot[1].Parent);
+			const auto last = reinterpret_cast<std::uintptr_t>(&Pivot[NumPivots - 1].IsVisible);
+			_mm_prefetch(reinterpret_cast<const char *>(first), _MM_HINT_T0);
+			for (auto address = (first | (line - 1)) + 1; address <= last; address += line)
+				_mm_prefetch(reinterpret_cast<const char *>(address), _MM_HINT_T0);
+		}
+#if !defined(_M_ARM64EC)
+		if (page) page->BeginSample();
+#endif
+#if defined(RTS_HAS_POSE_WIDE)
+		// Only the immediate dense tree consumer may borrow this scratch.
+		// No virtual call or reader separates sampling from world evaluation.
+		rts::animation::PoseScratch *scratch = nullptr;
+		if (count >= 9 && count <= 64 && rts::animation::PoseColumnsEnabled() &&
+			!page && !rts::animation::RawPoseReader::Active && !rts::animation::PoseWorldEnabled() &&
+			(changed == rts::animation::AppliedTreePose::All ||
+			 changed == rts::animation::AppliedTreePose::AllChildren)) {
+			static thread_local rts::animation::PoseScratch local;
+			scratch = &local;
+		}
+		const auto *samples = raw->Sample_Pose(count, frame, scratch);
+#else
+		const rts::animation::RawPoseSample *samples = raw->Sample_Pose(count, frame);
+#endif
+		if (samples) {
+			if (changed == rts::animation::AppliedTreePose::All ||
+				changed == rts::animation::AppliedTreePose::AllChildren) {
+#if !defined(_M_ARM64EC)
+				if (!page || !page->Apply(previous, AppliedPose.LayoutId(), Pivot[0].Transform, ScaleFactor,
+						Pivot, NumPivots, samples, count))
+#endif
+#if defined(RTS_HAS_POSE_WIDE)
+					rts::animation::ApplyPoseWorld(Pivot, NumPivots, ScaleFactor, samples, count, &raw->Pose_Source());
+#else
+					rts::animation::ApplyRawPose(Pivot, NumPivots, ScaleFactor, samples, count, changed, &raw->Pose_Source());
+#endif
+			} else
+				rts::animation::ApplyRawPose<true>(Pivot, NumPivots, ScaleFactor, samples, count, changed);
+			AppliedPose.Record(&raw->Pose_Source(), frame, Pivot, NumPivots, changed);
+			return;
+		}
+	}
+#endif
 
 	for (int piv_idx=1; piv_idx < NumPivots; piv_idx++) {
 		pivot = &Pivot[piv_idx];
@@ -759,8 +878,9 @@ void HTreeClass::Anim_Update_Without_Interpolation(const Matrix3D & root,HRawAni
 	}
 
 #if defined(_WIN64)
-	if (Try_Parallel_Update(root, motion, frame, nullptr, 0, 0, 2)) return;
+	if (NumPivots >= MinParallelPivots && Try_Parallel_Update(root, motion, frame, nullptr, 0, 0, 2)) return;
 #endif
+	Invalidate_Applied_Pose();
 	PivotClass *pivot,*endpivot,*lastAnimPivot;
 
 	Pivot[0].Transform = root;
@@ -858,8 +978,9 @@ void HTreeClass::Blend_Update
 )
 {
 #if defined(_WIN64)
-	if (Try_Parallel_Update(root, motion0, frame0, motion1, frame1, percentage, 3)) return;
+	if (NumPivots >= MinParallelPivots && Try_Parallel_Update(root, motion0, frame0, motion1, frame1, percentage, 3)) return;
 #endif
+	Invalidate_Applied_Pose();
 	PivotClass *pivot;
 	Matrix3D mtx;
 
@@ -928,6 +1049,7 @@ void HTreeClass::Combo_Update
 	HAnimComboClass *anim
 )
 {
+	Invalidate_Applied_Pose();
 	PivotClass *pivot;
 	Matrix3D mtx;
 
@@ -1136,6 +1258,7 @@ int HTreeClass::Get_Parent_Index(int boneidx) const
 void HTreeClass::Scale(float factor)
 {
 	if (factor == 1.0f) return;
+	Invalidate_Applied_Pose();
 
 	// Scale pivot translations
 	for (int i = 0; i < NumPivots; i++) {
@@ -1156,6 +1279,17 @@ void HTreeClass::Capture_Bone(int boneindex)
 {
 	assert(boneindex >= 0);
 	assert(boneindex < NumPivots);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(LAZY_CAP_MTX_ALLOC)
+#if !defined(_M_ARM64EC)
+	namespace pilot = rts::animation::bone_pilot;
+	if (!pilot::ShouldStore(pilot::Capture, !Pivot[boneindex].Is_Captured(),
+		AppliedPose, boneindex, pilot::Current())) return;
+#else
+	if (!Pivot[boneindex].Is_Captured()) AppliedPose.ControlChanged(boneindex);
+#endif
+#else
+	Invalidate_Applied_Pose();
+#endif
 #ifdef LAZY_CAP_MTX_ALLOC
 	if (Pivot[boneindex].CapTransformPtr == nullptr)
 	{
@@ -1171,6 +1305,11 @@ void HTreeClass::Release_Bone(int boneindex)
 {
 	assert(boneindex >= 0);
 	assert(boneindex < NumPivots);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(LAZY_CAP_MTX_ALLOC)
+	if (Pivot[boneindex].Is_Captured()) AppliedPose.ControlChanged(boneindex);
+#else
+	Invalidate_Applied_Pose();
+#endif
 #ifdef LAZY_CAP_MTX_ALLOC
 	delete Pivot[boneindex].CapTransformPtr;
 	Pivot[boneindex].CapTransformPtr = nullptr;
@@ -1192,6 +1331,18 @@ void HTreeClass::Control_Bone(int boneindex,const Matrix3D & relative_tm,bool wo
 	assert(boneindex < NumPivots);
 	assert(Pivot[boneindex].Is_Captured());
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(LAZY_CAP_MTX_ALLOC)
+#if !defined(_M_ARM64EC)
+	namespace pilot = rts::animation::bone_pilot;
+	if (!pilot::ShouldStore(pilot::Control, pilot::ControlChanged(Pivot[boneindex], relative_tm, world_space_translation),
+		AppliedPose, boneindex, pilot::Current())) return;
+#else
+	if (Pivot[boneindex].WorldSpaceTranslation != world_space_translation ||
+		memcmp(&Pivot[boneindex].CapTransform, &relative_tm, sizeof(relative_tm))) AppliedPose.ControlChanged(boneindex);
+#endif
+#else
+	Invalidate_Applied_Pose();
+#endif
 #ifdef LAZY_CAP_MTX_ALLOC
 	if (Pivot[boneindex].CapTransformPtr == nullptr)
 		return;

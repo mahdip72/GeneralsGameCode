@@ -55,5 +55,10 @@ public:
 	void discardCompletions(XAudio2PcmVoiceHandle handle) noexcept;
 
 private:
+#if defined(_WIN64)
+	friend class XAudio2AudioService::VoiceRetirements;
+	friend class XAudio2AudioService::SpatialUpdates;
+	friend bool XAudio2AudioService::tryStartSampleVoice(std::uint64_t, float, XAudio2PcmVoiceHandle &) noexcept;
+#endif
 	std::shared_ptr<XAudio2AudioOwnerState> m_state;
 };

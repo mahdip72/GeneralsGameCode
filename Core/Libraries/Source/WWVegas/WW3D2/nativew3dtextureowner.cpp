@@ -349,6 +349,12 @@ RenderResult NativeW3DTextureOwner::AcquireForSampling(
 	NativeW3DGpuContentLease *gpuLease) const
 {
 	NativeGameRenderOwnerScope ownerScope;
+	return AcquireForSamplingUnderPin(handle, gpuLease);
+}
+
+RenderResult NativeW3DTextureOwner::AcquireForSamplingUnderPin(
+	NativeW3DTextureHandle *handle, NativeW3DGpuContentLease *gpuLease) const
+{
 	if (handle == 0)
 	{
 		return RENDER_RESULT_INVALID_ARGUMENT;
@@ -372,15 +378,12 @@ RenderResult NativeW3DTextureOwner::AcquireForSampling(
 		return RENDER_RESULT_FAILED;
 	}
 
-	NativeW3DTextureDescription description;
-	const RenderResult validation = ValidateCandidate(resources, m_handle,
-		m_descriptor, &description);
-	if (validation != RENDER_RESULT_OK || description.authorityEpoch == 0)
-	{
-		return validation == RENDER_RESULT_OK ? RENDER_RESULT_FAILED :
-			validation;
-	}
-	if (description.authority == NATIVE_W3D_CONTENT_CPU)
+	NativeW3DContentAuthority authority;
+	const RenderResult validation = resources->QuerySamplingAuthority(m_handle,
+		m_descriptor, authority);
+	if (validation != RENDER_RESULT_OK)
+		return validation;
+	if (authority == NATIVE_W3D_CONTENT_CPU)
 	{
 		if (requestedLease.isValid())
 		{
@@ -389,7 +392,7 @@ RenderResult NativeW3DTextureOwner::AcquireForSampling(
 		*handle = m_handle;
 		return RENDER_RESULT_OK;
 	}
-	if (description.authority != NATIVE_W3D_CONTENT_GPU_RENDER_TARGET ||
+	if (authority != NATIVE_W3D_CONTENT_GPU_RENDER_TARGET ||
 		gpuLease == 0)
 	{
 		return RENDER_RESULT_FAILED;
@@ -421,7 +424,7 @@ RenderResult NativeW3DTextureOwner::AcquireSurface(unsigned int mipLevel,
 	}
 	NativeW3DTextureHandle texture = surface->isValid() ?
 		surface->texture : NativeW3DTextureHandle();
-	const RenderResult samplingResult = AcquireForSampling(&texture, gpuLease);
+	const RenderResult samplingResult = AcquireForSamplingUnderPin(&texture, gpuLease);
 	if (samplingResult != RENDER_RESULT_OK)
 	{
 		*surface = NativeW3DSurfaceHandle();
@@ -553,6 +556,16 @@ RenderResult NativeW3DTextureOwner::RefreshCpuContent(
 	return resources->RefreshTexture(m_handle, descriptor, subresources,
 		subresourceCount);
 }
+
+#if defined(_WIN64)
+bool NativeW3DTextureOwner::HasStableCpuContent() const
+{
+	NativeGameRenderOwnerScope ownerScope;
+	NativeW3DResources *resources = ActiveResources();
+	return resources && m_owned && m_publicationGeneration &&
+		resources->HasStableCpuTexture(m_handle, m_descriptor);
+}
+#endif
 
 RenderResult NativeW3DTextureOwner::DescribeContentStamp(
 	NativeW3DTextureContentStamp *stamp) const

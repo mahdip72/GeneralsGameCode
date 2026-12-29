@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <vector>
 #include <windows.h>
@@ -803,8 +804,190 @@ static int edgeParity()
     return 0;
 }
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+bool BaselineValidatePreparedHeightMapDynamicLightStructure(
+    const HeightMapDynamicLightSnapshot &, const HeightMapDynamicLightVertex *);
+
+static bool packedValidationParity()
+{
+    std::vector<HeightMapDynamicLightVertex> input(16), output(16);
+    std::vector<HeightMapDynamicLightSceneLight> lights;
+    HeightMapDynamicLightSnapshot snapshot;
+    setupSnapshot(&snapshot, input, lights, 2, 2);
+    const auto parity = [&]() {
+        return ValidatePreparedHeightMapDynamicLightStructure(snapshot, output.data()) ==
+            BaselineValidatePreparedHeightMapDynamicLightStructure(snapshot, output.data());
+    };
+    for (unsigned i = 0; i < 256; ++i)
+    {
+        // Flip every bit in the last position, alpha, mask, padding and normal.
+        unsigned char &byte = reinterpret_cast<unsigned char *>(&output.back())[i / 8];
+        byte ^= static_cast<unsigned char>(1u << (i % 8));
+        if (!parity()) return false;
+        byte ^= static_cast<unsigned char>(1u << (i % 8));
+    }
+    input.back().normalZ = output.back().normalZ = -100000000.0f;
+    if (!parity()) return false;
+    input.back().normalZ = output.back().normalZ = -100000008.0f;
+    if (!parity()) return false;
+    input.back().normalZ = output.back().normalZ = std::numeric_limits<float>::quiet_NaN();
+    if (!parity()) return false;
+    input.back().normalZ = output.back().normalZ = 0;
+    input.back().applyLighting = output.back().applyLighting = 2;
+    if (!parity()) return false;
+    memset(output.data(), 0xA5, snapshot.outputCapacityBytes);
+    if (PrepareHeightMapDynamicLightRows(snapshot, output.data(), 0, 2)) return false;
+    for (unsigned i = 0; i < snapshot.outputCapacityBytes; ++i)
+        if (reinterpret_cast<unsigned char *>(output.data())[i] != 0xA5) return false;
+    return true;
+}
+
+struct LightWindow
+{
+    int x, y, border;
+    unsigned char samples[35][35];
+    bool matches(const LightWindow &other) const
+    {
+        return x == other.x && y == other.y && border == other.border &&
+            !memcmp(samples, other.samples, sizeof(samples));
+    }
+};
+
+static bool effectiveLightProof()
+{
+    HeightMapDynamicLightPublication<LightWindow, 4> published = {};
+    LightWindow window = {};
+    HeightMapDynamicLightSources<4> sources = {};
+    HeightMapDynamicLightVertexBounds bounds = {0, 0, -3, 20, 20, 15};
+    sources.count = 3;
+    sources.area = {32, 64, 64, 96};
+    sources.lights[0] = pointLight(12, 20, 3, 50, 5);
+    sources.lights[1] = pointLight(1000, 0, 4, 60, 8);
+    sources.lights[2] = pointLight(0, 0, 0, 0, 0);
+    sources.lights[2].type = HEIGHTMAP_DYNAMIC_LIGHT_DIRECTIONAL;
+    sources.bounds[0] = {0,0,8,31, 16,8,31,28};
+    sources.bounds[1] = {90,0,120,2, 3,7,6,14};
+    sources.bounds[2] = {3,8,6,9, 31,31,31,31};
+    published.remember(41, 4, window, sources);
+    const auto matches = [&](unsigned version, unsigned control) {
+        HeightMapDynamicLightTile footprint;
+        footprint.build(window, sources);
+        return footprint.equivalent(published, version, control, window, sources, bounds);
+    };
+    sources.lights[1].positionX = -200;
+    sources.bounds[1].prevMaxX = 8; // Already covered by the first light.
+    if (!matches(41, 4) || matches(42, 4) || matches(41, 5)) return false;
+    sources.bounds[1].prevMaxX = 9;
+    if (matches(41, 4)) return false;
+    sources = published.sources;
+    sources.lights[1].positionX = 20;
+    if (matches(41, 4)) return false;
+    sources = published.sources;
+    sources.lights[2].directionX = -0.0f;
+    if (matches(41, 4)) return false;
+    sources = published.sources;
+    sources.lights[0] = published.sources.lights[2];
+    sources.lights[2] = published.sources.lights[0];
+    if (matches(41, 4)) return false;
+    sources = published.sources;
+    sources.area.y0++;
+    if (matches(41, 4)) return false;
+    sources = published.sources;
+    window.samples[34][32]++;
+    if (matches(41, 4)) return false;
+    window = published.window;
+    published.generation = 0;
+    return !matches(41, 4) && !matches(0, 4);
+}
+
+static bool tileInputParity()
+{
+    struct Vertex { float x, y, z; unsigned diffuse; float uv[4]; };
+    std::vector<Vertex> data(4096);
+    for (unsigned i = 0; i < data.size(); ++i)
+    {
+        data[i].x = float(i % 128) * 1.125f;
+        data[i].y = float(i / 128) * 2.0f;
+        data[i].z = float(i % 9) - 3.0f;
+        data[i].diffuse = nextRandom();
+    }
+    data[0].x = -0.0f;
+    const auto normal = [](int dx, int dy) {
+        const float k = 1.0f / std::sqrt(float(dx * dx + dy * dy + 400));
+        return HeightMapDynamicLightTile::Normal{-dx*k, -dy*k, 20*k};
+    };
+    for (int iteration = 0; iteration < 128; ++iteration)
+    {
+        LightWindow window = {5, 0, 10};
+        for (auto &row : window.samples)
+            for (auto &sample : row) sample = static_cast<unsigned char>(nextRandom());
+        HeightMapDynamicLightSources<4> sources = {};
+        sources.count = 4;
+        for (unsigned i = 0; i < sources.count; ++i)
+        {
+            int x = int(nextRandom() % 50) - 16, y = int(nextRandom() % 50) - 16;
+            sources.bounds[i] = {x, y, x+13, y+8, y, x, y+3, x+5};
+            sources.lights[i] = pointLight(i*45.0f, y*2.0f, 3, 60, 10);
+        }
+        if (!iteration) sources.bounds[0] = {-20,-20,90,90,-20,-20,90,90};
+        const int x0 = iteration ? int(nextRandom() % 32) : 0;
+        const int y0 = iteration ? int(nextRandom() % 32) : 0;
+        const int x1 = iteration ? x0 + 1 + int(nextRandom() % (32-x0)) : 32;
+        const int y1 = iteration ? y0 + 1 + int(nextRandom() % (32-y0)) : 32;
+        const unsigned count = (x1-x0)*(y1-y0)*4;
+        std::vector<HeightMapDynamicLightVertex> actual(count), expected(count);
+        memset(expected.data(), 0xA5, count * sizeof(expected[0]));
+        memset(actual.data(), 0xA5, count * sizeof(actual[0]));
+        HeightMapDynamicLightTile tile;
+        HeightMapDynamicLightVertexBounds bounds;
+        tile.build(window, sources);
+        unsigned calls = 0;
+        tile.capture(window, data.data(), x0, y0, x1, y1, actual.data(), bounds,
+            [&](int dx, int dy) { ++calls; return normal(dx, dy); });
+        if (!iteration && calls != 33 * 33) return false;
+        unsigned next = 0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x)
+            {
+                bool hit = false;
+                for (const auto &light : sources.bounds)
+                    hit |= HeightMapDynamicLightCellHit(light, x+window.x-window.border, y+window.y-window.border);
+                const auto &s = window.samples;
+                const int dx[] = {s[y+1][x+2]-s[y+1][x], s[y+1][x+3]-s[y+1][x+1],
+                    s[y+2][x+3]-s[y+2][x+1], s[y+2][x+2]-s[y+2][x]};
+                const int dy[] = {s[y+2][x+1]-s[y][x+1], s[y+2][x+2]-s[y][x+2],
+                    s[y+3][x+2]-s[y+1][x+2], s[y+3][x+1]-s[y+1][x+1]};
+                for (int i = 0; i < 4; ++i)
+                {
+                    const Vertex &source = data[4*(y*32+x)+i];
+                    auto &v = expected[next++];
+                    v.x = source.x; v.y = source.y; v.z = source.z; v.diffuse = source.diffuse;
+                    v.applyLighting = hit ? 1 : 0;
+                    const auto n = hit ? normal(dx[i], dy[i]) : HeightMapDynamicLightTile::Normal{0,0,1};
+                    v.normalX = n.x; v.normalY = n.y; v.normalZ = n.z;
+                }
+            }
+        const auto referenceBounds = boundsForVertices(expected);
+        if (memcmp(&bounds, &referenceBounds, sizeof(bounds)) ||
+            memcmp(expected.data(), actual.data(), count * sizeof(actual[0]))) return false;
+        std::vector<HeightMapDynamicLightSceneLight> lights(sources.lights, sources.lights + sources.count);
+        HeightMapDynamicLightSnapshot snapshot;
+        setupSnapshot(&snapshot, actual, lights, x1-x0, y1-y0);
+        std::vector<HeightMapDynamicLightVertex> first(count), second(count);
+        if (!compare(snapshot, first, second, false)) return false;
+    }
+    return effectiveLightProof();
+}
+#endif
+
 int main(int argc, char **argv)
 {
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+    if (argc == 1 && _putenv_s("RTS_TILE_INPUTS", "1")) return 13;
+    const unsigned savedState = state;
+    if (!tileInputParity() || !packedValidationParity()) return 14;
+    state = savedState;
+#endif
     if (!tilePruningParity())
         return 9;
     if (!negativeCoordinateBoundaryReproducer())

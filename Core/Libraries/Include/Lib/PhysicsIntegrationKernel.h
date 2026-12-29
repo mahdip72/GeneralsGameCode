@@ -258,6 +258,21 @@ bool FindPhysicsIntegrationOwnerIndex(
 	const PhysicsIntegrationOwnerIndexEntry *entries, unsigned entryCount,
 	unsigned objectID, unsigned *batchIndex);
 
+// Owner-only, borrows one batch's immutable snapshots and its existing index
+// storage until commit. Neither representation changes the snapshot order.
+class PhysicsIntegrationOwnerLookup
+{
+public:
+	PhysicsIntegrationOwnerLookup() : m_snapshots(0), m_entries(0), m_count(0) {}
+	bool build(const PhysicsIntegrationSnapshot *snapshots, unsigned snapshotCount,
+		PhysicsIntegrationOwnerIndexEntry *entries, unsigned entryCapacity);
+	bool find(unsigned objectID, unsigned *batchIndex) const;
+private:
+	const PhysicsIntegrationSnapshot *m_snapshots; // Null for the sorted representation.
+	const PhysicsIntegrationOwnerIndexEntry *m_entries;
+	unsigned m_count;
+};
+
 // Scheduler-only admission check used by the owner before scanning or
 // allocating any live PhysicsBehavior batch storage. Safety failures count one
 // JobSystem serial fallback; a forced one-worker lane remains policy-ineligible.

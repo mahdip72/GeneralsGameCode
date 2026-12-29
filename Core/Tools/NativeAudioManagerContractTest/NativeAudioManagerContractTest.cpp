@@ -1,5 +1,6 @@
 #include <Utility/CppMacros.h>
 #include "Lib/BaseType.h"
+#include "Lib/SkirmishCadence.h"
 
 #include "AudioDevice/AudioManagerFactory.h"
 #include "AudioDevice/NullAudioManager.h"
@@ -32,6 +33,7 @@ extern int g_nativeAudioBaseUpdateCalls;
 extern Bool g_nativeAudioShroudedForTest;
 extern Bool g_nativeAudioDeadObjectForTest;
 extern Bool g_nativeAudioNullPositionForTest;
+extern Real g_nativeAudioGeneratedDelayForTest;
 extern Coord3D g_nativeAudioObjectPositionForTest;
 
 static_assert(std::is_base_of<AudioManager, NullAudioManager>::value,
@@ -685,6 +687,216 @@ int main()
 	fixtureInfo->m_sounds.push_back(AsciiString("main.wav"));
 	fixtureInfo->m_attackSounds.push_back(AsciiString("attack.wav"));
 	fixtureInfo->m_decaySounds.push_back(AsciiString("decay.wav"));
+
+#ifdef RTS_HAS_SKIRMISH_CADENCE
+	for (bool menu : { false, true }) {
+		using namespace rts::skirmish_cadence;
+		const Session saved = Current();
+		Current() = Session();
+		struct MenuPacer {
+			bool isFramesPerSecondLimitEnabled() const { return true; }
+			bool isLogicTimeScaleEnabled() const { return false; }
+			int getFramesPerSecondLimit() const { return 30; }
+		} pacer;
+		Current().fixture = !menu;
+		Current().menuRequested = menu;
+		auto step = [&](bool advanced) {
+			if (menu) Current().menuClient(&pacer, 30, true, advanced);
+			else Current().client(true, advanced);
+		};
+		auto repeatDisplays = [&](XAudio2AudioManager &owner) {
+			// Three intervening displays at 120 Hz between 30 Hz steps.
+			for (int i = 0; i < 3; ++i) {
+				step(false);
+				owner.update();
+			}
+		};
+
+		std::unique_ptr<FakeEngine> owned = std::make_unique<FakeEngine>();
+		FakeEngine *backend = owned.get();
+		XAudio2AudioService audio(std::move(owned));
+		XAudio2AudioManager subject(&audio, &catalog);
+		subject.openDevice();
+
+		FixtureEvent delayed(AsciiString("cadence-delayed"));
+		delayed.setAudioEventInfo(fixtureInfo);
+		delayed.setDelayForTest(menu ? 50.0f : 1.0f);
+		const AudioHandle delayedHandle = subject.addAudioEvent(&delayed);
+		if (menu) {
+			// Before the shell becomes eligible, one ordinary update consumes 33 ms.
+			Current().menuClient(&pacer, 30, false, false);
+			subject.update();
+			check(!VisualStepsActive() && subject.getPendingAudioRequestCount() == 1,
+				"startup keeps the partly elapsed delay pending");
+		}
+		step(false);
+		check(VisualStepsActive() && Active() == !menu && !AdvanceVisualStep(),
+			"repeat displays use the selected shell or skirmish clock");
+		FixtureEvent immediate(AsciiString("cadence-immediate"));
+		immediate.setAudioEventInfo(fixtureInfo);
+		const AudioHandle immediateHandle = subject.addAudioEvent(&immediate);
+		TheTacticalView = reinterpret_cast<View *>(static_cast<std::uintptr_t>(1));
+		const int listenerCalls = g_nativeAudioBaseUpdateCalls;
+		subject.update();
+		TheTacticalView = nullptr;
+		check(g_nativeAudioBaseUpdateCalls == listenerCalls + 1,
+			"listener work continues on a repeat display");
+		check(subject.getPendingAudioRequestCount() == 1 && subject.isCurrentlyPlaying(delayedHandle)
+			&& subject.isCurrentlyPlaying(immediateHandle) && backend->totalSubmitCalls == 1,
+			"repeat displays admit immediate requests without consuming delayed requests");
+		step(true);
+		subject.update();
+		check(subject.getPendingAudioRequestCount() == 1 && backend->totalSubmitCalls == 1,
+			"a request remains pending on the logic step that exhausts its delay");
+		repeatDisplays(subject);
+		check(subject.getPendingAudioRequestCount() == 1 && backend->totalSubmitCalls == 1,
+			"an exhausted request delay cannot activate on intervening displays");
+		step(true);
+		subject.update();
+		check(subject.getPendingAudioRequestCount() == 0 && backend->totalSubmitCalls == 2,
+			"a delayed request activates on the next logic step");
+		subject.killAudioEventImmediately(immediateHandle);
+		subject.killAudioEventImmediately(delayedHandle);
+
+		step(false);
+		FixtureEvent phased(AsciiString("cadence-phase"));
+		phased.setAudioEventInfo(fixtureInfo);
+		const AudioHandle phaseHandle = subject.addAudioEvent(&phased);
+		subject.update();
+		FakeVoice *phaseVoice = backend->lastVoice;
+		check(phaseVoice && phaseVoice->submitCalls == 1
+			&& subject.setPlayingDelayForTest(phaseHandle, 1.0f)
+			&& phaseVoice->completeOldestBuffer(), "phase delay fixture completes its attack");
+		subject.update();
+		check(phaseVoice && phaseVoice->submitCalls == 1,
+			"phase completion is observed without decrementing its delay on a repeat display");
+		step(true);
+		subject.update();
+		repeatDisplays(subject);
+		check(phaseVoice && phaseVoice->submitCalls == 1,
+			"an exhausted phase delay remains pending between logic steps");
+		step(true);
+		subject.update();
+		check(phaseVoice && phaseVoice->submitCalls == 2,
+			"phase playback resumes on the following logic step");
+		subject.killAudioEventImmediately(phaseHandle);
+
+		AudioEventInfo *loopInfo = newInstance(AudioEventInfo);
+		*loopInfo = *fixtureInfo;
+		loopInfo->m_attackSounds.clear();
+		loopInfo->m_decaySounds.clear();
+		loopInfo->m_control = AC_LOOP;
+		loopInfo->m_loopCount = 2;
+		FixtureEvent loop(AsciiString("cadence-loop"));
+		loop.setAudioEventInfo(loopInfo);
+		step(false);
+		const AudioHandle loopHandle = subject.addAudioEvent(&loop);
+		subject.update();
+		FakeVoice *loopVoice = backend->lastVoice;
+		g_nativeAudioGeneratedDelayForTest = 1.0f;
+		check(loopVoice && loopVoice->submitCalls == 1 && loopVoice->completeOldestBuffer(),
+			"generated loop delay fixture completes its first buffer");
+		subject.update();
+		g_nativeAudioGeneratedDelayForTest = -1.0f;
+		check(loopVoice && loopVoice->submitCalls == 1,
+			"loop completion generates a delay without advancing it on a repeat display");
+		step(true);
+		subject.update();
+		repeatDisplays(subject);
+		check(loopVoice && loopVoice->submitCalls == 1,
+			"an exhausted generated delay cannot activate on a repeat display");
+		step(true);
+		subject.update();
+		check(loopVoice && loopVoice->submitCalls == 2,
+			"generated loop playback resumes on the next logic step");
+		subject.killAudioEventImmediately(loopHandle);
+		if (menu) {
+			FixtureEvent leaving(AsciiString("cadence-menu-exit"));
+			leaving.setAudioEventInfo(fixtureInfo);
+			leaving.setDelayForTest(1.0f);
+			const int submissions = backend->totalSubmitCalls;
+			const AudioHandle leavingHandle = subject.addAudioEvent(&leaving);
+			step(true);
+			subject.update();
+			repeatDisplays(subject);
+			check(subject.getPendingAudioRequestCount() == 1 && backend->totalSubmitCalls == submissions,
+				"an exhausted delay stays held through the final shell repeats");
+			Current().menuClient(&pacer, 30, false, false);
+			subject.update();
+			check(!VisualStepsActive() && subject.getPendingAudioRequestCount() == 0
+				&& backend->totalSubmitCalls == submissions + 1,
+				"leaving the shell releases the hold on the first ordinary update");
+			subject.killAudioEventImmediately(leavingHandle);
+		}
+		subject.closeDevice();
+		deleteInstance(loopInfo);
+
+		StreamingAudioAssetSource source(120000U);
+		std::unique_ptr<FakeEngine> musicOwned = std::make_unique<FakeEngine>();
+		FakeEngine *musicBackend = musicOwned.get();
+		XAudio2AudioService musicAudio(std::move(musicOwned));
+		XAudio2AudioManager music(&musicAudio, &source);
+		AudioSettings settings;
+		settings.m_minVolume = 0.0f;
+		settings.m_fadeAudioFrames = 3;
+		music.setAudioSettingsForTest(&settings);
+		music.openDevice();
+		AudioEventInfo *musicInfo = newInstance(AudioEventInfo);
+		*musicInfo = *fixtureInfo;
+		musicInfo->m_soundType = AT_Music;
+		musicInfo->m_filename = AsciiString("long.wav");
+		musicInfo->m_attackSounds.clear();
+		musicInfo->m_decaySounds.clear();
+		FixtureEvent song(AsciiString("cadence-fade"));
+		song.setAudioEventInfo(musicInfo);
+		step(false);
+		const AudioHandle songHandle = music.addAudioEvent(&song);
+		music.update();
+		FakeVoice *songVoice = musicBackend->lastVoice;
+		const float initialVolume = songVoice ? songVoice->lastVolume : 0.0f;
+		FixtureEvent delayedSong(AsciiString("cadence-delayed-music"));
+		delayedSong.setAudioEventInfo(musicInfo);
+		delayedSong.setDelayForTest(1.0f);
+		const AudioHandle delayedSongHandle = music.addAudioEvent(&delayedSong);
+		step(true);
+		music.update();
+		step(false);
+		music.removeAudioEvent(AHSV_StopTheMusicFade);
+		FixtureEvent thirdSong(AsciiString("cadence-third-music"));
+		thirdSong.setAudioEventInfo(musicInfo);
+		check(music.isCurrentlyPlaying(delayedSongHandle)
+			&& music.addAudioEvent(&thirdSong) == AHSV_NoSound,
+			"a held delayed track still reserves music capacity across an ordered fade");
+		music.killAudioEventImmediately(delayedSongHandle);
+		music.update();
+		check(songVoice && songVoice->submitCalls == 2 && initialVolume > 0
+			&& songVoice->lastVolume == initialVolume && songVoice->completeOldestBuffer(),
+			"fade intake remains immediate while repeat displays leave its gain unchanged");
+		music.update();
+		check(songVoice && songVoice->submitCalls == 3 && songVoice->lastVolume == initialVolume,
+			"PCM completion and replenishment continue on a repeat display");
+		step(true);
+		music.update();
+		const float tickVolume = songVoice ? songVoice->lastVolume : 0.0f;
+		repeatDisplays(music);
+		check(music.isCurrentlyPlaying(songHandle) && songVoice && tickVolume > 0
+			&& tickVolume < initialVolume && songVoice->lastVolume == tickVolume,
+			"fade gain advances once per logic step");
+		step(true);
+		music.update();
+		repeatDisplays(music);
+		check(music.isCurrentlyPlaying(songHandle) && musicBackend->activeVoiceCount == 1,
+			"repeat displays cannot retire music before the final fade step");
+		step(true);
+		music.update();
+		repeatDisplays(music);
+		check(!music.isCurrentlyPlaying(songHandle) && musicBackend->activeVoiceCount == 0,
+			"fade retirement completes after the configured number of logic steps");
+		music.closeDevice();
+		deleteInstance(musicInfo);
+		Current() = saved;
+	}
+#endif
 	{
 		std::unique_ptr<FakeEngine> pitchOwnedEngine = std::make_unique<FakeEngine>();
 		FakeEngine *pitchEngine = pitchOwnedEngine.get();

@@ -33,6 +33,9 @@
 #include "Common/ArchiveFileSystem.h"
 
 class File;
+#if defined(_WIN64) && RTS_ZEROHOUR
+namespace rts { namespace art_read_ahead { struct ReadPlan; } }
+#endif
 
 /**
   *	An archive file is itself a collection of sub files. Each file inside the archive file
@@ -63,6 +66,11 @@ public:
 	Bool getReadLocation(const AsciiString& filename, AsciiString& archivePath,
 		UnsignedInt& offset, UnsignedInt& size) const;
 
+#if defined(_WIN64) && RTS_ZEROHOUR
+	void planArtReads(rts::art_read_ahead::ReadPlan &plan, bool artStart) const;
+	void planTreeReads(rts::art_read_ahead::ReadPlan &plan) const;
+	void planSoundReads(rts::art_read_ahead::ReadPlan &plan, bool earlySound, bool soundStart) const;
+#endif
 	void									getFileListInDirectory(const AsciiString& currentDirectory, const AsciiString& originalDirectory, const AsciiString& searchName, FilenameList &filenameList, Bool searchSubdirectories) const;
 	void									getFileListInDirectory(const DetailedArchivedDirectoryInfo *dirInfo, const AsciiString& currentDirectory, const AsciiString& searchName, FilenameList &filenameList, Bool searchSubdirectories) const;
 

@@ -36,6 +36,7 @@
 #include "Common/GameEngine.h"
 #include "Common/GameThreadOwnership.h"
 #include "Lib/FrameTimingDiagnostics.h"
+#include "Lib/ProducerCpuPhaseDiagnostics.h"
 #include "Common/GameState.h"
 #include "Common/GameUtility.h"
 #include "Common/GlobalData.h"
@@ -59,6 +60,7 @@
 #include "GameClient/Display.h"
 #include "GameClient/DisplayStringManager.h"
 #include "GameClient/Drawable.h"
+#include "GameClient/LocalMotionEligibility.h"
 #include "GameClient/DrawGroupInfo.h"
 #include "GameClient/Eva.h"
 #include "GameClient/GameWindowManager.h"
@@ -90,6 +92,188 @@
 #include "GameLogic/GhostObject.h"
 #include "GameLogic/Object.h"
 #include "GameLogic/ScriptEngine.h"		// For TheScriptEngine - jkmcd
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#define RTS_NATIVE_CLIENT_HINTS
+#include "GameClient/NativeClientLane.h"
+#include "GameLogic/PartitionManager.h"
+#include <chrono>
+#include <cstdio>
+#include <process.h>
+#include <xmmintrin.h>
+
+// The lookahead never calls getDrawModules(), which can replace a dirty
+// model. Read actual shroud status only when visiting the current object.
+struct NativeClientHints
+{
+	enum Pass { Update, Draw, Overlay, Count };
+	using Clock = std::chrono::steady_clock;
+	struct Stats
+	{
+		unsigned long long passes = 0, visits = 0, detailed = 0, bound = 0;
+		unsigned long long partitions = 0, modules = 0, physics = 0, nanoseconds = 0;
+		rts::client_lane::ShroudCounts shroud;
+	};
+	struct Report
+	{
+		Stats rows[Count];
+		~Report()
+		{
+			const char *dir = std::getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+			if (!dir || !*dir) return;
+			char path[1024];
+			const int n = _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\client-lane-%d.csv", dir, _getpid());
+			if (n <= 0 || static_cast<size_t>(n) >= sizeof(path)) return;
+			if (FILE *out = std::fopen(path, "wx")) {
+				std::fprintf(out, "pass,passes,visits,detailed,bound_hints,partition_hints,module_hints,physics_hints,"
+					"nanoseconds,local_clear,remote_known,remote_refresh\n");
+				const char *names[Count] = {"update", "draw", "overlay"};
+				for (int i = 0; i < Count; ++i) {
+					const Stats &row = rows[i];
+					std::fprintf(out, "%s,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", names[i],
+						row.passes, row.visits, row.detailed, row.bound, row.partitions,
+						row.modules, row.physics, row.nanoseconds, row.shroud.localClear,
+						row.shroud.remoteKnown, row.shroud.remoteRefresh);
+				}
+				std::fclose(out);
+			}
+		}
+	};
+
+	const Pass pass;
+	const bool active;
+	Stats *stats = nullptr;
+	Clock::time_point start;
+
+	explicit NativeClientHints(Pass which, bool eligible = true)
+		: pass(which), active(eligible && rts::client_lane::Enabled())
+	{
+		if (!active) return;
+		static const bool trace = [] {
+			const char *dir = std::getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+			return dir && *dir;
+		}();
+		if (trace) {
+			static thread_local Report report;
+			stats = &report.rows[pass];
+			++stats->passes;
+			start = Clock::now();
+		}
+	}
+
+	~NativeClientHints()
+	{
+		if (stats) stats->nanoseconds += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+	}
+
+	static void warm(const void *address)
+	{
+		_mm_prefetch(static_cast<const char *>(address), _MM_HINT_T0);
+	}
+
+	static ObjectShroudStatus cachedShroud(const PartitionData *partition, int player)
+	{
+		return rts::client_lane::CurrentShroud(partition ? partition->m_shroudedness : nullptr,
+			player, ThePartitionManager);
+	}
+
+	// Three visits out, request only embedded fields. Even partially
+	// constructed list members have initialized their links.
+	void links(const Drawable &draw, bool detailed) const
+	{
+		warm(&draw.m_nextDrawable);
+		if (pass != Update) warm(draw.getPosition());
+		if (!detailed) return;
+		warm(&draw.m_object);
+		if (pass == Overlay) warm(&draw.m_constructDisplayString);
+		else warm(&draw.m_modules);
+		warm(&draw.m_hidden);
+	}
+
+	// Two visits out, warm the fields that point to the final targets.
+	void storage(const Drawable &draw) const
+	{
+		const Object *object = draw.getObject();
+		if (!object) return;
+		warm(&object->m_privateStatus);
+		warm(object);
+		if (pass != Draw) warm(&object->m_partitionData);
+		if (pass != Update) {
+			warm(&object->m_disabledMask);
+			if (pass == Draw) warm(&object->m_physics);
+			else warm(&object->m_body);
+		}
+		if (pass == Overlay) {
+			// getHealthBoxPosition uses the object's position, which can
+			// differ from the interpolated drawable used for the region.
+			warm(object->getPosition());
+			warm(&object->m_healthBoxOffset);
+			warm(&object->m_status);
+			warm(&object->m_experienceTracker);
+			warm(&object->m_weaponBonusCondition);
+		} else {
+			const auto type = pass == Update ? MODULETYPE_CLIENT_UPDATE : MODULETYPE_DRAW;
+			if (auto *modules = draw.getModuleList(type)) warm(modules);
+			if (pass == Draw) {
+				warm(object->getTransformMatrix());
+				if (draw.m_physicsXform) warm(draw.m_physicsXform);
+			}
+		}
+	}
+
+	// One visit out, reload the current binding. A callback since storage()
+	// may have moved, detached or replaced any of these targets.
+	void targets(const Drawable &draw) const
+	{
+		const Object *object = draw.getObject();
+		if (!object) return;
+		if (stats) ++stats->bound;
+		if (pass != Draw) {
+			if (const auto *partition = object->friend_getConstPartitionData()) {
+				warm(&partition->m_shroudedness[0]);
+				if (pass == Update) warm(&partition->m_ghostObject);
+				if (stats) ++stats->partitions;
+			}
+		}
+		if (pass == Overlay) {
+			if (auto *body = object->getBodyModule()) warm(body);
+			if (auto *tracker = object->getExperienceTracker()) warm(tracker);
+		} else {
+			const auto type = pass == Update ? MODULETYPE_CLIENT_UPDATE : MODULETYPE_DRAW;
+			auto *modules = draw.getModuleList(type);
+			if (modules && *modules) {
+				warm(*modules);
+				if (stats) ++stats->modules;
+			}
+			if (pass == Draw) {
+				if (auto *ai = object->getAIUpdateInterface()) warm(ai);
+				if (auto *physics = object->getPhysics()) {
+					warm(physics);
+					if (stats) ++stats->physics;
+				}
+			}
+		}
+	}
+
+	void issue(const Drawable *next, bool detailed)
+	{
+		if (!active) return;
+		if (stats) {
+			++stats->visits;
+			if (detailed) ++stats->detailed;
+		}
+		rts::client_lane::Ahead(next, *this, detailed);
+	}
+};
+
+ObjectShroudStatus rts::client_lane::OverlayShroud(const Object &object, int player)
+{
+	if (!Enabled()) return object.getShroudedStatus(player);
+	// Recheck the current binding. An update result cannot be carried
+	// across draws, callbacks, spectator changes or partition resets.
+	return SweepShroud(object, player, nullptr, 0, NativeClientHints::cachedShroud, nullptr);
+}
+#endif
 
 #define DRAWABLE_HASH_SIZE	8192
 
@@ -460,6 +644,9 @@ void GameClient::init()
 /** Reset the game client for a new game */
 void GameClient::reset()
 {
+#ifdef RTS_HAS_LOCAL_MOTION
+	rts::local_motion::Reset();
+#endif
 	Drawable *draw, *nextDraw;
 //	m_drawableHash.clear();
 //	m_drawableHash.resize(DRAWABLE_HASH_SIZE);
@@ -626,6 +813,15 @@ void GameClient::update()
 	const Bool freezeTime = TheGameEngine->isTimeFrozen() || TheGameEngine->isGameHalted();
 
 	const Int localPlayerIndex = rts::getObservedOrLocalPlayer()->getPlayerIndex();
+#ifdef RTS_HAS_LOCAL_MOTION
+	if (auto *history = rts::local_motion::live)
+		if (freezeTime || !TheTacticalView || localPlayerIndex != history->observer
+#if ENABLE_CONFIGURABLE_SHROUD
+			|| !TheGlobalData->m_shroudOn
+#endif
+			)
+			rts::local_motion::Reset();
+#endif
 
 	if (!freezeTime)
 	{
@@ -660,10 +856,17 @@ void GameClient::update()
 
 		// call the update for all client drawables
 		rts::frame_timing::Scope drawableSweepTiming(rts::frame_timing::ClientDrawableSweep);
+		rts::producer_cpu::Scope sweepTiming(rts::producer_cpu::ClientSweep);
+#ifdef RTS_NATIVE_CLIENT_HINTS
+		NativeClientHints hints(NativeClientHints::Update);
+#endif
 		Drawable* draw = firstDrawable();
 		while (draw)
 		{	// update() could free the Drawable, so go ahead and grab 'next'
 			Drawable* next = draw->getNextDrawable();
+#ifdef RTS_NATIVE_CLIENT_HINTS
+			hints.issue(next, true);
+#endif
 #if ENABLE_CONFIGURABLE_SHROUD
 			if (TheGlobalData->m_shroudOn)
 #else
@@ -677,11 +880,19 @@ void GameClient::update()
 				Object *object=draw->getObject();
 				if (object)
 				{
-					if (TheGhostObjectManager->trackAllPlayers())
+					const bool trackAll = TheGhostObjectManager->trackAllPlayers();
+					ObjectShroudStatus ss;
+#ifdef RTS_NATIVE_CLIENT_HINTS
+					if (hints.active)
 					{
-						// TheSuperHackers @info Update the shrouded status for all objects
-						// that own a ghost object for all non local players. This is costly.
-						if (object->hasGhostObject())
+						ss = rts::client_lane::SweepShroud(*object, localPlayerIndex, nonLocalPlayerIndices,
+							trackAll ? numNonLocalPlayers : 0, NativeClientHints::cachedShroud,
+							hints.stats ? &hints.stats->shroud : nullptr);
+					}
+					else
+#endif
+					{
+						if (trackAll && object->hasGhostObject())
 						{
 							Int *playerIndex = nonLocalPlayerIndices;
 							Int *const playerIndexEnd = nonLocalPlayerIndices + numNonLocalPlayers;
@@ -690,9 +901,19 @@ void GameClient::update()
 								object->getShroudedStatus(*playerIndex);
 							}
 						}
+						ss = object->getShroudedStatus(localPlayerIndex);
 					}
-
-					ObjectShroudStatus ss=object->getShroudedStatus(localPlayerIndex);
+#ifdef RTS_HAS_LOCAL_MOTION
+					// Require raw clear status, never the display's shroud grace period.
+					if (auto *history = rts::local_motion::live)
+					{
+						const unsigned id = static_cast<unsigned>(object->getID());
+						if (ss == OBJECTSHROUD_CLEAR && rts::local_motion::Eligible(*object, *draw))
+							history->slot(id).observe(id, static_cast<unsigned>(draw->getID()), history->frame,
+								history->visit, rts::local_motion::Position(*object->getPosition()));
+						else rts::local_motion::Invalidate(id);
+					}
+#endif
 					if (ss >= OBJECTSHROUD_FOGGED && draw->getShroudClearFrame() != InvalidShroudClearFrame) {
 						UnsignedInt limit = 2*LOGICFRAMES_PER_SECOND;
 						if (object->isEffectivelyDead()) {
@@ -731,6 +952,7 @@ void GameClient::update()
 
 	// update the terrain visuals
 	{
+		rts::producer_cpu::Scope terrainTiming(rts::producer_cpu::ClientTerrainUpdate);
 		TheTerrainVisual->UPDATE();
 	}
 
@@ -748,6 +970,7 @@ void GameClient::update()
 		TheDisplay->DRAW();
 	}
 
+	rts::producer_cpu::Scope clientUiTiming(rts::producer_cpu::ClientUiUpdate);
 	{
 		// let display string factory handle its update
 		TheDisplayStringManager->update();
@@ -829,16 +1052,25 @@ Bool GameClient::isMovieAbortRequested()
 void GameClient::iterateDrawablesInRegion( Region3D *region, GameClientFuncPtr userFunc, void *userData )
 {
 	Drawable *draw, *nextDrawable;
+#ifdef RTS_NATIVE_CLIENT_HINTS
+	// W3DView supplies its view for overlays and null for model draws.
+	// This chooses hints only, never the callback or its eligibility.
+	NativeClientHints hints(userData ? NativeClientHints::Overlay : NativeClientHints::Draw, region != nullptr);
+#endif
 
 	for( draw = m_drawableList; draw; draw=nextDrawable )
 	{
 		nextDrawable = draw->getNextDrawable();
 
 		Coord3D pos = *draw->getPosition();
-		if( region == nullptr ||
+		const bool inside = region == nullptr ||
 			  (pos.x >= region->lo.x && pos.x <= region->hi.x &&
 			   pos.y >= region->lo.y && pos.y <= region->hi.y &&
-				 pos.z >= region->lo.z && pos.z <= region->hi.z) )
+				 pos.z >= region->lo.z && pos.z <= region->hi.z);
+#ifdef RTS_NATIVE_CLIENT_HINTS
+		hints.issue(nextDrawable, inside);
+#endif
+		if (inside)
 		{
 			(*userFunc)( draw, userData );
 		}
@@ -870,6 +1102,10 @@ void GameClient::updateFakeDrawables()
  */
 void GameClient::destroyDrawable( Drawable *draw )
 {
+#ifdef RTS_HAS_LOCAL_MOTION
+	if (rts::local_motion::live && draw->getObject())
+		rts::local_motion::Invalidate(static_cast<unsigned>(draw->getObject()->getID()));
+#endif
 
 	// remove any notion of the Drawable in the in-game user interface
 	TheInGameUI->disregardDrawable( draw );

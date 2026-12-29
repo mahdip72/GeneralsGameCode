@@ -43,6 +43,9 @@
 //-----------------------------------------------------------------------------
 
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
+#if defined(_WIN64)
+#include "Lib/NativePerformanceWin.h"
+#endif
 
 #define DEFINE_SCIENCE_AVAILABILITY_NAMES
 
@@ -1961,22 +1964,47 @@ Bool Player::hasAnyObjects() const
 }
 
 //=============================================================================
+#if defined(_WIN64) && defined(_M_X64)
+static bool useSimulationBatch()
+{
+	return rts::performance::Enabled("RTS_SIM_BATCH");
+}
+#endif
+
+static Bool isOffensiveTargetForPlayer(const Object *object, bool owned)
+{
+	return IsSkirmishAIOffensiveTargetObjectEligible(
+		object != nullptr, owned,
+		object->isKindOf(KINDOF_REBUILD_HOLE), object->isEffectivelyDead(),
+		object->isDestroyed(), object->testStatus(OBJECT_STATUS_SOLD),
+		object->testStatus(OBJECT_STATUS_UNDER_CONSTRUCTION),
+		object->testStatus(OBJECT_STATUS_RECONSTRUCTING),
+		object->isKindOf(KINDOF_UNATTACKABLE),
+		object->isKindOf(KINDOF_INERT),
+		object->isKindOf(KINDOF_PROJECTILE),
+		object->isKindOf(KINDOF_MINE), 0);
+}
+
 Bool Player::hasOffensiveTargetableObjects() const
 {
 	if (!TheGameLogic)
 		return false;
+#if defined(_WIN64) && defined(_M_X64)
+	static const bool enabled = useSimulationBatch();
+	if (enabled && static_cast<unsigned>(m_playerIndex) < MAX_PLAYER_COUNT) {
+		// Keep hints out of the player layout, save data and CRC. Only
+		// live, side-effect-free object reads can answer this question.
+		static thread_local ObjectID hints[MAX_PLAYER_COUNT] = {};
+		return HasSkirmishTargetWithHint(TheGameLogic, TheGameLogic->getFirstObject(),
+			hints[m_playerIndex], INVALID_ID, [this](const Object *object) {
+				const bool owned = object->getControllingPlayer() == this;
+				return owned && isOffensiveTargetForPlayer(object, owned);
+			});
+	}
+#endif
 	for (Object *object = TheGameLogic->getFirstObject(); object;
 		object = object->getNextObject()) {
-		if (IsSkirmishAIOffensiveTargetObjectEligible(
-			object != nullptr, object->getControllingPlayer() == this,
-			object->isKindOf(KINDOF_REBUILD_HOLE), object->isEffectivelyDead(),
-			object->isDestroyed(), object->testStatus(OBJECT_STATUS_SOLD),
-			object->testStatus(OBJECT_STATUS_UNDER_CONSTRUCTION),
-			object->testStatus(OBJECT_STATUS_RECONSTRUCTING),
-			object->isKindOf(KINDOF_UNATTACKABLE),
-			object->isKindOf(KINDOF_INERT),
-			object->isKindOf(KINDOF_PROJECTILE),
-			object->isKindOf(KINDOF_MINE), 0))
+		if (isOffensiveTargetForPlayer(object, object->getControllingPlayer() == this))
 			return true;
 	}
 	return false;

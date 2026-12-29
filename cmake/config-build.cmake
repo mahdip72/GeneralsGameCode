@@ -8,6 +8,23 @@ option(RTS_BUILD_OPTION_PROFILE "Build code with the \"Profile\" configuration."
 option(RTS_BUILD_OPTION_PROFILE_TRACY "Build code with Tracy profiling enabled." OFF)
 option(RTS_BUILD_OPTION_DEBUG "Build code with the \"Debug\" configuration." OFF)
 option(RTS_BUILD_OPTION_ASAN "Build code with Address Sanitizer." OFF)
+option(RTS_BUILD_OPTION_LTCG "Optimize native MSVC Release games at link time." OFF)
+if(RTS_BUILD_OPTION_LTCG)
+    if(NOT WIN32 OR NOT RTS_BUILD_PRODUCT OR
+            NOT CMAKE_C_COMPILER_ID STREQUAL "MSVC" OR
+            NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" OR MSVC_VERSION LESS 1930 OR
+            RTS_BUILD_OPTION_DEBUG OR RTS_BUILD_OPTION_PROFILE OR
+            RTS_BUILD_OPTION_PROFILE_TRACY OR RTS_BUILD_OPTION_ASAN)
+        message(FATAL_ERROR "Game LTCG requires a native MSVC 2022 or newer Release product")
+    endif()
+    rts_require_native_amd64_target("Game LTCG")
+    # MSVC /O2 already selects /Ob2. Avoid a D9025 warning on each optimized
+    # source when CMake spells out this redundant default before /Ob3.
+    foreach(lang IN ITEMS C CXX)
+        string(REPLACE "/O2 /Ob2 " "/O2 " CMAKE_${lang}_FLAGS_RELEASE
+            "${CMAKE_${lang}_FLAGS_RELEASE}")
+    endforeach()
+endif()
 option(RTS_BUILD_OPTION_VC6_FULL_DEBUG "Build VC6 with full debug info." OFF)
 option(RTS_BUILD_OPTION_FFMPEG "Enable FFmpeg support" OFF)
 option(RTS_BUILD_STAGE5_PROMOTED_MULTIPLAYER_AUTHORITY
@@ -55,6 +72,7 @@ add_feature_info(ProfileBuild RTS_BUILD_OPTION_PROFILE "Building as a \"Profile\
 add_feature_info(DebugBuild RTS_BUILD_OPTION_DEBUG "Building as a \"Debug\" build")
 add_feature_info(AddressSanitizer RTS_BUILD_OPTION_ASAN "Building with address sanitizer")
 add_feature_info(Vc6FullDebug RTS_BUILD_OPTION_VC6_FULL_DEBUG "Building VC6 with full debug info")
+add_feature_info(GameLTCG RTS_BUILD_OPTION_LTCG "Link-time optimization for native Release games")
 add_feature_info(FFmpegSupport RTS_BUILD_OPTION_FFMPEG "Building with FFmpeg support")
 add_feature_info(Stage5PromotedMultiplayerAuthority
     RTS_BUILD_STAGE5_PROMOTED_MULTIPLAYER_AUTHORITY

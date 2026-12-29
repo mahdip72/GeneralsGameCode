@@ -35,6 +35,16 @@
 #include "GameLogic/LocomotorSet.h"
 #include "GameLogic/GameLogic.h"
 #include "GameLogic/PathfindOpenDirectory.h"
+// This is a type layout choice, shared by every translation unit of the
+// native title. Define RTS_ZH_COMPACT_ROUTE=0 project-wide for a control.
+#if defined(_M_X64) && !defined(_M_ARM64EC) && RTS_ZEROHOUR && \
+    (!defined(RTS_ZH_COMPACT_ROUTE) || RTS_ZH_COMPACT_ROUTE)
+#include "GameLogic/PathfindCompactRoute.h"
+#define RTS_HAVE_COMPACT_ROUTE
+#endif
+#if defined(_WIN64) && defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 class Bridge;
 class AIUpdateInterface;
@@ -43,6 +53,7 @@ class Weapon;
 class PathfindZoneManager;
 class PathfindCell;
 class PathfindLineAdmissionCache;
+class PathfindGroundWindow;
 
 #if !defined(_MSC_VER) || _MSC_VER >= 1300
 namespace rts { struct DirectPathCellFact; }
@@ -284,9 +295,17 @@ protected:
 // Fits in 4 bits for now
 enum {MAX_WALL_PIECES = 128};
 
+#ifdef RTS_HAVE_COMPACT_ROUTE
+using PathfindRouteRecord = PathfindCompactRoute<PathfindCellInfo, PathfindCell, ICoord2D, ObjectID, INVALID_ID>;
+#endif
+
 class PathfindCellInfo
+#ifdef RTS_HAVE_COMPACT_ROUTE
+	: protected PathfindRouteRecord
+#endif
 {
 	friend class PathfindCell;
+	friend class PathfindCellList;
 public:
 #if RETAIL_COMPATIBLE_PATHFINDING
 	static void forceCleanPathFindCellInfos();
@@ -294,16 +313,31 @@ public:
 	static void allocateCellInfos();
 	static void releaseCellInfos();
 	static Bool hasCellInfos() { return s_infoArray != nullptr; }
+#if defined(_M_X64) && RTS_ZEROHOUR
+	static unsigned diagnosticPoolOffset() { return static_cast<unsigned>(reinterpret_cast<size_t>(s_infoArray) & 63u); }
+#endif
 	static UnsignedInt countFreeCellInfos();
 
 	static PathfindCellInfo * getACellInfo(PathfindCell *cell, const ICoord2D &pos);
 	static void releaseACellInfo(PathfindCellInfo *theInfo);
 
 protected:
+	static PathfindCellInfo *takeFreeCellInfo();
+	static PathfindCellInfo *claimCellInfo(PathfindCell *cell, const ICoord2D &pos);
 	static PathfindCellInfo *s_infoArray;
 	static PathfindCellInfo *s_firstFree;							///<
 	static UnsignedInt s_freeCount;
 
+#ifdef RTS_HAVE_COMPACT_ROUTE
+	friend PathfindRouteRecord;
+	static ObjectIDs *s_objectIDs;
+#else
+	PathfindCellInfo *previousOpen() const { return m_prevOpen; }
+	PathfindCellInfo *pathParent() const { return m_pathParent; }
+	void setPreviousOpen(PathfindCellInfo *info) { m_prevOpen = info; }
+	void setPathParent(PathfindCellInfo *info) { m_pathParent = info; }
+	const PathfindCellInfo &objectIDs() const { return *this; }
+	PathfindCellInfo &editObjectIDs() { return *this; }
 
 	PathfindCellInfo *m_nextOpen, *m_prevOpen;						///< for A* "open" list, shared by closed list
 
@@ -328,6 +362,17 @@ protected:
 	/// @todo Do we need both mark values in this cell?  Can't store a single value and compare it?
 	UnsignedInt m_open:1;													///< place for marking this cell as on the open list
 	UnsignedInt m_closed:1;												///< place for marking this cell as on the closed list
+#ifdef RTS_HAVE_PATH_BUCKETS
+	// Ray relaxation changes m_totalCost before unlinking a live node.
+	// Retain its insertion key in the remaining flag storage.
+	UnsignedInt m_openBucketCost:16;
+#if defined(RTS_TEST_PATH_BUCKETS) || (defined(_M_X64) && RTS_ZEROHOUR)
+	// Fresh page inserts alone certify a unit step, encoded as 1..8.
+	// Zero leaves the predecessor lookup and layer-turn rules live.
+	UnsignedInt m_routeStep:4;
+#endif
+#endif
+#endif // RTS_HAVE_COMPACT_ROUTE
 };
 
 // TheSuperHackers @info The PathfindCellList class acts as a new management class for the pathfindcell open and closed lists
@@ -339,21 +384,402 @@ public:
 	PathfindCellList() : m_head(nullptr), m_tail(nullptr) {}
 
 #if RETAIL_COMPATIBLE_PATHFINDING
-	void reset(PathfindCell* newHead = nullptr) { m_head = newHead; m_tail = nullptr; m_directory.reset(); }
+	void reset(PathfindCell* newHead = nullptr) {
+		m_head = newHead;
 #else
-	void reset() { m_head = nullptr; m_tail = nullptr; m_directory.reset(); }
+	void reset() {
+		m_head = nullptr;
+#endif
+		m_tail = nullptr;
+		m_directory.reset();
+#ifdef RTS_HAVE_PATH_BUCKETS
+		m_streamKey = StreamOff;
+#if defined(RTS_TEST_PATH_BUCKETS) || (defined(_M_X64) && RTS_ZEROHOUR)
+		// Forced map/pool resets can already have discarded the owners.
+		m_journalLive = -1;
+#endif
+		endCloseHints();
+#endif
+	}
+
+#ifdef RTS_HAVE_PATH_BUCKETS
+	// After migration the bucket already owns a pointer to the first info
+	// record. Keep its exact 16-bit key instead of following info -> cell ->
+	// info on every head change. noKey represents a temporary empty queue.
+	bool beginSearchStream()
+	{
+		if (!m_head || !m_directory.m_buckets)
+			return false;
+		m_streamKey = m_directory.firstKey();
+		m_head = nullptr;
+		return true;
+	}
+
+	PathfindCell *popStreamHead()
+	{
+		PathfindCellInfo *info = takeStreamHead();
+		info->m_nextOpen = nullptr;
+		return info->m_cell;
+	}
+
+private:
+	// Both callers consume the same FIFO head. The ordinary pop clears
+	// the link, while a frontier pop can replace it with the closed head.
+	PathfindCellInfo *takeStreamHead()
+	{
+		DEBUG_ASSERTCRASH(m_streamKey < PathfindOpenDirectory::noKey, ("Empty search stream."));
+		PathfindOpenDirectory::Bucket &bucket = m_directory.m_buckets[m_streamKey];
+		PathfindCellInfo *info = bucket.first;
+		DEBUG_ASSERTCRASH(info && info->m_open && !info->m_closed && !info->previousOpen() &&
+			info->m_openBucketCost == m_streamKey, ("Invalid search stream head."));
+		PathfindCell *cell = info->m_cell;
+		prefetch(cell);
+		if (info->pathParent())
+			prefetchInfo(info->pathParent());
+		bucket.first = info->m_nextOpen;
+		if (bucket.first) {
+			bucket.first->setPreviousOpen(nullptr);
+		} else {
+			bucket.last = nullptr;
+			m_directory.vacate(m_streamKey);
+			advanceStream();
+		}
+		info->m_open = false;
+		return info;
+	}
+
+	// Both fixed insertion sorts place equal costs in FIFO order. The
+	// non-streaming caller must also update its cell head on a new key.
+	bool appendBucket(PathfindCellInfo *info)
+	{
+		const unsigned key = info->m_totalCost;
+		PathfindOpenDirectory::Bucket &bucket = m_directory.m_buckets[key];
+		info->m_openBucketCost = key;
+		info->m_open = true;
+		info->m_closed = false;
+		info->m_nextOpen = nullptr;
+		info->setPreviousOpen(bucket.last);
+		return linkBucket(bucket, key, info);
+	}
+
+	// Both append paths have initialized the record, including its
+	// predecessor. Publish it in the same FIFO and minimum-key order.
+	bool linkBucket(PathfindOpenDirectory::Bucket &bucket, unsigned key, PathfindCellInfo *info)
+	{
+		const bool first = bucket.last == nullptr;
+		if (bucket.last) {
+			bucket.last->m_nextOpen = info;
+		} else {
+			m_directory.occupy(key);
+			bucket.first = info;
+			if (m_streamKey != StreamOff && key < m_streamKey)
+				m_streamKey = key;
+		}
+		bucket.last = info;
+		return first && m_streamKey == StreamOff;
+	}
+
+public:
+#if defined(RTS_TEST_PATH_BUCKETS) || (defined(_M_X64) && RTS_ZEROHOUR)
+	// The real append still reads the live tail after allocation. Hint
+	// only the line containing its next link. The 16-bit bucket key is
+	// unchanged by truncating the path cost before adding the heuristic.
+	void prefetchRouteTail(unsigned total) const
+	{
+		if (m_streamKey < PathfindOpenDirectory::noKey) {
+			const PathfindCellInfo *tail = m_directory.m_buckets[static_cast<unsigned short>(total)].last;
+			if (tail)
+				prefetch(tail);
+		}
+	}
+
+	// Warm likely inputs while the current parent is still being expanded.
+	// The minimum may change in a layer transition, a ray or an insert.
+	// No prediction is retained. The next pop always uses the live key.
+	template<class Hint>
+	void prefetchNavHead(Hint hint) const
+	{
+		if (m_streamKey < PathfindOpenDirectory::noKey) {
+			const PathfindCellInfo *next = m_directory.m_buckets[m_streamKey].first;
+			prefetch(next->m_cell);
+			if (next->pathParent())
+				prefetchInfo(next->pathParent());
+			hint(next->m_cell, next->m_pos);
+		}
+		// rememberClose warms the free head. A clear prefix commonly needs
+		// two records. The parent links the unused pool in allocation order.
+		PathfindCellInfo *head = PathfindCellInfo::s_firstFree;
+		if (head && head->pathParent())
+			prefetchInfo(head->pathParent());
+	}
+
+	void prefetchNavHead() const
+	{
+		prefetchNavHead([](PathfindCell *, const ICoord2D &) {});
+	}
+
+	// Read just the live FIFO head. Match getXIndex/getYIndex narrowing,
+	// including on the boundary handoff to an ordinary layer expansion.
+	PathfindCell *peekRouteHead(int &x, int &y) const
+	{
+		if (m_streamKey >= PathfindOpenDirectory::noKey)
+			return nullptr;
+		const PathfindCellInfo *info = m_directory.m_buckets[m_streamKey].first;
+		x = static_cast<UnsignedShort>(info->m_pos.x);
+		y = static_cast<UnsignedShort>(info->m_pos.y);
+		return info->m_cell;
+	}
+
+	// Read the price and certified unit step from the very same FIFO
+	// record. A zero step keeps the full predecessor calculation live.
+	PathfindCell *peekDryHead(int &x, int &y, unsigned &cost, unsigned &incoming) const
+	{
+		if (m_streamKey >= PathfindOpenDirectory::noKey)
+			return nullptr;
+		const PathfindCellInfo *info = m_directory.m_buckets[m_streamKey].first;
+		x = static_cast<UnsignedShort>(info->m_pos.x);
+		y = static_cast<UnsignedShort>(info->m_pos.y);
+		cost = info->m_costSoFar;
+		incoming = info->pathParent() && info->m_routeStep <= 8 ? info->m_routeStep : 0;
+		return info->m_cell;
+	}
+
+	// Only the current minimum's cost word is known to be published.
+	// After a tie, the next FIFO record precedes every higher bucket.
+	template<class Head>
+	unsigned gatherRouteHeads(Head *heads, unsigned limit) const
+	{
+		if (m_streamKey >= PathfindOpenDirectory::noKey)
+			return 0;
+		auto bits = m_directory.m_index->costs[m_streamKey >> 6];
+		unsigned count = 0;
+		while (bits && count < limit) {
+			const unsigned key = (m_streamKey & ~63u) + PathfindOpenDirectory::lowest(bits);
+			const auto &bucket = m_directory.m_buckets[key];
+			Head &h = heads[count];
+			h.key = key;
+			h.info = bucket.first;
+			if (!h.info || h.info->m_isFree)
+				break;
+			h.parent = h.info->m_cell;
+			h.x = static_cast<UnsignedShort>(h.info->m_pos.x);
+			h.y = static_cast<UnsignedShort>(h.info->m_pos.y);
+			++count;
+			if (bucket.first != bucket.last)
+				break;
+			bits &= bits - 1;
+		}
+		return count;
+	}
+
+	// A free predecessor may be reclaimed by an earlier sibling. Do
+	// not follow its old cell pointer, even for a speculative turn.
+	template<class Head>
+	bool readRoutePredecessor(Head &h) const
+	{
+		if (h.parent->m_info != h.info)
+			return false;
+		const auto *previous = h.info->pathParent();
+		if (previous && previous->m_isFree)
+			return false;
+		h.previous = previous ? previous->m_cell : nullptr;
+		return !previous || (h.previous && h.previous->m_info == previous);
+	}
+
+	template<class Head>
+	bool matchesRouteHead(const Head &h) const
+	{
+		return m_streamKey == h.key && m_streamKey < PathfindOpenDirectory::noKey &&
+			m_directory.m_buckets[m_streamKey].first == h.info &&
+			h.info->m_cell == h.parent && h.parent->m_info == h.info;
+	}
+
+	// Only the full zero-origin summary has a common stride for every
+	// column. Hint the next ring while processing this parent's inserts.
+	// The queue can change underneath the prediction. No address is saved.
+	template<class Cell>
+	void prefetchRouteHead(Cell **map, const unsigned char *ground, int hiX, int stride) const
+	{
+		prefetchNavHead([&](PathfindCell *next, const ICoord2D &pos) {
+			const int x = pos.x, y = pos.y;
+			if (x <= 0 || y <= 0 || x >= hiX || y >= stride - 1 || &map[x][y] != next)
+				return;
+			const unsigned char *center = ground + x * stride + y;
+			prefetch(center - stride);
+			prefetch(center);
+			prefetch(center + stride);
+			prefetch(&map[x-1][y]);
+			prefetch(&map[x+1][y]);
+		});
+	}
+
+	// Only the minimum's word is known to be published. Adjacent words
+	// can still contain stale bits, including across search boundaries.
+	template<class Window>
+	void prefetchRouteWindow(Window &window) const
+	{
+		if (m_streamKey >= PathfindOpenDirectory::noKey) {
+			window.reset();
+			return;
+		}
+		const PathfindCellInfo *next = m_directory.m_buckets[m_streamKey].first->m_nextOpen;
+		if (next) {
+			prefetch(next);
+			++window.ties;
+		}
+		window.visit(m_streamKey, m_directory.m_index->costs[m_streamKey >> 6],
+			m_directory.m_buckets + (m_streamKey & ~63u),
+			[](const PathfindCellInfo *info) { prefetch(info); });
+	}
 #endif
 
-	PathfindCell* getHead() const { return m_head; }
+#if defined(RTS_TEST_PATH_BUCKETS) || (defined(_M_X64) && RTS_ZEROHOUR)
+	// Only an empty, allocated stream can become authoritative. Until
+	// then the existing intrusive list remains the complete closed list.
+	void beginCloseJournal()
+	{
+		if (m_hintCount == 0 && m_hints)
+			m_journalLive = 0;
+	}
+#endif
 
-	Bool empty() const { return m_head == nullptr; }
+	void endCloseHints()
+	{
+#if defined(RTS_TEST_PATH_BUCKETS) || (defined(_M_X64) && RTS_ZEROHOUR)
+		if (m_journalLive >= 0)
+			retireCloseJournal(false);
+#endif
+		m_hintCount = -1;
+	}
+
+	~PathfindCellList()
+	{
+#ifndef MEMORYPOOL_OVERRIDE_MALLOC
+		std::free(m_hints);
+#endif
+	}
+
+	void beginCloseHints()
+	{
+		endCloseHints();
+#ifndef MEMORYPOOL_OVERRIDE_MALLOC
+		if (!m_hints)
+			m_hints = static_cast<CloseHint *>(std::malloc(sizeof(CloseHint) * HintCapacity));
+		if (m_hints)
+			m_hintCount = 0;
+#endif
+	}
+#endif
+
+	PathfindCell* getHead() const
+	{
+#ifdef RTS_HAVE_PATH_BUCKETS
+		if (m_streamKey < PathfindOpenDirectory::noKey)
+			return m_directory.m_buckets[m_streamKey].first->m_cell;
+#if defined(RTS_TEST_PATH_BUCKETS) || (defined(_M_X64) && RTS_ZEROHOUR)
+		// A whole-list observer must see both directions of every link.
+		if (m_journalLive >= 0)
+			retireCloseJournal(false);
+#endif
+#endif
+		return m_head;
+	}
+
+	Bool empty() const
+	{
+#ifdef RTS_HAVE_PATH_BUCKETS
+		if (m_streamKey < PathfindOpenDirectory::noKey)
+			return false;
+#if defined(RTS_TEST_PATH_BUCKETS) || (defined(_M_X64) && RTS_ZEROHOUR)
+		if (m_journalLive > 0)
+			return false;
+#endif
+#endif
+		return m_head == nullptr;
+	}
 
 	Bool canReverseSort(PathfindCell& currentCell) const;
 
 private:
-	PathfindCell* m_head;
+	mutable PathfindCell* m_head;
 	PathfindCell* m_tail;
 	PathfindOpenDirectory m_directory;
+
+#ifdef RTS_HAVE_PATH_BUCKETS
+	// Record addresses in pop order. The live closed list runs backwards
+	// through a subsequence of this stream because a ray may reopen a cell.
+	// Before following a hint's links, the frontier drain validates both
+	// addresses against the live head and cursor, including list membership.
+	struct CloseHint { PathfindCell *cell; PathfindCellInfo *info; };
+	enum { HintCapacity = 196608, LookAhead = 16 };
+	CloseHint *m_hints = nullptr;
+	int m_hintCount = -1;
+#if defined(RTS_TEST_PATH_BUCKETS) || (defined(_M_X64) && RTS_ZEROHOUR)
+	// -1 means hints only. Otherwise m_head holds the linked prefix and
+	// the last close of each still-closed journal member is authoritative.
+	mutable int m_journalLive = -1;
+	void retireCloseJournal(bool drained) const;
+
+	const CloseHint &journalEntry(int i) const
+	{
+		if (i >= LookAhead) {
+			const CloseHint &ahead = m_hints[i - LookAhead];
+			prefetch(ahead.cell);
+			prefetchInfo(ahead.info);
+		}
+		return m_hints[i];
+	}
+#endif
+	enum { StreamOff = PathfindOpenDirectory::noKey + 1 };
+	unsigned m_streamKey = StreamOff;
+
+	void advanceStream()
+	{
+		m_streamKey = m_directory.afterMinimum(m_streamKey);
+		if (m_streamKey < PathfindOpenDirectory::noKey)
+			prefetchInfo(m_directory.m_buckets[m_streamKey].first);
+	}
+
+	static void prefetch(const void *address)
+	{
+#if defined(RTS_TEST_PATH_BUCKETS)
+		testPathPrefetch(address);
+#elif defined(_M_X64)
+		_mm_prefetch(static_cast<const char *>(address), _MM_HINT_T0);
+#endif
+	}
+
+	static void prefetchInfo(PathfindCellInfo *info)
+	{
+		// The first link and the flags can occupy different cache lines.
+		prefetch(info);
+		prefetch(reinterpret_cast<const char *>(info) + sizeof(*info) - 1);
+	}
+
+	void rememberClose(PathfindCell *cell, PathfindCellInfo *info, PathfindCellInfo *nextFree)
+	{
+		if (m_hintCount < 0)
+			return;
+		if (nextFree)
+			prefetchInfo(nextFree);
+		// On unusually many reopens keep just the latest suffix.
+		if (m_hintCount == HintCapacity)
+			m_hintCount = 0;
+		m_hints[m_hintCount++] = { cell, info };
+	}
+
+	void prefetchClosed()
+	{
+		while (m_hintCount > LookAhead) {
+			if (m_hints[--m_hintCount].cell == m_head) {
+				const CloseHint &future = m_hints[m_hintCount - LookAhead];
+				prefetch(future.cell);
+				prefetchInfo(future.info);
+				break;
+			}
+		}
+	}
+#endif
 };
 
 /**
@@ -427,6 +853,24 @@ public:
 	// Reverse insertion sort, in ascending cost order
 	void reverseInsertionSort(PathfindCellList& list);
 
+#ifdef RTS_HAVE_PATH_BUCKETS
+	static bool beginOpenBuckets(PathfindCellList &list);
+	static void finishOpenBuckets(PathfindCellList &list);
+#if defined(RTS_TEST_PATH_BUCKETS) || (defined(_M_X64) && RTS_ZEROHOUR)
+	static PathfindCell *popFrontier(PathfindCellList &open, PathfindCellList &closed,
+		PathfindCell *goal, PathfindCellInfo *&previous);
+	bool putOnFrontier(PathfindCellList &list);
+	inline unsigned getRouteStep() const { return m_info && m_info->pathParent() && m_info->m_routeStep <= 8 ? m_info->m_routeStep : 0; }
+	inline void rememberRouteStep(unsigned direction) { m_info->m_routeStep = direction + 1; }
+	bool openFreshOnFrontier(PathfindCellList &list, const ICoord2D &pos,
+		PathfindCell *parent, unsigned cost, unsigned remaining, int &cellCount);
+#ifdef RTS_HAVE_COMPACT_ROUTE
+	bool openDryOnFrontier(PathfindCellList &list, const ICoord2D &pos,
+		PathfindCell *parent, unsigned cost, unsigned remaining, int &cellCount, unsigned direction);
+#endif
+#endif
+#endif
+
 	/// put self on "open" list in ascending cost order
 	void putOnSortedOpenList(PathfindCellList &list);
 
@@ -445,8 +889,10 @@ public:
 	/// remove all cells from closed list.
 	static Int releaseOpenList( PathfindCellList &list );
 
+	// Traverse a closed list starting from its owner's getHead(), which
+	// restores the links of deferred frontier entries before returning.
 	inline PathfindCell *getNextOpen() {return m_info->m_nextOpen?m_info->m_nextOpen->m_cell: nullptr;}
-	inline PathfindCell *getPrevOpen() {return m_info->m_prevOpen?m_info->m_prevOpen->m_cell: nullptr;}
+	inline PathfindCell *getPrevOpen() {return m_info->previousOpen()?m_info->previousOpen()->m_cell: nullptr;}
 
 	inline UnsignedShort getXIndex() const {return m_info->m_pos.x;}
 	inline UnsignedShort getYIndex() const {return m_info->m_pos.y;}
@@ -467,7 +913,7 @@ public:
 	void setParentCell(PathfindCell* parent);
 	void clearParentCell();
 	void setParentCellHierarchical(PathfindCell* parent);
-	inline PathfindCell* getParentCell() const {return m_info ? m_info->m_pathParent ? m_info->m_pathParent->m_cell : nullptr : nullptr;}
+	inline PathfindCell* getParentCell() const {return m_info ? m_info->pathParent() ? m_info->pathParent()->m_cell : nullptr : nullptr;}
 
 	Bool startPathfind( PathfindCell *goalCell );
 	Bool getPinched() const {return m_pinched;}
@@ -481,9 +927,9 @@ public:
 	void setGoalUnit(ObjectID unit, const ICoord2D &pos );
 	void setGoalAircraft(ObjectID unit, const ICoord2D &pos );
 	void setPosUnit(ObjectID unit, const ICoord2D &pos );
-	inline ObjectID getGoalUnit() const {ObjectID id = m_info?m_info->m_goalUnitID:INVALID_ID; return id;}
-	inline ObjectID getGoalAircraft() const {ObjectID id = m_info?m_info->m_goalAircraftID:INVALID_ID; return id;}
-	inline ObjectID getPosUnit() const {ObjectID id = m_info?m_info->m_posUnitID:INVALID_ID; return id;}
+	inline ObjectID getGoalUnit() const {ObjectID id = m_info?m_info->objectIDs().m_goalUnitID:INVALID_ID; return id;}
+	inline ObjectID getGoalAircraft() const {ObjectID id = m_info?m_info->objectIDs().m_goalAircraftID:INVALID_ID; return id;}
+	inline ObjectID getPosUnit() const {ObjectID id = m_info?m_info->objectIDs().m_posUnitID:INVALID_ID; return id;}
 
 	inline ObjectID getObstacleID() const;
 
@@ -494,6 +940,9 @@ public:
 	PathfindLayerEnum getConnectLayer() const { return (PathfindLayerEnum)m_connectsToLayer; }				///< get the cell layer connect id
 
 private:
+#if defined(RTS_TEST_PATH_BUCKETS) || (defined(_M_X64) && RTS_ZEROHOUR)
+	friend class PathfindCellList;
+#endif
 	PathfindCellInfo *m_info;
 	ObjectID m_obstacleID;	                  ///< the object ID who overlaps this cell
 	UnsignedInt m_blockedByAlly : 1;          ///< True if this cell is blocked by an allied unit.
@@ -899,7 +1348,10 @@ protected:
 	void getRadiusAndCenter(const Object *obj, Int &iRadius, Bool &center);
 	void adjustCoordToCell(Int cellX, Int cellY, Bool centerInCell, Coord3D &pos, PathfindLayerEnum layer);
 	Bool checkDestination(const Object *obj, Int cellX, Int cellY, PathfindLayerEnum layer, Int iRadius, Bool centerInCell);
-	Bool checkForMovement(const Object *obj, TCheckMovementInfo &info);
+	Bool checkForMovement(const Object *obj, TCheckMovementInfo &info, Bool needMovingAlly = true);
+#if defined(_WIN64)
+	Bool checkGroundFootprint(const Object *obj, TCheckMovementInfo &info, unsigned char &entry, Bool needMovingAlly = true);
+#endif
 	Bool segmentIntersectsTallBuilding(const PathNode *curNode, PathNode *nextNode,
 		ObjectID ignoreBuilding, Coord3D *insertPos1, Coord3D *insertPos2, Coord3D *insertPos3);	///< Return true if the straight line between the given points intersects a tall building.
 	Bool circleClipsTallBuilding(const Coord3D *from, const Coord3D *to, Real radius, ObjectID ignoreBuilding, Coord3D *adjustTo);	///< Return true if the circle at the end of the line between the given points intersects a tall building.
@@ -909,7 +1361,12 @@ protected:
 										const LocomotorSet& locomotorSet, Bool isHumanPlayer,
 										Bool centerInCell, Int radius, const ICoord2D &startCellNdx,
 										const Object *obj, Int attackDistance,
-										Bool skipDirectLine = FALSE, PathfindLineAdmissionCache *lineAdmissions = nullptr);
+										Bool skipDirectLine = FALSE, PathfindLineAdmissionCache *lineAdmissions = nullptr,
+										PathfindGroundWindow *neighbors = nullptr
+#if defined(_M_X64) && RTS_ZEROHOUR
+										, unsigned rayPending = 0
+#endif
+										);
 
 	Int checkPathCost(Object *obj, const LocomotorSet& locomotorSet, const Coord3D *from,
 		const Coord3D *to);

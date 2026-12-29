@@ -61,6 +61,7 @@
 #include "GameClient/Drawable.h"
 #include "Renderer/RenderGameClient.h"
 #include "Renderer/ShadowSecondPassUploadReusePolicy.h"
+#include "Renderer/StaticShadowBuild.h"
 #if defined(_WIN64)
 #include "Renderer/ShadowVolumeUploadBatch.h"
 #endif
@@ -240,12 +241,15 @@ static bool ShadowStreamPagePoolReady()
 	return true;
 }
 
+using ShadowPages = rts::ShadowStreamPages<DX8VertexBufferClass, DX8IndexBufferClass,
+	rts::render::ShadowStreamPageMaximumCount>;
+
 static void ReleaseShadowStreamPageBuffers()
 {
+	ShadowPages old;
+	old.Exchange(shadowVertexPageBuffers, shadowIndexPageBuffers);
 	for (unsigned int i=0; i<rts::render::ShadowStreamPageMaximumCount; ++i)
 	{
-		REF_PTR_RELEASE(shadowIndexPageBuffers[i]);
-		REF_PTR_RELEASE(shadowVertexPageBuffers[i]);
 		rts::render::ReleaseShadowStreamPageState(&shadowIndexPageStates[i]);
 		rts::render::ReleaseShadowStreamPageState(&shadowVertexPageStates[i]);
 	}
@@ -293,7 +297,10 @@ struct Geometry
 		STATE_INVISIBLE = CollisionMath::OUTSIDE,
 	};
 
-	Geometry() : m_verts(nullptr),m_indices(nullptr),m_numPolygon(0),m_numVertex(0),m_flags(0) {}
+	bool staticUploadPending;
+	bool streamedStatic;
+	Geometry() : staticUploadPending(false),streamedStatic(false),m_verts(nullptr),m_indices(nullptr),m_numPolygon(0),m_numVertex(0),
+		m_numActivePolygon(0),m_numActiveVertex(0),m_flags(0) {}
 	~Geometry() { Release();}
 
 	Int Create( Int numVertices, Int numPolygons )
@@ -312,6 +319,8 @@ struct Geometry
 	}
 	void Release()
 	{
+		staticUploadPending = false;
+		streamedStatic = false;
 		delete [] m_verts;
 		m_verts=nullptr;
 
@@ -329,6 +338,7 @@ struct Geometry
 	Int GetNumActiveVertex ()	{ return m_numActiveVertex;}
 	Int SetNumActivePolygon (Int numPolygons) { return m_numActivePolygon=numPolygons;}
 	Int SetNumActiveVertex (Int numVertices)	{ return m_numActiveVertex=numVertices;}
+	UnsignedShort *GetMutableIndexData() { return m_indices; }
 	const UnsignedShort *GetIndexData() const { return m_indices; }
 	UnsignedShort *GetPolygonIndex (long dwPolyId, short *psIndexList, int dwNSize) const
 	{
@@ -425,6 +435,7 @@ class W3DShadowGeometryMesh
 	//for the sake of speed, give direct access to classes that need this data.
 	friend class W3DShadowGeometry;
 	friend class W3DVolumetricShadow;
+	friend struct StaticShadowWriter;
 
 public:
 	W3DShadowGeometryMesh();
@@ -1670,6 +1681,7 @@ void W3DVolumetricShadow::RenderVolume(W3DVolumetricShadowRenderTask *task, Bool
 		if (dynamicVolume && batch->Add(task,m_shadowVolume[lightIndex][meshIndex],transform))
 			return;
 		batch->Flush();
+		if (!batch->IsCurrent()) return;
 	}
 #else
 	(void)batch;
@@ -1682,6 +1694,7 @@ void W3DVolumetricShadow::RenderVolume(W3DVolumetricShadowRenderTask *task, Bool
 
 void W3DVolumetricShadow::RenderMeshVolume(Int meshIndex, Int lightIndex, const Matrix3D *meshXform)
 {
+	const rts::ShadowBuildEpoch walk(shadowUploadRenderEpoch);
 	Geometry *geometry;
 	Int numVerts, numPolys, numIndex;
 
@@ -1708,6 +1721,7 @@ void W3DVolumetricShadow::RenderMeshVolume(Int meshIndex, Int lightIndex, const 
 		return;
 
 	rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_WORLD, *meshXform);
+	if (!walk.IsCurrent()) return;
 
 	W3DBufferManager::W3DVertexBufferSlot *vbSlot=m_shadowVolumeVB[lightIndex][ meshIndex ];
 	if (!vbSlot || vbSlot->m_VB == nullptr ||
@@ -1716,7 +1730,9 @@ void W3DVolumetricShadow::RenderMeshVolume(Int meshIndex, Int lightIndex, const 
 		return;
 	lastActiveVertexBuffer = vbSlot->m_VB->m_DX8VertexBuffer;
 	rts::render::SetGameVertexBuffer(vbSlot->m_VB->m_DX8VertexBuffer);
+	if (!walk.IsCurrent()) return;
 	rts::render::SetGameVertexShader(SHADOW_STATIC_VOLUME_FVF);
+	if (!walk.IsCurrent()) return;
 
 	DEBUG_ASSERTCRASH(vbSlot->m_size >= numVerts,("Overflowing Shadow Vertex Buffer Slot"));
 
@@ -1730,6 +1746,7 @@ void W3DVolumetricShadow::RenderMeshVolume(Int meshIndex, Int lightIndex, const 
 
 	rts::render::SetGameIndexBuffer(ibSlot->m_IB->m_DX8IndexBuffer,
 		static_cast<unsigned short>(vbSlot->m_start));
+	if (!walk.IsCurrent()) return;
 	Debug_Statistics::Record_DX8_Polys_And_Vertices(numPolys, numVerts,
 		ShaderClass::_PresetOpaqueShader);
 	rts::render::DrawGameTriangles(static_cast<unsigned short>(ibSlot->m_start),
@@ -2292,6 +2309,7 @@ void W3DVolumetricShadow::Update()
 */
 void W3DVolumetricShadow::updateVolumes(Real zoffset)
 {
+	const rts::ShadowBuildEpoch walk(shadowUploadRenderEpoch);
 	Int i,j;
 
 	HLodClass *hlod=(HLodClass *)m_robj;
@@ -2323,6 +2341,7 @@ void W3DVolumetricShadow::updateVolumes(Real zoffset)
 					Expensive for off-screen models... do we really need this?	*/
 				//Extend floor of model by 'zoffset' to compensate for flying units.
 				updateMeshVolume(j, i, &mesh->Get_Transform(), mesh->Get_Bounding_Box(),m_robj->Get_Position().Z - zoffset);
+				if (!walk.IsCurrent()) return;
 				//update visibility if not set yet
 				if (m_shadowVolume[i][j])
 				{
@@ -2354,6 +2373,8 @@ void W3DVolumetricShadow::updateVolumes(Real zoffset)
 					if (m_shadowVolume[i][j]->getVisibleState() ==	Geometry::STATE_VISIBLE)
 					{	//shadow volume is visible.  Add it to list of rendertasks.
 						W3DBufferManager::W3DVertexBufferSlot *vbSlot=m_shadowVolumeVB[i][j];
+						if (!vbSlot && !(m_shadowVolume[i][j]->GetFlags() & SHADOW_DYNAMIC))
+							continue; // Empty or over-capacity static silhouette.
 						if (vbSlot)
 						{	//add to static mesh volume list.
 							W3DBufferManager::W3DRenderTask *oldTask=vbSlot->m_VB->m_renderTaskList;
@@ -2471,7 +2492,8 @@ void W3DVolumetricShadow::updateMeshVolume(Int meshIndex, Int lightIndex, const 
 		isLightMoving = true;	//treat model rising just like rotation since volume needs update for longer extrusion.
 
 	// reconstruct if needed
-	if (isLightMoving || isMeshRotating)
+	Geometry *priorVolume = m_shadowVolume[lightIndex][meshIndex];
+	if (rts::NeedsShadowBuild(isLightMoving, isMeshRotating, priorVolume))
 	{
 		//
 		// transform the light in the world to object space, we
@@ -2561,6 +2583,7 @@ void W3DVolumetricShadow::updateMeshVolume(Int meshIndex, Int lightIndex, const 
 				//make future updates faster by pre-caching face normals.
 				m_geometry->getMesh(meshIndex)->buildPolygonNormals();
 			}
+			rts::ResetStaticSpill(priorVolume, SHADOW_DYNAMIC);
 			resetSilhouette(meshIndex);
 			buildSilhouette(meshIndex, &lightPosObject);
 
@@ -2594,7 +2617,14 @@ void W3DVolumetricShadow::updateMeshVolume(Int meshIndex, Int lightIndex, const 
 			if (m_shadowVolume[ lightIndex ][meshIndex]->GetFlags() & SHADOW_DYNAMIC)
 				constructVolume( &lightPosObject, vectorScaleMax, lightIndex, meshIndex );
 			else
-				constructVolumeVB( &lightPosObject, vectorScaleMax, lightIndex, meshIndex );
+			{
+				Geometry *volume = m_shadowVolume[lightIndex][meshIndex];
+				volume->staticUploadPending = true;
+				volume->setVisibleState(Geometry::STATE_INVISIBLE);
+				if (!constructVolumeVB(&lightPosObject, vectorScaleMax, lightIndex, meshIndex))
+					return;
+				volume->staticUploadPending = false;
+			}
 
 			//
 			// store the current light position and orientation that
@@ -3227,325 +3257,50 @@ static void SetShadowVertexPosition(VertexFormatXYZ &vertex, const Vector3 &posi
 	vertex.z = position.Z;
 }
 
-void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadowExtrudeDistance, Int volumeIndex, Int meshIndex )
+static void SetShadowVertexPosition(Vector3 &vertex, const Vector3 &position)
 {
-	Geometry *shadowVolume;
-	Vector3 extrude2;  // the polypoints extruded from edge and light
-	Vector3 edgeVertex2;  // second edge of silhouette
-	Int i,k;
-	Int vertexCount;
-	Int polygonCount;
-	Int indicesPerMesh;
+	vertex = position;
+}
+
+struct StaticShadowWriter
+{
+	typedef VertexFormatXYZ Vertex;
 	W3DShadowGeometryMesh *geomMesh;
+	Vector3 *lightPosObject;
+	Real shadowExtrudeDistance;
 
-	W3DBufferManager::W3DVertexBufferSlot *vbSlot;
-	W3DBufferManager::W3DIndexBufferSlot *ibSlot;
-
-	// sanity
-	if( volumeIndex < 0 ||
-			volumeIndex >= MAX_SHADOW_LIGHTS ||
-			lightPosObject == nullptr )
+	template<class Destination>
+	void WritePair(Destination *pair, int sourceIndex)
 	{
-
-		assert( 0 );
-		return;
-
+		Vector3 position;
+		geomMesh->GetVertex(sourceIndex, &position);
+		Vector3 extruded = position - *lightPosObject;
+		extruded *= shadowExtrudeDistance;
+		extruded += position;
+		SetShadowVertexPosition(pair[0], position);
+		SetShadowVertexPosition(pair[1], extruded);
 	}
+};
 
-	// get the geometry struct we're storing the actual shadow volume data in
-	shadowVolume = m_shadowVolume[ volumeIndex ][meshIndex];
-
-	if( shadowVolume == nullptr )
+bool W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadowExtrudeDistance, Int volumeIndex, Int meshIndex )
+{
+	if (volumeIndex < 0 || volumeIndex >= MAX_SHADOW_LIGHTS || !lightPosObject ||
+		!m_shadowVolume[volumeIndex][meshIndex])
 	{
-
-//		DBGPRINTF(( "No volume allocated at index '%d'\n", volumeIndex ));
-		assert( 0 );
-		return;
-
+		assert(0);
+		return false;
 	}
 
-	//*****************************************************************************************/
-	//Do an initial pass through silhouette data to determine the actual vertex/polygon counts.
-	//This number can't be determined any other way since it depends on degree of vertex sharing
-	//in model.  We don't want to overallocate because vertex buffer space is limited.
-	//This pass is also used to sort the edges so they are all connected in strip order.
-	{
-		#ifdef RECORD_SHADOW_STRIP_STATS
-			Int numStrips=0;	//keeps track of number of strips generated.
-			Int stripLength=1;	//keeps track of segments in strip (each being 2 triangles).
-			Int maxStripLength=0;	//keeps track of longest strip generated.
-		#endif
-
-		// step through each of the silhouette pairs
-		vertexCount = 0;
-		polygonCount = 0;
-
-		indicesPerMesh=m_numIndicesPerMesh[meshIndex];
-		if (!indicesPerMesh)
-			return;	//nothing to draw
-
-		Short *silhouetteIndices=m_silhouetteIndex[meshIndex];
-
-		//Initialize first strip info
-		Short stripStartIndex=silhouetteIndices[ 0 ];
-		Short stripStartVertex=0;
-
-		vertexCount=2;
-		Int lastEdgeVertex2Index=0;
-		Int lastExtrude2Index=1;
-
-		for( i = 0; i < indicesPerMesh; i += 2 )
-		{
-			Short currentEdgeEnd=silhouetteIndices[i+1];
-
-			//look for edge connected to this one and move it next to this edge
-			//in index list.  Rendering edges back-to-back improves vertex cache usage.
-			for (k=i+2; k<indicesPerMesh; k+=2)
-				if (silhouetteIndices[k]==currentEdgeEnd)
-				{	//swap the two edges
-					std::swap(silhouetteIndices[i + 2], silhouetteIndices[k]);
-					std::swap(silhouetteIndices[i + 3], silhouetteIndices[k + 1]);
-					break;
-				}
-
-			if (k >= indicesPerMesh)
-			{	//reached end of strip. Insert final edge.
-				//Check if last edge wraps around to start.
-				if (currentEdgeEnd == stripStartIndex)
-				{	//add end of strip that wraps around to start (forming closed cylinder/shape)
-					//
-					// add the polygon consisting of the two edge vertices and the
-					// first extruded point
-					//
-				}
-				else
-				{	//add end of strip.  Finishes the last 2 polygons.
-					lastEdgeVertex2Index=vertexCount;
-					lastExtrude2Index=vertexCount+1;
-					vertexCount += 2;
-				}
-
-				if ((i+2) >= indicesPerMesh)
-				{	//finished with all silhouette edges
-					polygonCount += 2;
-	#ifdef RECORD_SHADOW_STRIP_STATS
-					numStrips++;
-	#endif
-					break;	//reached end of all edges
-				}
-
-				lastEdgeVertex2Index=vertexCount;
-				lastExtrude2Index=vertexCount + 1;
-				//record start of new strip info
-				stripStartIndex=silhouetteIndices[ i+2 ];
-				stripStartVertex=lastEdgeVertex2Index;
-
-				vertexCount += 2;
-
-				polygonCount += 2;
-	#ifdef RECORD_SHADOW_STRIP_STATS
-				numStrips++;
-				stripLength=1;
-	#endif
-				continue;
-			}
-			else
-			{	//continue existing strip by adding extra vertex and extrusion
-
-				lastEdgeVertex2Index=vertexCount;
-				lastExtrude2Index=vertexCount+1;
-
-				vertexCount += 2;
-				polygonCount += 2;
-			}
-	#ifdef RECORD_SHADOW_STRIP_STATS
-			//Continuing strip.
-			stripLength++;
-			maxStripLength=__max(maxStripLength,stripLength);
-	#endif
-		}
-	}
-	//***********************************************************************************************
-
-	DEBUG_ASSERTCRASH(m_shadowVolumeVB[ volumeIndex ][meshIndex] == nullptr,("Updating Existing Static Vertex Buffer Shadow"));
-	vbSlot=m_shadowVolumeVB[ volumeIndex ][meshIndex] = TheW3DBufferManager->getSlot(W3DBufferManager::VBM_FVF_XYZ,
-		vertexCount);
-
-	DEBUG_ASSERTCRASH(vbSlot != nullptr, ("Can't allocate vertex buffer slot for shadow volume"));
-	if (vbSlot != nullptr)
-	{
-		DEBUG_ASSERTCRASH(vbSlot->m_size >= vertexCount,("Overflowing Shadow Vertex Buffer Slot"));
-	}
-
-	DEBUG_ASSERTCRASH(m_shadowVolume[ volumeIndex ][meshIndex]->GetNumPolygon() == 0,("Updating Existing Static Shadow Volume"));
-
-	DEBUG_ASSERTCRASH(m_shadowVolumeIB[ volumeIndex ][meshIndex] == nullptr,("Updating Existing Static Index Buffer Shadow"));
-	ibSlot=m_shadowVolumeIB[ volumeIndex ][meshIndex] = TheW3DBufferManager->getSlot(polygonCount*3);
-
-	DEBUG_ASSERTCRASH(ibSlot != nullptr, ("Can't allocate index buffer slot for shadow volume"));
-	if (ibSlot != nullptr)
-	{
-		DEBUG_ASSERTCRASH(ibSlot->m_size >= (polygonCount*3),("Overflowing Shadow Index Buffer Slot"));
-	}
-
-	if (!ibSlot || !vbSlot)
-	{	//could not allocate storage to hold buffers
-		if (ibSlot)
-			TheW3DBufferManager->releaseSlot(ibSlot);
-		if (vbSlot)
-			TheW3DBufferManager->releaseSlot(vbSlot);
-
-		m_shadowVolumeIB[ volumeIndex ][meshIndex]=nullptr;
-		m_shadowVolumeVB[ volumeIndex ][meshIndex]=nullptr;
-		return;
-	}
-
-	geomMesh = m_geometry->getMesh(meshIndex);
-
-	VertexBufferClass::AppendLockClass lockVtxBuffer(vbSlot->m_VB->m_DX8VertexBuffer,vbSlot->m_start,vertexCount);
-	VertexFormatXYZ *vb = (VertexFormatXYZ*)lockVtxBuffer.Get_Vertex_Array();
-
-	if (vb == nullptr)
-		return;
-
-	IndexBufferClass::AppendLockClass lockIdxBuffer(ibSlot->m_IB->m_DX8IndexBuffer,ibSlot->m_start,polygonCount*3);
-	UnsignedShort *ib = (UnsignedShort*)lockIdxBuffer.Get_Index_Array();
-
-	if (ib == nullptr)
-		return;
-
-	shadowVolume->SetNumActivePolygon(polygonCount);
-	shadowVolume->SetNumActiveVertex(vertexCount);
-
-	Short *silhouetteIndices=m_silhouetteIndex[meshIndex];
-
-	//Initialize first strip info
-	Short stripStartIndex=silhouetteIndices[ 0 ];
-	Short stripStartVertex=0;
-
-	//Insert the first vertex and extrusion into strip.
-	// get edge point
-	geomMesh->GetVertex( silhouetteIndices[ 0 ], &edgeVertex2 );
-
-	// take one edge point and extrude away from the light
-	extrude2 = edgeVertex2 - *lightPosObject;
-	extrude2 *= shadowExtrudeDistance;
-	extrude2 += edgeVertex2;
-
-	SetShadowVertexPosition(*vb++, edgeVertex2);
-	SetShadowVertexPosition(*vb++, extrude2);
-
-	vertexCount=2;
-	polygonCount=0;
-	Int lastEdgeVertex2Index=0;
-	Int lastExtrude2Index=1;
-
-	for( i = 0; i < indicesPerMesh; i += 2 )
-	{
-		Short currentEdgeEnd=silhouetteIndices[i+1];
-
-		//Check if another edge is connected to this one, edges were sorted in initial
-		//pass so only need to check the next one.
-		if (((i+2) >= indicesPerMesh) || silhouetteIndices[i+2] != currentEdgeEnd)
-		{	//reached end of strip. Insert final edge.
-			//Check if last edge wraps around to start.
-			if (currentEdgeEnd == stripStartIndex)
-			{	//add end of strip that wraps around to start (forming closed cylinder/shape)
-				//
-				// add the polygon consisting of the two edge vertices and the
-				// first extruded point
-				//
-				ib[ 0 ] = lastEdgeVertex2Index;  // lastedgeVertex2 index
-				ib[ 4 ] = ib[ 1 ] = lastExtrude2Index;  // lastextrude2 index
-				ib[ 3 ] = ib[ 2 ] = stripStartVertex;  // edgeVertex2 index
-				ib[ 5 ] = stripStartVertex+1;  // extrude2 index
-				ib += 6;	//skip past 2 triangles just added.
-			}
-			else
-			{	//add end of strip.  Finishes the last 2 polygons.
-				geomMesh->GetVertex( currentEdgeEnd, &edgeVertex2 );
-				SetShadowVertexPosition(*vb++, edgeVertex2);
-
-				//
-				// add the polygon consisting of the two edge vertices and the
-				// first extruded point
-				//
-				ib[ 0 ] = lastEdgeVertex2Index;  // lastedgeVertex2 index
-				ib[ 4 ] = ib[ 1 ] = lastExtrude2Index;  // lastextrude2 index
-				ib[ 3 ] = ib[ 2 ] = vertexCount;  // edgeVertex2 index
-				ib[ 5 ] = vertexCount+1;  // extrude2 index
-				ib += 6;	//skip past 2 triangles just added.
-
-				// take the other edge point and extrude away from light
-				extrude2 = edgeVertex2 - *lightPosObject;
-				extrude2 *= shadowExtrudeDistance;
-				extrude2 += edgeVertex2;
-				// add the one new vertex
-				SetShadowVertexPosition(*vb++, extrude2);
-
-				lastEdgeVertex2Index=vertexCount;
-				lastExtrude2Index=vertexCount+1;
-				vertexCount += 2;
-			}
-
-			if ((i+2) >= indicesPerMesh)
-			{	//finished with all silhouette edges
-				polygonCount += 2;
-				break;	//reached end of all edges
-			}
-
-			//Start a new strip by adding first vertex and extrusion.
-			geomMesh->GetVertex( silhouetteIndices[ i+2 ], &edgeVertex2 );
-			// take one edge point and extrude away from the light
-			extrude2 = edgeVertex2 - *lightPosObject;
-			extrude2 *= shadowExtrudeDistance;
-			extrude2 += edgeVertex2;
-
-			lastEdgeVertex2Index=vertexCount;
-			lastExtrude2Index=vertexCount + 1;
-			//record start of new strip info
-			stripStartIndex=silhouetteIndices[ i+2 ];
-			stripStartVertex=lastEdgeVertex2Index;
-
-			SetShadowVertexPosition(*vb++, edgeVertex2);
-			SetShadowVertexPosition(*vb++, extrude2);
-			vertexCount += 2;
-
-			polygonCount += 2;
-			continue;
-		}
-		else
-		{	//continue existing strip by adding extra vertex and extrusion
-
-			geomMesh->GetVertex( currentEdgeEnd, &edgeVertex2 );
-			SetShadowVertexPosition(*vb++, edgeVertex2);
-			//
-			// add the polygon consisting of the two edge vertices and the
-			// first extruded point
-			//
-			ib[ 0 ] = lastEdgeVertex2Index;  // lastedgeVertex2 index
-			ib[ 4 ] = ib[ 1 ] = lastExtrude2Index;  // lastextrude2 index
-			ib[ 3 ] = ib[ 2 ] = vertexCount;  // edgeVertex2 index
-			ib[ 5 ] = vertexCount+1;  // extrude2 index
-			ib += 6;	//skip past 2 triangles just added
-
-			// take the other edge point and extrude away from light
-			extrude2 = edgeVertex2 - *lightPosObject;
-			extrude2 *= shadowExtrudeDistance;
-			extrude2 += edgeVertex2;
-
-			// add the one new vertex
-			SetShadowVertexPosition(*vb++, extrude2);
-
-			lastEdgeVertex2Index=vertexCount;
-			lastExtrude2Index=vertexCount+1;
-
-			vertexCount += 2;
-			polygonCount += 2;
-		}
-	}
-
-//	DEBUG_ASSERTLOG(polygonCount == vertexCount, ("WARNING***Shadow volume mesh not optimal: %s",m_geometry->Get_Name()));
+	const rts::ShadowBuildEpoch build(shadowUploadRenderEpoch);
+	const rts::StaticShadowLimits limits = { MAX_VB_SIZES * MIN_SLOT_SIZE, MAX_IB_SIZES * MIN_SLOT_SIZE,
+		SHADOW_VERTEX_SIZE, SHADOW_INDEX_SIZE };
+	StaticShadowWriter writer = { m_geometry->getMesh(meshIndex), lightPosObject, shadowExtrudeDistance };
+	rts::StaticShadowStrip<StaticShadowWriter> strip = { writer, m_silhouetteIndex[meshIndex],
+		m_numIndicesPerMesh[meshIndex] };
+	return rts::BuildShadowStrip<VertexBufferClass::AppendLockClass, IndexBufferClass::AppendLockClass>(
+		build, *TheW3DBufferManager, m_shadowVolumeVB[volumeIndex][meshIndex],
+		m_shadowVolumeIB[volumeIndex][meshIndex], *m_shadowVolume[volumeIndex][meshIndex],
+		SHADOW_DYNAMIC, limits, strip);
 }
 
 // allocateShadowVolume =======================================================
@@ -3903,6 +3658,17 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 		//Some drivers require a fresh dynamic VB each frame, so force a
 		//new dynamic VB each frame - so we force a DISCARD by overflowing the counter.
 		BeginShadowUploadReuseRender();
+		const rts::ShadowBuildEpoch walk(shadowUploadRenderEpoch);
+		// A failed DEFAULT buffer mutation cannot recover through another
+		// PRESERVE lock. Every sibling slot shares the same native authority.
+		// Recover only the static pool, before adding any tasks to this walk.
+		if (TheW3DBufferManager && !TheW3DBufferManager->HasValidResources())
+		{
+			retireStaticSlots();
+			TheW3DBufferManager->ReleaseResources();
+			if (!walk.IsCurrent() || !TheW3DBufferManager->ReAcquireResources() || !walk.IsCurrent())
+				return;
+		}
 #if defined(_WIN64)
 		rts::render::ShadowStreamReuseDiagnosticsFrame shadowReuseCapture(shadowReuseStats,
 			shadowUploadRenderEpoch, SHADOW_VERTEX_SIZE, SHADOW_INDEX_SIZE, shadowReuseEnabled);
@@ -4020,6 +3786,7 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 			rts::render::GAME_RENDER_CULL_CLOCKWISE);
 
 
+		if (!walk.IsCurrent()) return;
 		lastActiveVertexBuffer=nullptr;	//reset
 
 		m_dynamicShadowVolumesToRender=nullptr;	//clear list of pending dynamic shadows
@@ -4041,18 +3808,24 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 				//Record last added task
 				shadowDynamicTasksStart=m_dynamicShadowVolumesToRender;
 				shadow->Update();
+				if (!walk.IsCurrent()) return;
 				shadowDynamicTask=m_dynamicShadowVolumesToRender;
 				while (shadowDynamicTask != shadowDynamicTasksStart)
 				{
 					shadow->RenderVolume(shadowDynamicTask,FALSE,batch);
+					if (!walk.IsCurrent()) return;
 #if defined(_WIN64) && !defined(SV_DEBUG_BOUNDS) && !defined(SV_DEBUG)
 					if (batch && batch->count == ShadowVolumeUploadBatch::MaximumTasks)
 					{
 						batch->Flush();
+						if (!walk.IsCurrent()) return;
 						// Offer one prefix of a dense stencil pass while the producer
 						// records the remaining volumes. Never wait for a free packet.
 						if (++fullBatches == 64U)
+						{
 							rts::render::PublishGamePendingDraws();
+							if (!walk.IsCurrent()) return;
+						}
 					}
 #endif
 					//move to next dynamic task
@@ -4069,8 +3842,10 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 		}
 #endif
 
+		if (!walk.IsCurrent()) return;
 		// Set vertex format to that used by static shadow volumes
 		rts::render::SetGameVertexShader(SHADOW_STATIC_VOLUME_FVF);
+		if (!walk.IsCurrent()) return;
 
 		//Empty queue of static shadow volumes to render.
 		W3DBufferManager::W3DVertexBuffer *nextVb;
@@ -4081,6 +3856,7 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 			while (nextTask)
 			{
 				nextTask->m_parentShadow->RenderVolume(nextTask,FALSE);
+				if (!walk.IsCurrent()) return;
 				nextTask=(W3DVolumetricShadowRenderTask *)nextTask->m_nextTask;
 				numRenderedShadows++;
 			}
@@ -4094,6 +3870,7 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 		rts::render::SetGameRenderState(
 			rts::render::GAME_RENDER_STATE_STENCIL_PASS_OPERATION,
 			rts::render::RENDER_STENCIL_DECREMENT_SATURATE);
+		if (!walk.IsCurrent()) return;
 
 		//
 		// invert normals of shadow volumes so we can decrement in the
@@ -4103,6 +3880,7 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 		rts::render::SetGameRenderState(
 			rts::render::GAME_RENDER_STATE_CULL_MODE,
 			rts::render::GAME_RENDER_CULL_COUNTER_CLOCKWISE);
+		if (!walk.IsCurrent()) return;
 
 		for (nextVb=TheW3DBufferManager->getNextVertexBuffer(nullptr,W3DBufferManager::VBM_FVF_XYZ);nextVb != nullptr; nextVb=TheW3DBufferManager->getNextVertexBuffer(nextVb,W3DBufferManager::VBM_FVF_XYZ))
 		{
@@ -4110,17 +3888,20 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 			while (nextTask)
 			{
 				nextTask->m_parentShadow->RenderVolume(nextTask,TRUE);
+				if (!walk.IsCurrent()) return;
 				nextTask=(W3DVolumetricShadowRenderTask *)nextTask->m_nextTask;
 			}
 		}
 
 		rts::render::SetGameVertexShader(SHADOW_DYNAMIC_VOLUME_FVF);
+		if (!walk.IsCurrent()) return;
 		//flush any dynamic shadow volumes
 		shadowDynamicTask=m_dynamicShadowVolumesToRender;
 		while (shadowDynamicTask)
 		{	//dynamic shadow columes don't need to wait in queue since they
 			//all use the same vertex buffer.  Flush them ASAP.
 			shadowDynamicTask->m_parentShadow->RenderVolume(shadowDynamicTask,TRUE);
+			if (!walk.IsCurrent()) return;
 			shadowDynamicTask=(W3DVolumetricShadowRenderTask *)shadowDynamicTask->m_nextTask;
 		}
 
@@ -4274,76 +4055,96 @@ W3DVolumetricShadowManager::~W3DVolumetricShadowManager()
 
 }
 
+static void ClearStaticShadowTasks()
+{
+	if (!TheW3DBufferManager) return;
+	for (W3DBufferManager::W3DVertexBuffer *vb = TheW3DBufferManager->getNextVertexBuffer(
+		nullptr, W3DBufferManager::VBM_FVF_XYZ); vb;
+		vb = TheW3DBufferManager->getNextVertexBuffer(vb, W3DBufferManager::VBM_FVF_XYZ))
+		vb->m_renderTaskList = nullptr;
+}
+
 /** Releases all render assets before a reset. */
 void W3DVolumetricShadowManager::ReleaseResources()
 {
 	AdvanceShadowDiscardGeneration(&shadowUploadRenderEpoch);
+	m_dynamicShadowVolumesToRender = nullptr;
+	retireStaticSlots();
 	rts::render::Invalidate_Native_W3D_Stream_Cursors(nShadowVertsInBuf, nShadowIndicesInBuf, nShadowStartBatchVertex, nShadowStartBatchIndex);
 #if defined(_WIN64)
 	shadowSecondPassFrozen=false;
 #endif
+	const rts::ShadowBuildEpoch release(shadowUploadRenderEpoch);
 	ReleaseShadowStreamPageBuffers();
+	if (release.IsCurrent() && TheW3DBufferManager)
+		TheW3DBufferManager->ReleaseResources();
+}
+
+void W3DVolumetricShadowManager::retireStaticSlots()
+{
 	lastActiveVertexBuffer=nullptr;
+	ClearStaticShadowTasks();
 	if (TheW3DBufferManager)
-	{	TheW3DBufferManager->ReleaseResources();
-		invalidateCachedLightPositions();	//vertex buffers need to be refilled.
+	{
+		for (W3DVolumetricShadow *shadow = m_shadowList; shadow; shadow = shadow->m_next)
+			for (Int i = 0; i < MAX_SHADOW_LIGHTS; ++i)
+				for (Int j = 0; j < MAX_SHADOW_CASTER_MESHES; ++j)
+					rts::RetireStaticShadow(*TheW3DBufferManager, shadow->m_shadowVolumeVB[i][j],
+						shadow->m_shadowVolumeIB[i][j], shadow->m_shadowVolume[i][j]);
 	}
 }
 
 /** (Re)allocates all render assets after a reset. */
 Bool W3DVolumetricShadowManager::ReAcquireResources()
 {
+	unsigned int expected = shadowUploadRenderEpoch;
+	AdvanceShadowDiscardGeneration(&expected);
 	ReleaseResources();
+	if (expected != shadowUploadRenderEpoch) return FALSE;
 
 	if (!rts::render::IsGameRendererInitialized() ||
-		!rts::render::IsGameRenderTargetOperational())
+		!rts::render::IsGameRenderTargetOperational() || expected != shadowUploadRenderEpoch)
 		return FALSE;
 
 	SHADOW_VERTEX_SIZE=4096;
 	SHADOW_INDEX_SIZE=8192;
-	shadowStreamPageCount=1;
+	unsigned int pageCount=1;
 #if defined(_WIN64)
 	if (shadowArenaEnabled) { SHADOW_VERTEX_SIZE=16384; SHADOW_INDEX_SIZE=49152; }
 #if !defined(SV_DEBUG_BOUNDS) && !defined(SV_DEBUG)
 	// RTS_SHADOW_MULTIPAGE_ARENA=0 opts out to one page while retaining the
 	// selected arena capacity; RTS_SHADOW_UPLOAD_ARENA=0 selects legacy sizes.
 	if (shadowArenaEnabled && shadowMultiPageEnabled)
-		shadowStreamPageCount=rts::render::ShadowStreamPageMaximumCount;
+		pageCount=rts::render::ShadowStreamPageMaximumCount;
 #endif
 #endif
 	// The fixed pool is allocated before rendering; do not retry at a smaller size.
-	for (unsigned int i=0; i<shadowStreamPageCount; ++i)
-	{
-		shadowIndexPageBuffers[i]=NEW_REF(DX8IndexBufferClass,
-			(static_cast<unsigned short>(SHADOW_INDEX_SIZE), DX8IndexBufferClass::USAGE_DYNAMIC));
-		if (shadowIndexPageBuffers[i] == nullptr || !shadowIndexPageBuffers[i]->Is_Valid())
-		{
-			ReleaseShadowStreamPageBuffers();
-			return FALSE;
-		}
-		rts::render::InitializeShadowStreamPageState(&shadowIndexPageStates[i],
-			shadowIndexPageBuffers[i]);
-
-		shadowVertexPageBuffers[i]=NEW_REF(DX8VertexBufferClass,
-			(SHADOW_DYNAMIC_VOLUME_FVF, static_cast<unsigned short>(SHADOW_VERTEX_SIZE), DX8VertexBufferClass::USAGE_DYNAMIC));
-		if (shadowVertexPageBuffers[i] == nullptr || !shadowVertexPageBuffers[i]->Is_Valid())
-		{
-			ReleaseShadowStreamPageBuffers();
-			return FALSE;
-		}
-		rts::render::InitializeShadowStreamPageState(&shadowVertexPageStates[i],
-			shadowVertexPageBuffers[i]);
-	}
-	shadowIndexBufferOwner=shadowIndexPageBuffers[0];
-	shadowVertexBufferOwner=shadowVertexPageBuffers[0];
+	ShadowPages pages;
+	if (!pages.Create(pageCount, shadowUploadRenderEpoch, expected,
+		[]() { return NEW_REF(DX8IndexBufferClass,
+			(static_cast<unsigned short>(SHADOW_INDEX_SIZE), DX8IndexBufferClass::USAGE_DYNAMIC)); },
+		[]() { return NEW_REF(DX8VertexBufferClass,
+			(SHADOW_DYNAMIC_VOLUME_FVF, static_cast<unsigned short>(SHADOW_VERTEX_SIZE), DX8VertexBufferClass::USAGE_DYNAMIC)); }))
+		return FALSE;
 
 	if (TheW3DBufferManager)
 		if (!TheW3DBufferManager->ReAcquireResources())
 		{
-			ReleaseResources();
+			// A nested device reset may have installed an entirely new pool.
+			if (expected == shadowUploadRenderEpoch) ReleaseResources();
 			return FALSE;
 		}
 
+	if (expected != shadowUploadRenderEpoch) return FALSE;
+	pages.Exchange(shadowVertexPageBuffers, shadowIndexPageBuffers);
+	for (unsigned int i=0; i<pageCount; ++i)
+	{
+		rts::render::InitializeShadowStreamPageState(&shadowIndexPageStates[i], shadowIndexPageBuffers[i]);
+		rts::render::InitializeShadowStreamPageState(&shadowVertexPageStates[i], shadowVertexPageBuffers[i]);
+	}
+	shadowIndexBufferOwner=shadowIndexPageBuffers[0];
+	shadowVertexBufferOwner=shadowVertexPageBuffers[0];
+	shadowStreamPageCount=pageCount;
 	return TRUE;
 }
 

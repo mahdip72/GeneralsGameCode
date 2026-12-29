@@ -155,6 +155,9 @@ public:
 		unsigned char **data, unsigned long flags);
 	long Unlock();
 #if defined(_WIN64)
+	// Read-only on the producer until the next write or resource transition.
+	const unsigned char *Peek_Dynamic_Prefix(unsigned int stride, unsigned int count,
+		rts::render::GpuHandle *validated) const;
 	bool Lock_Buffer_For_Full_Overwrite(size_t byte_offset, size_t byte_count,
 		int flags, void **data);
 	bool Acquire_Native_Index_Buffer(

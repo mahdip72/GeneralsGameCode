@@ -36,6 +36,12 @@
 #include "GameLogic/SkirmishAILiveness.h"
 #include "Stage5AlliedCoordinationTests.h"
 #if defined(_WIN64)
+#include "GameClient/NativeClientLane.h"
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+#include "Common/SparseMatchFinder.h"
+#include "GameLogic/LogicPack.h"
+#include "../../GameEngine/Source/GameLogic/System/UpdateStream.h"
+#endif
 #include "GameLogic/ImmutableSpatialQueryRuntime.h"
 #include "Lib/CollisionCandidateKernel.h"
 #include "Lib/ImmutableSpatialQueryRuntime.h"
@@ -45,6 +51,7 @@
 #include "GameLogic/GameLogic.h"
 #include "GameLogic/Module/RailedTransportDockUpdate.h"
 #include "WW3D2/textureloader.h"
+#include "W3DDevice/GameClient/NativeLightPrefix.h"
 
 #include <limits.h>
 #include <limits>
@@ -57,6 +64,18 @@
 #include "AudioDevice/AudioAssetSource.h"
 #include "AudioDevice/NullAudioManager.h"
 #include "Common/ArchiveFileSystem.h"
+#include "Common/ArtArchiveReadAhead.h"
+#include "Common/ArchiveReadTrace.h"
+#if defined(_WIN64) && RTS_ZEROHOUR && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && \
+	(defined(_CPPRTTI) || defined(__cpp_rtti))
+#include "W3DDevice/GameClient/W3DFileSystem.h"
+#include "Win32Device/Common/Win32BIGFile.h"
+#include "Win32Device/Common/Win32BIGFileSystem.h"
+#include "Win32Device/Common/Win32LocalFileSystem.h"
+#include "Lib/NativePerformance.h"
+#endif
+#include "Common/MapReaderWriterInfo.h"
+#include "W3DDevice/GameClient/WorldHeightMap.h"
 #include "Common/AudioAffect.h"
 #include "Common/AudioEventInfo.h"
 #include "Common/AudioSettings.h"
@@ -100,8 +119,1658 @@ static void Check(Bool result, const char *expression, Int line)
 }
 
 #if defined(_WIN64)
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+static void TestClientLogicDefaults(const char *mode)
+{
+	// One process per configuration, since each owner reads options once.
+	const bool native = strcmp(mode, "native") == 0;
+	const bool tool = strcmp(mode, "tool") == 0;
+	const bool disabled = strcmp(mode, "disabled") == 0;
+	const bool overrideOn = strcmp(mode, "override") == 0;
+	const bool off = strcmp(mode, "off") == 0;
+	const bool invalid = strcmp(mode, "invalid") == 0;
+	CHECK(native || tool || disabled || overrideOn || off || invalid);
+	const char *setting = overrideOn ? "1" : off ? "0" : invalid ? "10" : "";
+	const char *names[] = {
+		"RTS_LOGIC_ROWS", "RTS_LOGIC_PACK", "RTS_UPDATE_STREAM",
+		"RTS_SPATIAL_STREAM", "RTS_SPATIAL_PACK", "RTS_CLIENT_LANE", "RTS_ARCHIVE_RESIDUAL"
+	};
+	for (const char *name : names) CHECK(_putenv_s(name, setting) == 0);
+	CHECK(_putenv_s("RTS_ZH_OPTIMIZATIONS", disabled || overrideOn ? "0" : "") == 0);
+	CHECK(_putenv_s("RTS_PRODUCER_CPU_PHASE_DIR", "") == 0);
+	CHECK(!rts::performance::UseNativeDefaults());
+	if (!tool) rts::performance::SelectZeroHourDefaults();
+	CHECK(rts::performance::UseNativeDefaults() == (native || off || invalid));
+	const bool expected = native || overrideOn;
+	CHECK(rts::UseLogicRows() == expected);
+	CHECK((zh_logic::pack() != nullptr) == expected);
+	CHECK((zh_update::stream() != nullptr) == expected);
+	CHECK(rts::performance::Enabled("RTS_SPATIAL_STREAM") == expected);
+	CHECK(rts::performance::Enabled("RTS_SPATIAL_PACK") == expected);
+	const bool residual = rts::performance::Enabled("RTS_ARCHIVE_RESIDUAL");
+	CHECK(residual == expected);
+	CHECK(rts::art_read_ahead::useResidualArt(rts::performance::UseNativeDefaults(), false, residual) == native);
+	// Client hinting keeps both the title and owner gates under explicit overrides.
+	CHECK(!rts::client_lane::Enabled());
+	GameThreadOwnership::AttachCurrentThread();
+	CHECK(rts::client_lane::Enabled() == native);
+	GameThreadOwnership::DetachCurrentThread();
+}
+#endif
+
+#if defined(RTS_ZH_LIGHT_PREFIX)
+static void TestNativeLightPrefix()
+{
+	using Environment = rts::render::SceneLightEnvironment;
+	using Result = Environment::Result;
+	struct Probe : Environment {
+		bool sameOutput(const Probe &other) const
+		{
+			if (LightCount != other.LightCount || memcmp(&ObjectCenter, &other.ObjectCenter, sizeof(Vector3)) ||
+				memcmp(&OutputAmbient, &other.OutputAmbient, sizeof(Vector3))) return false;
+			for (int i = 0; i < LightCount; ++i) {
+				const auto &a = OutputLights[i], &b = other.OutputLights[i];
+				if (memcmp(&a.Direction, &b.Direction, sizeof(Vector3)) ||
+					memcmp(&a.Diffuse, &b.Diffuse, sizeof(Vector3))) return false;
+			}
+			return true;
+		}
+	};
+	struct CallbackLight : LightClass {
+		CallbackLight() : LightClass(DIRECTIONAL) {}
+		mutable int calls = 0;
+		LightClass **next = nullptr;
+		LightClass *replacement = nullptr;
+		void Validate_Transform() const override { ++calls; if (next) *next = replacement; }
+	};
+	struct Hook : RenderHookClass {
+		bool Pre_Render(RenderObjClass *, RenderInfoClass &) override { return true; }
+		void Post_Render(RenderObjClass *, RenderInfoClass &) override {}
+	};
+	const unsigned saved = _mm_getcsr();
+	LightClass *first = NEW_REF(LightClass, (LightClass::DIRECTIONAL));
+	LightClass *second = NEW_REF(LightClass, (LightClass::DIRECTIONAL));
+	LightClass *dark = NEW_REF(LightClass, (LightClass::DIRECTIONAL));
+	LightClass *point = NEW_REF(LightClass, (LightClass::POINT));
+	CallbackLight *callback = NEW_REF(CallbackLight, ());
+	first->Set_Ambient(Vector3(0, 0.25f, 0));
+	second->Set_Ambient(Vector3(0, 0, 0.25f));
+	first->Set_Diffuse(Vector3(1, 0, 0));
+	second->Set_Diffuse(Vector3(0, 1, 0));
+	dark->Set_Diffuse(Vector3(0, 0, 0));
+	point->Set_Ambient(Vector3(0, 0, 0));
+	point->Set_Position(Vector3(0, 0, 4));
+	LightClass *lights[] = { first, second, dark, first };
+	Environment::Prefix prefix;
+	Vector3 center(0, 0, 0), ambient(0.25f, 0, 0);
+	Matrix3D camera(true);
+	unsigned mode = _MM_MASK_MASK;
+	auto compare = [&](Result expected, int count = 3) {
+		Probe actual, reference;
+		actual.Reset(center, ambient);
+		reference.Reset(center, ambient);
+		_mm_setcsr(mode);
+		const Result result = actual.addPrefix(prefix, lights, count);
+		const unsigned status = _mm_getcsr();
+		_mm_setcsr(mode);
+		for (int i = 0; i < count; ++i) reference.Add_Light(*lights[i]);
+		CHECK(_mm_getcsr() == status);
+		CHECK(result == expected);
+		CHECK(actual.Get_Light_Count() == reference.Get_Light_Count());
+		CHECK(!memcmp(&actual.Get_Equivalent_Ambient(), &reference.Get_Equivalent_Ambient(), sizeof(Vector3)));
+		for (int i = 0; i < actual.Get_Light_Count() && i < reference.Get_Light_Count(); ++i) {
+			CHECK(!actual.isPointLight(i));
+			CHECK(!memcmp(&actual.Get_Light_Direction(i), &reference.Get_Light_Direction(i), sizeof(Vector3)));
+			CHECK(!memcmp(&actual.Get_Light_Diffuse(i), &reference.Get_Light_Diffuse(i), sizeof(Vector3)));
+		}
+		actual.Add_Light(*point);
+		reference.Add_Light(*point);
+		const bool pointFirst = actual.Get_Light_Count() && reference.Get_Light_Count() &&
+			actual.isPointLight(0) && reference.isPointLight(0);
+		CHECK(pointFirst);
+		if (pointFirst) {
+			CHECK(!memcmp(&actual.getPointCenter(0), &reference.getPointCenter(0), sizeof(Vector3)));
+			CHECK(!memcmp(&actual.getPointAmbient(0), &reference.getPointAmbient(0), sizeof(Vector3)));
+			CHECK(!memcmp(&actual.getPointDiffuse(0), &reference.getPointDiffuse(0), sizeof(Vector3)));
+			CHECK(actual.getPointIrad(0) == reference.getPointIrad(0));
+			CHECK(actual.getPointOrad(0) == reference.getPointOrad(0));
+		}
+		actual.Pre_Render_Update(camera);
+		reference.Pre_Render_Update(camera);
+		CHECK(actual.sameOutput(reference));
+	};
+	compare(Result::Evaluated);
+	center.Set(4, 0, 4);
+	camera.Rotate_X(1.0f, 0.0f);
+	compare(Result::Hit); // New center and camera, same directional prefix.
+	Vector3 signedZero(0, 1, 0);
+	const unsigned sign = 0x80000000u;
+	memcpy(&signedZero.X, &sign, sizeof(sign));
+	second->Set_Diffuse(signedZero);
+	compare(Result::Evaluated); // Numerically equal, different diffuse bits.
+	compare(Result::Hit);
+	lights[0] = second;
+	lights[1] = first;
+	compare(Result::Evaluated); // Equal contributions stay in source order.
+	compare(Result::Hit);
+	ambient.X = 0.5f;
+	compare(Result::Evaluated);
+	first->Set_Ambient(Vector3(0.25f, 0, 0));
+	compare(Result::Evaluated);
+	first->Set_Transform(camera);
+	compare(Result::Evaluated);
+	dark->Set_Diffuse(Vector3(0.5f, 0, 0));
+	compare(Result::Evaluated);
+	compare(Result::Evaluated, 4);
+	compare(Result::Hit, 4); // Inserting the live point light evicts the weakest.
+	mode |= _MM_ROUND_DOWN;
+	compare(Result::Evaluated, 4);
+	mode |= _MM_EXCEPT_INEXACT;
+	compare(Result::Evaluated, 4);
+	compare(Result::Hit, 4);
+	mode = _MM_MASK_MASK;
+	first->Set_Ambient(Vector3(1.0e-12f, 0, 0));
+	compare(Result::Evaluated);
+	compare(Result::Evaluated); // Adding the tiny ambient raises inexact each time.
+
+	Environment env;
+	env.Reset(center, ambient);
+	CHECK(env.addPrefix(prefix, lights, 0) == Result::Declined);
+	CHECK(env.addPrefix(prefix, lights, Environment::MAX_LIGHTS + 1) == Result::Declined);
+	env.Set_Fill_Intensity(0.25f);
+	CHECK(env.addPrefix(prefix, lights, 3) == Result::Declined);
+	env.Set_Fill_Intensity(0);
+	first->Set_Container(second);
+	CHECK(env.addPrefix(prefix, lights, 3) == Result::Declined);
+	first->Set_Container(nullptr);
+	first->Set_Render_Hook(new Hook);
+	CHECK(env.addPrefix(prefix, lights, 3) == Result::Declined);
+	first->Set_Render_Hook(nullptr);
+	_mm_setcsr(_MM_MASK_MASK & ~_MM_MASK_INVALID);
+	const Result unmasked = env.addPrefix(prefix, lights, 3);
+	_mm_setcsr(_MM_MASK_MASK);
+	CHECK(unmasked == Result::Declined);
+	lights[2] = point;
+	CHECK(env.addPrefix(prefix, lights, 3) == Result::Declined);
+	lights[1] = callback;
+	lights[2] = dark;
+	callback->next = &lights[2];
+	callback->replacement = point;
+	CHECK(env.addPrefix(prefix, lights, 3) == Result::Declined);
+	CHECK(callback->calls == 0 && lights[2] == dark && !env.Get_Light_Count() && env.Get_Equivalent_Ambient() == ambient);
+	for (int i = 0; i < 3; ++i) env.Add_Light(*lights[i]);
+	CHECK(callback->calls == 1 && lights[2] == point && env.Get_Light_Count() == 3 && env.isPointLight(1));
+	callback->Release_Ref();
+	point->Release_Ref();
+	dark->Release_Ref();
+	second->Release_Ref();
+	first->Release_Ref();
+	_mm_setcsr(saved);
+}
+#endif
+
+static void TestClientShroudSweep()
+{
+	using namespace rts::client_lane;
+	struct Manager {
+		bool updated = true;
+		bool getUpdatedSinceLastReset() const { return updated; }
+	} manager;
+	struct Data {
+		ObjectShroudStatus entries[MAX_PLAYER_COUNT] = {};
+		bool ghost = true;
+		bool getGhostObject() const { return ghost; }
+	} original, replacement;
+	struct ObjectStub {
+		mutable Data *current;
+		mutable Data *replaceOnRefresh = nullptr;
+		bool alwaysVisible = false;
+		mutable int calls = 0;
+		const Data *friend_getConstPartitionData() const { return current; }
+		ObjectShroudStatus getShroudedStatus(int index) const
+		{
+			calls = calls * 10 + index + 1;
+			if (replaceOnRefresh) {
+				current = replaceOnRefresh;
+				replaceOnRefresh = nullptr;
+			}
+			return alwaysVisible || !current ? OBJECTSHROUD_CLEAR : current->entries[index];
+		}
+	} object{&original};
+	ShroudCounts stats;
+	const int remote[] = {1, 2, 3};
+	auto read = [&](const Data *data, int index) {
+		return CurrentShroud(data ? data->entries : nullptr, index, &manager);
+	};
+	original.entries[0] = OBJECTSHROUD_CLEAR;
+	original.entries[1] = OBJECTSHROUD_PARTIAL_CLEAR;
+	original.entries[2] = OBJECTSHROUD_FOGGED;
+	original.entries[3] = OBJECTSHROUD_SHROUDED;
+	CHECK(read(nullptr, 0) == OBJECTSHROUD_INVALID);
+	CHECK(CurrentShroud<Manager>(original.entries, 0, nullptr) == OBJECTSHROUD_INVALID);
+	CHECK(read(&original, -1) == OBJECTSHROUD_INVALID);
+	CHECK(read(&original, MAX_PLAYER_COUNT) == OBJECTSHROUD_INVALID);
+	CHECK(SweepShroud(object, 0, remote, 3, read, &stats) == OBJECTSHROUD_CLEAR);
+	CHECK(!object.calls && stats.localClear == 1 && stats.remoteKnown == 3);
+	// Overlays query just the current spectator. A non-clear result
+	// still needs the template check even if a prior viewer saw CLEAR.
+	const ObjectStub &viewer = object;
+	CHECK(SweepShroud(viewer, 0, nullptr, 0, read, nullptr) == OBJECTSHROUD_CLEAR);
+	CHECK(!object.calls);
+	CHECK(SweepShroud(viewer, 1, nullptr, 0, read, nullptr) == OBJECTSHROUD_PARTIAL_CLEAR);
+	CHECK(object.calls == 2);
+	object.calls = 0;
+	// A reset must revisit every player even if cache bytes still look valid.
+	manager.updated = false;
+	SweepShroud(object, 0, remote, 3, read, nullptr);
+	CHECK(object.calls == 2341);
+	object.calls = 0;
+	SweepShroud(viewer, 0, nullptr, 0, read, nullptr);
+	CHECK(object.calls == 1);
+	manager.updated = true;
+	// Refreshing player 1 swaps in a new partition, which must itself
+	// refresh player 2. Its missing ghost does not truncate the old loop.
+	original.entries[1] = OBJECTSHROUD_INVALID;
+	replacement.entries[0] = OBJECTSHROUD_FOGGED;
+	replacement.entries[2] = OBJECTSHROUD_INVALID_BUT_PREVIOUS_VALID;
+	replacement.entries[3] = OBJECTSHROUD_CLEAR;
+	replacement.ghost = false;
+	object.replaceOnRefresh = &replacement;
+	object.calls = 0;
+	CHECK(SweepShroud(object, 0, remote, 3, read, &stats) == OBJECTSHROUD_FOGGED);
+	CHECK(object.calls == 231 && stats.remoteRefresh == 2 && stats.remoteKnown == 4);
+	object.calls = 0;
+	object.alwaysVisible = true;
+	CHECK(SweepShroud(object, 0, remote, 3, read, nullptr) == OBJECTSHROUD_CLEAR);
+	CHECK(object.calls == 1);
+	object.current = nullptr;
+	object.calls = 0;
+	CHECK(SweepShroud(object, 0, nullptr, 0, read, nullptr) == OBJECTSHROUD_CLEAR);
+	CHECK(object.calls == 1);
+}
+
+static void TestNativeClientLane()
+{
+	using namespace rts::client_lane;
+	TestClientShroudSweep();
+	const bool title = rts::performance::UseNativeDefaults();
+	const char *setting = std::getenv("RTS_CLIENT_LANE");
+	CHECK(!GameThreadOwnership::IsAttached());
+	rts::performance::UseNativeDefaults() = true;
+	CHECK(!Enabled());
+	GameThreadOwnership::AttachCurrentThread();
+	rts::performance::UseNativeDefaults() = false;
+	CHECK(!Enabled());
+	rts::performance::UseNativeDefaults() = true;
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	CHECK(Enabled() == (!setting || !strcmp(setting, "1")));
+	rts::performance::UseNativeDefaults() = false;
+	CHECK(!Enabled());
+#else
+	CHECK(!Enabled());
+#endif
+	GameThreadOwnership::DetachCurrentThread();
+	rts::performance::UseNativeDefaults() = title;
+
+	struct Node
+	{
+		int tag;
+		Node *next;
+		Node *getNextDrawable() const { CHECK(tag > 0); return next; }
+	};
+	struct Hints
+	{
+		int linksSeen = 0, storageSeen = 0, targetsSeen = 0;
+		void links(const Node &node, bool detailed)
+		{
+			CHECK(node.tag > 0);
+			linksSeen = linksSeen * 10 + (detailed ? node.tag : -node.tag);
+		}
+		void storage(const Node &node) { CHECK(node.tag > 0); storageSeen = storageSeen * 10 + node.tag; }
+		void targets(const Node &node) { CHECK(node.tag > 0); targetsSeen = targetsSeen * 10 + node.tag; }
+	};
+	Node e{5, nullptr}, d{4, &e}, c{3, &d}, b{2, &c}, a{1, &b}, inserted{6, &e};
+	Hints outer, nested;
+	int visited = 0;
+	for (Node *draw = &a; draw; ) {
+		Node *next = draw->getNextDrawable();
+		Ahead(next, outer, true);
+		visited = visited * 10 + draw->tag;
+		if (draw == &a) {
+			// A nested out-of-region visit warms only list fields.
+			Ahead(next, nested, false);
+			CHECK(nested.linksSeen == -4 && !nested.storageSeen && !nested.targetsSeen);
+			// The callback expires the current item, removes both
+			// lookahead nodes, and inserts another after the saved next.
+			a.tag = c.tag = d.tag = 0;
+			b.next = &inserted;
+		} else if (draw == &b) {
+			// The final target changes after its storage hint.
+			e.tag = 7;
+		}
+		draw = next;
+	}
+	CHECK(visited == 1267);
+	CHECK(outer.linksSeen == 4 && outer.storageSeen == 35 && outer.targetsSeen == 267);
+}
+
+static void TestResidualArt()
+{
+	using namespace rts::art_read_ahead;
+	bool seen[Effects] = {};
+	for (Pack pack : ResidualOrder)
+	{
+		CHECK(pack < Effects && !seen[pack]);
+		if (pack < Effects) seen[pack] = true;
+	}
+	CHECK(ResidualPackCount == Effects && ResidualOrder[0] == Textures);
+	const unsigned page = SpanPageBytes, length = 12 * page + 9;
+	SpanMap ordinary, extra;
+	ReadPlan base, tail;
+	base.spans = &ordinary;
+	tail.spans = &extra;
+	base.hint(Combat, 2 * page, 1);
+	const SpanMap original = ordinary;
+	CHECK(!tail.prepareResidual(base, length, true, page, 1, MaxResidualBytes).bytes);
+	ResidualArt hints;
+	base.residual = &hints;
+	hints.pack = Models;
+	base.hint("abtest_ab.w3d", 4 * page - 1, 2); // two cold pages
+	base.hint("nbtest_ab.w3d", 2 * page - 1, 2); // overlaps the original
+	base.hint("ubtest_ab.w3d", page, 1);         // duplicate page
+	base.hint("abshort_ab.w3d", length - 1, 2); // truncated member
+	hints.hint("abtest_d.w3d", 0, 1);
+	hints.hint("cbtest_ab.w3d", 0, 1);
+	hints.hint("zhca_aitest.tga", 0, 1);
+	hints.hint("abtest_ab.w3d", 0, page + 1);
+	hints.hint("abtest_ab.w3d", ~0u, 1);
+	hints.hint("abtest_ab.w3d", 0, 0);
+	CHECK(hints.count == 4);
+	CHECK(!base.prepareResidual(base, length, true, page, 1, MaxResidualBytes).bytes);
+	CHECK(!tail.prepareResidual(base, length, true, MaxSpanBytes, 1, MaxResidualBytes).bytes);
+	CHECK(!tail.prepareResidual(base, length, true, page, MaxSpanRuns, MaxResidualBytes).bytes);
+	CHECK(!tail.prepareResidual(base, length, true, page, 1, 0).bytes);
+	// Give the cheaper member priority, even when it occurs later in
+	// the directory. Never strand half the other member in the plan.
+	CHECK(tail.prepareResidual(base, length, true, MaxSpanBytes - 2 * page, 1, MaxResidualBytes).bytes == page);
+	CHECK(extra.pages[1] && !extra.pages[2] && !extra.pages[3] && !extra.pages[4]);
+	CHECK(tail.prepareResidual(base, length, true, page, MaxSpanRuns - 1, MaxResidualBytes).bytes == page);
+	const SpanEstimate full = tail.prepareResidual(base, length, true, page, MaxSpanRuns - 2, 3 * page);
+	CHECK(full.bytes == 3 * page && full.runs == 2 && full.requests == 2);
+	CHECK(extra.pages[1] && !extra.pages[2] && extra.pages[3] && extra.pages[4]);
+	CHECK(!memcmp(ordinary.pages, original.pages, sizeof(ordinary.pages)));
+	unsigned completed = page;
+	CHECK(tail.readRange(Initial, Initial, true, length, completed,
+		[&] { return completed > page; }, [&](unsigned offset, unsigned bytes) {
+			CHECK(offset == page && bytes == page);
+			return bytes;
+		}));
+	CHECK(completed == 2 * page);
+	completed = page;
+	CHECK(!tail.readRange(Initial, Initial, true, length, completed,
+		[] { return false; }, [](unsigned, unsigned bytes) { return bytes - 1; }));
+	CHECK(completed == page);
+
+	// Reuse the same scratch plan for a different pack. Filling the gap
+	// between two runs releases a run for the short final page.
+	hints = {};
+	hints.pack = ExpansionTextures;
+	base.hint("zhca_aitest.tga", 5 * page, 1);
+	base.hint("zhca_nvtest.dds", 7 * page, 1);
+	base.hint("zhca_uitest.tga", 6 * page, 1);
+	base.hint("zhca_avtest.tga", length - 1, 1);
+	base.hint("zhca_abtest.tga", page, 1);
+	base.hint("zhca_aitest.w3d", page, 1);
+	base.hint("nbtest_ab.w3d", page, 1);
+	CHECK(hints.count == 4);
+	const SpanEstimate icons = tail.prepareResidual(base, length, false, page, MaxSpanRuns - 2, 3 * page + 9);
+	CHECK(icons.bytes == 3 * page + 9 && icons.runs == 2 && icons.requests == 2);
+	CHECK(!extra.pages[1] && extra.pages[5] && extra.pages[6] && extra.pages[7] && extra.pages[12]);
+	CHECK(!memcmp(ordinary.pages, original.pages, sizeof(ordinary.pages)));
+
+	// A later hint makes an earlier pair affordable on the second pass.
+	hints = {};
+	hints.pack = Textures;
+	base.hint("zhca_aitest.tga", 4 * page - 1, 2);
+	base.hint("zhca_nvtest.dds", 4 * page, 1);
+	CHECK(tail.prepareResidual(base, length, true, page, MaxSpanRuns - 1, 2 * page).bytes == 2 * page);
+	CHECK(extra.pages[3] && extra.pages[4] && !extra.pages[5]);
+}
+
+static void TestReactionSpans()
+{
+	using namespace rts::art_read_ahead;
+	CHECK(useReactionOrder(true, false, "1"));
+	CHECK(!useReactionOrder(false, false, "1") && !useReactionOrder(true, true, "1"));
+	CHECK(!useReactionOrder(true, false, nullptr) && !useReactionOrder(true, false, ""));
+	CHECK(!useReactionOrder(true, false, "0") && !useReactionOrder(true, false, "10"));
+	CHECK(reactionSound("aurban.wav") && reactionSound("awwind.wav") && reactionSound("building.wav"));
+	CHECK(!reactionSound("amrain.wav") && !reactionSound("au.wav.bak") && !reactionSound(nullptr));
+	CHECK(selectSpanVisits(false, false, 0, 0, 0, false, true) == SpanVisits);
+	CHECK(selectSpanVisits(false, false, 0, 0, 0, true, true) == ReactionSpanVisits);
+	unsigned ordinary = 0;
+	for (const SpanVisit visit : ReactionSpanVisits)
+	{
+		if (visit.part == SpanPart::ReactionTail)
+		{
+			CHECK(visit.pack == Effects && ordinary < ActionSpanVisitCount &&
+				ActionSpanVisits[ordinary].pack == Textures);
+			continue;
+		}
+		if (ordinary >= ActionSpanVisitCount) { CHECK(false); return; }
+		const SpanVisit prior = ActionSpanVisits[ordinary++];
+		CHECK(visit.pack == prior.pack && visit.part == (prior.pack == Effects &&
+			prior.part == SpanPart::AmbientPrefix ? SpanPart::EarlierAmbient : prior.part));
+	}
+	CHECK(ordinary == ActionSpanVisitCount);
+
+	constexpr unsigned page = SpanPageBytes, lead = 3 * page;
+	constexpr unsigned end = lead + 11 * MiB + page, other = end + MiB + page;
+	const auto keepGoing = [] { return false; };
+	SpanMap pages;
+	ReadPlan plan;
+	plan.spans = &pages;
+	plan.hintSound("awwind.wav", lead, page, false, true);
+	plan.prioritizeReactions = true;
+	plan.hintSound("aurban.wav", 0, page, true, true);
+	plan.hintSound("bhouse.wav", 0, 0, false, true);
+	plan.hintSound("awbad.wav", MaxPackBytes - 1, 2, false, true);
+	CHECK(pages.firstReaction == SpanMap::Capacity);
+	// A building beyond the gap belongs to OtherEffects, never to the prefix.
+	plan.hintSound("bhouse.wav", other, page, false, true);
+	CHECK(pages.firstReaction == other / page);
+	unsigned completed = 0;
+	CHECK(plan.readRange(Initial, Initial, true, other + page, completed, keepGoing,
+		[](unsigned, unsigned) { return 0u; }, SpanPart::ReactionTail));
+	CHECK(!completed);
+
+	// Overlapping, unsorted hints. Both runs start off the scratch boundary.
+	plan.hintSound("vtruck.wav", other + 6 * MiB - 1, 2, false, true);
+	plan.hintSound("gblast.wav", other, 10 * MiB + 17, false, true);
+	plan.hintSound("bhouse.wav", lead + 10 * MiB, MiB + page, false, true);
+	plan.hintSound("awwind.wav", lead + 8 * MiB, 2 * MiB, false, true);
+	CHECK(pages.firstReaction == (lead + 8 * MiB) / page);
+	plan.hintSound("aurban.wav", lead + 5 * MiB + page - 1, 3 * MiB, false, true);
+	plan.hintSound("amrain.wav", lead, 6 * MiB, false, true);
+	CHECK(pages.firstReaction == (lead + 5 * MiB) / page);
+	const SpanMap base = pages;
+	for (unsigned mode = 0; mode < 8; ++mode)
+	{
+		const bool burst = (mode & 1) != 0, shortened = (mode & 2) != 0, scattered = (mode & 4) != 0;
+		pages = base;
+		if (scattered) plan.hintSound("awlate.wav", other, page, false, true);
+		const unsigned length = shortened ? lead + 6 * MiB + 17 : other + 10 * MiB + 17;
+		const unsigned cut = lead + (burst ? 4 : 5) * MiB;
+		const unsigned vehicle = other + (burst ? 4 : 5) * MiB;
+		const SpanEstimate full = plan.estimateSpans(length, burst);
+		CHECK(full.runs == (shortened ? 1u : 2u));
+		unsigned expected[SpanMap::Capacity] = {}, original = 0;
+		CHECK(plan.readRange(Initial, Initial, burst, length, original, keepGoing,
+			[&](unsigned offset, unsigned bytes) {
+				expected[offset / page] = bytes;
+				return bytes;
+			}));
+		unsigned calls = 0;
+		completed = 0;
+		for (const SpanVisit visit : ReactionSpanVisits)
+		{
+			if (visit.pack != Effects) continue;
+			const unsigned before = completed;
+			CHECK(plan.readRange(Initial, Initial, burst, length, completed, keepGoing,
+				[&](unsigned offset, unsigned bytes) {
+					CHECK(expected[offset / page] == bytes);
+					expected[offset / page] = 0;
+					if (visit.part == SpanPart::ReactionTail && completed == before) CHECK(offset == cut);
+					++calls;
+					return bytes;
+				}, visit.part));
+			if (visit.part == SpanPart::ReactionTail)
+				CHECK(completed - before == (shortened ? length - cut :
+					end - cut + (scattered ? vehicle - other : 0)));
+			if (visit.part == SpanPart::EarlierAmbient) CHECK(completed - before == cut - lead);
+		}
+		CHECK(completed == original && original == full.bytes && calls == full.requests);
+
+		// One request left on entering the promoted visit. Later visits
+		// must not restart the reader after the shared deadline expires.
+		completed = calls = 0;
+		for (const SpanVisit visit : ReactionSpanVisits)
+			if (visit.pack == Effects && visit.part != SpanPart::VehicleTail)
+				CHECK(plan.readRange(Initial, Initial, burst, length, completed,
+					[&] { return !remainingMilliseconds(MaxMilliseconds - 1 + calls); },
+					[&](unsigned offset, unsigned bytes) {
+						CHECK(visit.part == SpanPart::ReactionTail && offset == cut);
+						++calls;
+						return bytes;
+					}, visit.part));
+		const unsigned limit = burst ? BurstBytes : ChunkBytes;
+		CHECK(calls == 1 && completed == (length - cut < limit ? length - cut : limit));
+	}
+}
+
+static void TestAmbienceSpans()
+{
+	using namespace rts::art_read_ahead;
+	CHECK(useAmbienceOrder(true, false, false, "1"));
+	CHECK(!useAmbienceOrder(false, false, false, "1") && !useAmbienceOrder(true, true, false, "1"));
+	CHECK(!useAmbienceOrder(true, false, useReactionOrder(true, false, "1"), "1"));
+	CHECK(!useAmbienceOrder(true, false, false, nullptr) && !useAmbienceOrder(true, false, false, ""));
+	CHECK(!useAmbienceOrder(true, false, false, "0") && !useAmbienceOrder(true, false, false, "11"));
+	CHECK(SpanMap::ambienceFamily("ajtest.wav") == SpanMap::Outdoor);
+	CHECK(SpanMap::ambienceFamily("amtest.wav") == SpanMap::Outdoor);
+	CHECK(SpanMap::ambienceFamily("autest.wav") == SpanMap::UrbanWeatherBuildings);
+	CHECK(SpanMap::ambienceFamily("awtest.wav") == SpanMap::UrbanWeatherBuildings);
+	CHECK(SpanMap::ambienceFamily("btest.wav") == SpanMap::UrbanWeatherBuildings);
+	CHECK(!SpanMap::ambienceFamily("ajtest.wav.bak") && !SpanMap::ambienceFamily("a"));
+	CHECK(!SpanMap::ambienceFamily("adtest.wav") && !SpanMap::ambienceFamily(nullptr));
+
+	const auto keepGoing = [] { return false; };
+	constexpr unsigned page = SpanPageBytes, lead = 3 * page;
+	for (unsigned mode = 0; mode < 12; ++mode)
+	{
+		const bool burst = (mode & 1) != 0;
+		const unsigned layout = mode / 2;
+		const unsigned limit = burst ? BurstBytes : ChunkBytes;
+		const unsigned end = lead + 13 * limit + page, other = end + 2 * page;
+		const unsigned length = layout == 1 ? end - page + 17 : other + 3 * limit + 19;
+		SpanMap pages;
+		ReadPlan plan;
+		plan.spans = &pages;
+		plan.prioritizeAmbience = true;
+		plan.hintSound("ajtest.wav", 0, page, true, true);
+		plan.hintSound("amtest.wav", 0, 0, false, true);
+		plan.hintSound("awtest.wav", MaxPackBytes - 1, 2, false, true);
+		CHECK(!pages.pages[0] && !pages.pages[SpanMap::Capacity - 1]);
+
+		// Unsorted hints crossing request boundaries. The broad ordinary
+		// hint must preserve each earlier family mark on overlapping pages.
+		if (layout < 4)
+		{
+			plan.hintSound("btest.wav", end - page, page, false, true);
+			plan.hintSound("awtest.wav", lead + 11 * limit, 2 * limit, false, true);
+			plan.hintSound("autest.wav", lead + 6 * limit, 5 * limit, false, true);
+		}
+		if (layout == 5) plan.hintSound("awtest.wav", lead + 3 * limit, page, false, true);
+		if (layout != 2) plan.hintSound("ajtest.wav", lead + 3 * limit - 1, 2 * limit, false, true);
+		plan.hintSound("adtest.wav", lead, end - lead, false, true);
+		plan.hintSound("gtest.wav", other, 3 * limit + 19, false, true);
+		plan.hintSound("vtest.wav", other + limit + 1, 1, false, true);
+		if (layout == 3) plan.hintSound("amtest.wav", other, 1, false, true);
+
+		const SpanEstimate full = plan.estimateSpans(length, burst);
+		ReadPlan ordinary = plan;
+		ordinary.prioritizeAmbience = false;
+		unsigned completed = 0, original = 0, calls = 0;
+		for (const SpanVisit visit : ActionSpanVisits)
+		{
+			if (visit.pack != Effects) continue;
+			struct Request { unsigned offset, bytes; };
+			Request expected[20] = {};
+			unsigned count = 0, seen = 0;
+			CHECK(ordinary.readRange(Initial, Initial, burst, length, original, keepGoing,
+				[&](unsigned offset, unsigned bytes) {
+					if (count < 20) expected[count++] = {offset, bytes};
+					else CHECK(false);
+					return bytes;
+				}, visit.part));
+			// Missing or overlapping families and scattered pages retain physical order.
+			const bool mixed = layout < 2 && visit.part == SpanPart::AmbientPrefix;
+			constexpr unsigned order[] = {2, 3, 8, 9, 10, 11, 12, 13, 0, 1, 4, 5, 6, 7};
+			if (mixed) CHECK(count == 14);
+			CHECK(plan.readRange(Initial, Initial, burst, length, completed, keepGoing,
+				[&](unsigned offset, unsigned bytes) {
+					const unsigned index = mixed && seen < 14 ? order[seen] : seen;
+					CHECK(index < count && expected[index].offset == offset && expected[index].bytes == bytes);
+					++seen;
+					++calls;
+					return bytes;
+				}, visit.part));
+			CHECK(seen == count && completed == original);
+		}
+		CHECK(completed == full.bytes && calls == full.requests);
+		if (layout >= 2) continue;
+
+		// Stop between neighborhoods, then simulate a failed first read
+		// in the second one. Neither case may restart in a later range.
+		for (unsigned fail = 0; fail < 2; ++fail)
+		{
+			unsigned checks = 0;
+			calls = completed = 0;
+			const bool ok = plan.readRange(Initial, Initial, burst, length, completed,
+				[&] { return ++checks == 3 && !fail; },
+				[&](unsigned, unsigned bytes) { return ++calls == 3 ? bytes - 1 : bytes; },
+				SpanPart::AmbientPrefix);
+			CHECK(ok == !fail && checks == 3 && calls == 2 + fail && completed == 2 * limit);
+		}
+	}
+}
+
+static void TestArtArchiveSpans()
+{
+	using namespace rts::art_read_ahead;
+	bool seen[PackCount] = {};
+	for (unsigned pack : SpanOrder)
+	{
+		CHECK(pack < PackCount && !seen[pack]);
+		if (pack < PackCount) seen[pack] = true;
+	}
+	CHECK(SpanOrder[0] == TreeTextures && SpanOrder[1] == OpeningTracks);
+	{
+		CHECK(stockShell(true, false, "maps\\shellmapmd\\shellmapmd.map"));
+		CHECK(!stockShell(false, false, "Maps\\ShellMapMD\\ShellMapMD.map"));
+		CHECK(!stockShell(true, true, "Maps\\ShellMapMD\\ShellMapMD.map"));
+		CHECK(!stockShell(true, false, "User\\Maps\\ShellMapMD\\ShellMapMD.map"));
+		CHECK(!stockShell(true, false, nullptr));
+		CHECK(!stockShell(true, false, "Maps\\ShellMapMD\\ShellMapMD.map", true));
+		CHECK(stockShell(true, false, "Maps\\ShellMapMD\\ShellMapMD.map", false));
+		CHECK(!shellArt(Models, "ntwall.dds") && !shellArt(ExpansionModels, "nbwall.w3d"));
+		CHECK(!shellArt(Textures, "c") && !shellArt(Textures, nullptr));
+		CHECK(shellArt(Models, "cbnhotel01.w3d") && shellArt(Models, "nbwall.w3d"));
+		CHECK(shellArt(Textures, "ntmetal01.dds") && shellArt(Textures, "atwall_d.dds"));
+		CHECK(ShellSpanVisits[2].pack == Textures && ShellSpanVisits[3].pack == Models);
+		for (const auto &wanted : ActionSpanVisits)
+		{
+			unsigned count = 0;
+			for (const auto &actual : ShellSpanVisits)
+				if (actual.pack == wanted.pack && actual.part == wanted.part) ++count;
+			CHECK(count == 1);
+		}
+		SpanMap shellPages;
+		ReadPlan shell;
+		shell.spans = &shellPages;
+		shell.shellPack = Textures;
+		shell.hint("cbnhotel01.dds", SpanPageBytes - 1, 3);
+		shell.hint("ntwall.dds", 2 * SpanPageBytes, 1);
+		shell.hint("nvtruck.dds", 3 * SpanPageBytes, 1);
+		CHECK(shell.estimateSpans(4 * SpanPageBytes, true).bytes == 4 * SpanPageBytes);
+		shell.shellPack = Effects;
+		shell.hintSound("awwind.wav", 4 * SpanPageBytes, 1, false, true);
+		shell.hintSound("amarsh.wav", 5 * SpanPageBytes, 1, false, true);
+		shell.hintSound("vtruck.wav", 6 * SpanPageBytes, 1, false, true);
+		CHECK(shellPages.pages[4] && !shellPages.pages[5] && shellPages.pages[6]);
+		shell.coverSounds = true;
+		shell.hintSound("amarsh.wav", 5 * SpanPageBytes, 1, false, true);
+		shell.hintSound("itnkbaa.wav", 7 * SpanPageBytes, 1, true, true, true);
+		shell.hintSound("itnkb", 8 * SpanPageBytes, 1, true, true, true);
+		shell.hintSound("itnkbaa.wav", 9 * SpanPageBytes, 1, true, true, false);
+		shell.hintSound("vtnkbaa.wav", 10 * SpanPageBytes, 1, true, true, true);
+		CHECK(shellPages.pages[5] && shellPages.pages[7] && !shellPages.pages[8] &&
+			!shellPages.pages[9] && !shellPages.pages[10]);
+		SpanEstimate tail{64 * MiB, 16, 1};
+		CHECK(!tail.fits(MaxSpanBytes, 0) && tail.fits(MaxSpanBytes, MaxSpanRuns - 1, true));
+		CHECK(!tail.fits(MaxSpanBytes + 1, 0, true) && !tail.fits(0, MaxSpanRuns, true));
+		CHECK(spanInitialBudget(9500, MaxShellSpanBytes - 1, 1, MaxShellSpanBytes, true, true));
+		CHECK(!spanInitialBudget(9500, MaxShellSpanBytes - 1, 1, MaxShellSpanBytes, true));
+		CHECK(!spanInitialBudget(10000, MaxSpanBytes, 1, MaxShellSpanBytes, true, true));
+	}
+	{
+		StockPacks packs;
+		for (unsigned i = 0; i < PackCount; ++i)
+		{
+			if (i == OpeningTracks) continue;
+			CHECK(!packs.complete(false));
+			packs.visit(static_cast<Pack>(i), true);
+		}
+		CHECK(packs.complete(false) && !packs.complete(true));
+		packs.visit(PackCount, false);
+		StockPacks unsupported = packs;
+		unsupported.visit(OpeningTracks, false);
+		CHECK(!unsupported.complete(true));
+		packs.visit(OpeningTracks, true);
+		CHECK(packs.complete(true));
+		packs.visit(Models, true);
+		CHECK(!packs.complete(false) && !packs.complete(true));
+		for (unsigned mode = 0; mode < 64; ++mode)
+			CHECK(preferStockSpans(mode & 1, mode & 2, mode & 4, mode & 8, mode & 16, mode & 32)
+				== (mode == (1 + 2 + 32)));
+		for (unsigned mode = 0; mode < 8; ++mode)
+			CHECK(useResidualArt(mode & 1, mode & 2, mode & 4) == (mode == (1 + 4)));
+	}
+	// A bounded sparse read can stay at ordinary priority past the
+	// short bulk opening, but cannot cross its own byte or time limits.
+	CHECK(spanInitialBudget(InitialMilliseconds - 1, 0, BurstBytes, MaxSpanBytes, false));
+	CHECK(!spanInitialBudget(InitialMilliseconds, 0, BurstBytes, MaxSpanBytes, false));
+	CHECK(!spanInitialBudget(0, InitialBytes, 1, MaxSpanBytes, false));
+	CHECK(spanInitialBudget(SpanInitialMilliseconds - 1, MaxSpanBytes - BurstBytes,
+		BurstBytes, MaxSpanBytes, true));
+	CHECK(!spanInitialBudget(SpanInitialMilliseconds, 0, 1, MaxSpanBytes, true));
+	CHECK(!spanInitialBudget(~0ULL, 0, 1, MaxSpanBytes, true));
+	CHECK(!spanInitialBudget(0, MiB - 1, 2, MiB, true));
+	CHECK(!spanInitialBudget(0, MiB, 1, MiB, true));
+	CHECK(!spanInitialBudget(0, ~0u, 1, MiB, true));
+	CHECK(!spanInitialBudget(InitialMilliseconds, 0, MiB, MaxSpanBytes + 1, true));
+	CHECK(!spanInitialBudget(InitialMilliseconds, 0, MiB, 0, true));
+
+	// A cold estimate alone cannot enable the pilot. Forced order also
+	// works without opening tracks or with a cached opening sample.
+	CHECK(selectSpanVisits(false, false, 8000, MiB, MaxSpanBytes) == SpanVisits);
+	CHECK(selectSpanVisits(true, false, 0, 0, MaxSpanBytes) == CombatSpanVisits);
+	CHECK(selectSpanVisits(true, true, 1, MiB, MaxSpanBytes) == CombatSpanVisits);
+	CHECK(selectSpanVisits(false, true, 1000, 16 * MiB, MaxSpanBytes) == SpanVisits);
+	CHECK(selectSpanVisits(false, true, 1001, 16 * MiB, MaxSpanBytes) == CombatSpanVisits);
+	CHECK(selectSpanVisits(false, true, 8000, MiB - 1, MaxSpanBytes) == SpanVisits);
+	CHECK(selectSpanVisits(false, true, 8000, MiB, ~0u) == SpanVisits);
+	CHECK(selectSpanVisits(false, true, ~0ULL, MiB, MaxSpanBytes) == SpanVisits);
+	CHECK(selectSpanVisits(false, true, MaxMilliseconds, MiB, MaxSpanBytes) == SpanVisits);
+	CHECK(selectSpanVisits(false, true, 8000, MaxSpanBytes, MiB) == SpanVisits);
+
+	constexpr unsigned page = SpanPageBytes;
+	SpanMap pages;
+	ReadPlan plan;
+	CHECK(!plan.estimateSpans(MaxPackBytes, true).bytes);
+	plan.spans = &pages;
+	plan.hintSound("ambient.wav", page - 1, 2, false, true, true);
+	plan.hintSound("vabcdia.wav", page, 4, true, true, true);
+	// Leave page two cold, including non-combat localized responses.
+	plan.hintSound("vabcsea.wav", 2 * page, 1, true, true, true);
+	plan.hint("nbfactory.dds", 2 * page, 1, true);
+	plan.hint("pmprop.w3d", 3 * page, 1, true);
+	plan.hint("ptpine.w3d", 4 * page, 1, true);
+	plan.hint("uvcar_d1.dds", 5 * page, 1, true);
+	plan.hint("airifle_run.w3d", 6 * page, 1, true);
+	plan.hintSound("vabcfira.wav", 7 * page, 1, true, true, true);
+	plan.hintOpeningTrack(8 * page, 1);
+	plan.hintTreeTile("ptpine.tga", 9 * page, 1);
+	plan.hint(Combat, MaxPackBytes - 1, 2);
+	plan.hint(Combat, 0xfffffff0u, 64);
+	plan.hint(Combat, 2 * page, 0);
+	const unsigned length = 9 * page + 17;
+	const SpanEstimate estimate = plan.estimateSpans(length, true);
+	CHECK(estimate.bytes == 8 * page + 17 && estimate.runs == 2 && estimate.requests == 2);
+	CHECK(plan.estimateSpans(MaxPackBytes, true).bytes == 9 * page);
+	CHECK(!plan.estimateSpans(0, true).fits(0, 0) && !plan.estimateSpans(MaxPackBytes + 1, true).bytes);
+	CHECK(estimate.fits(MaxSpanBytes - estimate.bytes, MaxSpanRuns - 2));
+	CHECK(!estimate.fits(MaxSpanBytes - estimate.bytes + 1, 0));
+	CHECK(!estimate.fits(0, MaxSpanRuns - 1) && !estimate.fits(~0u, ~0u));
+	unsigned completed = 0, calls = 0;
+	for (unsigned p = 0; p < PassCount; ++p)
+	{
+		CHECK(plan.readPass(static_cast<Pass>(p), length, completed, [] { return false; },
+			[&](unsigned offset, unsigned amount) {
+				CHECK(p == Initial && offset == (calls ? 3 * page : 0) && amount == (calls ? 6 * page + 17 : 2 * page));
+				++calls;
+				return amount;
+			}));
+	}
+	CHECK(calls == estimate.requests && completed == estimate.bytes);
+
+	SpanMap contiguous;
+	plan.spans = &contiguous;
+	const unsigned size = BurstBytes + ChunkBytes + page;
+	plan.hint(Combat, 0, size);
+	CHECK(plan.estimateSpans(size, true).requests == 2 && plan.estimateSpans(size, false).requests == 6);
+	CHECK(plan.estimateSpans(size, false).runs == 1);
+	completed = calls = 0;
+	const auto shortSecond = [&](unsigned, unsigned bytes) { return ++calls == 2 ? bytes - 1 : bytes; };
+	CHECK(plan.readRange(Initial, Initial, true, size, completed, [&] { return calls != 0; }, shortSecond));
+	CHECK(calls == 1 && completed == BurstBytes);
+	completed = calls = 0;
+	CHECK(!plan.readRange(Initial, Initial, true, size, completed, [] { return false; }, shortSecond));
+	CHECK(calls == 2 && completed == BurstBytes);
+
+	SpanMap fragmented;
+	plan.spans = &fragmented;
+	for (unsigned i = 0; i <= MaxSpanRuns; ++i) plan.hint(Combat, i * 2 * page, 1);
+	CHECK(!plan.estimateSpans(MaxPackBytes, true).fits(0, 0));
+	CHECK(fragmented.resumePage(2 * MaxSpanRuns + 1) == 2 * MaxSpanRuns + 1);
+
+	// An unsorted index with overlapping hints, a leading hole, combat
+	// pages adjoining the ambient run and a discontinuous, partial tail.
+	SpanMap effects;
+	plan.spans = &effects;
+	plan.hintSound("ambwind.wav", 3 * MiB, page, false, true, true);
+	plan.hint(Combat, 7 * MiB, 4 * MiB + 17);
+	plan.hintSound("ambrain.wav", page, 3 * MiB, false, true, true);
+	plan.hint(Combat, 3 * MiB, 2 * MiB + page);
+	plan.hintSound("ambbad.wav", MaxPackBytes - 1, 2, false, true, true);
+	const unsigned extent = 11 * MiB + 17, count = 1 + extent / page;
+	CHECK(effects.ambientEnd == 1 + 3 * MiB / page && effects.resumePage(count) == 7 * MiB / page);
+	CHECK(effects.resumePage(2) == 2 && effects.resumePage(6 * MiB / page) == 6 * MiB / page);
+	const unsigned expectedOrder[] = {TreeTextures, OpeningTracks, Effects, Models, Textures,
+		ExpansionTextures, Effects, ExpansionEffects, Voices, ExpansionVoices, ExpansionModels};
+	const unsigned combatOrder[] = {TreeTextures, OpeningTracks, Textures, ExpansionTextures,
+		Voices, ExpansionVoices, Effects, Models, Effects, ExpansionEffects, ExpansionModels};
+	static_assert(sizeof(expectedOrder) / sizeof(expectedOrder[0]) == SpanVisitCount, "Span visit count");
+	static_assert(sizeof(combatOrder) / sizeof(combatOrder[0]) == SpanVisitCount, "Combat visit count");
+	for (unsigned mode = 0; mode < 4; ++mode)
+	{
+		const bool burst = (mode & 1) != 0, combat = (mode & 2) != 0;
+		const SpanVisit *visits = selectSpanVisits(combat, false, 0, 0, 0);
+		const auto keepGoing = [] { return false; };
+		const SpanEstimate full = plan.estimateSpans(extent, burst);
+		unsigned offsets[10] = {}, amounts[10] = {}, reference = 0, original = 0;
+		CHECK(full.runs == 2 && full.requests == (burst ? 4u : 10u));
+		CHECK(plan.readRange(Initial, Initial, burst, extent, original, keepGoing,
+			[&](unsigned offset, unsigned bytes) {
+				if (reference >= 10) return 0u;
+				offsets[reference] = offset;
+				amounts[reference++] = bytes;
+				return bytes;
+			}));
+		completed = calls = 0;
+		const unsigned firstBytes = combat ? 4 * MiB + 17 : 5 * MiB;
+		unsigned next = 0;
+		if (combat) while (next < reference && offsets[next] < 7 * MiB) ++next;
+		for (unsigned n = 0; n < SpanVisitCount; ++n)
+		{
+			const SpanVisit visit = visits[n];
+			CHECK(visit.pack == (combat ? combatOrder[n] : expectedOrder[n]));
+			if (n < SpanOpenerCount) CHECK(visit.pack == SpanVisits[n].pack);
+			if (visit.pack != Effects) { CHECK(visit.part == SpanPart::Whole); continue; }
+			CHECK(visit.part == (n == 6 ? SpanPart::LaterEffects : SpanPart::AmbientRun));
+			if (calls)
+			{
+				CHECK(completed == firstBytes);
+				CHECK(plan.readRange(Initial, Initial, burst, extent, completed, [] { return true; },
+					[](unsigned, unsigned) { return 0u; }, visit.part));
+				CHECK(completed == firstBytes);
+			}
+			CHECK(plan.readRange(Initial, Initial, burst, extent, completed, keepGoing,
+				[&](unsigned offset, unsigned bytes) {
+					CHECK(next < reference && offset == offsets[next] && bytes == amounts[next]);
+					if (++next == reference) next = 0;
+					++calls;
+					return bytes;
+				}, visit.part));
+		}
+		CHECK(calls == reference && calls == full.requests && completed == original && original == full.bytes);
+	}
+	// A truncated file has no second run. Visiting it first must read
+	// nothing, leaving the leading partial page for the ambient visit.
+	const unsigned truncated = page + 17;
+	completed = 0;
+	CHECK(plan.readRange(Initial, Initial, true, truncated, completed, [] { return false; },
+		[](unsigned, unsigned) { return 0u; }, SpanPart::LaterEffects));
+	CHECK(!completed);
+	CHECK(plan.readRange(Initial, Initial, true, truncated, completed, [] { return false; },
+		[&](unsigned offset, unsigned amount) {
+			CHECK(offset == page && amount == 17);
+			return amount;
+		}, SpanPart::AmbientRun));
+	CHECK(completed == 17);
+	// A later ambient family or a filled gap must keep the pack together.
+	plan.hintSound("ambbirds.wav", 8 * MiB, 1, false, true, true);
+	CHECK(effects.resumePage(count) == count);
+	plan.hint(Combat, 5 * MiB, 2 * MiB);
+	CHECK(effects.resumePage(count) == count);
+
+	// The optional action order wins over both earlier pilots, even with
+	// no opening sample. Pack admission still uses SpanOrder.
+	const SpanVisit *action = selectSpanVisits(false, false, 0, 0, 0, true);
+	CHECK(action == ActionSpanVisits && selectSpanVisits(true, true, 0, 0, 0, true) == action);
+	const unsigned actionOrder[] = {TreeTextures, OpeningTracks, Voices, ExpansionVoices,
+		Effects, ExpansionEffects, Textures, ExpansionTextures, Effects, ExpansionEffects,
+		Models, ExpansionModels, Effects, ExpansionEffects};
+	static_assert(sizeof(actionOrder) / sizeof(actionOrder[0]) == ActionSpanVisitCount, "Action visit count");
+	for (unsigned n = 0; n < ActionSpanVisitCount; ++n)
+	{
+		CHECK(action[n].pack == actionOrder[n]);
+		if (action[n].pack != Effects && action[n].pack != ExpansionEffects)
+			CHECK(action[n].part == SpanPart::Whole);
+	}
+
+	// A non-aligned run with overlapping, out-of-order vehicle hints.
+	// Localized reactions and invalid hints must not move the split.
+	SpanMap vehicles;
+	plan.spans = &vehicles;
+	const unsigned run = MiB + 3 * page;
+	plan.hintSound("ambrain.wav", page, page, false, true);
+	plan.hintSound("vabcwea.wav", run + 8 * MiB, 1, false, true);
+	plan.hintSound("vabcloa.wav", run + 6 * MiB - 1, 2, false, true);
+	plan.hintSound("vabcdia.wav", run, 1, true, true);
+	plan.hintSound("vabcsta.wav", 0, 0, false, true);
+	plan.hint(Combat, run, 9 * MiB + 17);
+	for (unsigned mode = 0; mode < 4; ++mode)
+	{
+		const bool burst = (mode & 1) != 0, shortened = (mode & 2) != 0;
+		const unsigned bytes = run + (shortened ? MiB : 9 * MiB) + 17;
+		const unsigned tail = shortened ? bytes : run + (burst ? 4 : 5) * MiB;
+		const unsigned limit = burst ? BurstBytes : ChunkBytes;
+		const SpanEstimate full = plan.estimateSpans(bytes, burst);
+		CHECK(full.runs == 2 && full.bytes == page + bytes - run);
+		for (unsigned pack = Effects; pack <= ExpansionEffects; ++pack)
+		{
+			completed = calls = 0;
+			for (const SpanVisit visit : ActionSpanVisits)
+			{
+				if (visit.pack != pack) continue;
+				unsigned next = visit.part == SpanPart::VehicleTail ? tail :
+					visit.part == SpanPart::OtherEffects ? run : page;
+				const unsigned end = visit.part == SpanPart::VehicleTail ? bytes :
+					visit.part == SpanPart::OtherEffects ? tail : 2 * page;
+				CHECK(plan.readRange(Initial, Initial, burst, bytes, completed, [] { return false; },
+					[&](unsigned offset, unsigned amount) {
+						CHECK(offset == next && amount == (end - next < limit ? end - next : limit));
+						next += amount;
+						++calls;
+						return amount;
+					}, visit.part));
+				CHECK(next == end);
+			}
+			CHECK(calls == full.requests && completed == full.bytes);
+		}
+		if (shortened) continue;
+		// Expire after the first promoted request, including across visits.
+		completed = calls = 0;
+		for (const SpanVisit visit : ActionSpanVisits)
+			if (visit.pack == Effects)
+				CHECK(plan.readRange(Initial, Initial, burst, bytes, completed,
+					[&] { return !remainingMilliseconds(MaxMilliseconds - 1 + calls); },
+					[&](unsigned offset, unsigned amount) {
+						CHECK(offset == tail && amount == limit);
+						++calls;
+						return amount;
+					}, visit.part));
+		CHECK(calls == 1 && completed == limit);
+	}
+}
+
+#if RTS_ZEROHOUR
+static void TestArchiveReadTrace()
+{
+	namespace trace = rts::archive_trace;
+	CHECK(trace::isArchive("mods\\Audio.BIG") && !trace::isArchive("Audio.big.bak"));
+	BY_HANDLE_FILE_INFORMATION info = {};
+	info.dwVolumeSerialNumber = 19;
+	info.nFileIndexHigh = 7;
+	info.nFileIndexLow = 11;
+	const auto id = trace::identity(info);
+	CHECK(id.known && id.volume == 19 && id.index == (7ULL << 32) + 11);
+	char text[5];
+	CHECK(!trace::copyName(text, "a\nb") && !strcmp(text, "a?b"));
+	CHECK(trace::copyName(text, "abcde") && !strcmp(text, "abcd"));
+
+	// Exercise the trace without writing a report or
+	// contaminating an explicitly enabled capture of the test executable.
+	if (trace::enabled()) return;
+	wchar_t path[MAX_PATH];
+	const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+	CHECK(length && length < MAX_PATH);
+	if (!length || length >= MAX_PATH) return;
+	FILE *fp = _wfopen(path, L"rb");
+	CHECK(fp != nullptr);
+	if (!fp) return;
+	auto &s = trace::storage();
+	trace::mount(fp, _fileno(fp));
+	trace::record(trace::now(), 55, 23, 23, 1, {}, fp, "Textures.big", "tile.dds");
+	CHECK(ftell(fp) == 0 && s.memberCount == 1 && s.members[0].source.known);
+	trace::unmount(fp);
+	trace::record(trace::now(), 55, 23, 8, 1, {}, fp, "Textures.big", "tile.dds");
+	CHECK(!s.members[1].source.known && s.members[1].actual == 8);
+	fclose(fp);
+	trace::record(trace::beginSpan(), 32, 64, 64, 1, id);
+	CHECK(s.spanCount == 1 && s.spans[0].source.index == id.index && s.spans[0].offset == 32);
+	s.frozen = true;
+	trace::record(trace::beginSpan(), 96, 64, 0, 1, id);
+	CHECK(s.spanCount == 1 && s.spansStarted == 2);
+	s.frozen = false;
+	s.memberCount = s.spanCount = 0;
+	s.spansStarted = 0;
+}
+#endif
+
+static void TestArtArchiveReadAhead()
+{
+	using namespace rts::art_read_ahead;
+	CHECK(identify("W3D.big") == Models);
+	CHECK(identify("TEXTURES.BIG") == Textures);
+	CHECK(identify("w3dZH.big") == ExpansionModels);
+	CHECK(identify("TexturesZH.big") == ExpansionTextures);
+	CHECK(identify("ModTexturesZH.big") == PackCount);
+	CHECK(identify("W3D.big.bak") == PackCount);
+	CHECK(identify("Audio.big") == PackCount);
+	CHECK(identify("audio.big", true) == Effects);
+	CHECK(identify("AudioZH.big", true) == ExpansionEffects);
+	CHECK(identify("AudioEnglish.big", true) == Voices);
+	CHECK(identify("AudioEnglishZH.BIG", true) == ExpansionVoices);
+	CHECK(identify("Audio.big.bak", true) == PackCount);
+	CHECK(identify("Mods\\Audio.big", true) == PackCount);
+	CHECK(identify("Speech.big", true) == PackCount);
+	CHECK(identify("TerrainZH.big", true, true) == PackCount);
+	CHECK(identify("TERRAINzh.big", true, true, true) == TreeTextures);
+	CHECK(identify("Terrain.big", true, true, true) == PackCount);
+	CHECK(identify("Mods\\TerrainZH.big", true, true, true) == PackCount);
+	CHECK(identify("MusicZH.big", true) == PackCount);
+	CHECK(identify("Music.big", true) == PackCount);
+	CHECK(identify("MUSIC.big", true, true) == OpeningTracks);
+	CHECK(identify("MusicZH.big", true, true) == PackCount);
+	CHECK(identify("Mods\\Music.big", true, true) == PackCount);
+	CHECK(identify("Speech.big", true, true) == PackCount);
+	CHECK(!warmSoundPacks(false, true, 4ULL * WithSound));
+	CHECK(!warmSoundPacks(true, false, 4ULL * WithSound));
+	CHECK(!warmSoundPacks(true, true, 4ULL * WithSound - 1));
+	CHECK(warmSoundPacks(true, true, 4ULL * WithSound));
+	CHECK(canRead(MaxPackBytes, MaxSoundBytes - MaxPackBytes, MaxSoundBytes));
+	CHECK(!canRead(1, MaxSoundBytes, MaxSoundBytes));
+	CHECK(!canRead(1, MaxSoundBytes + 1, MaxSoundBytes));
+	CHECK(identify("C:\\Game\\W3D.big") == PackCount);
+	CHECK(identify("Mods/W3D.big") == PackCount);
+	CHECK(identify("\\\\server\\game\\Textures.big") == PackCount);
+	char path[] = "C:\\Game\\W3D.big";
+	unsigned probes = 0;
+	DWORD parent = FILE_ATTRIBUTE_DIRECTORY, leaf = FILE_ATTRIBUTE_NORMAL;
+	const auto attributes = [&](const char *name) {
+		++probes;
+		return strcmp(name, "C:\\Game") == 0 ? parent : leaf;
+	};
+	CHECK(!localPath(path, DRIVE_REMOTE, attributes) && probes == 0);
+	CHECK(localPath(path, DRIVE_FIXED, attributes) && probes == 2);
+	parent |= FILE_ATTRIBUTE_REPARSE_POINT;
+	CHECK(!localPath(path, DRIVE_FIXED, attributes) && probes == 3);
+	CHECK(strcmp(path, "C:\\Game\\W3D.big") == 0);
+	parent = FILE_ATTRIBUTE_DIRECTORY;
+	leaf = FILE_ATTRIBUTE_OFFLINE;
+	CHECK(!localPath(path, DRIVE_FIXED, attributes));
+	CHECK(!localAttributes(FILE_ATTRIBUTE_RECALL_ON_OPEN));
+	CHECK(!localAttributes(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS));
+	CHECK(!localAttributes(INVALID_FILE_ATTRIBUTES));
+	CHECK(remainingMilliseconds(MaxMilliseconds - 1) == 1);
+	CHECK(remainingMilliseconds(MaxMilliseconds) == 0);
+	CHECK(remainingMilliseconds(0x100000001ULL) == 0);
+	// An unsignalled handle simulates filesystem I/O that has not drained.
+	HANDLE cancel = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	HANDLE drained = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	CHECK(cancel && drained);
+	if (cancel && drained)
+	{
+		CHECK(!stopAndJoin(cancel, drained));
+		CHECK(WaitForSingleObject(cancel, 0) == WAIT_OBJECT_0);
+		SetEvent(drained);
+		CHECK(stopAndJoin(cancel, drained));
+	}
+	if (cancel) CloseHandle(cancel);
+	if (drained) CloseHandle(drained);
+	CHECK(!canStart(4ULL * MaxBytes - 1));
+	CHECK(canStart(4ULL * MaxBytes));
+	CHECK(!canRead(0, 0));
+	CHECK(!canRead(0x100000001ULL, 0));
+	CHECK(!canRead(MaxPackBytes + 1, 0));
+	CHECK(canRead(MaxPackBytes, MaxBytes - MaxPackBytes));
+	CHECK(!canRead(MaxPackBytes, MaxBytes - MaxPackBytes + 1));
+	CHECK(!canRead(1, MaxBytes + 1));
+
+	CHECK(!firstUseArt(nullptr) && !firstUseArt("") && !firstUseArt("u"));
+	CHECK(firstUseArt("niunit_dta.w3d") && firstUseArt("airifle_die.w3d"));
+	CHECK(firstUseArt("uvcar_d1.dds") && firstUseArt("scgameuserinterface_01.tga"));
+	CHECK(!firstUseArt("nbfactory_d1.w3d") && !firstUseArt("uvcar.w3d"));
+	CHECK(initialBudget(0, 0) && initialBudget(InitialMilliseconds - 1, InitialBytes - 1));
+	CHECK(!initialBudget(InitialMilliseconds, 0) && !initialBudget(0, InitialBytes));
+	CHECK(firstPack(PackCount) == PackCount && initialChunks(PackCount) == 0);
+	CHECK(packAt(Initial, 0, true) == Effects && packAt(Initial, 1, true) == Models);
+	bool opened[PackCount] = {};
+	unsigned openingBytes = 0;
+	for (unsigned i = 0; i < PackCount; ++i)
+	{
+		const unsigned pack = packAt(Initial, i, true);
+		CHECK(pack < PackCount && !opened[pack]);
+		if (pack >= PackCount) continue;
+		opened[pack] = true;
+		if (pack >= OpeningTracks)
+		{
+			CHECK(i + (pack == TreeTextures ? 2U : 1U) == PackCount);
+			continue;
+		}
+		const auto archive = static_cast<Pack>(pack);
+		const unsigned cap = initialChunks(archive);
+		CHECK(cap > 0 && cap + 2 < ReadPlan::Capacity);
+		ReadPlan shared;
+		shared.hint(General, 0, ChunkBytes);
+		shared.hint(pack < Effects ? ArtStart : Combat, ChunkBytes, MaxPackBytes - ChunkBytes);
+		if (pack >= Effects) shared.splitSoundStart();
+		shared.shareOpening(archive);
+		CHECK(shared.passes[0] == General && shared.passes[1] == Initial &&
+			shared.passes[cap] == Initial && shared.passes[cap + 1] != Initial);
+		CHECK(shared.passes[cap + 1] == (pack < Effects ? ArtStart :
+			cap >= SoundStartChunks ? Combat : SoundStart));
+		bool visited[ReadPlan::Capacity] = {};
+		unsigned observed = 0;
+		const unsigned bytes = (cap + 2) * ChunkBytes + 17;
+		for (unsigned p = 0; p < PassCount; ++p)
+		{
+			CHECK(shared.readPass(static_cast<Pass>(p), bytes, observed, [] { return false; },
+				[&](unsigned offset, unsigned amount) {
+					CHECK(offset < bytes && !visited[offset / ChunkBytes]);
+					if (offset < bytes) visited[offset / ChunkBytes] = true;
+					return amount;
+				}));
+			if (p == Initial)
+			{
+				CHECK(observed == cap * ChunkBytes);
+				openingBytes += observed;
+			}
+		}
+		CHECK(observed == bytes);
+	}
+	CHECK(openingBytes == InitialBytes);
+
+	ReadPlan trees;
+	trees.hintTreeTile(nullptr, 0, 1);
+	trees.hintTreeTile("p", 0, 1);
+	trees.hintTreeTile("ptstump.dds", 0, 1);
+	trees.hintTreeTile("pprop.tga", 0, 1);
+	trees.hintTreeTile("ptstump.tga.bak", 0, 1);
+	CHECK(!trees.treeBudget() && !trees.openingCharge());
+	trees.hintTreeTile("ptpine.tga", 1, 4 * ChunkBytes - 1);
+	trees.hintTreeTile("ptstump.tga", ChunkBytes - 1, 2);
+	CHECK(trees.treeBudget() && trees.openingCharge() == 4 * ChunkBytes);
+	trees.hintTreeTile("ptpine.tga", 8 * ChunkBytes, 1);
+	CHECK(!trees.treeBudget());
+
+	ReadPlan tracks;
+	tracks.hintOpeningTrack(ChunkBytes - 1, 6 * ChunkBytes);
+	tracks.hintOpeningTrack(0, 0);
+	tracks.hintOpeningTrack(MaxPackBytes - 7, 8);
+	tracks.hintOpeningTrack(0xfffffff0U, 128);
+	CHECK(tracks.openingCharge() == 0);
+	tracks.hintOpeningTrack(ChunkBytes - 1, 5 * ChunkBytes + 1);
+	tracks.hintOpeningTrack(2 * ChunkBytes, 24);
+	tracks.hintOpeningTrack(9 * ChunkBytes - 1, 2);
+	CHECK(tracks.openingCharge() == 8 * ChunkBytes);
+	CHECK(canRead(tracks.openingCharge(), MaxSoundBytes - 8 * ChunkBytes, MaxSoundBytes));
+	CHECK(!canRead(tracks.openingCharge(), MaxSoundBytes - 8 * ChunkBytes + 1, MaxSoundBytes));
+	unsigned primed = 0;
+	CHECK(tracks.readPass(Initial, 9 * ChunkBytes + 13, primed, [] { return false; },
+		[](unsigned offset, unsigned size) {
+			CHECK(offset < 6 * ChunkBytes || offset == 8 * ChunkBytes || offset == 9 * ChunkBytes);
+			return size;
+		}));
+	CHECK(primed == 7 * ChunkBytes + 13);
+
+	ReadPlan rush;
+	rush.hint("avtruck_d1.w3d", ChunkBytes - 1, ArtStartChunks * ChunkBytes + 3, true);
+	rush.hint("uvcar_d2.w3d", ChunkBytes, 8, true);
+	rush.hint("uvcar.w3d", 0, ChunkBytes);
+	rush.limitArtStart();
+	CHECK(rush.passes[0] == ArtStart && rush.passes[ArtStartChunks - 1] == ArtStart);
+	CHECK(rush.passes[ArtStartChunks] == Combat && rush.passes[ArtStartChunks + 1] == Combat);
+	const unsigned extent = (ArtStartChunks + 2) * ChunkBytes + 13;
+	unsigned actual = 0;
+	for (unsigned p = 0; p < PassCount; ++p)
+	{
+		CHECK(rush.readPass(static_cast<Pass>(p), extent, actual, [] { return false; },
+			[&](unsigned offset, unsigned size) {
+				CHECK(offset == actual);
+				return size;
+			}));
+		if (p == ArtStart) CHECK(actual == ArtStartChunks * ChunkBytes);
+	}
+	CHECK(actual == extent);
+	ReadPlan plan;
+	CHECK(classify("") == Remaining && classify("x") == Remaining && classify(nullptr) == Remaining);
+	CHECK(classify("avvehicle_d1.w3d") == Combat && classify("niunit.w3d") == Combat);
+	CHECK(classify("exblast.dds") == Combat && classify("utpanel.dds") == General);
+	CHECK(classify("pmmarker.w3d") == General && classify("terrain.dds") == Remaining);
+	plan.hint("uvhull.w3d", MaxPackBytes - 1, 2);
+	plan.hint("avwing.w3d", 0xfffffff0U, 0x100U);
+	plan.hint("avwing.w3d", 0, 0);
+	CHECK(plan.passes[0] == Remaining && plan.passes[ReadPlan::Capacity-1] == Remaining);
+	plan.hint("nbtower.w3d", ChunkBytes, 2 * ChunkBytes);
+	plan.hint("aiunit.w3d", 3 * ChunkBytes - 1, 2);
+	plan.hint("utwall.dds", 2 * ChunkBytes, 1);
+	plan.hint("uvhull.w3d", MaxPackBytes-1, 1);
+	CHECK(plan.passes[ReadPlan::Capacity-1] == Combat);
+	const auto keepGoing = []() { return false; };
+	unsigned completed = 0, calls = 0;
+	const auto read = [&calls](unsigned offset, unsigned bytes) {
+		const unsigned offsets[] = { 2 * ChunkBytes, 3 * ChunkBytes, ChunkBytes, 0, 4 * ChunkBytes };
+		CHECK(calls < 5 && offset == offsets[calls]);
+		CHECK(bytes == (calls == 4 ? 11 : ChunkBytes));
+		++calls;
+		return bytes;
+	};
+	for (unsigned i = 0; i < PassCount; ++i)
+		CHECK(plan.readPass(static_cast<Pass>(i), 4 * ChunkBytes + 11, completed, keepGoing, read));
+	CHECK(completed == 4 * ChunkBytes + 11 && calls == 5);
+	completed = calls = 0;
+	CHECK(plan.readPass(Combat, 4 * ChunkBytes, completed, [&completed]() { return completed != 0; }, read));
+	CHECK(completed == ChunkBytes && calls == 1);
+	completed = calls = 0;
+	CHECK(!plan.readPass(Combat, 4 * ChunkBytes, completed, keepGoing, [&calls](unsigned, unsigned bytes) {
+		return ++calls == 1 ? bytes : bytes - 1;
+	}));
+	CHECK(completed == ChunkBytes && calls == 2);
+	CHECK(!plan.readPass(Combat, MaxBytes, completed, keepGoing, read));
+	CHECK(!plan.readPass(PassCount, ChunkBytes, completed, keepGoing, read));
+	CHECK(calls == 2 && completed == ChunkBytes);
+	ReadPlan sounds;
+	sounds.hintSound("vhumvee.wav", 2 * ChunkBytes - 1, 2, true);
+	sounds.hintSound("gexplosion.wav", 2 * ChunkBytes, 100, false);
+	sounds.hintSound("infantry.wav", 2 * ChunkBytes, 2, true);
+	sounds.hintSound("ambient.wav", 0, 300, false);
+	sounds.hintSound("", 0, 10, false);
+	sounds.hintSound(nullptr, 0, 10, false);
+	sounds.hintSound("vehicle.wav", MaxPackBytes - 1, 2, false);
+	CHECK(sounds.passes[0] == Remaining && sounds.passes[1] == General);
+	CHECK(sounds.passes[2] == Combat && sounds.passes[ReadPlan::Capacity - 1] == Remaining);
+	unsigned soundBytes = 0;
+	for (unsigned p = 0; p < PassCount; ++p)
+	{
+		CHECK(sounds.readPass(static_cast<Pass>(p), 3 * ChunkBytes, soundBytes,
+			keepGoing, [p](unsigned offset, unsigned bytes) {
+				CHECK(offset == (Remaining - p) * ChunkBytes && bytes == ChunkBytes);
+				return bytes;
+			}));
+	}
+	CHECK(soundBytes == 3 * ChunkBytes);
+
+	ReadPlan early;
+	early.hintSound("sfx.wav", 0, 4, false, true);
+	early.hintSound("building.wav", ChunkBytes, 4, false, true);
+	early.hintSound("iabcfea.wav", 2 * ChunkBytes, 4, true, true);
+	early.hintSound("vabcdib.wav", 3 * ChunkBytes, 4, true, true);
+	early.hintSound("iabcsea.wav", 4 * ChunkBytes, 4, true, true);
+	early.hintSound("ambient.wav", 5 * ChunkBytes, 4, false, true);
+	early.hintSound("ambience.wav", 6 * ChunkBytes, 4, true, true);
+	early.hintSound("v", 7 * ChunkBytes, 4, true, true);
+	early.hintSound(nullptr, 8 * ChunkBytes, 4, true, true);
+	CHECK(early.passes[0] == Combat && early.passes[1] == Combat &&
+		early.passes[2] == Combat && early.passes[3] == Combat);
+	CHECK(early.passes[4] == General && early.passes[5] == General &&
+		early.passes[6] == Remaining && early.passes[7] == General && early.passes[8] == Remaining);
+	bool seen[PackCount] = {};
+	for (unsigned i = 0; i < PackCount; ++i)
+	{
+		const unsigned item = packAt(Combat, i, true);
+		CHECK(item < PackCount && !seen[item]);
+		seen[item] = true;
+		CHECK(packAt(Combat, i, false) == i && packAt(General, i, true) == i &&
+			packAt(Remaining, i, true) == i);
+	}
+	CHECK(packAt(Combat, 0, true) == Effects && packAt(Combat, PackCount - Effects, true) == Models);
+
+	CHECK(!useSharedOption(true, true, nullptr) && !useSharedOption(true, true, ""));
+	CHECK(!useSharedOption(true, true, "0") && !useSharedOption(true, true, "10"));
+	CHECK(!useSharedOption(true, true, "2") && !useSharedOption(true, true, "true"));
+	CHECK(!useSharedOption(true, false, "1") && !useSharedOption(false, true, "1"));
+	ReadPlan ambient;
+	CHECK(!ambient.hasGeneral(MaxPackBytes));
+	ambient.hintSound("ambient.wav", ChunkBytes, 1, false, true, true);
+	CHECK(!ambient.hasGeneral(0) && !ambient.hasGeneral(ChunkBytes) && !ambient.hasGeneral(MaxPackBytes + 1));
+	CHECK(ambient.hasGeneral(ChunkBytes + 1));
+	ambient.hint(Combat, ChunkBytes, 1);
+	CHECK(!ambient.hasGeneral(MaxPackBytes));
+	const bool pilot = useSharedOption(true, true, "1");
+	CHECK(pilot && packAt(General, PackCount, true, pilot) == PackCount);
+	const unsigned expectedOrder[] = { Textures, Effects, ExpansionEffects, ExpansionTextures,
+		Models, ExpansionModels, Voices, ExpansionVoices, OpeningTracks, TreeTextures };
+	for (unsigned i = 0; i < PackCount; ++i)
+	{
+		CHECK(packAt(General, i, true, pilot) == expectedOrder[i]);
+		for (unsigned p = 0; p < PassCount; ++p)
+		{
+			const Pass pass = static_cast<Pass>(p);
+			if (pass != General) CHECK(packAt(pass, i, true, pilot) == packAt(pass, i, true));
+		}
+	}
+
+	// Dense General pass with a short loading window. Use the real block
+	// planner, including sparse packs, a missing effects pack and a short read.
+	struct Sweep {
+		unsigned bytes[PackCount] = {};
+		unsigned attempts = 0, failures = 0;
+	};
+	const auto sweep = [](bool prioritize, unsigned cutoff, unsigned ambientChunks, bool shortRead) {
+		const unsigned chunks[PackCount] = { 57, 30, 62, 24, ambientChunks, 2, 71, 32 };
+		Sweep result;
+		for (unsigned n = 0; n < PackCount && result.attempts < cutoff; ++n)
+		{
+			const unsigned pack = packAt(General, n, true, prioritize);
+			if (pack >= OpeningTracks || !chunks[pack]) continue;
+			ReadPlan file;
+			const unsigned size = chunks[pack] * ChunkBytes;
+			if (pack < Effects) file.hint("pmprop.dds", 0, size, true);
+			else if (pack < Voices) file.hintSound("ambient.wav", 0, size, false, true, true);
+			else file.hintSound("iabcsea.wav", 0, size, true, true, true);
+			if (!file.readPass(General, size, result.bytes[pack],
+				[&] { return result.attempts >= cutoff; },
+				[&](unsigned offset, unsigned amount) {
+					CHECK(offset == result.bytes[pack] && amount == ChunkBytes);
+					++result.attempts;
+					return shortRead && pack == Effects && offset == ChunkBytes ? amount - 1 : amount;
+				})) ++result.failures;
+		}
+		return result;
+	};
+	const Sweep normal = sweep(false, 116, 62, false), earlyAmbient = sweep(pilot, 116, 62, false);
+	CHECK(normal.attempts == 116 && !normal.bytes[Effects] && normal.bytes[ExpansionModels] == 29 * MiB);
+	CHECK(earlyAmbient.attempts == 116 && earlyAmbient.bytes[Textures] == 30 * MiB &&
+		earlyAmbient.bytes[Effects] == 62 * MiB && earlyAmbient.bytes[ExpansionEffects] == 2 * MiB &&
+		earlyAmbient.bytes[ExpansionTextures] == 22 * MiB && !earlyAmbient.bytes[Models]);
+	const Sweep full = sweep(false, ~0u, 62, false), reordered = sweep(pilot, ~0u, 62, false);
+	CHECK(full.attempts == 340 && reordered.attempts == full.attempts && !full.failures && !reordered.failures);
+	CHECK(!memcmp(full.bytes, reordered.bytes, sizeof(full.bytes)));
+	const Sweep missing = sweep(pilot, ~0u, 0, false), failed = sweep(pilot, ~0u, 62, true);
+	CHECK(!missing.failures && !missing.bytes[Effects] && missing.attempts == 278);
+	CHECK(failed.failures == 1 && failed.bytes[Effects] == ChunkBytes && failed.attempts == 280);
+	for (unsigned i = 0; i < PackCount; ++i)
+		if (i != Effects) CHECK(missing.bytes[i] == full.bytes[i] && failed.bytes[i] == full.bytes[i]);
+
+	CHECK(!isCombatSound("iabcfira.wav", true) && !isCombatSound("vabctoxb.wav", true));
+	CHECK(isCombatSound("iabcfira.wav", true, true) && isCombatSound("vabctoxb.wav", true, true));
+	CHECK(!isCombatSound("iabcfi", true, true) && !isCombatSound("gabctoxb.wav", true, true));
+	CHECK(!isCombatSound("iabcsea.wav", true, true) && !isCombatSound(nullptr, true, true));
+	CHECK(packAt(SoundStart, 0, true) == Effects && packAt(SoundStart, 1, true) == ExpansionVoices &&
+		packAt(SoundStart, 2, true) == Voices && packAt(SoundStart, 3, true) == ExpansionEffects);
+	ReadPlan opening;
+	opening.hintSound("iabcsea.wav", 0, 5, true, true, true);
+	opening.hintSound("iabcfira.wav", 2 * ChunkBytes - 1, 2, true, true, true);
+	opening.hintSound("vabctoxb.wav", 2 * ChunkBytes, 1, true, true, true);
+	opening.hintSound("iabcdia.wav", 3 * ChunkBytes, SoundStartChunks * ChunkBytes, true, true, true);
+	opening.splitSoundStart();
+	CHECK(opening.passes[0] == General && opening.passes[1] == SoundStart && opening.passes[2] == SoundStart);
+	CHECK(opening.passes[SoundStartChunks] == SoundStart && opening.passes[SoundStartChunks + 1] == Combat);
+	const unsigned length = (SoundStartChunks + 2) * ChunkBytes + 17;
+	bool readOnce[SoundStartChunks + 3] = {};
+	completed = 0;
+	for (unsigned p = 0; p < PassCount; ++p)
+	{
+		CHECK(opening.readPass(static_cast<Pass>(p), length, completed, keepGoing,
+			[&](unsigned offset, unsigned bytes) {
+				CHECK(offset < length && !readOnce[offset / ChunkBytes]);
+				if (offset < length) readOnce[offset / ChunkBytes] = true;
+				return bytes;
+			}));
+		if (p == SoundStart) CHECK(completed == SoundStartChunks * ChunkBytes);
+	}
+	CHECK(completed == length);
+	for (bool visited : readOnce) CHECK(visited);
+
+	ReadPlan serial;
+	completed = calls = 0;
+	CHECK(serial.readPass(Remaining, ChunkBytes + 11, completed, keepGoing, [&calls](unsigned offset, unsigned bytes) {
+		CHECK(offset == calls * ChunkBytes);
+		++calls;
+		return bytes;
+	}));
+	CHECK(completed == ChunkBytes + 11 && calls == 2);
+
+	CHECK(canBurst(4ULL * (WithSound + BurstBytes)) && !canBurst(4ULL * (WithSound + BurstBytes) - 1));
+	CHECK(initialBudget(InitialMilliseconds - 1, InitialBytes - BurstBytes, BurstBytes));
+	CHECK(!initialBudget(InitialMilliseconds, 0, BurstBytes));
+	CHECK(!initialBudget(0, InitialBytes - BurstBytes + 1, BurstBytes));
+	CHECK(!initialBudget(0, ~0u, BurstBytes));
+	CHECK(!visitCount(PassCount, true));
+	const unsigned hotOrder[] = { Effects, Models, Textures, ExpansionEffects, ExpansionEffects, Voices,
+		TreeTextures, OpeningTracks, Effects, ExpansionTextures, ExpansionVoices, ExpansionModels };
+	CHECK(visitCount(Initial, true) == sizeof(hotOrder) / sizeof(hotOrder[0]));
+	for (unsigned i = 0; i < sizeof(hotOrder) / sizeof(hotOrder[0]); ++i)
+		CHECK(visitAt(Initial, i, true, false, true).pack == hotOrder[i]);
+
+	// Coalesce adjacent priorities, but neither cross a hole nor read
+	// past the final partial chunk. A cancellation stops the next request.
+	ReadPlan grouped;
+	grouped.hint(Initial, 0, MiB);
+	grouped.hint(ArtStart, MiB, MiB);
+	grouped.hint(Combat, 2 * MiB, 3 * MiB);
+	grouped.hint(General, 5 * MiB, MiB);
+	grouped.hint(Combat, 6 * MiB, MiB);
+	grouped.hint(Combat, 8 * MiB, 4 * MiB);
+	const unsigned partial = 11 * MiB + 17;
+	completed = calls = 0;
+	CHECK(grouped.readRange(Initial, Combat, true, partial, completed, keepGoing,
+		[&](unsigned offset, unsigned amount) {
+			const unsigned offsets[] = { 0, 4 * MiB, 6 * MiB, 8 * MiB };
+			const unsigned sizes[] = { 4 * MiB, MiB, MiB, 3 * MiB + 17 };
+			CHECK(calls < 4 && offset == offsets[calls] && amount == sizes[calls]);
+			++calls;
+			return amount;
+		}));
+	CHECK(calls == 4 && completed == 9 * MiB + 17);
+	completed = calls = 0;
+	const auto rejectSecond = [&](unsigned, unsigned amount) { return ++calls == 2 ? amount - 1 : amount; };
+	CHECK(grouped.readRange(Initial, Combat, true, partial, completed, [&] { return calls != 0; }, rejectSecond));
+	CHECK(calls == 1 && completed == BurstBytes);
+	completed = calls = 0;
+	CHECK(!grouped.readRange(Initial, Combat, true, partial, completed, keepGoing, rejectSecond));
+	CHECK(calls == 2 && completed == BurstBytes);
+	CHECK(!grouped.readRange(Combat, Initial, true, partial, completed, keepGoing, rejectSecond));
+	CHECK(!grouped.readRange(Initial, Combat, true, MaxPackBytes + 1, completed, keepGoing, rejectSecond));
+	completed = ~0u;
+	CHECK(!grouped.readRange(Initial, Combat, true, partial, completed, keepGoing, rejectSecond));
+	CHECK(calls == 2 && completed == ~0u);
+	completed = calls = 0;
+	CHECK(serial.readRange(Remaining, Remaining, true, MaxPackBytes, completed, keepGoing,
+		[&](unsigned offset, unsigned amount) {
+			CHECK(offset == completed && amount == BurstBytes);
+			++calls;
+			return amount;
+		}));
+	CHECK(completed == MaxPackBytes && calls == MaxPackBytes / BurstBytes);
+
+	// Exercise the worker's complete visit table, including sparse packs
+	// and both General ranges moved ahead of less urgent model reads.
+	ReadPlan dense[PackCount];
+	for (unsigned i = 0; i < PackCount; ++i)
+	{
+		dense[i].hint(Initial, 0, MiB);
+		if (i >= OpeningTracks)
+		{
+			dense[i].hint(Initial, 7 * MiB, MiB);
+			continue;
+		}
+		dense[i].hint(i < Effects ? ArtStart : SoundStart, MiB, MiB);
+		dense[i].hint(Combat, 2 * MiB, 4 * MiB);
+		dense[i].hint(General, 6 * MiB, 2 * MiB);
+	}
+	for (unsigned mode = 0; mode < 8; ++mode)
+	{
+		const bool openersFirst = useSharedOption(true, true, (mode & 4) ? "1" : "0");
+		const bool burst = (mode & 2) != 0;
+		const bool ambientFirst = (mode & 1) != 0;
+		const unsigned fileBytes = 10 * MiB + 17;
+		unsigned totals[PackCount] = {}, visited[PackCount] = {};
+		calls = 0;
+		for (unsigned p = 0; p < PassCount; ++p)
+		{
+			const Pass pass = static_cast<Pass>(p);
+			const unsigned visits = visitCount(pass, burst);
+			CHECK(visitAt(pass, visits, true, ambientFirst, burst, openersFirst).pack == PackCount);
+			unsigned original = 0;
+			for (unsigned n = 0; n < visits; ++n)
+			{
+				const PackVisit visit = visitAt(pass, n, true, ambientFirst, burst, openersFirst);
+				const unsigned i = visit.pack;
+				if (openersFirst && pass == Initial && n < 2)
+				{
+					CHECK(i == (n == 0 ? TreeTextures : OpeningTracks));
+					CHECK(visit.first == Initial && visit.last == Initial);
+				}
+				else
+				{
+					PackVisit expected = visitAt(pass, original++, true, ambientFirst, burst);
+					while (openersFirst && pass == Initial &&
+						(expected.pack == TreeTextures || expected.pack == OpeningTracks))
+						expected = visitAt(pass, original++, true, ambientFirst, burst);
+					CHECK(i == expected.pack && visit.first == expected.first && visit.last == expected.last);
+				}
+				if (i >= PackCount) continue;
+				CHECK(dense[i].readRange(visit.first, visit.last, burst, fileBytes, totals[i], keepGoing,
+					[&](unsigned offset, unsigned amount) {
+						CHECK(offset % MiB == 0 && amount > 0 && amount <= (burst ? BurstBytes : ChunkBytes));
+						CHECK(offset < fileBytes && amount <= fileBytes - offset);
+						for (unsigned at = offset; at < offset + amount; at += MiB)
+						{
+							const unsigned bit = 1u << (at / MiB);
+							CHECK(!(visited[i] & bit));
+							visited[i] |= bit;
+						}
+						++calls;
+						return amount;
+					}));
+				if (openersFirst && pass == Initial && n == 1)
+					CHECK(calls == 4 && totals[TreeTextures] == 2 * MiB && totals[OpeningTracks] == 2 * MiB);
+			}
+			if (burst && pass == Initial)
+			{
+				CHECK(totals[Effects] == 8 * MiB && totals[ExpansionEffects] == 8 * MiB);
+				CHECK(totals[Models] == 6 * MiB && totals[Voices] == 6 * MiB);
+			}
+		}
+		CHECK(calls == (burst ? 36u : 92u));
+		for (unsigned i = 0; i < PackCount; ++i)
+		{
+			CHECK(totals[i] == (i >= OpeningTracks ? 2 * MiB : fileBytes));
+			CHECK(visited[i] == (i >= OpeningTracks ? 0x81u : 0x7ffu));
+		}
+	}
+}
+
+static void TestTreeTileReads()
+{
+	// Minimal little-endian, 32-bit, bottom-up TGA with four distinct tiles.
+	struct Stream : InputStream
+	{
+		unsigned char bytes[18 + 128 * 128 * 4] = {};
+		int position = 0, extent = sizeof(bytes), calls = 0;
+		Int read(void *dst, Int requested) override
+		{
+			++calls;
+			const int size = requested < extent - position ? requested : extent - position;
+			memcpy(dst, bytes + position, size);
+			position += size;
+			return size;
+		}
+	} stream;
+	stream.bytes[2] = 2;
+	stream.bytes[12] = stream.bytes[14] = 128;
+	stream.bytes[16] = 32;
+	stream.bytes[17] = 8;
+	unsigned seed = 412;
+	for (unsigned i = 18; i < sizeof(stream.bytes); ++i) {
+		seed = seed * 1664525u + 1013904223u;
+		stream.bytes[i] = static_cast<unsigned char>(seed >> 24);
+	}
+	TileData *reference[4] = {}, *fast[4] = {};
+	CHECK(WorldHeightMap::readTiles(&stream, reference, 2));
+	CHECK(stream.position == sizeof(stream.bytes) && stream.calls == 1 + 128 * 128);
+	stream.position = stream.calls = 0;
+	CHECK(WorldHeightMap::readTiles(&stream, fast, 2, true));
+	CHECK(stream.position == sizeof(stream.bytes) && stream.calls == 1 + 128 * 2);
+	for (int i = 0; i < 4; ++i) {
+		CHECK(reference[i] && fast[i]);
+		if (!reference[i] || !fast[i]) continue;
+		for (int w = 64; w; w /= 2)
+			CHECK(!memcmp(reference[i]->getRGBDataForWidth(w), fast[i]->getRGBDataForWidth(w), w*w*4));
+	}
+	const int cuts[] = {0, 17, 18, 18 + 255, 18 + 64 * 128 * 4 + 7, sizeof(stream.bytes) - 1};
+	for (int extent : cuts) {
+		stream.extent = extent;
+		stream.position = 0;
+		CHECK(!WorldHeightMap::readTiles(&stream, fast, 2, true));
+		stream.position = 0;
+		CHECK(!WorldHeightMap::readTiles(&stream, reference, 2));
+	}
+	stream.bytes[2] = 10;
+	stream.bytes[18] = 0x81;
+	for (int extent = 18; extent <= 22; ++extent) {
+		stream.extent = extent;
+		stream.position = 0;
+		CHECK(!WorldHeightMap::readTiles(&stream, fast, 2, true));
+	}
+	for (int i = 0; i < 4; ++i) {
+		REF_PTR_RELEASE(reference[i]);
+		REF_PTR_RELEASE(fast[i]);
+	}
+}
+
+#if defined(_WIN64) && RTS_ZEROHOUR && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && \
+	(defined(_CPPRTTI) || defined(__cpp_rtti))
+static void TestArtLookup()
+{
+	struct Candidate : GameFileClass {
+		using GameFileClass::Can_Probe_Archive_First;
+		// Supply paths directly to avoid reading the game's registry language.
+		bool probe(const char *path) {
+			strcpy_s(m_filePath, sizeof(m_filePath), path);
+			m_fileExists = Candidate_Exists(true);
+			return Is_Available();
+		}
+	};
+	struct Loose : Win32LocalFileSystem {
+		mutable unsigned probes = 0;
+		unsigned opens = 0;
+		Bool doesFileExist(const Char *) const override { ++probes; return TRUE; }
+		File *openFile(const Char *, Int, size_t) override { ++opens; return nullptr; }
+	} loose;
+	struct Callback : Win32BIGFileSystem {
+		mutable unsigned probes = 0;
+		mutable FileInstance last = 99;
+		Bool doesFileExist(const Char *, FileInstance instance) const override {
+			++probes;
+			last = instance;
+			return TRUE;
+		}
+	} callback;
+	struct Member : Win32BIGFile {
+		Member() : Win32BIGFile("lookup.big", "") {}
+		unsigned opens = 0;
+		File *openFile(const Char *, Int) override { ++opens; return nullptr; }
+	} original, replacement;
+
+	FileSystem files;
+	Win32LocalFileSystem local;
+	Win32BIGFileSystem packs;
+	auto *root = packs.friend_getArchivedDirectoryInfo("");
+	CHECK(root != nullptr);
+	if (!root) return;
+	auto &models = root->m_directories["art"].m_directories["w3d"].m_files;
+	const char *name = "rts_lookup_contract.w3d";
+	models.emplace(AsciiString(name), &original);
+
+	auto *oldFiles = TheFileSystem;
+	auto *oldLocal = TheLocalFileSystem;
+	auto *oldArchive = TheArchiveFileSystem;
+	TheFileSystem = &files;
+	TheLocalFileSystem = &local;
+	TheArchiveFileSystem = &packs;
+	CHECK(_putenv_s("RTS_ART_LOOKUP", "1") == 0);
+	const bool title = rts::performance::UseNativeDefaults();
+	rts::performance::UseNativeDefaults() = false;
+	CHECK(!Candidate::Can_Probe_Archive_First());
+	rts::performance::UseNativeDefaults() = true;
+	CHECK(Candidate::Can_Probe_Archive_First());
+	Candidate file;
+	const char *path = W3D_DIR_PATH "rts_lookup_contract.w3d";
+	CHECK(file.probe(path));
+
+	// The existence answer cannot bind a later open to the old member.
+	models.clear();
+#if ENABLE_FILESYSTEM_EXISTENCE_CACHE
+	CHECK(files.doesFileExist(path) && file.probe(path));
+	Candidate missing;
+	const char *absent = W3D_DIR_PATH "rts_lookup_absent.w3d";
+	CHECK(!missing.probe(absent));
+	models.emplace(AsciiString("rts_lookup_absent.w3d"), &original);
+	CHECK(!files.doesFileExist(absent) && !missing.probe(absent));
+	files.noteExternalFileReplacement(absent);
+	CHECK(missing.probe(absent));
+#endif
+	models.emplace(AsciiString(name), &replacement);
+	TheLocalFileSystem = &loose;
+	CHECK(!Candidate::Can_Probe_Archive_First());
+	CHECK(!file.Open() && loose.opens == 1 && !original.opens && replacement.opens == 1);
+
+	TheLocalFileSystem = &local;
+	TheArchiveFileSystem = &callback;
+	CHECK(!Candidate::Can_Probe_Archive_First());
+	TheLocalFileSystem = &loose;
+	CHECK(file.probe("Data/english/Art/Textures/rts_lookup_localized.dds"));
+	CHECK(loose.probes == 1 && !callback.probes);
+	CHECK(files.doesFileExist(W3D_DIR_PATH "rts_lookup_instance.w3d", 1));
+	CHECK(loose.probes == 2 && callback.probes == 1 && callback.last == 0);
+	rts::performance::UseNativeDefaults() = title;
+	TheFileSystem = oldFiles;
+	TheLocalFileSystem = oldLocal;
+	TheArchiveFileSystem = oldArchive;
+}
+#endif
+
 static void TestResolutionArchivePolicy()
 {
+#if defined(_WIN64) && RTS_ZEROHOUR && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && \
+	(defined(_CPPRTTI) || defined(__cpp_rtti))
+	TestArtLookup();
+#endif
 	CHECK(!ArchiveFileSystem::isArchiveEligibleForResolution(
 		"340_ControlBarPro-Fix2160ZH.big", 1920, 1080));
 	CHECK(!ArchiveFileSystem::isArchiveEligibleForResolution(
@@ -6970,6 +8639,20 @@ int RunPerformanceReceiptTraceFileTests(const wchar_t *freshRoot, bool reparseAl
 int main(int argc, char **argv)
 {
 #if defined(_WIN64)
+	if (argc == 3 && strcmp(argv[1], "--client-logic-defaults") == 0)
+	{
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+		TestClientLogicDefaults(argv[2]);
+		return s_failures ? 1 : 0;
+#else
+		return 77;
+#endif
+	}
+	if (argc == 2 && strcmp(argv[1], "--client-lane") == 0)
+	{
+		TestNativeClientLane();
+		return s_failures ? 1 : 0;
+	}
 	if (argc >= 2 && (strcmp(argv[1], "--performance-receipt-files") == 0 ||
 		strcmp(argv[1], "--performance-receipt-file-aliases") == 0))
 	{
@@ -7031,6 +8714,19 @@ int main(int argc, char **argv)
 	}
 #endif
 	initMemoryManager();
+#if defined(_WIN64)
+	if (argc == 2 && strcmp(argv[1], "--light-prefix") == 0)
+	{
+#if defined(RTS_ZH_LIGHT_PREFIX)
+		TestNativeLightPrefix();
+		shutdownMemoryManager();
+		return s_failures ? 1 : 0;
+#else
+		shutdownMemoryManager();
+		return 77;
+#endif
+	}
+#endif
 	if (argc == 2 && strcmp(argv[1], "--xfer-crc-snapshot") == 0)
 	{
 		const int result = RunXferCrcSnapshotTests();
@@ -7040,6 +8736,15 @@ int main(int argc, char **argv)
 #if defined(_WIN64)
 	if (argc == 2 && strcmp(argv[1], "--resolution-archive-policy") == 0)
 	{
+#if RTS_ZEROHOUR
+		TestArchiveReadTrace();
+#endif
+		TestArtArchiveReadAhead();
+		TestArtArchiveSpans();
+		TestReactionSpans();
+		TestAmbienceSpans();
+		TestResidualArt();
+		TestTreeTileReads();
 		TestResolutionArchivePolicy();
 		shutdownMemoryManager();
 		return s_failures != 0 ? 1 : 0;

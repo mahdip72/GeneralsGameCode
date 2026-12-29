@@ -38,6 +38,13 @@
 
 #include "WWMath/matrix3d.h"		///< @todo Replace with our own matrix library
 #include "Common/STLTypedefs.h"
+#if defined(_WIN64)
+#include "Lib/ParticleRenderPage.h"
+#include "Lib/ParticleSystemVisits.h"
+#if defined(_M_X64) || defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
+#endif
 
 
 /// @todo Once the client framerate is decoupled, the frame counters within will have to become time-based
@@ -190,7 +197,17 @@ public:
 	Real getAngle() { return m_angleZ; }
 	Real getAlpha() { return m_alpha; }
 	const RGBColor *getColor() { return &m_color; }
-	void setColor( RGBColor *color ) { m_color = *color; }
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	// Address hints only. The caller still follows the live link after
+	// updating or rendering the current particle.
+	void prefetchForVisit() const
+	{
+		_mm_prefetch(reinterpret_cast<const char *>(&m_pos), _MM_HINT_T0);
+		_mm_prefetch(reinterpret_cast<const char *>(&m_systemNext), _MM_HINT_T0);
+		_mm_prefetch(reinterpret_cast<const char *>(&m_color), _MM_HINT_T0);
+	}
+#endif
+	void setColor( RGBColor *color ) { invalidateRenderSpan(); m_color = *color; }
 
 	Bool isInvisible();										///< return true if this particle is invisible
 	Bool isCulled () {return m_isCulled;}				///< return true if the particle falls off the edge of the screen
@@ -203,7 +220,25 @@ public:
 	ParticlePriorityType getPriority();
 
 	UnsignedInt getPersonality() { return m_personality; };
-	void setPersonality(UnsignedInt p) { m_personality = p; };
+	void setPersonality(UnsignedInt p) { invalidateRenderSpan(); m_personality = p; };
+
+private:
+	void invalidateRenderSpan();
+#if defined(_WIN64)
+	friend class ParticleSystem;
+	Bool updateForOwner();
+	void applyWindMotion();
+	void expireAfterTick();
+#if RTS_ZEROHOUR && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	inline Bool advanceTick();
+	inline Bool invisibleAfterTick(bool colorTarget);
+#endif
+	// ParticleInfo remains writable when constructing an emitter input.
+	// Once live, changes to these values must invalidate the captured span.
+	using ParticleInfo::m_pos;
+	using ParticleInfo::m_size;
+	using ParticleInfo::m_angleZ;
+#endif
 
 protected:
 
@@ -245,6 +280,11 @@ protected:
 public:
 	Bool							m_inSystemList;
 	Bool							m_inOverallList;
+#if defined(_WIN64)
+private:
+	bool m_ownerExpiry = false; // Set immediately before deletion by the survivor walk.
+public:
+#endif
 
 	union
 	{
@@ -271,6 +311,11 @@ public:
 	virtual void loadPostProcess() override;
 
 	Bool m_isOneShot;														///< if true, destroy system after one burst has occurred
+#if defined(_WIN64)
+	// Fit the billboard flag into the existing padding beside the shader.
+	// The save stream still transfers this field in its original order.
+	Bool m_isGroundAligned;
+#endif
 
 	enum ParticleShaderType
 	{
@@ -431,7 +476,9 @@ public:
 	m_emissionVolume;														///< the dimensions of the emission volume
 
 	Bool m_isEmissionVolumeHollow;							///< if true, only create particles at boundary of volume
+#if !defined(_WIN64)
 	Bool m_isGroundAligned;											///< if true, align with the ground. if false, then do the normal billboarding.
+#endif
 	Bool m_isEmitAboveGroundOnly;								///< if true, only emit particles when the system is above ground.
 	Bool m_isParticleUpTowardsEmitter;					///< if true, align the up direction to be towards the emitter.
 
@@ -645,6 +692,28 @@ public:
 
 	// @todo Const this jkmcd
 	Particle *getFirstParticle() { return m_systemParticlesHead; }
+#if defined(_WIN64)
+	const ParticleRenderInput *renderInputs(const ParticleRenderPage &page) const
+	{
+		return page.read(m_renderSpan, m_particleCount);
+	}
+#if defined(_M_X64) || defined(__x86_64__)
+	// No demand load of the next emitter's count, capture or head here.
+	// In particular, a draw can pump callbacks before that emitter is used.
+	void prefetchForVisit(bool updating) const
+	{
+		_mm_prefetch(reinterpret_cast<const char *>(&m_isGroundAligned), _MM_HINT_T0);
+		_mm_prefetch(reinterpret_cast<const char *>(&m_particleTypeName), _MM_HINT_T0);
+		_mm_prefetch(reinterpret_cast<const char *>(&m_systemParticlesHead), _MM_HINT_T0);
+		_mm_prefetch(reinterpret_cast<const char *>(&m_renderSpan) + sizeof(m_renderSpan) - 1, _MM_HINT_T0);
+		if (updating)
+		{
+			_mm_prefetch(reinterpret_cast<const char *>(&m_delayLeft), _MM_HINT_T0);
+			_mm_prefetch(reinterpret_cast<const char *>(&m_windMotion), _MM_HINT_T0);
+		}
+	}
+#endif
+#endif
 
 	void addParticle( Particle *particleToAdd );
 	/// when a particle dies, it calls this method - ONLY FOR USE BY PARTICLE
@@ -688,6 +757,13 @@ protected:
 	UnsignedInt				m_particleCount;								///< current count of particles for this system
 	ParticleSystemID	m_systemID;											///< unique id given to this system from the particle system manager
 
+#if defined(_WIN64)
+private:
+	// Keep the live head, count and span together for both owner walks.
+	friend class Particle;
+	ParticleRenderPage::Span m_renderSpan;
+protected:
+#endif
 	DrawableID				m_attachedToDrawableID;					///< if non-zero, system is parented to this Drawable
 	ObjectID					m_attachedToObjectID;						///< if non-zero, system is parented to this Object
 
@@ -730,11 +806,23 @@ protected:
 	Bool							m_isSaveable;													///< true if this system should be saved/loaded
 	Bool							m_skipParentXfrm;											///< true if this system is already in world space.
 
+#if defined(_WIN64)
+private:
+	friend class ParticleSystemVisits<ParticleSystem>;
+	ParticleRenderPage::CaptureState m_capture;
+	unsigned m_visitSlot; // Set by registration, never serialized.
+#endif
 
 	// the actual particle system data is inherited from ParticleSystemInfo
 
 };
 
+inline void Particle::invalidateRenderSpan()
+{
+#if defined(_WIN64)
+	m_system->m_capture.invalidate(m_system->m_renderSpan);
+#endif
+}
 
 //--------------------------------------------------------------------------------------------------------------
 /**
@@ -812,8 +900,17 @@ public:
 
 	UnsignedInt getParticleSystemCount() const { return m_particleSystemCount; }
 
-	// @todo const this jkmcd
+#if defined(_WIN64)
+	const ParticleSystemList &getAllParticleSystems() const { return m_allParticleSystemList; }
+	class VisitCursor : public ParticleSystemVisits<ParticleSystem>::Cursor
+	{
+	public:
+		explicit VisitCursor(ParticleSystemManager &owner)
+			: ParticleSystemVisits<ParticleSystem>::Cursor(owner.m_visits) {}
+	};
+#else
 	ParticleSystemList &getAllParticleSystems() { return m_allParticleSystemList; }
+#endif
 
 	virtual void doParticles(RenderInfoClass &rinfo) = 0;
 	virtual void queueParticleRender() = 0;
@@ -836,7 +933,16 @@ protected:
 
 	ParticleSystemID m_uniqueSystemID;					///< unique system ID to assign to each system created
 
+#if defined(_WIN64)
+private:
+#endif
 	ParticleSystemList m_allParticleSystemList;
+#if defined(_WIN64)
+	ParticleSystemVisits<ParticleSystem> m_visits;
+protected:
+	friend class ParticleSystem;
+	ParticleRenderPage m_renderPage;
+#endif
 
 	UnsignedInt m_particleCount;
 	UnsignedInt m_fieldParticleCount; ///< this does not need to be xfered, since it is evaluated every frame

@@ -1,10 +1,17 @@
 #include "AudioDevice/AudioAssetSource.h"
+#if defined(_WIN64) && defined(RTS_NATIVE_AUDIO_ASSET_SOURCE_TEST_HOOK)
+#include "Lib/NativePerformance.h"
+#endif
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <process.h>
 #include <string>
 #include <system_error>
@@ -143,6 +150,163 @@ int runFFmpeg(const std::string &executable, const std::filesystem::path &input,
 }
 
 #if defined(RTS_NATIVE_AUDIO_HAS_FFMPEG_CLI)
+void checkTransferredStream(const std::filesystem::path &root,
+	const std::filesystem::path &path, bool uncompressed, bool prime = false)
+{
+	class TransferSource final : public AudioVirtualFileSource
+	{
+	public:
+		explicit TransferSource(const std::vector<std::uint8_t> &source) : input(source) {}
+		Bool readFile(const AsciiString &, std::vector<std::uint8_t> &, std::string &) const override
+		{
+			++copies;
+			return FALSE;
+		}
+		Bool readStreamFile(const AsciiString &, std::vector<std::uint8_t> &bytes,
+			std::string &identity, OwnedBytes &owned) const override
+		{
+			++transfers;
+			owned.data = std::make_unique<char[]>(input.size());
+			owned.size = input.size();
+			std::memcpy(owned.data.get(), input.data(), input.size());
+			identity = "archive:transferred";
+			if (ambiguous) bytes.push_back(1);
+			return TRUE;
+		}
+
+		const std::vector<std::uint8_t> &input;
+		mutable unsigned transfers = 0, copies = 0;
+		bool ambiguous = false;
+	};
+
+	const AsciiString name("archive\\transferred.wav"), base(root.string().c_str());
+	const auto bytes = readBinaryFile(path);
+	std::unique_ptr<AudioPcmStream> owned;
+	{
+		TransferSource source(bytes);
+		FileAudioAssetSource adapter(base, &source);
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+		if (prime) {
+			check(adapter.primeVirtualStream(name) && !adapter.primeVirtualStream(name)
+				&& source.transfers == 1U, "duplicate hints do not open the file twice");
+		}
+#endif
+		check(adapter.openPcmStream(name, owned) && owned && adapter.getFileIdentity(name)
+			&& source.transfers == (prime ? 2U : 1U) && !source.copies, "stream rechecks the live buffer and retains identity");
+		std::unique_ptr<AudioPcmStream> other;
+		check(!adapter.openPcmSampleStream(name, other) && !other && source.copies == 1U
+			&& source.transfers == (prime ? 2U : 1U), "sample admission still uses the ordinary reader");
+		source.ambiguous = true;
+		check(!adapter.openPcmStream(name, other) && !other, "stream rejects two backing buffers");
+	}
+
+	// Continue decoding after both the virtual provider and the adapter are gone.
+	MemoryVirtualAudioSource reference(name.str(), bytes);
+	FileAudioAssetSource ordinary(base, &reference);
+	std::unique_ptr<AudioPcmStream> copied;
+	check(ordinary.openPcmStream(name, copied) && copied && owned->durationMS() == copied->durationMS());
+	const UnsignedInt requests[] = { 48000U, 48000U, 7U, 2311U };
+	std::size_t offset = 44U;
+	for (unsigned i = 0; ; ++i) {
+		check(i < 24U, "transferred stream reaches EOF");
+		AudioPcmChunk a, b;
+		const Bool read = owned->readPcm(a, requests[i % 4]);
+		check(read == copied->readPcm(b, requests[i % 4]) && owned->isEnded() == copied->isEnded()
+			&& a.sampleRate == b.sampleRate && a.channels == b.channels && a.format == b.format
+			&& a.sourceChannels == b.sourceChannels && a.startSample == b.startSample
+			&& a.frameCount == b.frameCount && a.generation == b.generation && a.sequence == b.sequence
+			&& a.discontinuity == b.discontinuity && a.data == b.data,
+			"transferred and copied PCM match across packet boundaries");
+		if (!read) {
+			check(owned->isEnded() && (!uncompressed || offset == bytes.size()));
+			break;
+		}
+		if (uncompressed) {
+			check(a.frameCount && a.data.size() == 4U * a.frameCount && offset + a.data.size() <= bytes.size()
+				&& a.startSample == static_cast<std::int64_t>((offset - 44U) / 4U)
+				&& std::equal(a.data.begin(), a.data.end(), bytes.begin() + offset),
+				"split and rejoined PCM matches the original 48 kHz stereo payload");
+			offset += a.data.size();
+		}
+	}
+#if defined(RTS_NATIVE_AUDIO_ASSET_SOURCE_TEST_HOOK)
+	TransferSource source(bytes);
+	FileAudioAssetSource adapter(base, &source);
+	AudioPcmChunk chunk;
+	check(adapter.openPcmStream(name, owned) && owned && owned->readPcm(chunk, 7U));
+	NativeAudioAssetSourceTestHook::failFFmpegReadFrameAfter(1U);
+	const Bool read = owned->readPcm(chunk, 48000U);
+	NativeAudioAssetSourceTestHook::clearFFmpegReadFrameFailure();
+	check(!read && !chunk.frameCount && chunk.data.empty() && !owned->isEnded(),
+		"packet failure discards pending PCM and does not signal EOF");
+#endif
+}
+
+#if defined(_M_X64) && !defined(_M_ARM64EC) && defined(RTS_NATIVE_AUDIO_ASSET_SOURCE_TEST_HOOK)
+void checkPrimeAdmission(const std::filesystem::path &root, const std::filesystem::path &path)
+{
+	const AsciiString name("prime.wav"), base(root.string().c_str());
+	auto bytes = readBinaryFile(path);
+	MemoryVirtualAudioSource source(name.str(), bytes);
+	FileAudioAssetSource adapter(base, &source);
+	auto start = [&](bool hit) {
+		std::unique_ptr<AudioPcmStream> stream;
+		check(adapter.openPcmStream(name, stream) && stream);
+		// An already decoded prefix can still satisfy this request if all
+		// further packet reads fail. A fresh decoder cannot.
+		NativeAudioAssetSourceTestHook::failFFmpegReadFrameAfter(0U);
+		AudioPcmChunk chunk;
+		const bool read = stream->readForPlayback(chunk, 48000U);
+		NativeAudioAssetSourceTestHook::clearFFmpegReadFrameFailure();
+		check(read == hit && chunk.frameCount == (hit ? 48000U : 0U),
+			"only a matching one-shot hint bypasses the first packet reads");
+	};
+	check(adapter.primeVirtualStream(name));
+	start(true);
+	start(false);
+	check(source.getReadCalls() == 3U, "live virtual input was checked on both opens");
+
+	check(adapter.primeVirtualStream(name));
+	adapter.invalidateSamplePcmCache();
+	start(false);
+	check(adapter.primeVirtualStream(name));
+	adapter.setVirtualFileSource(&source);
+	start(false);
+
+	check(adapter.primeVirtualStream(name));
+	bytes.back() ^= 1U;
+	source = MemoryVirtualAudioSource(name.str(), bytes);
+	start(false); // Same name, identity, length and initial PCM, changed last byte.
+	check(adapter.primeVirtualStream(name));
+	writeWaveFile(root / "prime.wav", 125U);
+	std::unique_ptr<AudioPcmStream> stream;
+	check(adapter.openPcmStream(name, stream) && stream && stream->durationMS() == 125.0f
+		&& !adapter.primeVirtualStream(name), "loose override wins over a prepared virtual stream");
+	stream.reset();
+	MemoryVirtualAudioSource shortInput("short-prime.wav", readBinaryFile(root / "prime.wav"));
+	FileAudioAssetSource shortSource(base, &shortInput);
+	const AsciiString shortName("short-prime.wav");
+	check(!shortSource.primeVirtualStream(shortName) && shortSource.openPcmStream(shortName, stream)
+		&& stream && stream->durationMS() == 125.0f, "short inputs keep the normal decode path");
+	stream.reset();
+	std::filesystem::remove(root / "prime.wav");
+	adapter.invalidateSamplePcmCache();
+	NativeAudioAssetSourceTestHook::failFFmpegReadFrameAfter(0U);
+	const bool failedPrime = adapter.primeVirtualStream(name);
+	NativeAudioAssetSourceTestHook::clearFFmpegReadFrameFailure();
+	check(!failedPrime && adapter.openPcmStream(name, stream) && stream,
+		"failed speculative decode does not poison the next open");
+	AudioPcmChunk chunk;
+	check(stream->readPcm(chunk, 48000U) && chunk.frameCount == 48000U);
+	for (unsigned i = 0; i != 5; ++i) {
+		const std::string alias = "alias" + std::to_string(i) + ".wav";
+		source.setAlias(alias);
+		check(adapter.primeVirtualStream(AsciiString(alias.c_str())) == (i < 4),
+			"at most four prepared decoders per source");
+	}
+}
+#endif
+
 std::uint64_t consumePcmStream(AudioPcmStream &stream)
 {
 	std::uint64_t expectedStart = 0;
@@ -194,6 +358,622 @@ public:
 private:
 	std::filesystem::path m_path;
 };
+
+#if defined(_WIN64) && defined(RTS_NATIVE_AUDIO_ASSET_SOURCE_TEST_HOOK)
+struct SampleRecycleOption
+{
+	char *saved = nullptr;
+	SampleRecycleOption()
+	{
+		std::size_t size = 0;
+		check(_dupenv_s(&saved, &size, "RTS_AUDIO_RECYCLE") == 0);
+		check(_putenv_s("RTS_AUDIO_RECYCLE", "1") == 0);
+	}
+	~SampleRecycleOption()
+	{
+		_putenv_s("RTS_AUDIO_RECYCLE", saved ? saved : "");
+		std::free(saved);
+	}
+};
+
+void checkSampleBlocks(const std::filesystem::path &root)
+{
+	const auto path = root / "blocks.wav";
+	writeWaveFrames(path, 97001);
+	const AsciiString base(root.string().c_str()), first("archive\\budget-first.wav"), second("archive\\budget-second.wav");
+	BudgetVirtualAudioSource archive(readBinaryFile(path));
+	constexpr std::size_t budget = 97001 * 4 + 128;
+	AudioPcmChunk retained;
+	std::vector<std::uint8_t> expected;
+	{
+		SampleRecycleOption option;
+		FileAudioAssetSource samples(base, &archive), original(base, &archive);
+		samples.setSamplePcmCacheBudget(budget);
+		check(_putenv_s("RTS_AUDIO_RECYCLE", "0") == 0);
+		original.setSamplePcmCacheBudget(budget);
+		std::unique_ptr<AudioPcmStream> a, b, reference;
+		check(samples.openPcmSampleStream(first, a) && samples.openPcmSampleStream(first, b)
+			&& original.openPcmSampleStream(first, reference) && archive.getReadCalls() == 2);
+		check(a->durationMS() == reference->durationMS() && a->sampleRate() == reference->sampleRate());
+		for (unsigned i = 0; i < 3; ++i) {
+			AudioPcmChunk x, y, copy;
+			check(a->readForPlayback(x, 48000) && b->readForPlayback(y, 48000)
+				&& reference->readForPlayback(copy, 48000));
+			check(x.cached && y.cached && !copy.cached && x.data.empty() && x.bytes() == y.bytes()
+				&& x.byteSize() == copy.data.size() && x.byteSize() == y.byteSize()
+				&& std::equal(copy.data.begin(), copy.data.end(), x.bytes())
+				&& x.frameCount == copy.frameCount && x.startSample == copy.startSample
+				&& x.sourceChannels == copy.sourceChannels && x.channels == copy.channels
+				&& x.format == copy.format && x.sampleRate == copy.sampleRate,
+				"concurrent voices reuse exactly the reference bytes and frame boundaries");
+			if (!i) {
+				retained = std::move(x);
+				expected = std::move(copy.data);
+			}
+		}
+		check(a->isEnded() && b->isEnded() && reference->isEnded());
+		check(samples.openPcmSampleStream(first, a) && samples.openPcmSampleStream(first, b)
+			&& original.openPcmSampleStream(first, reference));
+		for (const auto count : { 17U, 48000U, 48000U, 48000U }) {
+			AudioPcmChunk x, y, copy;
+			check(a->readPcm(x, count) && b->readForPlayback(y, count) && reference->readPcm(copy, count)
+				&& !x.cached && !y.cached && x.data == copy.data && y.data == copy.data
+				&& x.startSample == copy.startSample && y.startSample == copy.startSample,
+				"writable reads spanning two immutable blocks remain independent");
+		}
+		check(a->isEnded() && b->isEnded() && reference->isEnded());
+		std::unique_ptr<AudioPcmStream> other;
+		check(samples.openPcmSampleStream(second, other) && samples.openPcmSampleStream(second, other)
+			&& archive.getReadCalls() == 4, "live streams keep their full sample budget charge");
+		a.reset();
+		b.reset();
+		check(samples.openPcmSampleStream(second, other) && samples.openPcmSampleStream(second, other)
+			&& archive.getReadCalls() == 5, "one queued block does not pin the entire evicted asset");
+		samples.invalidateSamplePcmCache();
+	}
+	check(retained.byteSize() == expected.size() && std::equal(expected.begin(), expected.end(), retained.bytes()),
+		"playback bytes remain valid after eviction and source destruction");
+}
+
+void checkPcmProbeLimit(const std::filesystem::path &root, const std::filesystem::path &ima)
+{
+	using namespace NativeAudioAssetSourceTestHook;
+	struct RestoreOption {
+		char *saved = nullptr;
+		char *sample = nullptr;
+		char *wave = nullptr;
+		const bool native = rts::performance::UseNativeDefaults();
+		~RestoreOption()
+		{
+			_putenv_s("RTS_PCM_STREAM", saved ? saved : "");
+			_putenv_s("RTS_AUDIO_SAMPLE", sample ? sample : "");
+			_putenv_s("RTS_AUDIO_WAVE", wave ? wave : "");
+			rts::performance::UseNativeDefaults() = native;
+			std::free(wave);
+			std::free(sample);
+			std::free(saved);
+		}
+	} option;
+	std::size_t length = 0;
+	check(_dupenv_s(&option.saved, &length, "RTS_PCM_STREAM") == 0);
+	check(_dupenv_s(&option.sample, &length, "RTS_AUDIO_SAMPLE") == 0);
+	check(_dupenv_s(&option.wave, &length, "RTS_AUDIO_WAVE") == 0);
+	check(_putenv_s("RTS_AUDIO_WAVE", "") == 0);
+	check(_putenv_s("RTS_AUDIO_SAMPLE", "0") == 0);
+	const AsciiString base(root.string().c_str());
+	const AsciiString name("archive\\effect.wav");
+	auto compare = [&](const std::vector<std::uint8_t> &bytes, bool eligible, bool cached = false,
+		bool direct = false) {
+		MemoryVirtualAudioSource archive(name.str(), bytes);
+		FileAudioAssetSource reference(base, &archive), candidate(base, &archive);
+		if (cached) {
+			reference.setSamplePcmCacheBudget(1024U * 1024U);
+			candidate.setSamplePcmCacheBudget(1024U * 1024U);
+		}
+		std::unique_ptr<AudioPcmStream> a, b;
+		const unsigned before = limitedPcmProbes();
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+		const unsigned waveBefore = fastWaveOpens();
+		direct = direct && supportsFastWave();
+#endif
+		check(_putenv_s("RTS_PCM_STREAM", "0") == 0);
+		const Bool ordinary = reference.openPcmSampleStream(name, a);
+		check(limitedPcmProbes() == before);
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+		check(fastWaveOpens() == waveBefore);
+#endif
+		check(_putenv_s("RTS_PCM_STREAM", "1") == 0);
+		check(candidate.openPcmSampleStream(name, b) == ordinary);
+		const unsigned expected = before + (!direct && eligible && supportsPcmProbeLimit() ? 1U : 0U);
+		check(limitedPcmProbes() == expected, "PCM probe selection matches the RIFF and runtime");
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+		check(fastWaveOpens() == waveBefore + (direct ? 1U : 0U),
+			"direct packets require a verified sample, runtime and explicit opt-in");
+#endif
+		if (!ordinary) {
+			check(!eligible && !a && !b, "invalid RIFF rejected without a stream");
+			return;
+		}
+		check(a && b && a->durationMS() == b->durationMS() && a->sampleRate() == b->sampleRate());
+		if (cached) {
+			check(candidate.openPcmSampleStream(name, b) && archive.getReadCalls() == 2
+				&& limitedPcmProbes() == expected, "cached PCM reopens without an archive read or probe");
+		}
+		const UnsignedInt requests[] = { 1, 257, 4199, 1, 8192, 48000 };
+		for (unsigned i = 0; ; ++i) {
+			check(i < 24, "PCM probe comparison reaches EOF");
+			AudioPcmChunk x, y;
+			const auto request = requests[i % std::size(requests)];
+			const Bool read = a->readPcm(x, request);
+			check(read == b->readPcm(y, request) && a->isEnded() == b->isEnded()
+				&& x.sampleRate == y.sampleRate && x.channels == y.channels
+				&& x.sourceChannels == y.sourceChannels && x.format == y.format
+				&& x.frameCount == y.frameCount && x.startSample == y.startSample
+				&& x.generation == y.generation && x.sequence == y.sequence
+				&& x.discontinuity == y.discontinuity && x.data == y.data,
+				"sample readers yield identical PCM, sequence, EOF and timing");
+			if (!read) {
+				check(a->isEnded());
+				break;
+			}
+		}
+	};
+
+	const auto path = root / "effect.wav";
+	writeWaveFrames(path, 44103, 44100, 2);
+	compare(readBinaryFile(path), true);
+	writeWaveFrames(path, 22051, 22050, 1);
+	auto mono = readBinaryFile(path);
+	mono.insert(mono.end(), { 'L','I','S','T',16,0,0,0,'I','N','F','O',
+		'I','S','F','T',3,0,0,0,'f','x',0,0 });
+	const unsigned riffSize = static_cast<unsigned>(mono.size() - 8);
+	for (unsigned i = 0; i < 4; ++i) mono[4 + i] = static_cast<std::uint8_t>(riffSize >> (8 * i));
+	compare(mono, true);
+	compare(mono, true, true);
+	compare(readBinaryFile(ima), false);
+	auto ambiguous = mono;
+	ambiguous[44] = 0xff;
+	ambiguous[45] = 0xfb;
+	compare(ambiguous, false);
+	ambiguous = mono;
+	ambiguous[12000] = 0x7f;
+	ambiguous[12001] = 0xfe;
+	ambiguous[12002] = 0x80;
+	ambiguous[12003] = 0x01;
+	compare(ambiguous, false);
+	ambiguous = mono;
+	ambiguous[4] ^= 1;
+	compare(ambiguous, false);
+	ambiguous = mono;
+	ambiguous[28] ^= 1;
+	compare(ambiguous, false);
+	ambiguous = mono;
+	ambiguous[ambiguous.size() - 8] = 20;
+	compare(ambiguous, false); // An INFO subchunk extends beyond its LIST.
+
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+	auto put32 = [](std::vector<std::uint8_t> &bytes, std::size_t at, unsigned value) {
+		for (unsigned i = 0; i != 4; ++i)
+			bytes[at + i] = static_cast<std::uint8_t>(value >> (8 * i));
+	};
+	auto broadcast = mono;
+	const auto tail = broadcast.size();
+	auto append = [&](const char *name, unsigned n) {
+		const auto offset = broadcast.size();
+		broadcast.resize(offset + 8 + n);
+		std::memcpy(broadcast.data() + offset, name, 4);
+		put32(broadcast, offset + 4, n);
+	};
+	append("bext", 602);
+	append("minf", 16);
+	append("elmo", 338);
+	append("regn", 92);
+	append("ovwf", 4);
+	append("umid", 24);
+	put32(broadcast, 4, static_cast<unsigned>(broadcast.size() - 8));
+
+	// The native game selects the fast path unless explicitly disabled.
+	check(_putenv_s("RTS_AUDIO_SAMPLE", "1") == 0);
+	rts::performance::UseNativeDefaults() = false;
+	compare(broadcast, false);
+	rts::performance::UseNativeDefaults() = true;
+	check(_putenv_s("RTS_AUDIO_SAMPLE", "") == 0);
+	compare(broadcast, true);
+	check(_putenv_s("RTS_AUDIO_SAMPLE", "0") == 0);
+	compare(broadcast, false);
+	check(_putenv_s("RTS_AUDIO_SAMPLE", "10") == 0);
+	compare(broadcast, false);
+	check(_putenv_s("RTS_AUDIO_SAMPLE", "1") == 0);
+	compare(broadcast, true);
+	compare(broadcast, true, true);
+	{
+		MemoryVirtualAudioSource failing(name.str(), broadcast);
+		FileAudioAssetSource samples(base, &failing);
+		samples.setSamplePcmCacheBudget(1024U * 1024U);
+		std::unique_ptr<AudioPcmStream> stream;
+		AudioPcmChunk part;
+		failFFmpegReadFrameAfter(1);
+		const Bool opened = samples.openPcmSampleStream(name, stream);
+		const Bool delivered = opened && stream && stream->readPcm(part, 48000U);
+		clearFFmpegReadFrameFailure();
+		check(opened && stream && !delivered && !stream->isEnded() && part.data.empty(),
+			"interrupted fill reopens without publishing partial PCM or clean EOF");
+		const auto reads = failing.getReadCalls();
+		stream.reset();
+		check(samples.openPcmSampleStream(name, stream) && samples.openPcmSampleStream(name, stream)
+			&& failing.getReadCalls() == reads + 1 && stream && stream->readPcm(part, 48000U),
+			"a clean retry decodes once and then reuses the completed sample");
+	}
+	compare(readBinaryFile(ima), false);
+	ambiguous = broadcast;
+	ambiguous[tail + 8 + 346] = 1; // Different broadcast extension version.
+	compare(ambiguous, false);
+	ambiguous = broadcast;
+	ambiguous[tail + 610] ^= 1; // Unknown metadata tag.
+	compare(ambiguous, false);
+	ambiguous = broadcast;
+	put32(ambiguous, ambiguous.size() - 28, 22); // Valid, shorter umid.
+	ambiguous.resize(ambiguous.size() - 2);
+	put32(ambiguous, 4, static_cast<unsigned>(ambiguous.size() - 8));
+	compare(ambiguous, false);
+
+	// Silence may end with a negative S16 sample. Keep possible ADTS and
+	// MPEG headers on the ordinary demuxer path, even after zero padding.
+	auto samples = mono;
+	put32(samples, 44, 0x0000ffff);
+	compare(samples, true);
+	put32(samples, 44, 0x8050f1ff);
+	compare(samples, false);
+	put32(samples, 44, 0);
+	put32(samples, 48, 0x000100ff);
+	compare(samples, true, true);
+	put32(samples, 48, 0x0090fbff);
+	compare(samples, false);
+
+	const unsigned sync[] = {
+		0x0180fe7fU, 0x80017ffeU, 0x00e8ff1fU, 0xe8001fffU, 0x25205864U, 0xba6f72f8U
+	};
+	for (unsigned lane = 0; lane < 16; ++lane) {
+		samples = mono;
+		put32(samples, 44 + 1024 + lane, sync[(lane / 2) % 6]);
+		compare(samples, false);
+	}
+	samples = mono;
+	put32(samples, 44 + 22051 * 2 - 4, sync[5]); // Last scalar start.
+	compare(samples, false);
+	put32(samples, 44 + 22051 * 2 - 4, sync[5] ^ 0x01000000);
+	compare(samples, true); // A two-byte prefix alone does not disqualify PCM.
+
+	const auto wave = root / "wave-packets.wav";
+	writeWaveFrames(wave, 97664, 44100, 1);
+	auto pcm = readBinaryFile(wave);
+	for (std::size_t i = 47; i < pcm.size(); i += 4) pcm[i] ^= 0x80; // Both polarities.
+	compare(pcm, true); // Absent switch, even with native defaults.
+	check(_putenv_s("RTS_AUDIO_WAVE", "10") == 0);
+	compare(pcm, true);
+	check(_putenv_s("RTS_AUDIO_WAVE", "1") == 0);
+	rts::performance::UseNativeDefaults() = false;
+	compare(pcm, true);
+	rts::performance::UseNativeDefaults() = true;
+	compare(pcm, true, false, true);
+	compare(pcm, true, true, true);
+	for (const unsigned rate : { 22050U, 44100U }) {
+		const unsigned packet = rate == 22050 ? 2048U : 4096U;
+		for (const auto frames : { 2U, 37U, packet - 1, packet, packet + 1, 4 * packet + 31 }) {
+			writeWaveFrames(wave, frames, rate, 2);
+			compare(readBinaryFile(wave), true, false, true);
+		}
+	}
+	auto clean = readBinaryFile(path); // 22050 Hz mono without the test LIST.
+	compare(clean, true, false, true);
+	clean.insert(clean.end(), broadcast.begin() + tail, broadcast.end());
+	put32(clean, 4, static_cast<unsigned>(clean.size() - 8));
+	compare(clean, true, false, true);
+	compare(mono, true); // LIST still goes through the demuxer.
+	compare(readBinaryFile(ima), false);
+	auto invalid = pcm;
+	put32(invalid, 44 + 103, 0x4e1ff872); // One possible IEC 61937 sync.
+	compare(invalid, true);
+	put32(invalid, 44 + 103, sync[0]);
+	compare(invalid, false);
+	invalid = pcm;
+	put32(invalid, 40, 0xffffffffU);
+	compare(invalid, false);
+	invalid = pcm;
+	invalid[32] = 4; // Incorrect block alignment for mono, still a whole number of blocks.
+	compare(invalid, false);
+	writeWaveFrames(wave, 1, 22050, 1);
+	compare(readBinaryFile(wave), false); // Too short to exclude a sync word.
+	{
+		MemoryVirtualAudioSource archive(name.str(), pcm);
+		FileAudioAssetSource source(base, &archive);
+		std::unique_ptr<AudioPcmStream> stream;
+		const auto before = fastWaveOpens();
+		check(source.openPcmStream(name, stream) && fastWaveOpens() == before);
+		check(source.openPcmSampleStream(AsciiString("effect.wav"), stream) && fastWaveOpens() == before);
+		check(source.openPcmSampleStream(name, stream));
+		failFFmpegReadFrameAfter(1);
+		AudioPcmChunk part;
+		const Bool delivered = stream->readPcm(part, 48000U);
+		clearFFmpegReadFrameFailure();
+		check(!delivered && !stream->isEnded() && part.data.empty(),
+			"an interrupted direct packet never becomes partial PCM or clean EOF");
+	}
+	check(_putenv_s("RTS_AUDIO_WAVE", "0") == 0);
+#endif
+
+	MemoryVirtualAudioSource archive(name.str(), mono);
+	FileAudioAssetSource source(base, &archive);
+	std::unique_ptr<AudioPcmStream> stream;
+	const unsigned before = limitedPcmProbes();
+	check(source.openPcmStream(name, stream) && limitedPcmProbes() == before,
+		"non-sample streams keep ordinary probing");
+	check(source.openPcmSampleStream(AsciiString("effect.wav"), stream) && limitedPcmProbes() == before,
+		"loose sample overrides keep ordinary probing");
+	check(source.openPcmSampleStream(name, stream));
+	failFFmpegReadFrameAfter(1);
+	AudioPcmChunk failed;
+	const Bool read = stream->readPcm(failed, 48000U);
+	clearFFmpegReadFrameFailure();
+	check(!read && failed.data.empty() && !stream->isEnded(), "PCM packet failure is not partial success or EOF");
+}
+
+struct ScopedRootGuardOption
+{
+	char *saved = nullptr;
+	char *savedSubmit = nullptr;
+	explicit ScopedRootGuardOption(bool enabled, bool submit = false)
+	{
+		std::size_t count = 0;
+		check(_dupenv_s(&saved, &count, "RTS_AUDIO_ROOT_GUARD") == 0);
+		check(_dupenv_s(&savedSubmit, &count, "RTS_AUDIO_SUBMIT") == 0);
+		check(_putenv_s("RTS_AUDIO_ROOT_GUARD", enabled ? "1" : "0") == 0);
+		check(_putenv_s("RTS_AUDIO_SUBMIT", submit ? "1" : "0") == 0);
+	}
+	~ScopedRootGuardOption()
+	{
+		_putenv_s("RTS_AUDIO_ROOT_GUARD", saved ? saved : "");
+		_putenv_s("RTS_AUDIO_SUBMIT", savedSubmit ? savedSubmit : "");
+		std::free(saved);
+		std::free(savedSubmit);
+	}
+};
+
+void checkMissingAudioRoot(const std::filesystem::path &root, bool submit = false)
+{
+	using namespace NativeAudioAssetSourceTestHook;
+	struct RestoreDirectory {
+		std::filesystem::path original = std::filesystem::current_path();
+		~RestoreDirectory()
+		{
+			std::error_code ignored;
+			std::filesystem::current_path(original, ignored);
+		}
+	} restore;
+	const auto game = root / "packaged";
+	const auto alternate = root / "alternate";
+	const auto data = game / "Data";
+	const auto sounds = data / "Audio" / "Sounds";
+	std::filesystem::create_directories(data);
+	std::filesystem::create_directories(alternate / "Data" / "Audio" / "Sounds");
+	writeWaveFile(alternate / "Data" / "Audio" / "Sounds" / "guard.wav", 75U);
+	std::filesystem::current_path(game);
+	const AsciiString name("Data\\Audio\\Sounds\\guard.wav");
+	MemoryVirtualAudioSource archive(name.str(), readBinaryFile(root / "main.wav"));
+	std::unique_ptr<AudioPcmStream> pinnedArchive, pinnedLoose;
+	const auto initialHandles = rootGuardHandles();
+	{
+		ScopedRootGuardOption option(true, submit);
+		FileAudioAssetSource source(AsciiString("Data\\Audio"), &archive);
+		source.setSamplePcmCacheBudget(512U * 1024U);
+		const auto play = [&](Real duration) {
+			std::unique_ptr<AudioPcmStream> stream;
+			check(source.openPcmSampleStream(name, stream) && stream && stream->durationMS() == duration,
+				"cached sample follows the live packaged audio root");
+			return stream;
+		};
+		const auto verified = verifiedArchivePrefixes();
+		const auto reused = reusedArchivePrefixes();
+		pinnedArchive = play(350.0f);
+		const auto initialProof = verifiedArchivePrefixes();
+		check(reusedArchivePrefixes() == reused, "first resolution checks the actual root");
+		const auto lookups = rootGuardLookups();
+		const auto hits = rootGuardHits();
+		for (unsigned i = 0; i < 8; ++i) play(350.0f);
+		check(rootGuardLookups() == lookups + 8 && archive.getReadCalls() == 1,
+			"archive hits consult the shared root guard");
+		// Unsupported drives, inaccessible parents and linked temp directories
+		// deliberately fall back to full validation on every hit.
+		if (rootGuardHandles() != initialHandles)
+			check(rootGuardHits() > hits, "armed notifications establish a missing-root proof");
+		std::printf("Audio root guard: %u of 8 hits guarded, %u active notifications\n",
+			rootGuardHits() - hits, rootGuardHandles() - initialHandles);
+		const AsciiString other("Data\\Audio\\Sounds\\other.wav");
+		archive.setAlias(other.str());
+		std::unique_ptr<AudioPcmStream> stream;
+		check(source.openPcmSampleStream(other, stream) && stream->durationMS() == 350.0f
+			&& archive.getReadCalls() == 2, "a new name still reads its own archive member");
+		if (!submit) check(verifiedArchivePrefixes() == verified && reusedArchivePrefixes() == reused);
+		else if (initialProof == verified + 1 && verifiedArchivePrefixes() == initialProof &&
+			rootGuardHandles() != initialHandles)
+			check(reusedArchivePrefixes() == reused + 1, "reuse the verified missing parent for a fresh sample");
+		std::printf("Audio archive prefix: %u established, %u reused\n",
+			verifiedArchivePrefixes() - verified, reusedArchivePrefixes() - reused);
+		const auto after = reusedArchivePrefixes();
+		const AsciiString escape("Data\\Audio\\Sounds\\..\\..\\outside.wav");
+		archive.setAlias(escape.str());
+		check(!source.openPcmSampleStream(escape, stream) && !stream && archive.getReadCalls() == 2
+			&& reusedArchivePrefixes() == after, "a verified parent never admits traversal");
+		std::filesystem::create_directories(sounds);
+		const AsciiString fresh("Data\\Audio\\Sounds\\fresh.wav");
+		archive.setAlias(fresh.str());
+		writeWaveFile(sounds / "fresh.wav", 75U);
+		writeWaveFile(sounds / "other.wav", 125U);
+		check(source.openPcmSampleStream(fresh, stream) && stream->durationMS() == 75.0f
+			&& source.openPcmSampleStream(other, stream) && stream->durationMS() == 125.0f
+			&& archive.getReadCalls() == 2 && reusedArchivePrefixes() == after,
+			"a newly created root overrides both fresh and previously cached names");
+		stream.reset();
+		std::filesystem::remove(sounds / "other.wav");
+		std::filesystem::remove(sounds / "fresh.wav");
+		writeWaveFile(sounds / "guard.wav", 125U);
+		pinnedLoose = play(125.0f);
+		std::filesystem::remove(sounds / "guard.wav");
+		std::filesystem::remove(sounds);
+		std::filesystem::remove(data / "Audio");
+		play(350.0f);
+		play(350.0f);
+
+		// Replace the watched directory itself, keeping the old one alive.
+		std::filesystem::rename(data, game / "previous");
+		std::filesystem::create_directories(sounds);
+		writeWaveFile(sounds / "guard.wav", 125U);
+		play(125.0f);
+		std::filesystem::rename(data, game / "replacement");
+		std::filesystem::rename(game / "previous", data);
+		play(350.0f);
+		play(350.0f);
+		std::filesystem::current_path(alternate);
+		play(75.0f);
+		std::filesystem::current_path(game);
+		play(350.0f);
+		play(350.0f);
+
+		std::filesystem::rename(data, game / "empty");
+		play(350.0f);
+		std::error_code error;
+		std::filesystem::create_directory_symlink(alternate / "Data", data, error);
+		if (!error) {
+			play(75.0f);
+			std::filesystem::remove(data);
+		}
+		std::filesystem::rename(game / "empty", data);
+		play(350.0f);
+		play(350.0f);
+		source.invalidateSamplePcmCache();
+		check(rootGuardHandles() == initialHandles, "invalidation closes all directory watches");
+		const auto beforeReopen = reusedArchivePrefixes();
+		play(350.0f);
+		check(reusedArchivePrefixes() == beforeReopen, "invalidation discards verified prefixes");
+		play(350.0f);
+		source.setSamplePcmCacheBudget(0);
+		check(rootGuardHandles() == initialHandles, "zero budget releases directory watches");
+		source.setSamplePcmCacheBudget(512U * 1024U);
+		play(350.0f);
+		play(350.0f);
+		source.setVirtualFileSource(&archive);
+		check(rootGuardHandles() == initialHandles, "changing providers releases directory watches");
+		play(350.0f);
+		play(350.0f);
+	}
+	check(rootGuardHandles() == initialHandles, "source destruction releases directory watches");
+	AudioPcmChunk original, replacement;
+	check(pinnedArchive->readPcm(original, 48000U) && pinnedArchive->isEnded() &&
+		pinnedLoose->readPcm(replacement, 48000U) && pinnedLoose->isEnded() &&
+		original.frameCount == 16800U && replacement.frameCount == 6000U,
+		"pinned archive and override PCM outlive their cache and directory watches");
+}
+
+void checkLiveSampleOverrides(const std::filesystem::path &root)
+{
+	ScopedRootGuardOption option(false);
+	struct RestoreDirectory {
+		std::filesystem::path original = std::filesystem::current_path();
+		~RestoreDirectory()
+		{
+			std::error_code ignored;
+			std::filesystem::current_path(original, ignored);
+		}
+	} restore;
+	std::filesystem::current_path(root);
+	const auto audio = root / "Data" / "Audio";
+	std::filesystem::create_directories(audio.parent_path());
+	const auto sounds = audio / "Sounds";
+	const auto path = sounds / "hit.wav";
+	const AsciiString name("Data\\Audio\\Sounds\\hit.wav");
+	const AsciiString base("Data\\Audio");
+	MemoryVirtualAudioSource archive(name.str(), readBinaryFile(root / "main.wav"));
+	MemoryVirtualAudioSource referenceArchive(name.str(), readBinaryFile(root / "main.wav"));
+	FileAudioAssetSource fast(base, &archive);
+	FileAudioAssetSource reference(base, &referenceArchive);
+	char *saved = nullptr;
+	std::size_t count = 0;
+	check(_dupenv_s(&saved, &count, "RTS_AUDIO_ASSET_FAST") == 0);
+	check(_putenv_s("RTS_AUDIO_ASSET_FAST", "0") == 0);
+	reference.setSamplePcmCacheBudget(512U * 1024U);
+	check(_putenv_s("RTS_AUDIO_ASSET_FAST", "1") == 0);
+	fast.setSamplePcmCacheBudget(512U * 1024U);
+	check(_putenv_s("RTS_AUDIO_ASSET_FAST", saved ? saved : "") == 0);
+	std::free(saved);
+
+	auto compare = [&](Real duration) {
+		std::unique_ptr<AudioPcmStream> original, candidate;
+		check(reference.openPcmSampleStream(name, original) && fast.openPcmSampleStream(name, candidate)
+			&& original->durationMS() == duration && candidate->durationMS() == duration
+			&& archive.getReadCalls() == referenceArchive.getReadCalls(),
+			"live audio lookup matches the reference source and archive reads");
+		AudioPcmChunk left, right;
+		check(original->readPcm(left, 48000U) && candidate->readPcm(right, 48000U)
+			&& left.data == right.data && left.sourceChannels == right.sourceChannels
+			&& original->isEnded() && candidate->isEnded(), "live sample PCM matches through EOF");
+		return std::move(right.data);
+	};
+	const auto initial = compare(350.0f);
+	const auto archiveHits = NativeAudioAssetSourceTestHook::fastArchiveHits();
+	compare(350.0f);
+	std::filesystem::create_directories(sounds);
+	compare(350.0f);
+	check(NativeAudioAssetSourceTestHook::fastArchiveHits() == archiveHits + 2
+		&& archive.getReadCalls() == 1, "missing directory and missing leaf take the fast archive path");
+	std::unique_ptr<AudioPcmStream> pinned;
+	check(fast.openPcmSampleStream(name, pinned));
+	writeWaveFile(path, 125U);
+	const auto original = compare(125.0f);
+	const auto looseHits = NativeAudioAssetSourceTestHook::fastLooseHits();
+	compare(125.0f);
+	check(NativeAudioAssetSourceTestHook::fastLooseHits() == looseHits + 1,
+		"unchanged loose file takes the native metadata path");
+	const auto stamp = std::filesystem::last_write_time(path) + std::chrono::seconds(4);
+	{
+		std::fstream edit(path, std::ios::in | std::ios::out | std::ios::binary);
+		edit.seekp(44);
+		edit.put(90);
+		check(edit.good());
+	}
+	std::filesystem::last_write_time(path, stamp);
+	check(compare(125.0f) != original, "same-size sample rewrite takes effect immediately");
+	writeWaveFile(path, 75U);
+	std::filesystem::last_write_time(path, stamp);
+	compare(75.0f);
+	std::ofstream(path, std::ios::binary | std::ios::trunc) << "corrupt";
+	std::unique_ptr<AudioPcmStream> stream;
+	check(!fast.openPcmSampleStream(name, stream) && !reference.openPcmSampleStream(name, stream)
+		&& archive.getReadCalls() == 1, "corrupt loose override still masks the archive");
+	std::filesystem::remove(path);
+	check(compare(350.0f) == initial && archive.getReadCalls() == 2, "deletion restores archive PCM");
+	fast.invalidateSamplePcmCache();
+	reference.invalidateSamplePcmCache();
+	compare(350.0f);
+	AudioPcmChunk old;
+	check(archive.getReadCalls() == 3 && pinned->readPcm(old, 48000U) && old.data == initial,
+		"explicit invalidation keeps existing streams alive");
+	check(!fast.openPcmSampleStream(AsciiString("Data\\Audio\\..\\..\\main.wav"), stream),
+		"fast lookup rejects paths escaping the configured root");
+
+	// Creating symlinks may be unavailable without developer mode.
+	std::filesystem::remove(sounds);
+	const auto external = root / "Elsewhere";
+	std::filesystem::create_directories(external);
+	std::error_code error;
+	std::filesystem::create_directory_symlink(external, sounds, error);
+	if (!error) {
+		writeWaveFile(external / "hit.wav", 75U);
+		check(!fast.openPcmSampleStream(name, stream) && !stream,
+			"replacing an absent directory with an escaping link revokes the cached hit");
+		std::filesystem::remove(sounds);
+	}
+}
+#endif
 }
 
 int runCatalogTest(int argc, char *argv[])
@@ -375,6 +1155,18 @@ int runCatalogTest(int argc, char *argv[])
 		"filesystem source safely rejects corrupt assets");
 
 #if defined(RTS_NATIVE_AUDIO_HAS_FFMPEG_CLI)
+#if defined(_WIN64) && defined(RTS_NATIVE_AUDIO_ASSET_SOURCE_TEST_HOOK)
+	checkLiveSampleOverrides(root);
+	checkMissingAudioRoot(root);
+	checkSampleBlocks(root);
+	{
+		SampleRecycleOption option;
+		const auto recycled = root / "recycled";
+		std::filesystem::create_directories(recycled);
+		writeWaveFile(recycled / "main.wav", 350U);
+		checkMissingAudioRoot(recycled, true);
+	}
+#endif
 	const std::filesystem::path monoPath = root / "mono.wav";
 	writeWaveFrames(monoPath, 512U, 48000U, 1U);
 	AudioPcmChunk monoReference;
@@ -414,6 +1206,9 @@ int runCatalogTest(int argc, char *argv[])
 	const std::filesystem::path adpcmPath = root / "adpcm.wav";
 	check(runFFmpeg(ffmpegExecutable, mainPath, "adpcm_ima_wav", adpcmPath) == 0,
 		"FFmpeg creates a deterministic IMA ADPCM fixture");
+#if defined(_WIN64) && defined(RTS_NATIVE_AUDIO_ASSET_SOURCE_TEST_HOOK)
+	checkPcmProbeLimit(root, adpcmPath);
+#endif
 	MemoryVirtualAudioSource adpcmArchive("archive\\adpcm.wav", readBinaryFile(adpcmPath));
 	FileAudioAssetSource adpcmSource(AsciiString(root.string().c_str()), &adpcmArchive);
 	check(adpcmSource.getDurationMS(AsciiString("archive\\adpcm.wav"), duration)
@@ -802,6 +1597,13 @@ int runCatalogTest(int argc, char *argv[])
 	cachedSecond.reset();
 	check(runFFmpeg(ffmpegExecutable, longPath, "adpcm_ima_wav", longAdpcmPath) == 0,
 		"FFmpeg creates the persistent-stream ADPCM fixture");
+	checkTransferredStream(root, longPath, true);
+	checkTransferredStream(root, longAdpcmPath, false);
+#if defined(_M_X64) && !defined(_M_ARM64EC) && defined(RTS_NATIVE_AUDIO_ASSET_SOURCE_TEST_HOOK)
+	checkTransferredStream(root, longPath, true, true);
+	checkTransferredStream(root, longAdpcmPath, false, true);
+	checkPrimeAdmission(root, longPath);
+#endif
 	std::unique_ptr<AudioPcmStream> looseStream;
 	check(realSource.openPcmStream(
 		AsciiString(longAdpcmPath.string().c_str()), looseStream) && looseStream != nullptr,

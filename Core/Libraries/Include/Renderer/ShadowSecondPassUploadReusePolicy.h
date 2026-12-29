@@ -9,6 +9,16 @@
 namespace rts {
 namespace render {
 
+// A rebuilt silhouette supersedes the old draw even when it has no edges.
+// Neither an empty silhouette nor a failed rebuild may retain prior counts.
+template <class Volume>
+inline bool BeginShadowVolumeRebuild(Volume &volume, int silhouetteIndices)
+{
+	volume.SetNumActivePolygon(0);
+	volume.SetNumActiveVertex(0);
+	return silhouetteIndices > 0;
+}
+
 // A dynamic shadow upload may be replayed for the second stencil pass only
 // while its exact ranges remain in the same stream generations and render.
 struct ShadowSecondPassUploadReuseRecord

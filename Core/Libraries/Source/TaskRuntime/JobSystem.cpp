@@ -1,5 +1,8 @@
 #include "Lib/JobSystem.h"
 #include "Lib/PipelineExecutionPolicy.h"
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#include "Lib/NativePerformance.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -34,6 +37,17 @@ namespace rts
 {
 namespace
 {
+bool useDirectJobBatch()
+{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	if (!performance::UseNativeDefaults()) return false;
+	static const bool enabled = performance::IsOne(std::getenv("RTS_JOB_BATCH"));
+	return enabled;
+#else
+	return false;
+#endif
+}
+
 struct GroupRecord
 {
 	GroupRecord(void *ownerValue, unsigned generationValue)
@@ -86,6 +100,11 @@ struct JobRecord
 	std::atomic<bool> readyPublicationFailed;
 	OwnerCompletion *completion;
 	std::chrono::steady_clock::time_point readyAt;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	// Published with the successful handle. The existing worker timer also
+	// supplies the cutoff for any extra wait for group retirement.
+	unsigned long long workerFinishedNs = 0;
+#endif
 	std::mutex publicationMutex;
 	std::mutex dependentsMutex;
 	std::vector<std::shared_ptr<JobRecord> > dependents;
@@ -125,11 +144,14 @@ void updateCounterMaximum(unsigned long long &value,
 
 #if defined(RTS_BUILD_CORE_EXTRAS)
 const unsigned JOB_SYSTEM_TEST_FAIL_GROUP_ASSIGNMENT_ALLOCATION = 11;
+const unsigned JOB_SYSTEM_TEST_FAIL_BATCH_READY_ALLOCATION = 12;
+const unsigned JOB_SYSTEM_TEST_FAIL_BATCH_HANDLE_ALLOCATION = 13;
 std::atomic<unsigned> s_jobSystemTestFault(0);
 std::atomic<unsigned> s_jobSystemTestFaultOccurrence(0);
 std::atomic<unsigned> s_jobSystemTestPauseMask(0);
 std::atomic<unsigned> s_jobSystemTestPauseReachedMask(0);
 std::atomic<unsigned> s_jobSystemTestPauseReleasedMask(0);
+std::atomic<unsigned> s_pausedHandleArrivals(0);
 
 bool consumeJobSystemTestFault(unsigned fault)
 {
@@ -162,6 +184,8 @@ void pauseJobSystemTest(unsigned pausePoint)
 	{
 		return;
 	}
+	if (pausePoint == 2048)
+		s_pausedHandleArrivals.fetch_add(1, std::memory_order_release);
 	s_jobSystemTestPauseReachedMask.fetch_or(pausePoint, std::memory_order_acq_rel);
 	while ((s_jobSystemTestPauseMask.load(std::memory_order_acquire) & pausePoint) != 0 &&
 		(s_jobSystemTestPauseReleasedMask.load(std::memory_order_acquire) &
@@ -261,6 +285,13 @@ bool equalsAsciiNoCase(const char *left, const char *right)
 #if defined(_WIN64) && defined(RTS_BUILD_CORE_EXTRAS)
 // Enable only while stopped. The test owns the scheduler through worker join.
 bool s_testOwnerTopology = false;
+unsigned s_testPhysicalCores = 0;
+bool s_testFrameStartup = false;
+bool s_testFrameCores = false;
+bool s_testFrameWorkers = false;
+thread_local unsigned s_testIdeal = 0;
+thread_local unsigned s_testIdealWrites = 0;
+thread_local bool s_testRejectIdeal = false;
 thread_local unsigned s_testThreadCpuSet = 0;
 thread_local unsigned s_testCpuSetWrites = 0;
 #endif
@@ -330,11 +361,13 @@ std::vector<JobCpuSetInfo> enumerateSystemCpuSets()
 #if defined(_WIN64) && defined(RTS_BUILD_CORE_EXTRAS)
 	if (s_testOwnerTopology)
 	{
-		for (unsigned index = 0; index < 8; ++index)
+		const unsigned count = s_testPhysicalCores ? 12 : 8;
+		for (unsigned index = 0; index < count; ++index)
 		{
 			JobCpuSetInfo cpu;
 			cpu.id = index + 1;
-			cpu.coreIndex = cpu.logicalProcessorIndex = index;
+			cpu.logicalProcessorIndex = index;
+			cpu.coreIndex = s_testPhysicalCores ? index * s_testPhysicalCores / count : index;
 			result.push_back(cpu);
 		}
 		return result;
@@ -449,6 +482,169 @@ std::vector<JobCpuSetInfo> enumerateSystemCpuSets()
 }
 #endif
 
+#if defined(_WIN64)
+// Restrict these experiments to a fully available, single-group 12-LP machine.
+// A selection or affinity restriction on either owner takes precedence.
+constexpr unsigned frameLogicalCount = 12;
+
+bool unrestrictedFrameThread()
+{
+#if defined(RTS_BUILD_CORE_EXTRAS)
+	if (s_testOwnerTopology) return s_testThreadCpuSet == 0;
+#endif
+	GROUP_AFFINITY thread = {};
+	DWORD_PTR process = 0, system = 0;
+	const DWORD_PTR full = (DWORD_PTR(1) << frameLogicalCount) - 1;
+	if (GetActiveProcessorGroupCount() != 1 ||
+		!GetProcessAffinityMask(GetCurrentProcess(), &process, &system) ||
+		process != full || system != full ||
+		!GetThreadGroupAffinity(GetCurrentThread(), &thread) ||
+		thread.Group != 0 || thread.Mask != full) return false;
+	try
+	{
+		std::vector<unsigned> selection;
+		return getSelectedCpuSets(GetCurrentProcess(), true, selection) && selection.empty() &&
+			getSelectedCpuSets(GetCurrentThread(), false, selection) && selection.empty();
+	}
+	catch (...) { return false; }
+}
+
+bool frameOption(const wchar_t *name)
+{
+	wchar_t value[2] = {};
+	return GetEnvironmentVariableW(name, value, 2) == 1 && value[0] == L'1';
+}
+
+struct FramePlacement
+{
+	bool hints = false;
+	PROCESSOR_NUMBER ideal[2] = {};
+};
+
+FramePlacement planFramePlacement(const std::vector<JobCpuSetInfo> &cpus,
+	const unsigned *owners, std::vector<unsigned> &workers)
+{
+	bool hints, physicalWorkers;
+#if defined(RTS_BUILD_CORE_EXTRAS)
+	if (s_testOwnerTopology)
+	{
+		hints = s_testFrameCores;
+		physicalWorkers = s_testFrameWorkers;
+	}
+	else
+#endif
+	{
+		hints = frameOption(L"RTS_FRAME_CORES");
+		physicalWorkers = frameOption(L"RTS_FRAME_WORKERS");
+	}
+	if ((!hints && !physicalWorkers) || cpus.size() != frameLogicalCount ||
+		workers.size() != frameLogicalCount - 2 || !UseParallelPipelines() ||
+		!unrestrictedFrameThread()) return {};
+
+	// CPU set IDs, logical processor numbers and physical core indices are
+	// distinct namespaces. Never infer a sibling or processor from an ID.
+	bool logical[frameLogicalCount] = {};
+	bool usedCore[frameLogicalCount] = {};
+	FramePlacement plan;
+	unsigned found = 0;
+	for (auto entry = cpus.begin(); entry != cpus.end(); ++entry)
+	{
+		const auto &cpu = *entry;
+		if (cpu.group != 0 || !cpu.availableToProcess || cpu.parked ||
+			cpu.allocatedToOtherProcess || cpu.efficiencyClass != cpus.front().efficiencyClass ||
+			cpu.coreIndex >= frameLogicalCount || cpu.logicalProcessorIndex >= frameLogicalCount ||
+			logical[cpu.logicalProcessorIndex]) return {};
+		if (std::any_of(cpus.begin(), entry,
+			[&cpu](const JobCpuSetInfo &other) { return other.id == cpu.id; })) return {};
+		logical[cpu.logicalProcessorIndex] = true;
+		for (unsigned index = 0; index < 2; ++index)
+		{
+			if (owners[index] != cpu.id) continue;
+			if (usedCore[cpu.coreIndex]) return {};
+			usedCore[cpu.coreIndex] = true;
+			plan.ideal[index].Number = static_cast<BYTE>(cpu.logicalProcessorIndex);
+			++found;
+		}
+	}
+	if (found != 2) return {};
+
+	// Filter the scheduler's actual pinned sequence in order, committing only
+	// once there are at least four additional, distinct physical cores.
+	unsigned retained[frameLogicalCount] = {};
+	unsigned count = 0;
+	for (unsigned id : workers)
+	{
+		auto cpu = std::find_if(cpus.begin(), cpus.end(),
+			[id](const JobCpuSetInfo &item) { return item.id == id; });
+		if (cpu == cpus.end()) return {};
+		if (usedCore[cpu->coreIndex]) continue;
+		usedCore[cpu->coreIndex] = true;
+		retained[count++] = id;
+	}
+	if (count < 4) return {};
+	if (physicalWorkers)
+	{
+		std::copy_n(retained, count, workers.begin());
+		workers.resize(count);
+	}
+	plan.hints = hints;
+	return plan;
+}
+
+bool currentIdeal(PROCESSOR_NUMBER &number)
+{
+#if defined(RTS_BUILD_CORE_EXTRAS)
+	if (s_testOwnerTopology)
+	{
+		number = {};
+		number.Number = static_cast<BYTE>(s_testIdeal);
+		return true;
+	}
+#endif
+	return GetThreadIdealProcessorEx(GetCurrentThread(), &number) != FALSE;
+}
+
+bool changeIdeal(PROCESSOR_NUMBER number, PROCESSOR_NUMBER &previous)
+{
+#if defined(RTS_BUILD_CORE_EXTRAS)
+	if (s_testOwnerTopology)
+	{
+		if (s_testRejectIdeal) return false;
+		currentIdeal(previous);
+		++s_testIdealWrites;
+		s_testIdeal = number.Number;
+		return true;
+	}
+#endif
+	return SetThreadIdealProcessorEx(GetCurrentThread(), &number, &previous) != FALSE;
+}
+
+struct FrameHint
+{
+	PROCESSOR_NUMBER previous = {}, applied = {};
+	bool active = false;
+
+	void apply(PROCESSOR_NUMBER target)
+	{
+		PROCESSOR_NUMBER current = {};
+		if (!unrestrictedFrameThread() || !currentIdeal(current) || current.Group != 0 ||
+			current.Number >= frameLogicalCount || current.Number == target.Number) return;
+		if (!changeIdeal(target, previous)) return;
+		applied = target;
+		active = true;
+	}
+
+	void restore()
+	{
+		if (!active) return;
+		active = false;
+		PROCESSOR_NUMBER current = {}, ignored = {};
+		if (currentIdeal(current) && current.Group == applied.Group && current.Number == applied.Number)
+			changeIdeal(previous, ignored);
+	}
+};
+#endif
+
 unsigned processAvailableCpuCount()
 {
 #if defined(_WIN32)
@@ -480,9 +676,30 @@ unsigned processAvailableCpuCount()
 extern "C" void rts_job_system_set_test_owner_topology(bool enabled)
 {
 	s_testOwnerTopology = enabled;
+	s_testPhysicalCores = 0;
+	s_testFrameStartup = s_testFrameCores = s_testFrameWorkers = false;
 	s_testThreadCpuSet = enabled ? 8 : 0;
 	s_testCpuSetWrites = 0;
 }
+
+extern "C" void rts_job_system_set_test_frame_options(unsigned cores,
+	bool interactive, bool hints, bool physicalWorkers)
+{
+	s_testPhysicalCores = cores;
+	s_testFrameStartup = interactive;
+	s_testFrameCores = hints;
+	s_testFrameWorkers = physicalWorkers;
+}
+
+extern "C" void rts_job_system_set_test_ideal(unsigned number, bool reject)
+{
+	s_testIdeal = number;
+	s_testIdealWrites = 0;
+	s_testRejectIdeal = reject;
+}
+
+extern "C" unsigned rts_job_system_test_ideal() { return s_testIdeal; }
+extern "C" unsigned rts_job_system_test_ideal_writes() { return s_testIdealWrites; }
 
 extern "C" void rts_job_system_set_test_inherited_cpu(unsigned id)
 {
@@ -508,8 +725,14 @@ extern "C" void rts_job_system_set_test_fault(unsigned fault,
 	s_jobSystemTestFault.store(fault, std::memory_order_release);
 }
 
+extern "C" unsigned rts_job_system_test_handle_arrivals()
+{
+	return s_pausedHandleArrivals.load(std::memory_order_acquire);
+}
+
 extern "C" void rts_job_system_set_test_pause_mask(unsigned pauseMask)
 {
+	s_pausedHandleArrivals.store(0, std::memory_order_release);
 	s_jobSystemTestPauseReleasedMask.store(0, std::memory_order_release);
 	s_jobSystemTestPauseReachedMask.store(0, std::memory_order_release);
 	s_jobSystemTestPauseMask.store(pauseMask, std::memory_order_release);
@@ -637,6 +860,9 @@ struct JobSystem::State
 		std::thread::id thread;
 		bool affinityApplied;
 		std::vector<unsigned> previousCpuSetIds;
+#if defined(_WIN64)
+		FrameHint hint;
+#endif
 	};
 
 	State()
@@ -1165,6 +1391,9 @@ struct JobSystem::State
 		{
 			const unsigned long long busyEndNanoseconds =
 				performanceClockNanoseconds();
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+			record->workerFinishedNs = busyEndNanoseconds;
+#endif
 			recordWorkerBusy(worker, busyGeneration, busyStartNanoseconds,
 				busyEndNanoseconds);
 			activeWorkers.fetch_sub(1, std::memory_order_acq_rel);
@@ -1443,6 +1672,7 @@ struct JobSystem::State
 	OwnerThread ownerThreads[JOB_OWNER_COUNT];
 #if defined(_WIN64)
 	bool interactiveGameOwner = false;
+	FramePlacement framePlacement;
 #endif
 	bool pinWorkers;
 	std::unique_ptr<Worker> ownerHelper;
@@ -2054,10 +2284,24 @@ bool JobSystem::ensureStarted()
 
 bool JobSystem::start(const JobSystemConfig &config)
 {
+#if defined(_WIN64) && defined(RTS_BUILD_CORE_EXTRAS)
+	// Repeated simulated starts must remain explicit after test shutdown.
+	if (s_testOwnerTopology && s_testFrameStartup) return startInternal(config, true, true);
+#endif
 	return startInternal(config, true);
 }
 
+#if defined(_WIN64)
+bool JobSystem::ensureInteractiveZeroHourStarted()
+{
+	return isRunning() || startInternal(startupConfig(), false, true);
+}
+
+bool JobSystem::startInternal(const JobSystemConfig &config, bool allowRestart,
+	bool interactiveZeroHour)
+#else
 bool JobSystem::startInternal(const JobSystemConfig &config, bool allowRestart)
+#endif
 {
 #if defined(RTS_BUILD_CORE_EXTRAS)
 	if (consumeJobSystemTestFault(1))
@@ -2113,7 +2357,7 @@ bool JobSystem::startInternal(const JobSystemConfig &config, bool allowRestart)
 	{
 		eligibleCpuCount = 1;
 	}
-	const unsigned effectiveWorkerCount = chooseWorkerCount(eligibleCpuCount,
+	unsigned effectiveWorkerCount = chooseWorkerCount(eligibleCpuCount,
 		config.workerPolicy, config.workerCount);
 	if (effectiveWorkerCount == 0)
 	{
@@ -2151,6 +2395,16 @@ bool JobSystem::startInternal(const JobSystemConfig &config, bool allowRestart)
 			ownerCpuSetCount = 0;
 		}
 	}
+#if defined(_WIN64)
+	FramePlacement placement;
+	if (interactiveZeroHour && config.pinWorkers && config.workerCount == 0 &&
+		config.workerPolicy == JOB_WORKER_POLICY_AUTO && ownerCpuSetCount == 2 &&
+		selectedCpuSetIds.size() == effectiveWorkerCount)
+	{
+		placement = planFramePlacement(cpuSets, ownerCpuSetIds, selectedCpuSetIds);
+		effectiveWorkerCount = static_cast<unsigned>(selectedCpuSetIds.size());
+	}
+#endif
 	JobMetricCounter selectedPhysicalCoreMask = 0;
 	bool selectedPhysicalCoreMaskComplete = true;
 	const unsigned selectedPhysicalCoreCount = selectedCpuSetIds.empty() ? 0 :
@@ -2175,6 +2429,9 @@ bool JobSystem::startInternal(const JobSystemConfig &config, bool allowRestart)
 			!m_state->selectedCpuSetIds.empty();
 		m_state->availableLogicalCpuCount = eligibleCpuCount;
 		m_state->reservedOwnerCpuCount = ownerCpuSetCount;
+#if defined(_WIN64)
+		m_state->framePlacement = placement;
+#endif
 		m_state->selectedWorkerPhysicalCoreCount = selectedPhysicalCoreCount;
 		m_state->selectedWorkerPhysicalCoreMask = selectedPhysicalCoreMask;
 		m_state->selectedWorkerPhysicalCoreMaskComplete =
@@ -2394,12 +2651,17 @@ bool JobSystem::registerCurrentThread(JobOwnerRole role)
 #if defined(_WIN64)
 	// Two reservations require auto policy, no explicit worker count and at
 	// least eight eligible CPUs. Keep both reservations, but leave existing
-	// thread selections untouched. There is no affinity change to restore.
+	// thread selections untouched. An optional ideal processor is advisory.
 	if (frameOwner && m_state->running && m_state->reservedOwnerCpuCount == 2 &&
 		UseParallelPipelines())
 	{
 		if (role == JOB_OWNER_GAME) m_state->interactiveGameOwner = true;
-		if (m_state->interactiveGameOwner) return true;
+		if (m_state->interactiveGameOwner)
+		{
+			if (m_state->framePlacement.hints)
+				owner.hint.apply(m_state->framePlacement.ideal[role]);
+			return true;
+		}
 	}
 #endif
 #if defined(_WIN32)
@@ -2438,6 +2700,7 @@ bool JobSystem::unregisterCurrentThread(JobOwnerRole role)
 		m_state->affinityFailureCount.fetch_add(1, std::memory_order_relaxed);
 #endif
 #if defined(_WIN64)
+	owner.hint.restore();
 	if (role == JOB_OWNER_GAME) m_state->interactiveGameOwner = false;
 #endif
 	owner.thread = std::thread::id();
@@ -2831,6 +3094,7 @@ bool JobSystem::trySubmitBatch(const JobSubmission *submissions,
 	{
 		return false;
 	}
+	bool direct = useDirectJobBatch();
 	for (unsigned index = 0; index < submissionCount; ++index)
 	{
 		if (submissions[index].job == 0 ||
@@ -2852,6 +3116,7 @@ bool JobSystem::trySubmitBatch(const JobSubmission *submissions,
 			dependencyIndex < submissions[index].dependencyCount;
 			++dependencyIndex)
 		{
+			direct = false;
 			const JobHandle &dependencyHandle =
 				submissions[index].dependencies[dependencyIndex];
 			if (!dependencyHandle.isValid() ||
@@ -2873,11 +3138,29 @@ bool JobSystem::trySubmitBatch(const JobSubmission *submissions,
 	}
 
 	std::vector<std::shared_ptr<JobRecord> > records;
-	std::vector<JobHandle::State *> handleStates;
+	// Only the temporary pointer array can live on the stack. Each published
+	// handle still owns its own State, and records survive the final recheck.
+	constexpr unsigned localCapacity = 32;
+	JobHandle::State *localHandles[localCapacity];
+	std::unique_ptr<JobHandle::State *[]> heapHandles;
+	JobHandle::State **handleStates = localHandles;
+	unsigned createdHandles = 0;
+	auto discardHandles = [&]() {
+		for (unsigned index = 0; index < createdHandles; ++index)
+			delete handleStates[index];
+	};
 	try
 	{
 		records.reserve(submissionCount);
-		handleStates.reserve(submissionCount);
+		if (!direct || submissionCount > localCapacity)
+		{
+#if defined(RTS_BUILD_CORE_EXTRAS)
+			if (consumeJobSystemTestFault(JOB_SYSTEM_TEST_FAIL_BATCH_HANDLE_ALLOCATION))
+				throw std::bad_alloc();
+#endif
+			heapHandles.reset(new JobHandle::State *[submissionCount]);
+			handleStates = heapHandles.get();
+		}
 		for (unsigned index = 0; index < submissionCount; ++index)
 		{
 #if defined(RTS_BUILD_CORE_EXTRAS)
@@ -2892,15 +3175,13 @@ bool JobSystem::trySubmitBatch(const JobSubmission *submissions,
 			record->owner = m_state;
 			record->generation = m_state->generation;
 			records.push_back(record);
-			handleStates.push_back(new JobHandle::State(record));
+			handleStates[index] = new JobHandle::State(record);
+			++createdHandles;
 		}
 	}
 	catch (...)
 	{
-		for (JobHandle::State *state : handleStates)
-		{
-			delete state;
-		}
+		discardHandles();
 		return false;
 	}
 
@@ -2909,10 +3190,7 @@ bool JobSystem::trySubmitBatch(const JobSubmission *submissions,
 		if (!m_state->running || m_state->stopping ||
 			submissionCount > m_state->queueCapacity - m_state->outstanding)
 		{
-			for (JobHandle::State *state : handleStates)
-			{
-				delete state;
-			}
+			discardHandles();
 			return false;
 		}
 		m_state->outstanding += submissionCount;
@@ -2928,7 +3206,7 @@ bool JobSystem::trySubmitBatch(const JobSubmission *submissions,
 	bool wired = true;
 	try
 	{
-		for (unsigned index = 0; index < submissionCount && wired; ++index)
+		for (unsigned index = 0; !direct && index < submissionCount && wired; ++index)
 		{
 			for (unsigned dependencyIndex = 0;
 				dependencyIndex < submissions[index].dependencyCount;
@@ -2973,10 +3251,7 @@ bool JobSystem::trySubmitBatch(const JobSubmission *submissions,
 			std::lock_guard<std::mutex> lock(m_state->mutex);
 			m_state->outstanding -= submissionCount;
 		}
-		for (JobHandle::State *state : handleStates)
-		{
-			delete state;
-		}
+		discardHandles();
 	};
 
 	if (!wired)
@@ -2985,15 +3260,22 @@ bool JobSystem::trySubmitBatch(const JobSubmission *submissions,
 		return false;
 	}
 
-	std::vector<std::shared_ptr<JobRecord> > readyRecords;
+	// No dependency can publish one of these records. The original ordered
+	// vector is also the complete ready set, including during queue rollback.
+	std::vector<std::shared_ptr<JobRecord> > filtered;
 	try
 	{
-		readyRecords.reserve(submissionCount);
-		for (const std::shared_ptr<JobRecord> &record : records)
+		if (!direct)
 		{
-			if (record->unresolvedDependencies.load(std::memory_order_acquire) == 0)
+#if defined(RTS_BUILD_CORE_EXTRAS)
+			if (consumeJobSystemTestFault(JOB_SYSTEM_TEST_FAIL_BATCH_READY_ALLOCATION))
+				throw std::bad_alloc();
+#endif
+			filtered.reserve(submissionCount);
+			for (const std::shared_ptr<JobRecord> &record : records)
 			{
-				readyRecords.push_back(record);
+				if (record->unresolvedDependencies.load(std::memory_order_acquire) == 0)
+					filtered.push_back(record);
 			}
 		}
 	}
@@ -3003,6 +3285,7 @@ bool JobSystem::trySubmitBatch(const JobSubmission *submissions,
 		return false;
 	}
 
+	const auto &readyRecords = direct ? records : filtered;
 	bool queued = true;
 	State::Worker *localWorker = s_currentJobSystemWorker == m_state ?
 		static_cast<State::Worker *>(s_currentJobSystemWorkerQueue) : 0;
@@ -3348,6 +3631,15 @@ bool JobSystem::wait(const JobGroup &group)
 bool JobSystem::waitWithoutOwnerHelp(const JobGroup &group,
 	unsigned timeoutMilliseconds)
 {
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	return waitForBatchWithoutOwnerHelp(group, timeoutMilliseconds, nullptr, 0, 0);
+}
+
+bool JobSystem::waitForBatchWithoutOwnerHelp(const JobGroup &group,
+	unsigned timeoutMilliseconds, const JobHandle *handles, unsigned count,
+	unsigned retirementMilliseconds)
+{
+#endif
 	if (!group.isValid() || m_state == 0 ||
 		group.m_state->record->owner != m_state)
 	{
@@ -3362,14 +3654,44 @@ bool JobSystem::waitWithoutOwnerHelp(const JobGroup &group,
 	m_state->waitCount.fetch_add(1, std::memory_order_relaxed);
 	const std::shared_ptr<GroupRecord> record = group.m_state->record;
 	std::unique_lock<std::mutex> lock(record->mutex);
-	return record->completed.wait_for(lock,
-		std::chrono::milliseconds(timeoutMilliseconds), [record]() {
-			const bool complete = record->pending.load(std::memory_order_acquire) == 0;
+	const auto retired = [&record]() {
+		const bool complete = record->pending.load(std::memory_order_acquire) == 0;
 #if defined(RTS_BUILD_CORE_EXTRAS)
-			if (!complete) pauseJobSystemTest(128);
+		if (!complete) pauseJobSystemTest(128);
 #endif
-			return complete;
-		});
+		return complete;
+	};
+	// Avoid reading the clock when the producer arrives after the last worker.
+	if (retired()) return true;
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMilliseconds);
+	if (record->completed.wait_until(lock, deadline, retired)) return true;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	// finish() publishes the handle before retiring dependencies, releasing
+	// queue capacity and decrementing pending. A descheduled worker here can
+	// outlast the work deadline even when every callback has already returned.
+	if (!handles || !count || !retirementMilliseconds || record->cancelled.load(std::memory_order_acquire) ||
+		record->failed.load(std::memory_order_acquire)) return false;
+	// A delayed waiter can resume after late callbacks have published. Do not
+	// grant the extra interval to those jobs even if the handles now succeed.
+	const auto cutoffNs = static_cast<unsigned long long>(
+		std::chrono::duration_cast<std::chrono::nanoseconds>(deadline.time_since_epoch()).count());
+	for (unsigned i = 0; i != count; ++i)
+	{
+		if (!handles[i].succeeded()) return false;
+		const auto &job = handles[i].m_state->record;
+		if (job->group != record || !job->workerFinishedNs || job->workerFinishedNs > cutoffNs)
+			return false;
+	}
+#if defined(RTS_BUILD_CORE_EXTRAS)
+	// Allow a test to retire successful jobs before the second predicate check.
+	lock.unlock();
+	pauseJobSystemTest(262144);
+	lock.lock();
+#endif
+	return record->completed.wait_for(lock, std::chrono::milliseconds(retirementMilliseconds), retired);
+#else
+	return false;
+#endif
 }
 
 bool JobSystem::cancel(const JobGroup &group)

@@ -34,6 +34,8 @@
 #include "Common/MessageStream.h"
 #include "GameClient/Keyboard.h"
 #include "GameClient/KeyDefs.h"
+#include "Lib/KeyRepeat.h"
+#include "Lib/SkirmishCadence.h"
 
 
 // PUBLIC DATA ////////////////////////////////////////////////////////////////////////////////////
@@ -128,7 +130,11 @@ void Keyboard::updateKeys()
 		}
 		while( m_keys[ index ].key == KEY_LOST );
 	}
-	while( m_keys[ index++ ].key != KEY_NONE );
+	while( m_keys[ index++ ].key != KEY_NONE && index < NUM_KEYS - 1 );
+	// Leave excess buffered events for the next poll. Keep a terminator even
+	// when every slot from the device was occupied.
+	if( index == NUM_KEYS - 1 )
+		m_keys[ index ].key = KEY_NONE;
 
 	// update keyboard status array
 	index = 0;
@@ -217,6 +223,12 @@ Bool Keyboard::checkKeyRepeat()
 	while( m_keys[ index ].key != KEY_NONE )
 		index++;
 
+	if (index >= NUM_KEYS - 1)
+		return FALSE; // No room for a repeat and the trailing end marker.
+
+	using Repeat = rts::input::KeyRepeat<KEY_REPEAT_DELAY_MSEC, KEY_REPEAT_INTERVAL_MSEC>;
+	const bool paced = rts::skirmish_cadence::VisualStepsActive();
+
 	// Scan Keyboard status array for first key down
 	// long enough to repeat
 	for( key = 0; key < ARRAY_SIZE(m_keyStatus); key++ )
@@ -229,7 +241,7 @@ Bool Keyboard::checkKeyRepeat()
 			const UnsignedInt keyDownTime = m_keyStatus[ key ].keyDownTimeMsec;
 			const UnsignedInt elapsedMsec = now - keyDownTime;
 
-			if( elapsedMsec > Keyboard::KEY_REPEAT_DELAY_MSEC )
+			if( paced ? Repeat::due(now, keyDownTime) : elapsedMsec > Keyboard::KEY_REPEAT_DELAY_MSEC )
 			{
 				// Add key to this frame
 				m_keys[ index ].key = (UnsignedByte)key;
@@ -244,7 +256,8 @@ Bool Keyboard::checkKeyRepeat()
 					m_keyStatus[ index ].keyDownTimeMsec = now;
 
 				// Set repeated key so it will repeat again after the interval
-				m_keyStatus[ key ].keyDownTimeMsec = now - (Keyboard::KEY_REPEAT_DELAY_MSEC + Keyboard::KEY_REPEAT_INTERVAL_MSEC);
+				m_keyStatus[ key ].keyDownTimeMsec = paced ? Repeat::afterRepeat(now) :
+					now - (Keyboard::KEY_REPEAT_DELAY_MSEC + Keyboard::KEY_REPEAT_INTERVAL_MSEC);
 
 				retVal = TRUE;
 				break;  // exit for key

@@ -122,6 +122,16 @@ public:
 	bool							Contains(MultiListObjectClass * obj);
 	bool							Is_Empty();
 	int							Count();
+	// Owner-only change counter for short walks across virtual calls.
+	// A remove followed by an insert can preserve count but change order.
+	unsigned Membership_Revision() const
+	{
+#if defined(_WIN64)
+		return Revision;
+#else
+		return 0;
+#endif
+	}
 
 protected:
 
@@ -136,6 +146,17 @@ protected:
 private:
 
 	MultiListNodeClass		Head;
+#if defined(_WIN64)
+	int MemberCount = 0;
+	unsigned Revision = 0;
+#endif
+	void Record_Insert()
+	{
+#if defined(_WIN64)
+		++MemberCount;
+		++Revision;
+#endif
+	}
 	friend class				GenericMultiListIterator;
 	friend class				MultiListObjectClass;
 };

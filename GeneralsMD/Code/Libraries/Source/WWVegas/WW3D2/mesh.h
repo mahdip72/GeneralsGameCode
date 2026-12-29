@@ -42,6 +42,16 @@
 #include "WWLib/bittype.h"
 #include "WW3D2/w3derr.h"
 #include "lightenvironment.h"	//added for 'Generals'
+#ifdef _WIN64
+#include "Renderer/MeshLightEnvironment.h"
+#endif
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+#include <xmmintrin.h>
+#if !defined(_M_ARM64EC)
+namespace rts::render { class RigidWalk; }
+class HLodClass;
+#endif
+#endif
 
 class MeshBuilderClass;
 class HModelClass;
@@ -136,8 +146,38 @@ public:
 	void								Get_Deformed_Vertices(Vector3 *dst_vert, Vector3 *dst_norm);
 	void								Get_Deformed_Vertices(Vector3 *dst_vert);
 
+#ifdef _WIN64
+	void Set_Lighting_Environment(LightEnvironmentClass *light)
+	{
+		LightEnvironment = m_localLightEnv.Capture(light);
+	}
+	const rts::render::MeshLightEnvironment *Get_Lighting_Environment() const { return LightEnvironment; }
+#else
 	void								Set_Lighting_Environment(LightEnvironmentClass * light_env) { if (light_env) {m_localLightEnv=*light_env;LightEnvironment = &m_localLightEnv;} else {LightEnvironment = nullptr;} }
 	LightEnvironmentClass *		Get_Lighting_Environment() { return LightEnvironment; }
+#endif
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	void Prefetch_Native_Skin() const
+	{
+		// The visible list holds the mesh. Do not follow its links here.
+		_mm_prefetch(reinterpret_cast<const char *>(&AttachedPlainMesh), _MM_HINT_T0);
+		_mm_prefetch(reinterpret_cast<const char *>(&Container), _MM_HINT_T0);
+		_mm_prefetch(reinterpret_cast<const char *>(&NextVisibleSkin), _MM_HINT_T0);
+	}
+	void Prefetch_Native_Lighting() const
+	{
+		// Warm only embedded storage. The task still reads scale, transform,
+		// overrides and lighting after the preceding callbacks have finished.
+		_mm_prefetch(reinterpret_cast<const char *>(&Transform), _MM_HINT_T0);
+		_mm_prefetch(reinterpret_cast<const char *>(&ObjectScale), _MM_HINT_T0);
+		_mm_prefetch(reinterpret_cast<const char *>(&User_Data), _MM_HINT_T0);
+		_mm_prefetch(reinterpret_cast<const char *>(&Model), _MM_HINT_T0);
+		const char *first = reinterpret_cast<const char *>(&m_localLightEnv);
+		_mm_prefetch(first, _MM_HINT_T0);
+		_mm_prefetch(first + 64, _MM_HINT_T0);
+		_mm_prefetch(reinterpret_cast<const char *>(&m_localLightEnv.Get_Light_Diffuse(3)), _MM_HINT_T0);
+	}
+#endif
 	float	Get_Alpha_Override() { return m_alphaOverride;}
 
 	void								Set_Next_Visible_Skin(MeshClass * next_visible) { NextVisibleSkin = next_visible; }
@@ -172,8 +212,12 @@ protected:
 	MeshModelClass *				Model;
 	DecalMeshClass *				DecalMesh;
 
+#ifdef _WIN64
+	const rts::render::MeshLightEnvironment *LightEnvironment;
+#else
 	LightEnvironmentClass *		LightEnvironment;		// cached pointer to the light environment for this mesh
 	LightEnvironmentClass     m_localLightEnv;	//added for 'Generals'
+#endif
 	float					m_alphaOverride;	//added for 'Generals' to allow variable alpha on meshes.
 	float					m_materialPassEmissiveOverride;	//added for 'Generals' to allow variable emissive on additional passes.
 	float					m_materialPassAlphaOverride;	//added for 'Generals' to allow variable alpha on additional render passes.
@@ -183,7 +227,21 @@ protected:
 	unsigned							MeshDebugId;
 	bool								IsDisabledByDebugger;
 
+#ifdef _WIN64
+	// Keep draw parameters next to Model, ahead of the optional point data.
+	rts::render::MeshLightEnvironment m_localLightEnv;
+#endif
 	friend class MeshBuilderClass;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+private:
+	friend class HLodClass;
+	friend class rts::render::RigidWalk;
+	template<class Counts, class Span>
+	auto Prepare_Rigid_Bounds(RenderInfoClass &rinfo, bool directBounds, bool keepBounds, Counts *stream, Span &span);
+	static int Render_Rigid_Children(HLodClass *owner,
+		const rts::animation::PoseVisits<RenderObjClass *> &visits, int lod, int index, RenderInfoClass &rinfo,
+		rts::render::RigidLayout &layout);
+#endif
 };
 
 inline MeshModelClass * MeshClass::Peek_Model()

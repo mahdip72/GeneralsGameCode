@@ -75,6 +75,13 @@ extern void DoParticles(RenderInfoClass & rinfo);
 namespace
 {
 
+#if defined(_WIN64) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+const bool indexSceneLights = []() {
+	char value[2];
+	return GetEnvironmentVariableA("RTS_SCENE_LIGHT_INDEX", value, sizeof(value)) != 1 || value[0] != '0';
+}();
+#endif
+
 void PublishSceneFogState(SceneClass &scene)
 {
 	rts::render::LegacyFogConstants fog;
@@ -901,19 +908,25 @@ void RTS3DScene::renderOneObject(RenderInfoClass &rinfo, RenderObjClass *robj, I
 			}
 		}
 
-		// dynamic lights
-		RefRenderObjListIterator dynaLightIt(&m_dynamicLightList);
-		for (dynaLightIt.First(); !dynaLightIt.Is_Done(); dynaLightIt.Next())
+#if defined(_WIN64) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+		if (!indexSceneLights || !m_dynamicLightOrder.visit<RefRenderObjListIterator>(
+			m_dynamicLightList, [&](W3DDynamicLight &light) {
+				// The index admitted only exact W3DDynamicLight objects. Use
+				// the inherited inline accessor, including lazy bounds refresh.
+				const SphereClass &bounds = light.RenderObjClass::Get_Bounding_Sphere();
+				return light.Get_Type() != LightClass::POINT || Spheres_Intersect(sph, bounds);
+			}, [&](W3DDynamicLight &light) { lightEnv.Add_Light(light); }))
+#endif
 		{
-			W3DDynamicLight* pDyna = (W3DDynamicLight*)dynaLightIt.Peek_Obj();
-			if (!pDyna->isEnabled()) {
-				continue;
+			RefRenderObjListIterator it(&m_dynamicLightList);
+			for (it.First(); !it.Is_Done(); it.Next())
+			{
+				W3DDynamicLight *light = static_cast<W3DDynamicLight *>(it.Peek_Obj());
+				if (!light->isEnabled()) continue;
+				const SphereClass &bounds = light->Get_Bounding_Sphere();
+				if (light->Get_Type() != LightClass::POINT || Spheres_Intersect(sph, bounds))
+					lightEnv.Add_Light(*light);
 			}
-			SphereClass lSph = pDyna->Get_Bounding_Sphere();
-			if (pDyna->Get_Type() == LightClass::POINT && !Spheres_Intersect(sph, lSph)) {
-				continue;
-			}
-			lightEnv.Add_Light(*(LightClass*)dynaLightIt.Peek_Obj());
 		}
 
 		lightEnv.Pre_Render_Update(rinfo.Camera.Get_Transform());
@@ -1036,6 +1049,9 @@ void RTS3DScene::Flush(RenderInfoClass & rinfo)
 
 		(void)rts::render::FlushGameSortedTriangles();	//draw sorted translucent polygons like particles.
 	}
+#if defined(_WIN64) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	m_dynamicLightOrder.invalidate();
+#endif
 	rts::render::ClearGameRenderMeshPendingDeletes();
 }
 
@@ -1260,6 +1276,9 @@ void RTS3DScene::Customized_Render( RenderInfoClass &rinfo )
 #endif
 
 	RenderObjClass *terrainObject=nullptr,*robj;
+#if defined(_WIN64) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	m_dynamicLightOrder.invalidate();
+#endif
 	m_translucentObjectsCount = 0;	//start of new frame so no translucent objects
 	m_occludedObjectsCount = 0;
 
@@ -1851,6 +1870,9 @@ void RTS3DScene::flushTranslucentObjects(RenderInfoClass & rinfo)
 //=============================================================================
 void RTS3DScene::addDynamicLight(W3DDynamicLight * obj)
 {
+#if defined(_WIN64) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	m_dynamicLightOrder.invalidate();
+#endif
 	m_dynamicLightList.Add(obj);
 	UpdateList.Add(obj);
 }
@@ -1886,6 +1908,9 @@ W3DDynamicLight * RTS3DScene::getADynamicLight()
 //=============================================================================
 void RTS3DScene::removeDynamicLight(W3DDynamicLight * obj)
 {
+#if defined(_WIN64) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	m_dynamicLightOrder.invalidate();
+#endif
 	m_dynamicLightList.Remove(obj);
 }
 

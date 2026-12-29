@@ -76,6 +76,10 @@ enum
 #include "GameClient/FXList.h"
 #include "W3DDevice/GameClient/TerrainTex.h"
 #include "W3DDevice/GameClient/RenderTextureOperations.h"
+#if defined(_WIN64)
+#include "W3DDevice/GameClient/RenderTreeTextureAtlas.h"
+#include "Lib/NativePerformance.h"
+#endif
 #include "W3DDevice/GameClient/HeightMap.h"
 #include "W3DDevice/GameClient/W3DDynamicLight.h"
 #include "W3DDevice/GameClient/Module/W3DTreeDraw.h"
@@ -129,10 +133,15 @@ using rts::render::RENDER_LEGACY_VERTEX_TREES;
 /** Constructor. Calls parent constructor to create a 16 bit per pixel
 texture of the desired height and mip level. */
 //=============================================================================
-W3DTreeBuffer::W3DTreeTextureClass::W3DTreeTextureClass(unsigned width, unsigned height) :
-	TextureClass(width, height,
-		WW3D_FORMAT_A8R8G8B8, MIP_LEVELS_ALL )
+W3DTreeBuffer::W3DTreeTextureClass::W3DTreeTextureClass(unsigned width, unsigned height, bool prepared) :
+	TextureClass(width, height, WW3D_FORMAT_A8R8G8B8, MIP_LEVELS_ALL
+#if defined(_WIN64)
+		, POOL_MANAGED, false, true, !prepared
+#endif
+	)
 {
+	Get_Filter().Set_U_Addr_Mode(TextureFilterClass::TEXTURE_ADDRESS_CLAMP);
+	Get_Filter().Set_V_Addr_Mode(TextureFilterClass::TEXTURE_ADDRESS_CLAMP);
 }
 
 //=============================================================================
@@ -148,10 +157,6 @@ int W3DTreeBuffer::W3DTreeTextureClass::update(W3DTreeBuffer *buffer)
 	{
 		return 0;
 	}
-
-	//Set to clamp.
-	Get_Filter().Set_U_Addr_Mode(TextureFilterClass::TEXTURE_ADDRESS_CLAMP);
-	Get_Filter().Set_V_Addr_Mode(TextureFilterClass::TEXTURE_ADDRESS_CLAMP);
 
 	unsigned int surface_width = 0;
 	unsigned int surface_height = 0;
@@ -504,10 +509,13 @@ void W3DTreeBuffer::updateTexture()
 		}
 	}
 
-	for (i=0; i<m_numTiles; i++) {
-		REF_PTR_RELEASE (m_sourceTiles[i]);
-	}
-	m_numTiles = 0;
+	releaseSourceTiles();
+#if defined(_WIN64) && RTS_ZEROHOUR
+	const bool prepare = rts::performance::UseNativeDefaults() &&
+		rts::performance::IsOne(std::getenv("RTS_TREE_ATLAS"));
+#else
+	const bool prepare = false;
+#endif
 	File *theFile = nullptr;
 	for (i=0; i<m_numTreeTypes; i++) {
 		char texturePath[ _MAX_PATH ];
@@ -545,13 +553,22 @@ void W3DTreeBuffer::updateTexture()
 				continue;
 			}
 			if (m_numTiles+numTiles<=MAX_TILES) {
-				theFile->seek(0, File::START);
 				m_treeTypes[i].m_firstTile = m_numTiles;
 				m_treeTypes[i].m_tileWidth = width;
 				m_treeTypes[i].m_numTiles = numTiles;
 				m_treeTypes[i].m_halfTile = halfTile;
-				WorldHeightMap::readTiles(pStr, m_sourceTiles+m_treeTypes[i].m_firstTile, width);
+				TileData **tiles = m_sourceTiles + m_numTiles;
 				m_numTiles += numTiles;
+				if (theFile->seek(0, File::START) != 0 ||
+					!WorldHeightMap::readTiles(pStr, tiles, width, prepare)) {
+					// Include partially allocated tiles in cleanup. No rows from
+					// an incomplete source may reach the mip chain or the GPU.
+					theFile->close();
+					releaseSourceTiles();
+					m_textureHeight = 0;
+					m_needToUpdateTexture = true;
+					return;
+				}
 			} else {
 				m_treeTypes[i].m_firstTile = 0;
 				m_treeTypes[i].m_tileWidth = 0;
@@ -655,8 +672,36 @@ void W3DTreeBuffer::updateTexture()
 		}
 	}
 	DEBUG_ASSERTCRASH(maxHeight<=m_textureWidth, ("Bad max height."));
-	W3DTreeTextureClass *tex = new W3DTreeTextureClass((DWORD)m_textureWidth, (DWORD)m_textureWidth);
-	const Int updatedHeight = tex->update(this);
+	bool staged = false;
+#if defined(_WIN64)
+	RenderTreeTextureAtlas atlas;
+	static_assert(TILE_PIXEL_EXTENT == RenderTreeTextureAtlas::TileWidth && TILE_BYTES_PER_PIXEL == 4,
+		"tree atlas input uses 64-pixel BGRA tiles");
+	if (prepare && atlas.begin(m_textureWidth)) {
+		staged = true;
+		for (i = 0; staged && i < m_numTiles; ++i) {
+			TileData *tile = m_sourceTiles[i];
+			if (!tile || tile->m_tileLocationInTexture.x < 0) continue;
+			const unsigned char *levels[RenderTreeTextureAtlas::TileLevels];
+			for (unsigned mip = 0; mip < RenderTreeTextureAtlas::TileLevels; ++mip)
+				levels[mip] = tile->getRGBDataForWidth(TILE_PIXEL_EXTENT >> mip);
+			const ICoord2D position = tile->m_tileLocationInTexture;
+			staged = atlas.place(position.x, position.y, levels);
+		}
+		staged = staged && atlas.finish();
+	}
+#endif
+	W3DTreeTextureClass *tex = new W3DTreeTextureClass(m_textureWidth, m_textureWidth, staged);
+	Int updatedHeight = 0;
+#if defined(_WIN64)
+	if (staged) {
+		if (atlas.publish(tex)) {
+			rts::render::NotifyTextureChanged(tex);
+			updatedHeight = m_textureWidth;
+		}
+	} else
+#endif
+		updatedHeight = tex->update(this);
 	if (updatedHeight <= 0)
 	{
 		// Keep the source tiles and retry the publication after a transient
@@ -675,11 +720,16 @@ void W3DTreeBuffer::updateTexture()
 
 	m_treeTexture = tex;
 
-	for (i=0; i<m_numTiles; i++) {
-		REF_PTR_RELEASE (m_sourceTiles[i]);
-	}
-	//	m_treeTexture = NEW_REF (TextureClass, (m_treeTypes[0].m_textureName.str()));
+	releaseSourceTiles();
+}
 
+// A failed upload keeps the decoded tiles until the next rebuild or teardown.
+void W3DTreeBuffer::releaseSourceTiles()
+{
+	for (Int i = 0; i < m_numTiles; ++i) {
+		REF_PTR_RELEASE(m_sourceTiles[i]);
+	}
+	m_numTiles = 0;
 }
 
 /**Adjust the resolution of tree texture uploaded to the video card.  The system memory
@@ -1021,7 +1071,30 @@ void W3DTreeBuffer::updateVertexBuffer()
 		}
 		VertexFormatXYZNDUV1 *vb;
 		// Lock the buffers.
-	#ifdef USE_STATIC
+		unsigned firstVertex = 0;
+	#if defined(USE_STATIC) && defined(_WIN64)
+		// The writer below changes position and ny only. Preserve the other
+		// fields and any unchanged trees between the first and last edits.
+		auto *buffer = m_vertexTree[bNdx];
+		if (!buffer) continue;
+		DX8VertexBufferClass::WriteLockClass lockVtxBuffer(buffer,
+			sizeof(VertexFormatXYZNDUV1), firstVertex, [this, bNdx, buffer](rts::render::NativeVertexSpan &span) {
+				if (buffer != m_vertexTree[bNdx]) return false;
+				for (Int i = 0; i < m_numTrees; ++i) {
+					const auto &tree = m_trees[i];
+					if (tree.bufferNdx != bNdx || !tree.visible ||
+						(tree.pushAsideDelta == 0.0f && tree.m_toppleState == TOPPLE_UPRIGHT))
+						continue;
+					const Int type = tree.treeType;
+					if (type < 0 || type >= m_numTreeTypes || !m_treeTypes[type].m_mesh)
+						return false;
+					auto *model = m_treeTypes[type].m_mesh->Peek_Model();
+					if (!model || !span.Include(tree.firstIndex, model->Get_Vertex_Count()))
+						return false;
+				}
+				return true;
+			});
+	#elif defined(USE_STATIC)
 		DX8VertexBufferClass::WriteLockClass lockVtxBuffer(m_vertexTree[bNdx], 0);
 	#else
 		DX8VertexBufferClass::WriteLockClass lockVtxBuffer(m_vertexTree[bNdx], NATIVE_BUFFER_LOCK_DISCARD);
@@ -1051,7 +1124,7 @@ void W3DTreeBuffer::updateVertexBuffer()
 			DEBUG_ASSERTCRASH(type>=0 && m_treeTypes[type].m_mesh!=nullptr, ("Invalid tree type or mesh."));
 
 			Int startVertex = m_trees[curTree].firstIndex;
-			curVb = vb+startVertex;
+			curVb = vb + (startVertex - firstVertex);
 			Int i;
 			Int numVertex = m_treeTypes[type].m_mesh->Peek_Model()->Get_Vertex_Count();
 			Vector3 *pVert = m_treeTypes[type].m_mesh->Peek_Model()->Get_Vertex_Array();
@@ -1103,6 +1176,7 @@ void W3DTreeBuffer::updateVertexBuffer()
 W3DTreeBuffer::~W3DTreeBuffer()
 {
 	freeTreeBuffers();
+	releaseSourceTiles();
 	REF_PTR_RELEASE(m_treeTexture);
 	Int i;
 	for (i=0; i<MAX_TYPES; i++) {
@@ -1122,6 +1196,14 @@ for the trees. */
 W3DTreeBuffer::W3DTreeBuffer()
 {
 	m_initialized = false;
+	m_numTiles = 0;
+	for (Int tile = 0; tile < MAX_TILES; ++tile)
+		m_sourceTiles[tile] = nullptr;
+	for (Int type = 0; type < MAX_TYPES; ++type)
+		m_treeTypes[type].m_mesh = nullptr;
+	m_anyPushChanged = false;
+	m_updateAllKeys = false;
+	m_isTerrainPass = false;
 	Int i;
 	for	(i=0; i<MAX_BUFFERS; i++) {
 		m_vertexTree[i] = nullptr;
@@ -1296,6 +1378,8 @@ void W3DTreeBuffer::allocateTreeBuffers()
 //=============================================================================
 void W3DTreeBuffer::clearAllTrees()
 {
+	releaseSourceTiles();
+	m_needToUpdateTexture = false;
 	m_numTrees=0;
 	m_bounds.lo.x = m_bounds.lo.y = 0;
 	m_bounds.hi.x = m_bounds.hi.y = 1;

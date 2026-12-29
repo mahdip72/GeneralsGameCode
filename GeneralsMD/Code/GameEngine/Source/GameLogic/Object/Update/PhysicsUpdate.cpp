@@ -32,6 +32,7 @@
 #define NO_DEBUG_CRC
 
 #include "Common/PerfTimer.h"
+#include "Lib/LocalMotion.h"
 #include "Common/Player.h"
 #include "Common/ThingTemplate.h"
 #include "Common/Xfer.h"
@@ -907,6 +908,9 @@ UpdateSleepTime PhysicsBehavior::updateImpl(
 	}
 
 	Coord3D prevPos = *obj->getPosition();
+#ifdef RTS_HAS_LOCAL_MOTION
+	bool ordinaryStep = false;
+#endif
 	m_prevAccel = m_accel;
 
 	if (!obj->isDisabledByType(DISABLED_HELD))
@@ -1061,6 +1065,11 @@ UpdateSleepTime PhysicsBehavior::updateImpl(
 		{
 			groundZ += obj->getCarrierDeckHeight();
 		}
+#ifdef RTS_HAS_LOCAL_MOTION
+		// handleBounce can damp rotation even when it returns no force.
+		ordinaryStep = rts::local_motion::live && !airborneAtStart &&
+			!(getFlag(ALLOW_BOUNCE) && mtx.Get_Z_Translation() <= groundZ);
+#endif
 		gotBounceForce = handleBounce(oldPosZ, mtx.Get_Z_Translation(), groundZ, &bounceForce);
 
 		// remember our z-vel prior to doing ground-slam adjustment
@@ -1134,6 +1143,13 @@ UpdateSleepTime PhysicsBehavior::updateImpl(
 	}
 
 	Bool airborneAtEnd = obj->isAboveTerrain();
+#ifdef RTS_HAS_LOCAL_MOTION
+	if (ordinaryStep && !gotBounceForce && !airborneAtEnd && rts::local_motion::live &&
+		obj->getLayer() == LAYER_GROUND && !obj->isDisabled())
+		if (auto *track = rts::local_motion::live->find(static_cast<unsigned>(obj->getID())))
+			track->commit(TheGameLogic->getFrame(), rts::local_motion::Position(prevPos),
+				rts::local_motion::Position(*obj->getPosition()));
+#endif
 
 	// it's not good enough to check for airborne being different between
 	// the start and end of this func... we have to compare since last frame,

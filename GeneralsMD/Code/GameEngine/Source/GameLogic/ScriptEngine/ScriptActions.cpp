@@ -34,6 +34,7 @@
 #include "Common/AudioAffect.h"
 #include "Common/AudioHandleSpecialValues.h"
 #include "Common/FramePacer.h"
+#include "Lib/SkirmishCadence.h"
 #include "Common/GameAudio.h"
 #include "Common/MapObject.h"							// For MAP_XY_FACTOR
 #include "Common/PartitionSolver.h"
@@ -7349,6 +7350,9 @@ void ScriptActions::executeAction( ScriptAction *pAction )
 			doSetStoppingDistance(pAction->getParameter(0)->getString(), pAction->getParameter(1)->getReal());
 			return;
 		case ScriptAction::SET_FPS_LIMIT:
+#ifdef RTS_HAS_SKIRMISH_CADENCE
+			rts::skirmish_cadence::Current().onScriptLimit();
+#endif
 			if (!pAction->getParameter(0)->getInt())
 			{
 				TheFramePacer->setFramesPerSecondLimit(TheGlobalData->m_framesPerSecondLimit);

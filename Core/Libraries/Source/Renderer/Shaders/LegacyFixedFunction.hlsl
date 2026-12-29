@@ -44,7 +44,56 @@ cbuffer LegacyTransformConstants : register(b0)
 
 // The instanced specialization uses the exact ordinary shader operations.
 // Mutable invocation-local globals route every helper through the uploaded rows.
-#if defined(LEGACY_RIGID_INSTANCED_INPUT)
+#if defined(LEGACY_RIGID_PALETTED_INPUT)
+// Each row, including the rows of the two normal matrices, occupies one
+// float4 in the existing 18-row CPU instance record.
+struct RigidPaletteRecord
+{
+	row_major float4x4 wvp;
+	row_major float4x4 wv;
+	row_major float4x4 world;
+	row_major float3x3 normal;
+	row_major float3x3 viewNormal;
+};
+cbuffer RigidPaletteConstants : register(b1)
+{
+	RigidPaletteRecord RigidPalette[32];
+};
+
+#if defined(LEGACY_RIGID_LIT_PALETTED_INPUT)
+// The 29 float4 rows from GlobalAmbient through LightSpotParameters in
+// LegacyTransformConstants. Keep the material and lighting controls in b0.
+struct RigidLightingRecord
+{
+	float4 globalAmbient;
+	float4 lightDiffuse[4];
+	float4 lightAmbient[4];
+	float4 lightSpecular[4];
+	float4 lightPositionAndType[4];
+	float4 lightDirectionAndEnabled[4];
+	float4 lightAttenuation[4];
+	float4 lightSpotParameters[4];
+};
+cbuffer RigidLightingConstants : register(b2)
+{
+	RigidLightingRecord RigidLighting[32];
+};
+
+// Route the existing unrolled light loop through the same slot as the
+// world matrices, including when INSTANCE0 is supplied per instance.
+static uint InstanceLightIndex;
+#define GlobalAmbient RigidLighting[InstanceLightIndex].globalAmbient
+#define LightDiffuse RigidLighting[InstanceLightIndex].lightDiffuse
+#define LightAmbient RigidLighting[InstanceLightIndex].lightAmbient
+#define LightSpecular RigidLighting[InstanceLightIndex].lightSpecular
+#define LightPositionAndType RigidLighting[InstanceLightIndex].lightPositionAndType
+#define LightDirectionAndEnabled RigidLighting[InstanceLightIndex].lightDirectionAndEnabled
+#define LightAttenuation RigidLighting[InstanceLightIndex].lightAttenuation
+#define LightSpotParameters RigidLighting[InstanceLightIndex].lightSpotParameters
+#endif
+#endif
+
+#if defined(LEGACY_RIGID_INSTANCED_INPUT) || defined(LEGACY_RIGID_PALETTED_INPUT)
 static float4x4 InstanceWVP, InstanceWV, InstanceWorld;
 static float3x3 InstanceWorldNormal, InstanceWVNormal;
 #define WorldViewProjection InstanceWVP
@@ -429,7 +478,9 @@ float4 PSMain(VertexOutput input) : SV_TARGET
 
 struct TexturedVertexInput
 {
-#if defined(LEGACY_RIGID_INSTANCED_INPUT)
+#if defined(LEGACY_RIGID_PALETTED_INPUT)
+	uint transformIndex : INSTANCE0;
+#elif defined(LEGACY_RIGID_INSTANCED_INPUT)
 	float4 instanceRow0 : INSTANCE0;
 	float4 instanceRow1 : INSTANCE1;
 	float4 instanceRow2 : INSTANCE2;
@@ -507,7 +558,16 @@ struct TexturedVertexOutput
 
 TexturedVertexOutput VSTextured(TexturedVertexInput input)
 {
-#if defined(LEGACY_RIGID_INSTANCED_INPUT)
+#if defined(LEGACY_RIGID_PALETTED_INPUT)
+	InstanceWVP = RigidPalette[input.transformIndex].wvp;
+	InstanceWV = RigidPalette[input.transformIndex].wv;
+	InstanceWorld = RigidPalette[input.transformIndex].world;
+	InstanceWorldNormal = RigidPalette[input.transformIndex].normal;
+	InstanceWVNormal = RigidPalette[input.transformIndex].viewNormal;
+#if defined(LEGACY_RIGID_LIT_PALETTED_INPUT)
+	InstanceLightIndex = input.transformIndex;
+#endif
+#elif defined(LEGACY_RIGID_INSTANCED_INPUT)
 	InstanceWVP = float4x4(input.instanceRow0, input.instanceRow1, input.instanceRow2, input.instanceRow3);
 	InstanceWV = float4x4(input.instanceRow4, input.instanceRow5, input.instanceRow6, input.instanceRow7);
 	InstanceWorld = float4x4(input.instanceRow8, input.instanceRow9, input.instanceRow10, input.instanceRow11);
@@ -898,6 +958,15 @@ float4 FinalizeLegacyTexturedPixel(float4 color,
 		color.rgb = saturate(color.rgb + input.specular.rgb);
 	}
 	return ApplyLegacyPixelState(color, input.fogDepth);
+}
+
+// One unmodified MODULATE stage starts with CURRENT == DIFFUSE. Keep
+// the normal vertex output, dynamic texture type, alpha test and fog path.
+float4 PSModulate(TexturedVertexOutput input) : SV_TARGET
+{
+	const float4 coordinate = GetTextureCoordinate(input, 0U);
+	const float4 textureSample = SampleLegacyTexture(0U, coordinate);
+	return FinalizeLegacyTexturedPixel(saturate(textureSample * input.color), input);
 }
 
 float4 PSTextured(TexturedVertexOutput input) : SV_TARGET

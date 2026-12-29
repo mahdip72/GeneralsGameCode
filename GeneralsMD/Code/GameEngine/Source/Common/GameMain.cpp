@@ -40,6 +40,7 @@
 #include "GameNetwork/InstalledNet3Validation.h"
 #if defined(_WIN64)
 #include "Common/Stage5PerformanceFixtureRunner.h"
+#include "Lib/RigidMetricsCsv.h"
 #include "GameNetwork/InstalledLockstepV2Validation.h"
 #endif
 #if RTS_ZEROHOUR
@@ -61,6 +62,9 @@ Int GameMain()
 	TheFramePacer->enableFramesPerSecondLimit(TRUE);
 	TheGameEngine = CreateGameEngine();
 	TheGameEngine->init();
+#if defined(_WIN64)
+	rts::rigid_csv::Session rigidMetrics;
+#endif
 
 #if RTS_ZEROHOUR
 	if (IsSkirmishAILegacySaveTestRequested())
@@ -224,6 +228,8 @@ Int GameMain()
 	delete TheGameEngine;
 	TheGameEngine = nullptr;
 #if defined(_WIN64)
+	// Publish diagnostic snapshots only after the final render submission and drain.
+	rigidMetrics.finish();
 	FinalizeSkirmishAITestPerformanceReceipt(exitcode);
 #endif
 	GameThreadOwnership::DetachCurrentThread();

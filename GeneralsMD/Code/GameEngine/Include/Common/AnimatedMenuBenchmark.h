@@ -15,6 +15,7 @@
 #include "Lib/ValidationProfileRoot.h"
 #include "Renderer/RenderGameClient.h"
 #include "Renderer/BenchmarkFrameIntegrity.h"
+#include "Lib/BenchmarkAudio.h"
 #include <windows.h>
 #include <share.h>
 #include <stdio.h>
@@ -25,6 +26,9 @@ struct Capture {
     Capture() : file(NULL), frequency(0), started(0), ready(0), phase(0), complete(false),
         failed(false), oldLogicEnabled(false), oldLogicLimit(0), mapCRC(0) {}
     FILE *file;
+    // Lives until fclose. Both boundary rows fit even with a hex-encoded
+    // MAX_PATH shell map. The reader consumes the CSV only after exit.
+    char markerBuffer[8192];
     LONGLONG frequency, started, ready;
     int phase;
     bool complete, failed, oldLogicEnabled;
@@ -56,6 +60,9 @@ inline bool Start() {
     // Exclusive create prevents replacement of stale evidence. Only this process writes.
     c.file = _fsopen(path, "w+x", _SH_DENYWR);
     if (!c.file) { Fail("marker_create_failed"); return false; }
+    if (setvbuf(c.file, c.markerBuffer, _IOFBF, sizeof(c.markerBuffer)) != 0) {
+        Fail("marker_buffer_failed"); return false;
+    }
     if (fputs("row_type,process_id,title,marker_qpc,observed_qpc,qpc_frequency,logic_frame,game_mode,shell_active,main_menu_visible,shell_map_hex,shell_map_crc,requested_cap_fps,preference_cap_enabled,limiter_enabled,actual_cap_enabled,effective_cap_fps,effective_cap_raw,logic_scaling_enabled,logic_limit_fps,actual_logic_fps,time_multiplier,time_fast,tivo_fast,paused,time_frozen,game_halted,replay,headless,windowed,renderer,width,height,terrain_lod,dynamic_lod\n", c.file) < 0 || fflush(c.file) != 0) {
         Fail("marker_header_failed"); return false;
     }
@@ -115,7 +122,7 @@ struct DisplayState {
             IsBenchmarkDisplay(render::IsNativeGameRendererActive(), windowed, width, height);
     }
 };
-inline bool Row(const char *name, LONGLONG target, LONGLONG observed, const DisplayState &display) {
+inline bool Row(const char *name, LONGLONG target, LONGLONG observed, const DisplayState &display, bool flush = true) {
     Capture &c = ProcessCapture();
     if (!ShellReady() || !NormalLogic()) return false;
     const bool capped = TheFramePacer->isActualFramesPerSecondLimitEnabled() != FALSE;
@@ -132,7 +139,7 @@ inline bool Row(const char *name, LONGLONG target, LONGLONG observed, const Disp
         int(TheGlobalData->m_TiVOFastMode),int(TheGameLogic->isGamePaused()),int(TheFramePacer->isTimeFrozen()),
         int(TheFramePacer->isGameHalted()),int(TheGameLogic->isInReplayGame()),int(TheGlobalData->m_headless),int(display.windowed),
         "d3d11",display.width,display.height,int(TheGlobalData->m_terrainLOD),int(TheGlobalData->m_enableDynamicLOD));
-    return result > 0 && fflush(c.file) == 0;
+    return result > 0 && !ferror(c.file) && (!flush || fflush(c.file) == 0);
 }
 inline void ObserveCompletedFrame() {
     if (!ProcessOptions().active) return;
@@ -159,13 +166,18 @@ inline void ObserveCompletedFrame() {
     }
     LONGLONG begin=c.ready+20*c.frequency, stop=begin+30*c.frequency;
     if (c.phase==1 && now>=begin) {
-        if (now-begin>c.frequency/2 || !Row("warmup_complete",begin,now,display) || !Row("measurement_begin",begin,now,display)) {
+        // Take both snapshots now. Flush them together with the stop marker
+        // after the measured interval so storage delays do not skew frame gaps.
+        if (now-begin>c.frequency/2 || !Row("warmup_complete",begin,now,display,false) ||
+            !Row("measurement_begin",begin,now,display,false)) {
             Fail("measurement_begin_failed_or_late"); return;
         }
+        benchmark_audio::Mix().measure(true);
         c.phase=2;
     }
     if (c.phase==2 && now>=stop) {
         if (now-stop>c.frequency/2 || !Row("measurement_stop",stop,now,display)) { Fail("measurement_stop_failed_or_late"); return; }
+        benchmark_audio::Mix().measure(false);
         render::BenchmarkFrames().expectDisplay = false;
         c.phase=3; c.complete=true;
     }

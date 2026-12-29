@@ -4,6 +4,13 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "../../GameEngine/Include/GameLogic/PartitionContactPages.h"
+#if defined(_WIN64) && defined(_M_X64)
+#include "../../../GeneralsMD/Code/GameEngine/Include/GameLogic/PartitionQueryRings.h"
+#include "../../../GeneralsMD/Code/GameEngine/Include/GameLogic/PartitionQueryRows.h"
+static PartitionQueryRings *activeRings;
+[[maybe_unused]] static PartitionQueryRings *spatialQueryRings() { return activeRings; }
+#endif
 #include "Lib/CollisionCandidateKernel.h"
 #include "Lib/FrameTimingDiagnostics.h"
 #include "Lib/MultiplayerSimulationPolicy.h"
@@ -13,6 +20,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <cstdlib>
 #include <new>
 #include <stdio.h>
 #include <thread>
@@ -37,6 +45,18 @@ typedef float Real;
 class PartitionData;
 class PartitionContactList;
 struct Coord3D { Real x, y, z; };
+struct CollideLocAndNormal { Coord3D loc, normal; };
+static void flipCoord3D(Coord3D *v) { v->x = -v->x; v->y = -v->y; v->z = -v->z; }
+enum { OBJECT_STATUS_NO_COLLISIONS, KINDOF_IMMOBILE };
+struct NativeStatus
+{
+	bool disabled = false;
+	bool test(int) const { return disabled; }
+};
+static std::vector<int> s_callbacks;
+static PartitionContactList *s_activeContacts;
+static PartitionData *s_detachDuringCallback;
+
 struct GeometryInfo
 {
 	Real major = 1, minor = 1;
@@ -55,7 +75,18 @@ struct Object
 	GeometryInfo geometry;
 	Real orientation = 0;
 	explicit Object(UnsignedInt value) : id(value) {}
-	UnsignedInt getID() const { return id; }
+	NativeStatus status;
+	bool destroyed = false;
+	bool isDestroyed() const { return destroyed; }
+	bool isKindOf(int) const { return false; }
+	const NativeStatus &getStatusBits() const { return status; }
+	void onCollide(Object *other, const Coord3D *, const Coord3D *normal);
+	unsigned *idReads = nullptr;
+	UnsignedInt getID() const
+	{
+		if (idReads) ++*idReads;
+		return id;
+	}
 	const Coord3D *getPosition() const { return &position; }
 	const GeometryInfo &getGeometryInfo() const { return geometry; }
 	Real getOrientation() const { return orientation; }
@@ -85,6 +116,13 @@ public:
 	{ if (object != nullptr) object->partition = this; }
 	Object *getObject() const { return m_object; }
 	void addPossibleCollisions(PartitionContactList *, UnsignedInt ownerOrdinal);
+	bool friend_collidesWith(const PartitionData *other, CollideLocAndNormal *contact) const
+	{
+		contact->loc = {0, 0, 0};
+		contact->normal = {1, 0, 0};
+		return other->getObject()->id % 13 != 0;
+	}
+	void makeDirty(bool) { s_callbacks.push_back(0); s_callbacks.push_back(m_object->id); }
 	CellAndObjectIntersection *m_coiArray = nullptr;
 	Int m_coiInUseCount = 0;
 private:
@@ -141,10 +179,32 @@ template<class T> static void deleteNativeTitleNode(T *value)
 #define MEMORY_POOL_GLUE_WITH_USERLOOKUP_CREATE(type, name) public: type() = default; ~type();
 #define newInstance(type) allocateNativeTitleNode<type>()
 #define deleteInstance(value) deleteNativeTitleNode(value)
+#ifndef DEBUG_ASSERTCRASH
+#define DEBUG_ASSERTCRASH(condition, message) do { if (!(condition)) std::abort(); } while (false)
+#endif
+#if defined(_WIN64) && defined(_M_X64) && defined(TEST_ZH_CONTACT_PACK)
+using ClosestObjectRows = PartitionQueryRows<PartitionCell, CellAndObjectIntersection, PartitionData>;
+static ClosestObjectRows *activeRows;
+static ClosestObjectRows *closestObjectRows() { return activeRows; }
+#endif
 #include "CollisionNativeBypassTitleSource.inc"
 #undef deleteInstance
 #undef newInstance
 #undef MEMORY_POOL_GLUE_WITH_USERLOOKUP_CREATE
+
+void Object::onCollide(Object *other, const Coord3D *, const Coord3D *normal)
+{
+	s_callbacks.push_back(static_cast<int>(normal->x));
+	s_callbacks.push_back(id);
+	s_callbacks.push_back(other->id);
+	if (s_detachDuringCallback)
+	{
+		s_activeContacts->removeSpecificPartitionData(s_detachDuringCallback);
+		s_detachDuringCallback = nullptr;
+	}
+	if (id == 1 && other->id == 509)
+		other->destroyed = true;
+}
 
 namespace
 {
@@ -157,6 +217,130 @@ void requireNative(bool condition, const char *message)
 		++s_failures;
 		fprintf(stderr, "%s NATIVE_BYPASS FAIL: %s\n", COLLISION_PERFORMANCE_TITLE, message);
 	}
+}
+
+using ContactPage = PartitionContactPage<PartitionContactListNode>;
+static unsigned s_pageAttempts;
+static ContactPage *failSecondPage()
+{
+	return ++s_pageAttempts == 2 ? nullptr : ContactPage::create();
+}
+
+std::vector<int> traceContactPages(PartitionContactList &contacts, unsigned pooled)
+{
+	Object ownerObject(1);
+	PartitionData owner(&ownerObject);
+	std::vector<Object> objects;
+	std::vector<PartitionData> data;
+	constexpr unsigned count = 3 * ContactPage::Capacity + 3;
+	objects.reserve(count);
+	data.reserve(count);
+	for (unsigned i = 0; i < count; ++i)
+	{
+		// Force a same-bucket, distinct pair across a page boundary.
+		objects.emplace_back(i == ContactPage::Capacity ? 2 + 5381 : i + 2);
+		objects.back().status.disabled = i % 17 == 0;
+		data.emplace_back(&objects.back());
+		requireNative(contacts.addToContactList(&owner, &data.back()) &&
+			contacts.containsContact(&data.back(), &owner) &&
+			!contacts.addToContactList(&data.back(), &owner), "page insertion and reverse duplicate");
+	}
+	contacts.removeSpecificPartitionData(&data[42]);
+	requireNative(!contacts.containsContact(&owner, &data[42]) &&
+		contacts.addToContactList(&owner, &data[42]), "detach and republish prepends a fresh contact");
+	requireNative(s_nativeNodes.size() == pooled, "pool contains only the overflow prefix");
+
+	s_activeContacts = &contacts;
+	s_detachDuringCallback = &data[254];
+	s_callbacks.clear();
+	contacts.processContactList();
+	s_activeContacts = nullptr;
+	requireNative(!s_detachDuringCallback && !contacts.containsContact(&owner, &data[254]) &&
+		std::find(s_callbacks.begin(), s_callbacks.end(), 256) == s_callbacks.end() &&
+		objects[507].destroyed && s_callbacks.size() > 3 &&
+		s_callbacks[0] == 1 && s_callbacks[1] == 1 && s_callbacks[2] == 44,
+		"actual callback order, pending detach, and destruction");
+	contacts.resetContactList();
+	requireNative(s_nativeNodes.empty() && !contacts.containsContact(&owner, &data[0]) &&
+		contacts.addToContactList(&data[0], &owner), "reset clears pages, pool and hash together");
+	contacts.resetContactList();
+	requireNative(s_nativeNodes.empty(), "second pass releases all nodes");
+	return s_callbacks;
+}
+
+#if defined(_WIN64) && defined(_M_X64) && defined(TEST_ZH_CONTACT_PACK)
+void runContactHashCapacityCase()
+{
+	// More distinct pairs than buckets forces chains regardless of address layout.
+	constexpr unsigned capacity = 8192;
+	Object ownerObject(1), replacement(capacity + 3);
+	PartitionData owner(&ownerObject), ghost(nullptr);
+	std::vector<Object> objects;
+	std::vector<PartitionData> data;
+	objects.reserve(capacity + 1);
+	data.reserve(capacity + 1);
+	PartitionQueryRings::Counts counts = {};
+	PartitionContactList contacts;
+	requireNative(contacts.beginPackedPass(&counts, true), "lease full address hash");
+	requireNative(!contacts.addPackedContact(&owner, 1, &ghost) &&
+		!contacts.addToContactList(&ghost, &owner), "ghost cannot occupy a bucket");
+	unsigned reads = 0;
+	for (unsigned i = 0; i <= capacity; ++i) {
+		objects.emplace_back(i + 2);
+		objects.back().idReads = &reads;
+		data.emplace_back(&objects.back());
+		requireNative(contacts.addPackedContact(&owner, 1, &data.back()), "insert through first spill");
+		if (i + 1 == capacity)
+			requireNative(reads == 0, "packed address hash never reads the participant ID");
+	}
+	requireNative(reads == 1, "first spill uses the original participant ID");
+	for (auto &other : data)
+		requireNative(contacts.containsContact(&other, &owner) &&
+			!contacts.addToContactList(&other, &owner), "reverse probe across chains and spill");
+
+	contacts.removeSpecificPartitionData(&data.front());
+	objects.front().partition = nullptr;
+	data.front().~PartitionData();
+	new (&data.front()) PartitionData(&replacement);
+	requireNative(!contacts.containsContact(&owner, &data.front()) &&
+		contacts.addToContactList(&owner, &data.front()) &&
+		contacts.containsContact(&data.front(), &owner), "reused address enters spill as a new pair");
+	requireNative(counts.packedPairs == capacity && counts.packedDuplicates == capacity &&
+		counts.packedSpills == 2, "full packed prefix remains bounded after detachment");
+}
+#endif
+
+void runContactPageCases()
+{
+	constexpr unsigned total = 3 * ContactPage::Capacity + 4;
+	PartitionContactList pool(nullptr);
+	PartitionContactList paged;
+	PartitionContactList spill(failSecondPage);
+	const auto reference = traceContactPages(pool, total);
+	requireNative(traceContactPages(paged, 0) == reference, "paged callbacks and re-dirty order match pool");
+	s_pageAttempts = 0;
+	requireNative(traceContactPages(spill, total - ContactPage::Capacity) == reference &&
+		s_pageAttempts == 3, "failed second page spills until reset and retries on the next pass");
+#if defined(_WIN64) && defined(_M_X64) && defined(TEST_ZH_CONTACT_PACK)
+	requireNative(!pool.beginPackedPass(nullptr, true) && !spill.beginPackedPass(nullptr, true),
+		"custom allocation policy always retains the original route");
+	PartitionContactList packed, nested;
+	for (bool byAddress : {false, true}) {
+		for (unsigned limit : {1u, 255u, 256u, 257u, total - 1, total, 8192u}) {
+			PartitionQueryRings::Counts counts = {};
+			requireNative(packed.beginPackedPass(&counts, byAddress, limit) &&
+				!nested.beginPackedPass(nullptr, !byAddress),
+				"one serial pass leases the contact buffer");
+			requireNative(traceContactPages(packed, 0) == reference,
+				"packed prefix, spill, detach, reinsert and both callbacks match pool order");
+			requireNative(counts.packedPairs == (limit < total ? limit : total) &&
+				counts.packedDuplicates && counts.packedPairs + counts.packedSpills == total,
+				"exact packed and spill counts");
+		}
+	}
+	runContactHashCapacityCase();
+	requireNative(nested.beginPackedPass(nullptr, false), "lease was returned by reset");
+#endif
 }
 
 enum NativeCase { TrueZero, OwnerOnly, InsertAndDuplicate, InsufficientSpread, GrowthThenReuse };
@@ -180,7 +364,9 @@ struct NativeFixture
 	PartitionCell cell;
 	CellAndObjectIntersection ownerCell;
 	std::vector<CellAndObjectIntersection> entries;
-	PartitionContactList contacts;
+	// Retain the original pool allocation/lifetime assertions. The paged
+	// implementation is compared against this path in runContactPageCases.
+	PartitionContactList contacts{nullptr};
 	explicit NativeFixture(NativeCase kind) : entries(expected[kind].occupants)
 	{
 		if (entries.empty()) return;
@@ -282,6 +468,116 @@ void resetFixtureWorkspace()
 	auto &workspace = livePartitionCollisionWorkspace();
 	workspace.~LivePartitionCollisionWorkspace();
 	new (&workspace) LivePartitionCollisionWorkspace();
+}
+
+void runLiveContactCases()
+{
+	auto &jobs = rts::JobSystem::instance();
+	rts::JobSystemConfig config;
+	config.workerCount = 2; config.queueCapacity = 16;
+	config.scratchBytesPerWorker = 4096; config.pinWorkers = false;
+	if (!jobs.start(config) || !jobs.registerCurrentThread(rts::JOB_OWNER_GAME))
+	{
+		requireNative(false, "live owner fixture starts");
+		jobs.shutdown(); jobs.unregisterCurrentThread(rts::JOB_OWNER_GAME);
+		return;
+	}
+	requireNative(rts::SetSimulationExecutionMode(rts::SIMULATION_EXECUTION_PARALLEL),
+		"live owner uses the native parallel policy");
+	requireNative(KernelPerformanceLedger::instance().beginRun(false) &&
+		KernelPerformanceReferenceLedger::instance().beginRun(KERNEL_REFERENCE_DISABLED),
+		"live owner uses ordinary unobserved contact handling");
+	NativeTitleGameLogic game;
+	TheGameLogic = &game;
+	const unsigned threshold = rts::COLLISION_CANDIDATE_MINIMUM_PARALLEL_INPUTS;
+#if defined(_WIN64) && defined(_M_X64)
+	PartitionQueryRings rings;
+	PartitionQueryRings::Counts counts = {};
+	rings.counts = &counts;
+	if (std::strcmp(COLLISION_PERFORMANCE_TITLE, "GeneralsMD") == 0)
+		activeRings = &rings;
+#endif
+	for (unsigned count : {4u, threshold - 1, threshold})
+	{
+		resetFixtureWorkspace();
+		NativeFixture fixture(InsertAndDuplicate);
+		// The second cell repeats the first pair in a new discovery slot.
+		// Keep both participants in the first cell for the four-entry case.
+		CellAndObjectIntersection cells[2] = {};
+		cells[0].cell = &fixture.cell;
+		PartitionCell extra;
+		std::vector<CellAndObjectIntersection> others(count - 4);
+		if (!others.empty())
+		{
+			extra.first = others.data();
+			extra.count = static_cast<int>(others.size());
+			cells[1].cell = &extra;
+			for (unsigned i = 0; i < others.size(); ++i)
+			{
+				others[i].cell = &extra;
+				others[i].module = i ? &fixture.first : &fixture.owner;
+				others[i].next = i + 1 < others.size() ? &others[i + 1] : nullptr;
+			}
+			fixture.owner.m_coiArray = cells;
+			fixture.owner.m_coiInUseCount = 2;
+		}
+		fixture.owner.addPossibleCollisions(&fixture.contacts, 0);
+		requireNative((livePartitionCollisionWorkspace().occupants != nullptr) ==
+			(count >= threshold), "only subthreshold unobserved cells avoid snapshot storage");
+		requireNative(s_nativeNodes.size() == 2 &&
+			static_cast<PartitionContactListNode *>(s_nativeNodes[0])->m_other == &fixture.first &&
+			static_cast<PartitionContactListNode *>(s_nativeNodes[1])->m_other == &fixture.second &&
+			static_cast<PartitionContactListNode *>(s_nativeNodes[1])->m_next == s_nativeNodes[0],
+			"live and captured contacts match discovery, duplicate suppression and reverse callback order");
+		requireNative(!fixture.contacts.addToContactList(&fixture.second, &fixture.owner),
+			"reverse duplicates remain suppressed");
+		PartitionContactList paged;
+		fixture.owner.addPossibleCollisions(&paged, 0);
+		requireNative(paged.containsContact(&fixture.owner, &fixture.first) &&
+			paged.containsContact(&fixture.second, &fixture.owner) &&
+			!paged.addToContactList(&fixture.second, &fixture.owner) &&
+			s_nativeNodes.size() == 2, "default live and captured contacts use pages");
+#if defined(_WIN64) && defined(_M_X64)
+		if (activeRings && count == threshold - 1) {
+			requireNative(counts.repeatedContacts > 0, "repeated live contacts used the local hints");
+			const auto skipped = counts.repeatedContacts;
+			paged.resetContactList();
+			activeRings = nullptr;
+			fixture.owner.addPossibleCollisions(&paged, 0);
+			requireNative(counts.repeatedContacts == skipped, "disabled contacts did not use hints");
+			s_callbacks.clear();
+			paged.processContactList();
+			const auto reference = s_callbacks;
+			s_callbacks.clear();
+			fixture.contacts.processContactList();
+			requireNative(!reference.empty() && s_callbacks == reference, "duplicate suppression preserved callbacks");
+			activeRings = &rings;
+#if defined(TEST_ZH_CONTACT_PACK)
+			ClosestObjectRows rows;
+			activeRows = &rows;
+			for (unsigned pass = 0; pass < 4; ++pass) {
+				PartitionContactList packed;
+				requireNative(packed.beginPackedPass(&counts, pass >= 2), "activate compact owner walk");
+				fixture.owner.addPossibleCollisions(&packed, 0);
+				s_callbacks.clear();
+				packed.processContactList();
+				requireNative(s_callbacks == reference, "cold and warm COI rows preserve callbacks");
+			}
+			requireNative(counts.packedRows && counts.packedPairs == 8, "packed owner rows were active");
+			activeRows = nullptr;
+#endif
+		}
+#endif
+	}
+#if defined(_WIN64) && defined(_M_X64)
+	activeRings = nullptr;
+#endif
+	requireNative(s_nativeNodes.empty(), "live fixtures released all contacts");
+	(void)KernelPerformanceReferenceLedger::instance().freeze();
+	(void)KernelPerformanceLedger::instance().freeze();
+	TheGameLogic = nullptr;
+	resetFixtureWorkspace();
+	jobs.shutdown(); jobs.unregisterCurrentThread(rts::JOB_OWNER_GAME);
 }
 
 bool runNativeRole(rts_test::NativeKernelTrace &trace, bool baseline, NativeCase kind, void *fixtureStorage)
@@ -476,7 +772,9 @@ struct NativeFullFixture
 	std::vector<CellAndObjectIntersection> entries;
 	PartitionCell cell;
 	CellAndObjectIntersection ownerCell, ownerOnlyEntry;
-	PartitionContactList contacts;
+	// Retain the original pool allocation/lifetime assertions. The paged
+	// implementation is compared against this path in runContactPageCases.
+	PartitionContactList contacts{nullptr};
 	NativeFullFixture() : entries(1536)
 	{
 		objects.reserve(1535);
@@ -1002,5 +1300,7 @@ int RunCollisionNativeBypassTitleTests()
 			runNativeRole(trace, true, static_cast<NativeCase>(kind), consumerStorage);
 	}
 	runNativeFullCases();
+	runLiveContactCases();
+	runContactPageCases();
 	return s_failures == 0 ? 0 : 1;
 }

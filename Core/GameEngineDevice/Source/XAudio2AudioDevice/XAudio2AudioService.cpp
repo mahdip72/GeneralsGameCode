@@ -621,18 +621,44 @@ bool XAudio2AudioService::resetVoice(XAudio2PcmVoiceHandle handle, std::uint64_t
 	return true;
 }
 
-bool XAudio2AudioService::serviceVoice(XAudio2PcmVoiceHandle handle) noexcept
+XAudio2PcmVoice *XAudio2AudioService::prepareVoiceService(XAudio2PcmVoiceHandle handle) noexcept
 {
-	if (m_executionOwner) return m_executionOwner->serviceVoice(handle);
-	std::lock_guard<std::mutex> lock(m_mutex);
 	processPendingFailureLocked();
 	const XAudio2AudioServiceState currentState = m_state.load(std::memory_order_acquire);
 	if ((currentState != XAudio2AudioServiceState::RUNNING
 			&& currentState != XAudio2AudioServiceState::FAILED)
 		|| !isHandleOwnedLocked(handle)) {
+		return nullptr;
+	}
+	return m_voices[handle.index].voice.get();
+}
+
+bool XAudio2AudioService::serviceVoice(XAudio2PcmVoiceHandle handle) noexcept
+{
+	if (m_executionOwner) return m_executionOwner->serviceVoice(handle);
+	std::lock_guard<std::mutex> lock(m_mutex);
+	XAudio2PcmVoice *voice = prepareVoiceService(handle);
+	if (!voice) return false;
+	voice->service();
+	return true;
+}
+
+bool XAudio2AudioService::serviceOwnerVoice(XAudio2PcmVoiceHandle handle, VoiceSnapshot &status,
+	std::size_t *slotEnd) noexcept
+{
+	// The process owner's private serial instance is never exposed to
+	// producers. The owner alone accesses its records and queue storage,
+	// and no other command executes until this pump returns. Engine and
+	// voice callbacks retain the same atomic publication and FIFO protocol.
+	// A false result requests ordinary completion delivery and readback,
+	// never a second service call.
+	if (m_executionOwner) {
+		serviceVoice(handle);
 		return false;
 	}
-	m_voices[handle.index].voice->service();
+	XAudio2PcmVoice *voice = prepareVoiceService(handle);
+	if (!voice || !voice->serviceAndMeasure(status.buffers, status.bytes, slotEnd)) return false;
+	collectVoiceStatus(*voice, status, true);
 	return true;
 }
 
@@ -774,6 +800,55 @@ bool XAudio2AudioService::stopVoice(XAudio2PcmVoiceHandle handle) noexcept
 		return false;
 	}
 	return m_voices[handle.index].voice->stop();
+}
+
+XAudio2AudioService::VoiceSnapshot XAudio2AudioService::readOwnerVoice(
+	XAudio2PcmVoiceHandle handle, bool combined, bool exclusive) const noexcept
+{
+	VoiceSnapshot status;
+	if (exclusive && !m_executionOwner) {
+		// As in serviceOwnerVoice, the caller is the only thread with
+		// access to this service's records, including between commands.
+		if (isHandleOwnedLocked(handle))
+			collectVoiceStatus(*m_voices[handle.index].voice, status, false);
+		return status;
+	}
+	if (!combined || m_executionOwner) {
+		status.open = isVoiceOpen(handle);
+		status.failed = isVoiceFailed(handle);
+		status.drained = isVoiceDrained(handle);
+		status.accepting = canVoiceAccept(handle, 0);
+		status.error = getVoiceLastError(handle);
+		getVoiceBufferedState(handle, status.buffers, status.bytes);
+		getVoicePlayedSample(handle, status.sample);
+		return status;
+	}
+
+	// The process owner holds a private serial service. Pin its generation
+	// and queue once, in ordinary service -> voice lock order. Callbacks can
+	// still publish failure and playback progress, so preserve the individual
+	// readiness probes and their order, including the engine failure check.
+	std::lock_guard<std::mutex> serviceLock(m_mutex);
+	if (!isHandleOwnedLocked(handle)) return status;
+	const XAudio2PcmVoice &voice = *m_voices[handle.index].voice;
+	std::lock_guard<std::mutex> voiceLock(voice.m_mutex);
+	collectVoiceStatus(voice, status, false);
+	return status;
+}
+
+void XAudio2AudioService::collectVoiceStatus(const XAudio2PcmVoice &voice, VoiceSnapshot &status,
+	bool measured) const noexcept
+{
+	status.open = voice.isOpen();
+	status.failed = voice.isFailed();
+	const bool canDrain = voice.readyLocked();
+	status.accepting = isOpen() && voice.readyLocked(); // canAccept(0), even when full
+	status.error = voice.getLastError();
+	// Only service reclaims slots. A completed callback still occupies its
+	// buffer until then, for both the drained and the byte-count queries.
+	if (!measured) voice.getBufferedStateLocked(status.buffers, status.bytes);
+	status.drained = canDrain && status.buffers == 0;
+	voice.getPlayedSample(status.sample);
 }
 
 bool XAudio2AudioService::isVoiceOpen(XAudio2PcmVoiceHandle handle) const noexcept

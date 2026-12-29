@@ -4,11 +4,23 @@
 #include "nativew3dbufferowner.h"
 #include "nativew3dtextureowner.h"
 #include "Renderer/LegacyRenderState.h"
+#if defined(_WIN64)
+#include "Renderer/ImmutableShadowBatch.h"
+#include "Renderer/DeferredSortedSprites.h"
+#include "Renderer/MeshLightEnvironment.h"
+#include "NativeMeshTemplates.h"
+#include "NativeMeshTaskPage.h"
+#include "WWMath/matrix3d.h"
+#ifdef RTS_HAS_MAPPER_STREAM
+#include "WWMath/matrix4.h"
+#endif
+#endif
 #include "Renderer/LegacyFvfLayout.h"
 #include "Renderer/RigidInstancingPolicy.h"
 #include "Renderer/NativeW3DRenderState.h"
 #include "Renderer/ThreadedRenderDevice.h"
 #include "Lib/PipelineExecutionPolicy.h"
+#include "Lib/NativePerformance.h"
 
 #include <cstdio>
 #include <climits>
@@ -16,7 +28,21 @@
 #include <limits>
 #include <new>
 #include <thread>
+#include <vector>
 #include <windows.h>
+#include "nativew3d2ready.h"
+
+#if defined(_WIN64)
+enum class TypedCase { None, Enabled, Disabled };
+static TypedCase typedCase = TypedCase::None;
+enum class PointCase { None, Enabled, Disabled };
+static PointCase pointCase = PointCase::None;
+static int fusionCase = -1;
+static int warmCase = -1;
+static bool rigidPage = false;
+static bool rigidWriter = false;
+static int lightChain = -1;
+#endif
 
 namespace rts
 {
@@ -45,6 +71,1507 @@ public:
 	{
 		return owner->ServiceThreadedCompletions();
 	}
+
+#ifdef _WIN64
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	static void MeasureMesh(NativeW3D2 &owner)
+	{
+		// Enable the existing counters without publishing a diagnostic file.
+		owner.m_measureMeshState = true;
+	}
+
+	static uint64_t StateEdits(const NativeW3D2 &owner) { return owner.m_streamStateEdits; }
+
+	static bool MeshCounts(const NativeW3D2 &owner, unsigned full, unsigned partial, unsigned nested)
+	{
+		return owner.m_meshFull == full && owner.m_meshPartial == partial && owner.m_meshFallback == nested;
+	}
+
+	static bool WriterCounts(const NativeW3D2 &owner, unsigned written, unsigned missed, unsigned failed)
+	{
+		return owner.m_meshWritten == written && owner.m_meshWriterMiss == missed && owner.m_meshWriterFailed == failed;
+	}
+
+	static GameRigidMeshScope::SkinResult DrawSkin(GameRigidMeshScope &run,
+		const MeshLightEnvironment *lights, bool &applied)
+	{
+		const auto prepared = run.PrepareSkin(lights, applied);
+		return prepared == GameRigidMeshScope::SkinResult::World ? run.SubmitSkin(0, 0, 1, 0, 3) : prepared;
+	}
+
+	static bool RejectStaleMesh(NativeW3D2 &owner, bool skin)
+	{
+		auto &texture = owner.m_gameTextures[0];
+		const GpuHandle saved = texture;
+		if (!saved.isValid()) return false;
+		texture = GpuHandle(saved.index(), saved.generation() == 1 ? 2 : 1);
+		bool rejected;
+		if (skin)
+		{
+			GameRigidMeshScope run;
+			bool applied = false;
+			rejected = DrawSkin(run, nullptr, applied) == GameRigidMeshScope::SkinResult::Submitted && !applied;
+		}
+		else rejected = owner.SubmitGameMesh(0, 0, 1, 0, 3) == RENDER_RESULT_INVALID_ARGUMENT;
+		texture = saved;
+		return rejected &&
+			GetFrameFailure(&owner.m_renderer) == RENDER_RESULT_INVALID_ARGUMENT;
+	}
+
+	static bool OwnerCounts(const NativeW3D2 &owner, bool enabled, unsigned count)
+	{
+		const unsigned expected = enabled ? count : 0;
+		return owner.m_ownerStream == enabled && (enabled || !owner.m_mapWrites) &&
+			owner.m_streamMaterials == expected &&
+			owner.m_streamCoordinates == expected && owner.m_streamTransforms == expected;
+	}
+
+	static bool MeshFailureLatched(const NativeW3D2 &owner)
+	{
+		return owner.m_gameIndexBaseVertex == 0 && !owner.m_rigidDrawBatch.Count() &&
+			owner.m_rigidDrawBatch.Failure() == RENDER_RESULT_INVALID_ARGUMENT &&
+			GetFrameFailure(&owner.m_renderer) == RENDER_RESULT_INVALID_ARGUMENT;
+	}
+#endif
+
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && defined(RTS_RENDERER_HAS_D3D11)
+	static bool CheckTypedSetters(NativeW3D2 &owner)
+	{
+		const unsigned enabled = typedCase == TypedCase::Enabled;
+		const auto epoch = owner.m_rigidContextEpoch;
+		if (owner.m_typedState != enabled || owner.m_rigidDrawBatch.Count() != 1) return false;
+		LegacyTextureStageState savedStage;
+		RenderMatrix4 savedMatrix, matrix, live;
+		if (!GetTrackedLegacyTextureStage(7, &savedStage) ||
+			!GetTrackedLegacyTransform(LEGACY_TRANSFORM_TEXTURE7, &savedMatrix)) return false;
+		matrix.values[3] = -0.0f;
+		matrix.values[12] = .75f;
+		GameRenderCommand command = {};
+		command.type = GAME_RENDER_COMMAND_SET_TRANSFORM;
+		command.value0 = GAME_TRANSFORM_TEXTURE7;
+		command.input = &matrix;
+		RenderResult result = RENDER_RESULT_FAILED;
+		const auto attempt = [&] { return NativeW3D2::TrySubmitPinnedState(&owner, command, result); };
+		const auto submit = [&] {
+			const bool handled = attempt();
+			return handled == enabled && (handled ? result : owner.ExecuteGameRenderCommand(command)) == RENDER_RESULT_OK;
+		};
+		// No outer observation or command on a malformed envelope or lost proof.
+		if (attempt()) return false;
+		command.inputBytes = sizeof(matrix);
+		command.resource1.generation = 1;
+		if (attempt()) return false;
+		command.resource1.generation = 0;
+		owner.m_asyncResourceFailure = true;
+		const bool declined = !attempt();
+		owner.m_asyncResourceFailure = false;
+		auto &view = owner.m_renderer.m_state->m_ownerView;
+		std::atomic<bool> stopped{false};
+		const auto *operational = view.operational;
+		view.operational = &stopped;
+		owner.m_drawStreamBindings = true;
+		const bool refused = attempt() == enabled && (!enabled || result == RENDER_RESULT_INVALID_ARGUMENT) &&
+			owner.ReadPinnedBillboardView(live) == RENDER_RESULT_INVALID_ARGUMENT &&
+			owner.BindPinnedTexture(0, {}) == RENDER_RESULT_INVALID_ARGUMENT && owner.m_drawStreamBindings;
+		view.operational = operational;
+		if (!declined || !refused || !submit() || owner.m_drawStreamBindings ||
+			!GetTrackedLegacyTransform(LEGACY_TRANSFORM_TEXTURE7, &live) ||
+			std::memcmp(&live, &matrix, sizeof(live))) return false;
+
+		// A missed poll consumes this setter once through the ordinary decoder.
+		command = {};
+		command.type = GAME_RENDER_COMMAND_SET_TEXTURE_STAGE_STATE;
+		command.value0 = 7;
+		command.value1 = GAME_TEXTURE_STAGE_COORDINATE_INDEX;
+		command.value2 = 1;
+		const bool waiting = true;
+		const bool *prior = view.waiting;
+		view.waiting = &waiting;
+		const bool serviced = submit();
+		view.waiting = prior;
+		command.value1 = GAME_TEXTURE_STAGE_TRANSFORM_FLAGS;
+		command.value2 = GAME_TEXTURE_TRANSFORM_COUNT2;
+		if (!serviced || !submit()) return false;
+		command.type = GAME_RENDER_COMMAND_SET_TEXTURE_FILTERS;
+		command.value1 = command.value2 = command.value3 = RENDER_TEXTURE_FILTER_POINT;
+		command.value4 = command.value5 = RENDER_TEXTURE_ADDRESS_CLAMP;
+		LegacyTextureStageState stage;
+		const auto &c = owner.m_typedCounts;
+		return submit() && GetTrackedLegacyTextureStage(7, &stage) &&
+			stage.textureCoordinateIndex == 1 && stage.textureTransformCount == 2 &&
+			stage.sampler.minification == RENDER_TEXTURE_FILTER_POINT &&
+			stage.sampler.addressV == RENDER_TEXTURE_ADDRESS_CLAMP &&
+			TrackLegacyTextureStage(7, savedStage) && TrackLegacyTransform(LEGACY_TRANSFORM_TEXTURE7, savedMatrix.values) &&
+			owner.m_rigidContextEpoch == epoch && owner.m_rigidDrawBatch.Count() == 1 &&
+			c.matrices == enabled && c.stages == 2 * enabled && c.filters == enabled && c.services == enabled;
+	}
+
+	static bool CheckTypedFlushAndFailure(NativeW3D2 &owner)
+	{
+		// The ordinary read flushes the nonempty prefix once. A malformed
+		// filter still pays its own decoder rejection barrier exactly once.
+		const auto epoch = owner.m_rigidContextEpoch;
+		RenderMatrix4 read;
+		const unsigned enabled = typedCase == TypedCase::Enabled;
+		if (owner.m_typedCounts.mapperChecks != 10 * enabled || owner.m_typedCounts.services != 2 * enabled ||
+			owner.m_rigidDrawBatch.Count() != 1 || owner.ReadPinnedBillboardView(read) != RENDER_RESULT_OK ||
+			owner.m_rigidDrawBatch.Count() || owner.m_typedCounts.views || owner.m_rigidContextEpoch != epoch + 1 ||
+			GetFrameFailure(&owner.m_renderer) != RENDER_RESULT_OK) return false;
+		GameRenderCommand command = {};
+		command.type = GAME_RENDER_COMMAND_SET_TEXTURE_FILTERS;
+		command.value5 = static_cast<unsigned int>(RENDER_TEXTURE_ADDRESS_BORDER) + 1;
+		RenderResult result = RENDER_RESULT_FAILED;
+		const bool handled = NativeW3D2::TrySubmitPinnedState(&owner, command, result);
+		return handled == (typedCase == TypedCase::Enabled) &&
+			(handled ? result : owner.ExecuteGameRenderCommand(command)) == RENDER_RESULT_INVALID_ARGUMENT &&
+			owner.m_rigidContextEpoch == epoch + 2 &&
+			GetFrameFailure(&owner.m_renderer) == RENDER_RESULT_INVALID_ARGUMENT;
+	}
+
+	static bool CheckMapperStream(NativeW3D2 &owner, const NativeGameRenderOwnerScope &pin, bool tread)
+	{
+		if (!MapperStreamEnabled() || owner.m_rigidDrawBatch.Count() != 1) return false;
+		const char *option = std::getenv("RTS_MAP_WRITES");
+		const bool direct = option && !std::strcmp(option, "1");
+		// The dedicated case must exercise the material continuation with
+		// global direct writes off. An inactive pilot cannot satisfy it.
+		if (tread && (!GameMapperStream::TreadStreamEnabled() || direct)) return false;
+		if (owner.m_mapWrites != direct || owner.m_directMapWrites) return false;
+		Matrix4x4 matrix(true);
+		matrix[0][3] = .125f;
+		matrix[0][1] = -0.0f;
+		RenderMatrix4 expected, live;
+		expected.values[12] = .125f;
+		expected.values[4] = -0.0f;
+		LegacyPipelineState pipeline;
+		const auto &stage = pipeline.textureStages[0];
+		auto mapped = [&](unsigned int uv, unsigned int count) {
+			return GetTrackedLegacyTransform(LEGACY_TRANSFORM_TEXTURE0, &live) &&
+				!std::memcmp(&live, &expected, sizeof(live)) && GetTrackedLegacyPipelineState(&pipeline) &&
+				stage.textureCoordinateIndex == uv && stage.textureTransformCount == count &&
+				stage.textureTransformEnable == (count != 0) && !stage.projectedCoordinates &&
+				!stage.cameraSpaceNormal && !stage.cameraSpacePosition && !stage.cameraSpaceReflectionVector;
+		};
+		auto apply = [&] { return GameMapperStream::TryApply(0, 0, matrix); };
+		if (apply()) return false; // An unrelated owner pin cannot start a mapper.
+		{
+			LegacyVertexMaterialState material;
+			material.textureStageResetMask = 1;
+			material.textureCoordinateIndex[0] = 1;
+			GameMapperStream outer;
+			RenderResult result = RENDER_RESULT_FAILED;
+			if (!outer.TryPublish(pin, material, result) || result != RENDER_RESULT_OK ||
+				GameMapperStream::TryApply(8, 0, matrix) || GameMapperStream::TryApply(0, 8, matrix))
+				return false;
+			// Changes during virtual matrix calculation invalidate the proof
+			// before any setter is consumed, even with a live command pin.
+			owner.m_asyncResourceFailure = true;
+			const auto async = apply();
+			owner.m_asyncResourceFailure = false;
+			owner.m_gameResourcesOperational = false;
+			const auto stopped = apply();
+			owner.m_gameResourcesOperational = true;
+			if (async || stopped || owner.m_mapperStarts) return false;
+			{
+				NativeGameRenderOwnerScope nested;
+				GameMapperStream inner;
+				const ThreadedRenderOwnerView *continuation = nullptr;
+				if (!inner.TryPublish(nested, material, result, tread ? &continuation : nullptr) ||
+					result != RENDER_RESULT_OK || tread != (continuation != nullptr) ||
+					GameMapperStream::ApplyMapper(0, 1, matrix, continuation) != 3 || !mapped(1, 2) ||
+					owner.m_treadContinuations != (tread ? 1u : 0u) ||
+					(tread && owner.m_directMapWrites != 3)) return false;
+			}
+			// Force a service on the matrix. No subsequent setter can rely
+			// on the captured stage, and no caller should replay the matrix.
+			auto &view = owner.m_renderer.m_state->m_ownerView;
+			const bool waiting = true;
+			const auto *prior = view.waiting;
+			view.waiting = &waiting;
+			expected.values[12] = matrix[0][3] = .25f;
+			const auto consumed = apply();
+			view.waiting = prior;
+			if (consumed != 1 || !mapped(1, 2) || owner.m_mapperServices != 1 ||
+				owner.m_directMapWrites != (direct || tread ? 3u : 0u) ||
+				owner.m_mapperComplete != 1 || owner.m_mapperMaterials != 2 ||
+				owner.m_rigidDrawBatch.Count() != 1) return false;
+			// Publish fresh live UV state, then draw twice with a changed
+			// texture matrix. The second ordinary mesh must patch that slot.
+			// A constant (0,0) UV with W=1 samples each texel in turn.
+			auto &image = pipeline.textureStages[0];
+			image.colorArgument1 = image.alphaArgument1 = RENDER_TEXTURE_ARG_TEXTURE;
+			image.sampler.minification = image.sampler.magnification = RENDER_TEXTURE_FILTER_POINT;
+			TrackLegacyPipelineState(pipeline);
+			RenderMatrix4 world;
+			world.values[12] = -.25f;
+			if (apply() != 3 || !mapped(0, 2) || owner.FlushGameRigidDraws() != RENDER_RESULT_OK ||
+				owner.SetGameWorldMatrix(world) != RENDER_RESULT_OK ||
+				owner.SubmitGameMesh(0, 0, 1, 0, 3) != RENDER_RESULT_OK) return false;
+			const auto patches = owner.m_mapperPatchedMeshes;
+			world.values[12] = .25f;
+			expected.values[12] = matrix[0][3] = .75f;
+			if (apply() != 3 || !mapped(0, 2) || owner.SetGameWorldMatrix(world) != RENDER_RESULT_OK ||
+				owner.SubmitGameMesh(0, 0, 1, 0, 3) != RENDER_RESULT_OK ||
+				owner.m_mapperPatchedMeshes != patches + 1) return false;
+		}
+		return !apply() && owner.m_mapperStarts == 4 && owner.m_mapperComplete == 3 &&
+			owner.m_directMapWrites == (direct ? 9u : tread ? 3u : 0u);
+	}
+
+	static bool CheckMapWriteBoundaries(NativeW3D2 &owner, const NativeGameRenderOwnerScope &pin)
+	{
+		// The typed-state fixture checks its own exact command totals.
+		if (typedCase != TypedCase::None) return true;
+		LegacyVertexMaterialState material;
+		RenderResult result = RENDER_RESULT_FAILED;
+		GameMapperStream stream;
+		if (!stream.TryPublish(pin, material, result) || result != RENDER_RESULT_OK) return false;
+		const auto writes = owner.m_directMapWrites;
+		Matrix4x4 matrix(true);
+		const unsigned int tiny = 1;
+		std::memcpy(&matrix[1][0], &tiny, sizeof(tiny));
+		owner.m_drawStreamBindings = true;
+		RenderMatrix4 live;
+		// The matrix must use the ordered scalar checks, but a successful
+		// finite result leaves both subsequent writes eligible.
+		if (GameMapperStream::TryApply(7, 1, matrix) != 3 || owner.m_drawStreamBindings ||
+			!GetTrackedLegacyTransform(LEGACY_TRANSFORM_TEXTURE7, &live) ||
+			std::memcmp(&live.values[1], &tiny, sizeof(tiny)) ||
+			owner.m_directMapWrites != writes + (owner.m_mapWrites ? 2u : 0u)) return false;
+		// An identical second publication must still dirty stage seven so
+		// the next immutable mesh snapshot cannot reuse its old base proof.
+		matrix[1][0] = .375f;
+		for (unsigned repeat = 0; repeat < 2; ++repeat)
+		{
+			if (GameMapperStream::TryApply(7, 1, matrix) != 3) return false;
+			LegacyMeshSnapshot snapshot;
+			const auto *state = snapshot.TryAcquire();
+			if (!state || state->constants.textureTransforms[7].values[1] != .375f ||
+				(repeat && snapshot.PatchedTextureStages() != (1u << 7))) return false;
+		}
+		if (owner.m_directMapWrites != writes + (owner.m_mapWrites ? 8u : 0u)) return false;
+
+		// Interrupt each tail setter separately. Service consumes it once
+		// and stops continuation, even though the current edit succeeds.
+		using Edit = NativeW3D2::MapperEdit;
+		auto &view = owner.m_renderer.m_state->m_ownerView;
+		const bool waiting = true;
+		const auto *prior = view.waiting;
+		const auto services = owner.m_mapperServices;
+		const auto direct = owner.m_directMapWrites;
+		GameRenderCommand command = {};
+		command.type = GAME_RENDER_COMMAND_SET_TEXTURE_STAGE_STATE;
+		command.value0 = 7;
+		command.value1 = GAME_TEXTURE_STAGE_COORDINATE_INDEX;
+		command.value2 = 0;
+		if (owner.PreparePinnedView() != &view) return false;
+		view.waiting = &waiting;
+		const bool continued = owner.SubmitMapperEdit<Edit::Coordinate>(view, command);
+		view.waiting = prior;
+		LegacyPipelineState pipeline;
+		if (continued || owner.m_mapperServices != services + 1 ||
+			!GetTrackedLegacyPipelineState(&pipeline) || pipeline.textureStages[7].textureCoordinateIndex != 0)
+			return false;
+		pipeline.textureStages[7].textureTransformEnable = false;
+		pipeline.textureStages[7].textureTransformCount = 0;
+		TrackLegacyPipelineState(pipeline);
+		if (owner.PreparePinnedView() != &view) return false;
+		command.value1 = GAME_TEXTURE_STAGE_TRANSFORM_FLAGS;
+		command.value2 = GAME_TEXTURE_TRANSFORM_COUNT2;
+		view.waiting = &waiting;
+		const bool finished = owner.SubmitMapperEdit<Edit::Mode>(view, command);
+		view.waiting = prior;
+		return !finished && owner.m_mapperServices == services + 2 &&
+			owner.m_directMapWrites == direct && GetTrackedLegacyPipelineState(&pipeline) &&
+			pipeline.textureStages[7].textureTransformEnable && pipeline.textureStages[7].textureTransformCount == 2 &&
+			GetFrameFailure(&owner.m_renderer) == RENDER_RESULT_OK;
+	}
+
+	static bool RejectBadMapper(NativeW3D2 &owner, const NativeGameRenderOwnerScope &pin)
+	{
+		LegacyVertexMaterialState material;
+		RenderResult result = RENDER_RESULT_FAILED;
+		GameMapperStream outer;
+		if (!outer.TryPublish(pin, material, result) || result != RENDER_RESULT_OK) return false;
+		Matrix4x4 matrix(true);
+		matrix[1][0] = std::numeric_limits<float>::infinity();
+		RenderMatrix4 before, after;
+		if (!GetTrackedLegacyTransform(LEGACY_TRANSFORM_TEXTURE0, &before) ||
+			GameMapperStream::TryApply(0, 1, matrix) != 1 ||
+			GetFrameFailure(&owner.m_renderer) != RENDER_RESULT_INVALID_ARGUMENT ||
+			!GetTrackedLegacyTransform(LEGACY_TRANSFORM_TEXTURE0, &after) ||
+			std::memcmp(&before, &after, sizeof(before))) return false;
+		// An invalid existing projected transform rejects the UV setter.
+		// The matrix was accepted, the UV write must not leak through, and
+		// only the final mode setter remains for the ordinary path.
+		LegacyPipelineState pipeline;
+		if (!GetTrackedLegacyPipelineState(&pipeline)) return false;
+		auto &stage = pipeline.textureStages[0];
+		stage.projectedCoordinates = stage.textureTransformEnable = true;
+		stage.textureTransformCount = 1;
+		TrackLegacyPipelineState(pipeline);
+		matrix[1][0] = .25f;
+		if (GameMapperStream::TryApply(0, 1, matrix) != 2 ||
+			!GetTrackedLegacyTransform(LEGACY_TRANSFORM_TEXTURE0, &after) || after.values[1] != .25f ||
+			!GetTrackedLegacyPipelineState(&pipeline) || stage.textureCoordinateIndex != 0 ||
+			!stage.projectedCoordinates || stage.textureTransformCount != 1) return false;
+		GameRenderCommand tail = {};
+		tail.type = GAME_RENDER_COMMAND_SET_TEXTURE_STAGE_STATE;
+		tail.value1 = GAME_TEXTURE_STAGE_TRANSFORM_FLAGS;
+		tail.value2 = GAME_TEXTURE_TRANSFORM_COUNT2;
+		if (owner.ExecuteGameRenderCommand(tail) != RENDER_RESULT_OK ||
+			!GetTrackedLegacyPipelineState(&pipeline) || stage.projectedCoordinates ||
+			stage.textureTransformCount != 2 ||
+			GetFrameFailure(&owner.m_renderer) != RENDER_RESULT_INVALID_ARGUMENT) return false;
+		// Let the ordinary decoder reject a material outside the fast domain.
+		material.textureCoordinateIndex[7] = 8;
+		GameMapperStream invalid;
+		return invalid.TryPublish(pin, material, result) && result == RENDER_RESULT_INVALID_ARGUMENT;
+	}
+
+	static bool CheckSkinSubmit(NativeW3D2 &owner)
+	{
+		using Result = GameRigidMeshScope::SkinResult;
+		MeshLightEnvironment lights{};
+		GameRigidMeshScope run;
+		bool applied = false;
+		const auto draw = [&] { return DrawSkin(run, &lights, applied); };
+		const auto start = owner.m_rigidContextEpoch;
+		const auto written = owner.m_meshWritten;
+		if (owner.m_rigidDrawBatch.Count() != 1 || draw() != Result::Bypass || applied ||
+			owner.m_rigidContextEpoch != start || owner.m_rigidDrawBatch.Count() != 1 ||
+			owner.FlushGameRigidDraws() != RENDER_RESULT_OK) return false;
+
+		// Force only the first light poll to miss. It consumes the empty
+		// barrier exactly once and leaves the old world and lights intact.
+		auto &view = owner.m_renderer.m_state->m_ownerView;
+		const bool waiting = true;
+		const bool *prior = view.waiting;
+		view.waiting = &waiting;
+		const auto declined = draw();
+		view.waiting = prior;
+		RenderMatrix4 identity, live;
+		if (declined != Result::Flushed || applied || owner.m_rigidContextEpoch != start + 2 ||
+			!GetTrackedLegacyTransform(LEGACY_TRANSFORM_WORLD, &live) || live.values[12] != -.75f ||
+			draw() != Result::Written || !applied || owner.m_rigidContextEpoch != start + 3 ||
+			!GetTrackedLegacyTransform(LEGACY_TRANSFORM_WORLD, &live) ||
+			std::memcmp(&live, &identity, sizeof(live))) return false;
+
+		// Invalidate each independent proof under the existing pin.
+		const auto epoch = owner.m_rigidContextEpoch;
+		owner.m_asyncResourceFailure = true;
+		const bool async = draw() == Result::Bypass && !applied;
+		owner.m_asyncResourceFailure = false;
+		owner.m_gameIndexBound = false;
+		const bool unbound = draw() == Result::Bypass && !applied;
+		owner.m_gameIndexBound = true;
+		owner.m_rigidContextEpoch = ~static_cast<uint64_t>(0);
+		const bool exhausted = draw() == Result::Bypass && !applied;
+		owner.m_rigidContextEpoch = epoch;
+		if (!async || !unbound || !exhausted ||
+			owner.BeginGameRigidDrawScope(&owner, &run) != RENDER_RESULT_OK) return false;
+		const bool hinted = draw() == Result::Bypass && !applied;
+		owner.EndGameRigidDrawScope();
+		if (!hinted || owner.m_rigidContextEpoch != epoch) return false;
+
+		// A nested typed world is replaced. A leased mesh snapshot forces
+		// ordinary capture while preserving the outer borrow byte for byte.
+		RenderMatrix4 outside;
+		outside.values[12] = 4.0f;
+		if (owner.SetGameWorldMatrix(outside) != RENDER_RESULT_OK ||
+			DrawSkin(run, nullptr, applied) != Result::Written || applied ||
+			!GetTrackedLegacyTransform(LEGACY_TRANSFORM_WORLD, &live) ||
+			std::memcmp(&live, &identity, sizeof(live)) ||
+			owner.SetGameWorldMatrix(outside) != RENDER_RESULT_OK) return false;
+		LegacyMeshSnapshot outer;
+		const auto *saved = outer.TryAcquire();
+		const auto fallback = owner.m_meshFallback;
+		return saved && draw() == Result::Submitted && applied &&
+			owner.m_meshWritten == written + 2 && owner.m_meshFallback == fallback + 1 &&
+			!std::memcmp(&saved->constants.world, &outside, sizeof(outside)) &&
+			GetTrackedLegacyTransform(LEGACY_TRANSFORM_WORLD, &live) &&
+			!std::memcmp(&live, &identity, sizeof(live));
+	}
+
+	static bool MeasureBillboard(NativeW3D2 &owner, bool enabled)
+	{
+		owner.m_billboardLane.measure = true;
+		if (pointCase != PointCase::None)
+		{
+			if (owner.m_billboardLane.continuePoints != (pointCase == PointCase::Enabled)) return false;
+			// Exercise the sampled queue without requiring a diagnostics folder.
+			owner.m_billboardLane.profilePoints = true;
+		}
+		return owner.m_billboardLane.enabled == enabled;
+	}
+
+	static bool CheckPinnedReadiness(NativeW3D2 &owner, GpuHandle vertex, GpuHandle texture)
+	{
+		const auto matches = [&](bool expected) {
+			return owner.IsReadyForPinnedRendering() == expected &&
+				owner.IsReadyForRendering() == expected && owner.IsOperational() == expected;
+		};
+		if (!matches(true)) return false;
+		const auto priorTarget = owner.m_activeRenderTargetKind;
+		owner.m_activeRenderTargetKind = GAME_RENDER_TARGET_UNKNOWN;
+		const bool rejectedTarget = matches(false);
+		owner.m_activeRenderTargetKind = priorTarget;
+		owner.m_gameResourcesOperational = false;
+		const bool rejectedResources = matches(false);
+		owner.m_gameResourcesOperational = true;
+		if (!rejectedTarget || !rejectedResources || !matches(true)) return false;
+
+		auto &table = owner.m_resources;
+		NativeW3DTextureHandle image;
+		NativeW3DTextureDescription description;
+		if (table.AcquireTexture(texture, &image) != RENDER_RESULT_OK ||
+			table.DescribeTexture(texture, &description) != RENDER_RESULT_OK) return false;
+		GpuHandle empty[LEGACY_TEXTURE_STAGE_COUNT];
+		NativeW3DTextureRetention pins[LEGACY_TEXTURE_STAGE_COUNT];
+		const auto resourcesMatch = [&](bool expected) {
+			NativeW3DBufferBinding binding;
+			binding.stride = 1;
+			return table.IsValid(vertex) == expected &&
+				table.QueryBufferBinding(vertex, binding) == expected &&
+				(binding.stride != 0) == expected &&
+				table.MatchesRetainedTextures(empty, pins) == expected &&
+				table.HasStableCpuTexture(image, description.descriptor) == expected;
+		};
+		if (!resourcesMatch(true)) return false;
+
+		// Replace only the producer view, never the queue's actual flag.
+		auto &view = owner.m_renderer.m_state->m_ownerView;
+		if (!view.operational) return true;
+		auto *prior = view.operational;
+		auto *priorCount = view.completions;
+		std::atomic<bool> live{false};
+		std::atomic<unsigned int> pending{0};
+		view.operational = &live;
+		view.completions = &pending;
+		const auto commandReady = [&] {
+			const ThreadedRenderOwnerView *checked = nullptr;
+			return NativeW3DRenderer::CheckCommandOwner(owner.m_resources, checked) &&
+				checked == &view && owner.ReadyForPinnedCommand(false, false, checked);
+		};
+		const bool rejectedBackend = matches(false) && !commandReady() && resourcesMatch(false);
+		live.store(true);
+		pending.store(1);
+		// A pending completion bars command admission. It does not turn
+		// a live resource probe into another completion poll.
+		const bool rejectedCompletion = matches(true) && !commandReady() && resourcesMatch(true);
+		pending.store(0);
+		const bool recovered = commandReady();
+		view.completions = priorCount;
+		view.operational = prior;
+		return rejectedBackend && rejectedCompletion && recovered;
+	}
+
+	static bool CheckEffectFusion(NativeW3D2 &owner)
+	{
+		auto &lane = owner.m_billboardLane;
+		if (lane.fusion != (fusionCase == 1) || lane.fusedShaders || lane.fusedBinds) return false;
+		const bool inverted = owner.m_gameShaderCullInverted;
+		constexpr unsigned bits = (1U << 14) | (1U << 4) | 2U;
+		LegacyPipelineState saved, expected, actual;
+		if (!GetTrackedLegacyPipelineState(&saved)) return false;
+		bool published = true;
+		const auto apply = [&] { return owner.TryApplyPinnedBillboardShader(bits, !inverted, published); };
+		const auto epoch = owner.m_rigidContextEpoch;
+		if (!lane.fusion)
+			return !apply() && published && owner.m_rigidContextEpoch == epoch;
+
+		owner.m_rigidContextEpoch = ~static_cast<uint64_t>(0);
+		const bool exhausted = !apply() && published && !lane.fusedShaders;
+		owner.m_rigidContextEpoch = epoch;
+		if (!exhausted || !owner.PreparePinnedView()) return false;
+		auto &view = owner.m_renderer.m_state->m_ownerView;
+		auto *original = view.operational;
+		std::atomic<bool> lost{false};
+		view.operational = &lost;
+		const bool rejected = apply() && !published && owner.m_rigidContextEpoch == epoch &&
+			owner.m_gameShaderCullInverted == inverted;
+		view.operational = original;
+		if (!rejected || owner.SetGameShaderCullInverted(!inverted) != RENDER_RESULT_OK ||
+			owner.ApplyGameShaderBits(bits) != RENDER_RESULT_OK || !GetTrackedLegacyPipelineState(&expected) ||
+			owner.SetGameShaderCullInverted(inverted) != RENDER_RESULT_OK) return false;
+		TrackLegacyPipelineState(saved);
+		owner.m_drawStreamBindings = true;
+		const auto start = owner.m_rigidContextEpoch;
+		const bool matches = apply() && published && lane.fusedShaders == 2 &&
+			owner.m_rigidContextEpoch == start + 1 && !owner.m_drawStreamBindings &&
+			owner.m_gameShaderCullInverted == !inverted && GetTrackedLegacyPipelineState(&actual) &&
+			rigid_instancing_detail::Equal(actual, expected);
+		if (owner.SetGameShaderCullInverted(inverted) != RENDER_RESULT_OK) return false;
+		TrackLegacyPipelineState(saved);
+		return matches;
+	}
+
+	static bool CheckRejectedEffectBits(NativeW3D2 &owner)
+	{
+		// A bad bits command must retain the completed cull, publish the
+		// failure, and stop after the first barrier. No draw is replayed.
+		const bool inverted = owner.m_gameShaderCullInverted;
+		LegacyPipelineState before, actual;
+		TrackLegacyPipelineState(before);
+		const auto epoch = owner.m_rigidContextEpoch;
+		bool published = true;
+		before.rasterizer.frontCounterClockwise = inverted;
+		return owner.TryApplyPinnedBillboardShader(~0U, !inverted, published) && !published &&
+			owner.m_gameFailure.hasFailure() && owner.m_rigidContextEpoch == epoch + 1 &&
+			owner.m_gameShaderCullInverted == !inverted && GetTrackedLegacyPipelineState(&actual) &&
+			rigid_instancing_detail::Equal(actual, before) &&
+			owner.BeginGameDisplayIteration() == RENDER_RESULT_OK;
+	}
+
+	static bool CheckWarmBillboards(NativeW3D2 &owner, GameRenderHandle texture)
+	{
+		auto &lane = owner.m_billboardLane;
+		auto *state = owner.m_renderer.m_state;
+		auto &view = state->m_ownerView;
+		const ThreadedRenderOwnerView *next = &view;
+		RenderMatrix4 camera;
+		if (lane.warm != (warmCase == 1) || lane.warmViews || lane.warmShaders ||
+			lane.warmBinds || lane.warmDraws) return false;
+		if (!lane.warm)
+			return owner.ReadPinnedBillboardView(camera, &next) == RENDER_RESULT_OK && !next &&
+				owner.BindPinnedTexture(0, texture, true, &next) == RENDER_RESULT_OK && !next;
+
+		const bool waiting = true;
+		const auto *savedWaiting = view.waiting;
+		view.waiting = &waiting;
+		const bool read = owner.ReadPinnedBillboardView(camera, &next) == RENDER_RESULT_OK && !next;
+		if (state != owner.m_renderer.m_state) return false;
+		next = &view;
+		const bool bound = owner.BindPinnedTexture(0, texture, true, &next) == RENDER_RESULT_OK && !next;
+		if (state != owner.m_renderer.m_state) return false;
+		view.waiting = savedWaiting;
+		if (!read || !bound || lane.warmViews || lane.warmBinds ||
+			owner.ReadPinnedBillboardView(camera, &next) != RENDER_RESULT_OK || next != &view) return false;
+
+		// The borrowed owner still has to observe asynchronous device loss
+		// before the shader cull. No epoch can advance on that rejection.
+		const auto epoch = owner.m_rigidContextEpoch;
+		const auto *savedReady = view.operational;
+		std::atomic<bool> lost{false};
+		view.operational = &lost;
+		bool published = true;
+		const bool rejected = owner.TryApplyWarmShader(0, false, published, next) && !published &&
+			owner.m_rigidContextEpoch == epoch;
+		view.operational = savedReady;
+		return rejected && lane.warmViews == 1 && lane.warmShaders == 1;
+	}
+
+	static bool CheckEffectBindService(NativeW3D2 &owner, GameRenderHandle texture)
+	{
+		auto &lane = owner.m_billboardLane;
+		if (!lane.fusion) return !lane.fusedBinds;
+		if (lane.fusedBinds != 2) return false;
+		auto *state = owner.m_renderer.m_state;
+		auto &view = state->m_ownerView;
+		const bool waiting = true;
+		const auto *original = view.waiting;
+		view.waiting = &waiting;
+		const auto result = owner.BindPinnedTexture(0, texture, true);
+		if (state != owner.m_renderer.m_state) return false;
+		view.waiting = original;
+		return result == RENDER_RESULT_OK && lane.fusedBinds == 2 &&
+			owner.BindPinnedTexture(0, texture, true) == RENDER_RESULT_OK && lane.fusedBinds == 3;
+	}
+
+	static bool CheckBillboardReads(NativeW3D2 &owner, bool active)
+	{
+		auto &lane = owner.m_billboardLane;
+		if (lane.views || lane.draws || lane.barriers || lane.streams || lane.pollsMissed)
+			return false; // unpinned warm-up must never certify a command
+		RenderMatrix4 camera, read;
+		if (!GetTrackedLegacyTransform(LEGACY_TRANSFORM_VIEW, &camera)) return false;
+		const auto get = [&] {
+			return typedCase == TypedCase::None ? owner.ReadGameTransform(LEGACY_TRANSFORM_VIEW, read) :
+				owner.ReadPinnedBillboardView(read);
+		};
+		const auto readView = [&] {
+			const uint64_t epoch = owner.m_rigidContextEpoch;
+			owner.m_drawStreamBindings = true;
+			return get() == RENDER_RESULT_OK &&
+				!memcmp(camera.values, read.values, sizeof(camera.values)) &&
+				!owner.m_drawStreamBindings && owner.m_rigidContextEpoch == epoch + 1;
+		};
+		if (!readView() || lane.views != (active ? 1U : 0U)) return false;
+		const uint64_t saved = owner.m_rigidContextEpoch;
+		owner.m_rigidContextEpoch = ~static_cast<uint64_t>(0);
+		const bool exhausted = get() == RENDER_RESULT_OK &&
+			owner.m_rigidContextEpoch == ~static_cast<uint64_t>(0);
+		owner.m_rigidContextEpoch = saved;
+		if (!exhausted || lane.views != (active ? 1U : 0U)) return false;
+		if (!active) return true;
+		// Force only the producer's empty-poll witness to decline. Actual
+		// recovery must service the live device and advance the epoch once.
+		auto *state = owner.m_renderer.m_state;
+		auto &view = state->m_ownerView;
+		const bool waiting = true;
+		const bool *prior = view.waiting;
+		view.waiting = &waiting;
+		const bool serviced = readView();
+		if (owner.m_renderer.m_state != state) return false;
+		view.waiting = prior;
+		return serviced && lane.pollsMissed == 1 && lane.views == 1 && readView() && lane.views == 2;
+	}
+
+	static bool BillboardCounts(const NativeW3D2 &owner, bool active, unsigned expectedDraws)
+	{
+		if (typedCase != TypedCase::None)
+		{
+			const unsigned enabled = typedCase == TypedCase::Enabled;
+			const auto &c = owner.m_typedCounts;
+			if (owner.m_typedState != enabled || c.views != 3 * enabled || c.services != enabled ||
+				c.draws != expectedDraws * enabled || c.binds != ((enabled || fusionCase == 1) ? 2U : 0U)) return false;
+		}
+		const auto &lane = owner.m_billboardLane;
+		if (pointCase != PointCase::None)
+		{
+			const bool enabled = pointCase == PointCase::Enabled;
+			if (lane.continued != (enabled ? 4U : 0U) || lane.continuedStreams != (enabled ? 2U : 0U) ||
+				lane.samples != (active ? 1U : 0U)) return false;
+		}
+		return lane.draws == (active ? expectedDraws : 0U) && lane.barriers == (active ? 4U : 0U) &&
+			lane.streams == (active ? 2U : 0U) && lane.pollsMissed == (active ? 1U : 0U);
+	}
+
+	template<class Draw>
+	static bool CheckPointFallbacks(NativeW3D2 &owner, Draw draw)
+	{
+		// A subnormal camera takes the ordinary scalar validation path.
+		// Its live bits must still match and seed the new texture anchor.
+		RenderMatrix4 camera;
+		const unsigned int tiny = 1U;
+		std::memcpy(&camera.values[12], &tiny, sizeof(tiny));
+		const auto &lane = owner.m_billboardLane;
+		const auto previous = lane;
+		if (owner.SetGameViewMatrix(camera) != RENDER_RESULT_OK || !draw(3.f, false, &camera) ||
+			owner.SetGameViewMatrix(RenderMatrix4()) != RENDER_RESULT_OK ||
+			lane.barriers != previous.barriers + 1 || lane.continued != previous.continued)
+			return false;
+
+		auto *state = owner.m_renderer.m_state;
+		auto &view = state->m_ownerView;
+		{
+			// Model a backend loss between readiness and the final slot
+			// check. Swap only this producer's view of the atomic flag.
+			const unsigned short indices[] = {0, 1, 2, 2, 3, 0};
+			auto &sorter = owner.m_nativeSortingRenderer;
+			if (owner.PreparePinnedView() != &view ||
+				!sorter.CanPrepareParticlePacket(4, indices, sizeof(indices))) return false;
+			LegacyBillboardSnapshot snapshot;
+			const auto *held = snapshot.TryAcquire(RenderMatrix4());
+			if (!held) return false;
+			alignas(16) unsigned char quad[4 * 44] = {};
+			std::atomic<bool> live{true};
+			auto *actual = view.operational;
+			view.operational = &live;
+			const bool ready = owner.ReadyFromView(view);
+			live.store(false);
+			const bool accepted = sorter.TryStreamParticle(owner.m_renderer, owner.m_resources,
+				owner.m_sortedPassIdentity, owner.m_gameRenderTargetBinding, owner.m_gameViewport,
+				*held, owner.m_gameTextures, 4, quad, lane.continuePoints ? &view : nullptr);
+			view.operational = actual;
+			if (!ready || accepted) return false;
+		}
+
+		// With a possible floating-point trap, a warm quad still streams
+		// using the original full owner checks.
+		const unsigned int controls = _mm_getcsr();
+		_mm_setcsr(controls & ~(_MM_MASK_DIV_ZERO | _MM_EXCEPT_DIV_ZERO));
+		const bool warm = draw(3.f);
+		_mm_setcsr(controls);
+		if (!warm || owner.m_renderer.m_state != state || lane.streams != previous.streams + 1 ||
+			lane.continued != previous.continued || lane.barriers != previous.barriers + 2) return false;
+
+		// A missed poll must submit the offscreen quad once through the
+		// ordinary path, with no continuation from the preceding draw.
+		const auto before = lane;
+		const auto epoch = owner.m_rigidContextEpoch;
+		const bool waiting = true;
+		const bool *saved = view.waiting;
+		view.waiting = &waiting;
+		const bool submitted = draw(3.f);
+		if (owner.m_renderer.m_state != state) return false;
+		view.waiting = saved;
+		return submitted && owner.m_rigidContextEpoch == epoch + 2 &&
+			lane.pollsMissed == before.pollsMissed + 1 && lane.draws == before.draws &&
+			lane.continued == before.continued && lane.continuedStreams == before.continuedStreams;
+	}
+#endif
+
+	struct ParticleCounts
+	{
+		unsigned long long appended, streamed;
+		bool empty;
+	};
+
+	static ParticleCounts Particles(const NativeW3D2 &owner)
+	{
+		const auto &sorter = owner.m_nativeSortingRenderer;
+		return {sorter.ParticleAppends(), sorter.ParticleStreams(), sorter.Empty()};
+	}
+
+	static NativeW3DSortedUpload SortedScratch(const NativeW3D2 &owner)
+	{
+		return {owner.m_sortedVertexBuffer, owner.m_sortedIndexBuffer};
+	}
+
+	static RenderResult SubmitSprite(NativeW3D2 &owner, const GameSortedIndexedTrianglesUPData &data,
+		const GameRenderHandle *warmTexture = nullptr)
+	{
+#if defined(RTS_HAS_MAPPER_STREAM) && defined(RTS_RENDERER_HAS_D3D11)
+		if (warmTexture)
+		{
+			const ThreadedRenderOwnerView *next = nullptr;
+			auto &lane = owner.m_billboardLane;
+			if (owner.BindPinnedTexture(0, *warmTexture, true, &next) != RENDER_RESULT_OK ||
+				!next || lane.warmBinds != 1 || lane.warmDraws) return RENDER_RESULT_FAILED;
+			const auto epoch = owner.m_rigidContextEpoch;
+			const auto result = owner.SubmitWarmBillboard(2, 4, 44, GAME_VERTEX_XYZNDUV2, data, next);
+			return lane.warmDraws == 1 && owner.m_rigidContextEpoch == epoch + 2 ?
+				result : RENDER_RESULT_FAILED;
+		}
+		if (typedCase != TypedCase::None)
+			return owner.SubmitPinnedBillboard(2, 4, 44, GAME_VERTEX_XYZNDUV2, data);
+#endif
+		return owner.DrawGameSortedIndexedUP(2, 4, 44, GAME_VERTEX_XYZNDUV2, data, true);
+	}
+
+	static bool RejectStaleSprite(NativeW3D2 &owner, const GameSortedIndexedTrianglesUPData &data)
+	{
+		// A real ticket blocks retirement. Model a stale logical binding
+		// with the same index without modifying the ticket or resource table.
+		auto &texture = owner.m_gameTextures[0];
+		const GpuHandle saved = texture;
+		if (!saved.isValid()) return false;
+		texture = GpuHandle(saved.index(), saved.generation() == 1 ? 2 : 1);
+		const auto result = SubmitSprite(owner, data);
+		texture = saved;
+		return result == RENDER_RESULT_INVALID_ARGUMENT &&
+			GetFrameFailure(&owner.Renderer()) == RENDER_RESULT_INVALID_ARGUMENT;
+	}
+
+	static bool ReadyForPinnedCommand(NativeW3D2 *owner)
+	{
+		return owner->ReadyForPinnedCommand(true);
+	}
+
+	static bool ReadyForJoinedDraw(NativeW3D2 *owner)
+	{
+		return owner->ReadyForPinnedCommand(true, true);
+	}
+
+	static bool TryRigidWorld(NativeW3D2 &owner, const RenderMatrix4 &world)
+	{
+		return owner.TrySetPinnedRigidWorld(world);
+	}
+
+	static bool CheckPinnedRigidPrefix(NativeW3D2 &owner, const void *geometry, const void *category)
+	{
+		const auto append = [&] {
+			return owner.TryAppendPinnedRigidMesh(geometry, category, 0, 3, 1, 0, 3);
+		};
+		const unsigned int count = owner.m_rigidDrawBatch.Count();
+		if (!count || !HasRigidHint(&owner, true, geometry, category)) return false;
+		owner.EndGameRigidDrawScope();
+		if (append() || owner.TrySetPinnedRigidWorld(RenderMatrix4())) return false;
+		NativeGameRenderOwnerScope pin;
+		if (pin.Get() != &owner || !owner.TrySetPinnedRigidWorld(RenderMatrix4()) ||
+			owner.m_asyncResourceFailure || owner.m_deferredFailureSequence)
+			return false;
+		// New failures between the world and draw must defeat the second proof.
+		owner.m_asyncResourceFailure = true;
+		const bool asyncRejected = !append();
+		owner.m_asyncResourceFailure = false;
+		owner.m_deferredFailureSequence = 1;
+		const bool deferredRejected = !append();
+		owner.m_deferredFailureSequence = 0;
+		const uint64_t epoch = owner.m_rigidContextEpoch;
+		owner.m_rigidContextEpoch = ~static_cast<uint64_t>(0);
+		const bool exhausted = !append();
+		owner.m_rigidContextEpoch = epoch;
+		if (!asyncRejected || !deferredRejected || !exhausted ||
+			owner.TryAppendPinnedRigidMesh(category, category, 0, 3, 1, 0, 3) ||
+			owner.m_rigidDrawBatch.Count() != count || !append() ||
+			!HasRigidHint(&owner, false, nullptr, nullptr))
+			return false;
+		LegacyLightState changed;
+		changed.phi = 0.25f;
+		const bool split = TrackLegacyLight(LEGACY_LIGHT_COUNT - 1, changed) && !append();
+		return TrackLegacyLight(LEGACY_LIGHT_COUNT - 1, LegacyLightState()) &&
+			owner.BeginGameRigidDrawScope(geometry, category) == RENDER_RESULT_OK &&
+			!append() && split && owner.m_rigidDrawBatch.Count() == count + 1 &&
+			HasRigidHint(&owner, true, geometry, category);
+	}
+
+#if defined(RTS_RENDERER_HAS_D3D11) && (defined(_M_X64) || defined(__x86_64__))
+	// Run the real writer through the same capacity, delivery, lighting
+	// and failed-submission checks as the existing category path.
+	static GameRigidMeshScope::LaneResult CategoryDraw(GameRigidMeshScope &scope,
+		const MeshLightEnvironment *lights, const Matrix3D &world, bool &applied,
+		GameRigidMeshScope::CategoryRun &run)
+	{
+#if !defined(_M_ARM64EC)
+		if (rigidWriter) return scope.TryRunDraw(lights, world, applied, run);
+#endif
+		return scope.TryCategoryDraw(lights, world, applied, run);
+	}
+
+	static bool CheckDrawStream(NativeW3D2 &owner, const void *geometry, const void *category, bool enabled)
+	{
+		using Result = GameRigidMeshScope::LaneResult;
+		auto &batch = owner.m_rigidDrawBatch;
+		const auto &stats = batch.Diagnostics();
+		if (owner.FlushGameRigidDraws() != RENDER_RESULT_OK || batch.Count()) return false;
+		const auto hits = stats.streamedDraws, groups = stats.certifiedGroups;
+		const auto before = batch.Metrics();
+		const auto emitted = [&](unsigned int batches, unsigned int worlds) {
+			const auto &now = batch.Metrics();
+			return now.capturedDraws == before.capturedDraws + worlds &&
+				now.instancedInstances == before.instancedInstances + worlds &&
+				now.instancedBatches == before.instancedBatches + batches &&
+				now.singletonOrdinary == before.singletonOrdinary &&
+				now.unsupportedFallbacks == before.unsupportedFallbacks &&
+				now.ordinaryFallbackDraws == before.ordinaryFallbackDraws;
+		};
+		GameRigidMeshScope run;
+		GameRigidMeshScope::CategoryRun sequence{nullptr, geometry, category, 0, 3, 1, 0, 3};
+		sequence.page = rigidPage;
+		const auto initialWorlds = owner.m_laneWorlds, initialAppends = owner.m_laneAppends;
+		const auto initial = stats;
+		const bool borrow = enabled && rts::performance::IsOne(rts::performance::Option("RTS_WORLD_STREAM"));
+		bool applied = false;
+		const auto draw = [&](const Matrix3D &world, unsigned short triangles = 1) {
+			sequence.triangles = triangles;
+			return CategoryDraw(run, nullptr, world, applied, sequence);
+		};
+		const Matrix3D unit(true);
+		// Cover the highest bit in a native group. A full prefix may not
+		// consume another draw or publish any of its instances twice.
+		for (unsigned int i = 0; i < RENDER_RIGID_INSTANCE_MAX; ++i)
+			if (draw(unit) != Result::Appended || applied || batch.Count() != i + 1 ||
+				(sequence.view != nullptr) != (borrow && i != 0)) return false;
+		const auto full = hits + (enabled ? RENDER_RIGID_INSTANCE_MAX - 1U : 0U);
+		if (draw(unit) != Result::World || applied || sequence.view ||
+			batch.Metrics().capturedDraws != before.capturedDraws + RENDER_RIGID_INSTANCE_MAX ||
+			sequence.FinishPage(run) != (rigidPage ? RENDER_RIGID_INSTANCE_MAX - 2U : 0U) ||
+			sequence.FinishPage(run) || stats.streamedDraws != full ||
+			owner.m_laneWorlds != initialWorlds + RENDER_RIGID_INSTANCE_MAX + 1 ||
+			owner.m_laneAppends != initialAppends + RENDER_RIGID_INSTANCE_MAX ||
+			stats.accepted[0] != initial.accepted[0] + RENDER_RIGID_INSTANCE_MAX ||
+			stats.declarations[0] != initial.declarations[0] + RENDER_RIGID_INSTANCE_MAX ||
+			stats.accepted[1] != initial.accepted[1] || stats.declarations[1] != initial.declarations[1] ||
+			batch.Count() != RENDER_RIGID_INSTANCE_MAX ||
+			batch.Metrics().instancedBatches != before.instancedBatches ||
+			batch.Metrics().instancedInstances != before.instancedInstances ||
+			owner.FlushGameRigidDraws() != RENDER_RESULT_OK || batch.Count() ||
+			!emitted(1, RENDER_RIGID_INSTANCE_MAX) || owner.FlushGameRigidDraws() != RENDER_RESULT_OK ||
+			!emitted(1, RENDER_RIGID_INSTANCE_MAX) ||
+			stats.certifiedGroups != groups + (enabled ? 1U : 0U)) return false;
+
+		// Model a callback re-entering typed and enveloped command dispatch
+		// while this pin is still held. Reacquire even on identical bindings.
+		sequence.page = rigidPage;
+		if (draw(unit) != Result::Appended || owner.SetGameWorldMatrix(RenderMatrix4()) != RENDER_RESULT_OK ||
+			draw(unit) != Result::Appended || stats.streamedDraws != full) return false;
+		GameRenderCommand bind = {};
+		bind.type = GAME_RENDER_COMMAND_SET_INDEX_BUFFER;
+		const auto saved = owner.m_gameIndexBuffer;
+		if (owner.ExecuteGameRenderCommand(bind) != RENDER_RESULT_OK ||
+			(enabled && draw(unit) != Result::Declined) || batch.Count() != 2) return false;
+		bind.resource0.index = saved.index();
+		bind.resource0.generation = saved.generation();
+		bind.value0 = RENDER_FORMAT_R16_UINT;
+		if (owner.ExecuteGameRenderCommand(bind) != RENDER_RESULT_OK ||
+			draw(unit) != Result::Appended || stats.streamedDraws != full ||
+			draw(unit) != Result::Appended || stats.streamedDraws != full + (enabled ? 1U : 0U) ||
+			(sequence.view != nullptr) != borrow)
+			return false;
+		{
+			LegacyShadowSnapshot nested;
+			if (!nested.TryAcquire() || draw(unit) != Result::World || applied || sequence.view || batch.Count() != 4)
+				return false;
+		}
+		Matrix3D singular(true), invalid(true);
+		singular[0].X = 0.0f;
+		invalid[1].W = std::numeric_limits<float>::infinity();
+		RenderMatrix4 liveWorld;
+		if (draw(unit) != Result::Appended || draw(singular) != Result::World || applied ||
+			!GetTrackedLegacyTransform(LEGACY_TRANSFORM_WORLD, &liveWorld) || liveWorld.values[0] != 0.0f ||
+			draw(unit) != Result::Appended || draw(invalid) != Result::Declined || sequence.view ||
+			draw(unit) != Result::Appended || draw(unit, 0) != Result::World || batch.Count() != 7)
+			return false;
+		// Changing producer rounding must restore full validation at emission.
+		if (sequence.FinishPage(run)) return false;
+		const unsigned int controls = _mm_getcsr();
+		_mm_setcsr(controls ^ _MM_ROUND_DOWN);
+		const RenderResult flushed = owner.FlushGameRigidDraws();
+		_mm_setcsr(controls);
+		if (flushed != RENDER_RESULT_OK || batch.Count() || !emitted(2, RENDER_RIGID_INSTANCE_MAX + 7) ||
+			stats.streamedDraws != full + (enabled ? 1U : 0U) ||
+			stats.certifiedGroups != groups + (enabled ? 1U : 0U)) return false;
+
+		// The status bits matter independently of the rounding and exception
+		// masks. Clear a sticky bit without executing a faulting operation.
+		_mm_setcsr(controls | _MM_EXCEPT_DIV_ZERO);
+		const bool built = draw(unit) == Result::Appended && draw(unit) == Result::Appended &&
+			batch.Count() == 2 && (_mm_getcsr() & _MM_EXCEPT_DIV_ZERO);
+		_mm_setcsr(controls & ~_MM_EXCEPT_DIV_ZERO);
+		const auto cleared = owner.FlushGameRigidDraws();
+		_mm_setcsr(controls);
+		std::printf("DRAW_STREAM hits=%llu groups=%llu\n", stats.streamedDraws - hits,
+			stats.certifiedGroups - groups);
+		const bool complete = built && cleared == RENDER_RESULT_OK && !batch.Count() &&
+			emitted(3, RENDER_RIGID_INSTANCE_MAX + 9) &&
+			stats.streamedDraws == full + (enabled ? 2U : 0U) &&
+			stats.certifiedGroups == groups + (enabled ? 1U : 0U) &&
+			HasRigidHint(&owner, false, nullptr, nullptr);
+		if (!complete || !borrow) return complete;
+
+		// A pending completion must stop a warm run before either a light
+		// publication or the world. Substitute only the synchronous view.
+		GameRigidMeshScope warm;
+		GameRigidMeshScope::CategoryRun live{nullptr, geometry, category, 0, 3, 1, 0, 3};
+		live.page = rigidPage;
+		Matrix3D outside(true);
+		outside[0].W = 4.0f;
+		const auto append = [&] { return CategoryDraw(warm, nullptr, outside, applied, live); };
+		if (append() != Result::Appended || live.view || append() != Result::Appended || !live.view)
+			return false;
+		ThreadedRenderOwnerView pending = *live.view;
+		std::atomic<unsigned int> completions{1};
+		pending.completions = &completions;
+		live.view = &pending;
+		MeshLightEnvironment empty{};
+		const auto lights = owner.m_laneLights, worlds = owner.m_laneWorlds;
+		if (CategoryDraw(warm, &empty, outside, applied, live) != Result::Declined || applied || live.view ||
+			owner.m_laneLights != lights || owner.m_laneWorlds != worlds || batch.Count() != 2 ||
+			append() != Result::Appended || live.view || append() != Result::Appended || !live.view)
+			return false;
+		// Re-entry through a typed command invalidates a live borrow. It
+		// must not poll this stale view, even if bindings remain identical.
+		live.view = &pending;
+		if (owner.SetGameWorldMatrix(RenderMatrix4()) != RENDER_RESULT_OK ||
+			append() != Result::Appended || live.view || append() != Result::Appended || !live.view)
+			return false;
+		live.triangles = 0;
+		return append() == Result::World && !live.view && !live.FinishPage(warm) && batch.Count() == 6 &&
+			owner.FlushGameRigidDraws() == RENDER_RESULT_OK && !batch.Count() &&
+			emitted(4, RENDER_RIGID_INSTANCE_MAX + 15);
+	}
+
+	// CheckPackedPrefixes already warmed the light-run allocation. Retain
+	// one pin through both promotions and a fresh append after each.
+	static bool CheckMixedDrawStream(NativeW3D2 &owner, const void *geometry, const void *category,
+		bool enabled, bool lit, bool badTail)
+	{
+		using Result = GameRigidMeshScope::LaneResult;
+		auto &batch = owner.m_rigidDrawBatch;
+		if (batch.Count() || batch.Failure() != RENDER_RESULT_OK ||
+			!TrackLegacyLight(LEGACY_LIGHT_COUNT - 1, LegacyLightState())) return false;
+		const auto before = batch.Metrics();
+		const auto &stats = batch.Diagnostics();
+		const auto hits = stats.streamedDraws, groups = stats.certifiedGroups;
+		const auto starts = stats.packedStarts, promotions = stats.packedPromotions;
+		const auto continued = owner.m_laneContinuations;
+		const unsigned int count = badTail ? 6U : 5U;
+		const unsigned int promoted = lit ? 2U : 1U;
+		{
+			GameRigidMeshScope run;
+			GameRigidMeshScope::CategoryRun sequence{nullptr, geometry, category, 0, 0, 1, 0, 3};
+			sequence.page = rigidPage;
+			Matrix3D world(true);
+			const auto append = [&](const void *key, unsigned short start, float x) {
+				world[0].W = x;
+				sequence.geometry = key;
+				sequence.startIndex = start;
+				bool applied = true;
+				return CategoryDraw(run, nullptr, world, applied, sequence) == Result::Appended && !applied;
+			};
+			// The starter and light change use the degenerate range. The
+			// first promotion is off screen. Only the two streamed worlds
+			// can produce the two green triangles in the capture.
+			LegacyLightState changed;
+			changed.phi = 0.25f;
+			if (!append(geometry, 0, 0.5f) || !append(category, 3, 4.0f) || sequence.view ||
+				stats.packedPromotions != promotions + 1 || !append(category, 3, 0.0f) ||
+				stats.streamedDraws != hits + (enabled ? 1U : 0U) ||
+				(lit && !TrackLegacyLight(LEGACY_LIGHT_COUNT - 1, changed)) ||
+				!append(geometry, 0, 0.5f) || (lit && sequence.view) ||
+				stats.packedPromotions != promotions + promoted ||
+				!append(category, 3, 1.0f) ||
+				(!rigidPage && stats.streamedDraws != hits + (enabled ? 4U - promoted : 0U)))
+				return false;
+			// Valid triangle shape, but the six-index buffer ends at index 5.
+			// Capture owns the tail until native submission validates its bytes.
+			if (badTail && !append(geometry, 6, 0.5f)) return false;
+			// A light promotion ends the previous borrow. The next draw
+			// restores it. A subsequent invalid byte range is still captured.
+			const unsigned int direct = (lit ? 0U : 2U) + (badTail ? 1U : 0U);
+			if (sequence.FinishPage(run) != (rigidPage ? direct : 0U)) return false;
+			world[0].W = 4.0f;
+		}
+		if (batch.Count() != count || owner.m_laneContinuations != continued + count - 1 ||
+			stats.packedStarts != starts + 1 || stats.packedPromotions != promotions + promoted ||
+			stats.streamedDraws != hits + (enabled ? count - 1 - promoted : 0U) ||
+			!TrackLegacyLight(LEGACY_LIGHT_COUNT - 1, LegacyLightState()) ||
+			owner.SetGameWorldMatrix(RenderMatrix4()) != RENDER_RESULT_OK) return false;
+		const auto expected = badTail ? RENDER_RESULT_INVALID_ARGUMENT : RENDER_RESULT_OK;
+		const auto verify = [&] {
+			const auto &now = batch.Metrics();
+			return !batch.Count() && batch.Failure() == expected &&
+				GetFrameFailure(&owner.Renderer()) == expected &&
+				stats.certifiedGroups == groups + (enabled ? 1U : 0U) &&
+				now.capturedDraws == before.capturedDraws + count &&
+				now.instancedInstances == before.instancedInstances + (badTail ? 0U : count) &&
+				now.instancedBatches == before.instancedBatches + (badTail ? 0U : 1U) &&
+				now.singletonOrdinary == before.singletonOrdinary &&
+				now.ordinaryFallbackDraws == before.ordinaryFallbackDraws &&
+				now.unsupportedFallbacks == before.unsupportedFallbacks &&
+				now.rejectedDraws == before.rejectedDraws;
+		};
+		return owner.FlushGameRigidDraws() == expected && verify() &&
+			owner.FlushGameRigidDraws() == expected && verify();
+	}
+
+	static bool CheckRigidPage(NativeW3D2 &owner, const void *geometry, const void *category)
+	{
+		using Result = GameRigidMeshScope::LaneResult;
+		using Counter = GameRigidDrawBatch::AdmissionDiagnostics;
+		uint64_t saturated = ~static_cast<uint64_t>(0) - 2;
+		Counter::Add(saturated, 3);
+		if (saturated != ~static_cast<uint64_t>(0)) return false;
+		auto &batch = owner.m_rigidDrawBatch;
+		const auto &stats = batch.Diagnostics();
+		LegacyLogicalState before;
+		if (batch.Count() || !GetTrackedLegacyLogicalState(&before)) return false;
+		const auto lights = owner.m_laneLights, worlds = owner.m_laneWorlds;
+		const auto captured = batch.Metrics().capturedDraws;
+		const auto written = stats.streamedDraws, checked = stats.streamedWorlds;
+		MeshLightEnvironment empty{};
+		GameRigidMeshScope scope;
+		GameRigidMeshScope::CategoryRun page{nullptr, geometry, category, 0, 3, 1, 0, 3};
+		page.page = true;
+		Matrix3D world(true);
+		world[1].W = -0.0f;
+		bool applied = false;
+		for (unsigned int i = 0; i < 6; ++i)
+		{
+			world[0].W = 4.0f + i; // offscreen
+			// The fourth draw misses only the sufficient determinant bound.
+			// Ordinary validation accepts it but cannot extend the borrow.
+			world[2].Z = i == 3 ? 1.0f / 2048.0f : 1.0f;
+			if (CategoryDraw(scope, nullptr, world, applied, page) != Result::Appended ||
+				applied || batch.Count() != i + 1 ||
+				(page.view != nullptr) != (i != 0 && i != 3) ||
+				batch.Metrics().capturedDraws != captured + i + 1) return false;
+		}
+		// An uncommitted slot may contain exceptional bytes. Reject the
+		// world after the light, preserve the last live world and emit six.
+		world[0].X = std::numeric_limits<float>::infinity();
+		RenderMatrix4 live, expected;
+		expected.values[12] = 9.0f;
+		expected.values[13] = -0.0f;
+		if (CategoryDraw(scope, &empty, world, applied, page) != Result::Declined ||
+			!applied || page.view || batch.Count() != 6 ||
+			page.FinishPage(scope) != 2 || owner.m_laneLights != lights + 1 ||
+			owner.m_laneWorlds != worlds + 6 || stats.streamedDraws != written + 4 ||
+			stats.streamedWorlds != checked + 5 || !GetTrackedLegacyTransform(LEGACY_TRANSFORM_WORLD, &live) ||
+			std::memcmp(&live, &expected, sizeof(live)) || owner.FlushGameRigidDraws() != RENDER_RESULT_OK ||
+			batch.Count() || batch.Metrics().capturedDraws != captured + 6) return false;
+		TrackValidatedLegacyLightEnvironment(before.constants.globalAmbient, before.constants.lights);
+		return TrackLegacyTransform(LEGACY_TRANSFORM_WORLD, before.constants.world.values);
+	}
+
+	static bool CheckLightChain(NativeW3D2 &owner, const void *geometry, const void *category)
+	{
+		struct Source {
+			Vector3 ray{0.0f, 0.0f, 1.0f};
+			int Get_Light_Count() const { return 1; }
+			Vector3 Get_Equivalent_Ambient() const { return Vector3(0, 0, 0); }
+			Vector3 Get_Light_Direction(int) const { return ray; }
+			Vector3 Get_Light_Diffuse(int) const { return Vector3(1, 1, 1); }
+			bool isPointLight(int) const { return false; }
+			Vector3 getPointCenter(int) const { return ray; }
+			Vector3 getPointAmbient(int) const { return ray; }
+			Vector3 getPointDiffuse(int) const { return ray; }
+			float getPointIrad(int) const { return 1; }
+			float getPointOrad(int) const { return 2; }
+		} source;
+		using Result = GameRigidMeshScope::LaneResult;
+		auto &batch = owner.m_rigidDrawBatch;
+		const auto &stats = batch.Diagnostics();
+		const auto chains = stats.lightChains;
+		LegacyLogicalState before, live;
+		if (batch.Count() || !GetTrackedLegacyLogicalState(&before)) return false;
+		GameRigidMeshScope scope;
+		GameRigidMeshScope::CategoryRun run{nullptr, geometry, category, 0, 3, 1, 0, 3};
+		run.page = rigidPage;
+		Matrix3D world(true);
+		MeshLightEnvironment inputs[2];
+		bool applied = false;
+		// Different addresses with the same active bytes. The starter and
+		// first continuation have no prior category view to borrow.
+		for (unsigned i = 0; i < 4; ++i)
+		{
+			world[0].W = 4.0f + i;
+			if (CategoryDraw(scope, inputs[i & 1].Capture(&source), world, applied, run) != Result::Appended ||
+				!applied || batch.Count() != i + 1 || (run.view != nullptr) != (i != 0) ||
+				!GetTrackedLegacyLogicalState(&live) || live.constants.world.values[12] != world[0].W ||
+				!live.constants.lights[0].enabled || live.constants.lights[0].direction.z != -1.0f) return false;
+		}
+		const auto expected = chains + (lightChain ? 2U : 0U);
+		if (stats.lightChains != expected) return false;
+		// A live lease blocks reuse even on identical bytes. Only the
+		// light and world retire, and the immutable prefix stays intact.
+		{
+			LegacyShadowSnapshot lease;
+			const auto *snapshot = lease.TryAcquire();
+			world[0].W = 8.0f;
+			if (!snapshot || CategoryDraw(scope, &inputs[0], world, applied, run) != Result::World ||
+				!applied || run.view || snapshot->constants.world.values[12] != 7.0f ||
+				!GetTrackedLegacyLogicalState(&live) || live.constants.world.values[12] != 8.0f ||
+				batch.Count() != 4 || stats.lightChains != expected) return false;
+		}
+		if (run.FinishPage(scope) != (rigidPage ? 2U : 0U) ||
+			owner.FlushGameRigidDraws() != RENDER_RESULT_OK || batch.Count()) return false;
+		TrackValidatedLegacyLightEnvironment(before.constants.globalAmbient, before.constants.lights);
+		return TrackLegacyTransform(LEGACY_TRANSFORM_WORLD, before.constants.world.values);
+	}
+
+	static bool CheckPackedPrefixes(NativeW3D2 &owner, const void *geometry, const void *category,
+		bool enabled, int drawMode)
+	{
+		using Result = GameRigidMeshScope::LaneResult;
+		if (!owner.Renderer().SupportsLitRigidRanges()) return false;
+		owner.EndGameRigidDrawScope();
+		if (drawMode >= 0 && !CheckDrawStream(owner, geometry, category, drawMode == 1)) return false;
+		if (rigidPage && !CheckRigidPage(owner, geometry, category)) return false;
+		if (lightChain >= 0 && !CheckLightChain(owner, geometry, category)) return false;
+		auto &batch = owner.m_rigidDrawBatch;
+		const auto &stats = batch.Diagnostics();
+		const auto starts = stats.packedStarts;
+		const auto promotions = stats.packedPromotions;
+		const Matrix3D world(true);
+		const auto draw = [&](const void *polygon, unsigned short start, bool packed) {
+			GameRigidMeshScope scope;
+			bool applied = true;
+			const auto result = scope.TryLaneDraw(nullptr, world, applied, polygon, category, 0, start, 1, 0, 3);
+			if (applied || result != (packed ? Result::Appended : Result::World)) return false;
+			if (!packed) scope.Draw(polygon, category, 0, start, 1, 0, 3);
+			return !owner.m_gameIndexBaseVertex && HasRigidHint(&owner, false, nullptr, nullptr);
+		};
+		for (int pass = 0; pass < 2; ++pass)
+		{
+			if (owner.FlushGameRigidDraws() != RENDER_RESULT_OK || batch.Count()) return false;
+			owner.m_gameIndexBaseVertex = 1;
+			{
+				// No empty-prefix shortcut may steal an outstanding lease.
+				LegacyShadowSnapshot lease;
+				bool applied = true;
+				if (!lease.TryAcquire() || GameRigidMeshScope().TryLaneDraw(nullptr, world, applied,
+					geometry, category, 0, 3, 1, 0, 3) != Result::World || applied ||
+					batch.Count() || owner.m_gameIndexBaseVertex != 1) return false;
+			}
+			// The second range uses the other three initialized indices.
+			// Only the first lighting promotion needs a cold allocation.
+			LegacyLightState changed;
+			changed.phi = 0.125f;
+			if (!draw(geometry, 3, enabled) || batch.Count() != 1 ||
+				!draw(category, 0, enabled) || batch.Count() != 2 ||
+				!TrackLegacyLight(LEGACY_LIGHT_COUNT - 1, changed) ||
+				!draw(geometry, 3, enabled && pass != 0) || batch.Count() != 3 ||
+				!TrackLegacyLight(LEGACY_LIGHT_COUNT - 1, LegacyLightState())) return false;
+		}
+		std::printf("RIGID_PACK starts=%llu promotions=%llu\n",
+			stats.packedStarts - starts, stats.packedPromotions - promotions);
+		// Keep the second owned prefix queued for the shadow ordering and pixel checks.
+		return stats.packedStarts - starts == (enabled ? 2U : 0U) &&
+			stats.packedPromotions - promotions == (enabled ? 3U : 0U) &&
+			owner.BeginGameRigidDrawScope(geometry, category) == RENDER_RESULT_OK;
+	}
+
+	static bool CheckStreamedWorlds(NativeW3D2 &owner, const void *geometry)
+	{
+		if (!owner.m_renderer.BorrowMeshOwnerView()) return false;
+		bool refused = false;
+		std::thread worker([&] { refused = !owner.m_renderer.BorrowMeshOwnerView(); });
+		worker.join();
+		if (!refused) return false;
+
+		// A borrowed view is not a positive readiness result. Change each
+		// field separately without disturbing the real producer's queue.
+		bool waiting = false;
+		std::atomic<unsigned int> completions{0};
+		std::atomic<bool> operational{true}, rigid{true};
+		ThreadedRenderOwnerView view;
+		view.waiting = &waiting;
+		view.completions = &completions;
+		view.operational = &operational;
+		view.rigid = &rigid;
+		const auto poll = [&](bool requireRigid) { return NativeW3DRenderer::PollOwnerView(view, requireRigid); };
+		if (!poll(true)) return false;
+		waiting = true;
+		if (poll(false)) return false;
+		waiting = false;
+		completions = 1;
+		if (poll(false)) return false;
+		completions = 0;
+		operational = false;
+		if (poll(false)) return false;
+		operational = true;
+		rigid = false;
+		if (!poll(false) || poll(true)) return false;
+
+		LegacyLogicalState before, after;
+		if (!GetTrackedLegacyLogicalState(&before)) return false;
+		using Result = GameRigidMeshScope::LaneResult;
+		GameRigidMeshScope run;
+		GameRigidMeshScope::CategoryRun sequence{nullptr, geometry, geometry, 0, 3, 1, 0, 3};
+		bool applied = true;
+		const auto draw = [&](const Matrix3D &world, const MeshLightEnvironment *light = nullptr) {
+			return run.TryCategoryDraw(light, world, applied, sequence);
+		};
+		const auto &stats = owner.m_rigidDrawBatch.Diagnostics();
+		const auto hits = stats.streamedWorlds;
+		const auto count = owner.m_rigidDrawBatch.Count();
+		Matrix3D unit(true), small(true), singular(true), invalid(true);
+		small[0].W = -0.0f;
+		small[2].Z = 1.0f / 2048.0f; // Below the cheap bound, above the ordinary inverse threshold.
+		singular[0].X = 0.0f;
+		singular[1].W = 0.125f;
+		invalid[0].W = std::numeric_limits<float>::infinity();
+		RenderMatrix4 expected, live;
+		expected.values[12] = -0.0f;
+		expected.values[10] = small[2].Z;
+		if (draw(unit) != Result::Appended || applied || stats.streamedWorlds != hits ||
+			draw(small) != Result::Appended || applied || stats.streamedWorlds != hits + 1 ||
+			!GetTrackedLegacyTransform(LEGACY_TRANSFORM_WORLD, &live) ||
+			std::memcmp(&live, &expected, sizeof(live))) return false;
+		// This publishes the world but leaves the draw for normal handling.
+		if (draw(singular) != Result::World || applied || stats.streamedWorlds != hits + 1 ||
+			owner.m_rigidDrawBatch.Count() != count + 2 ||
+			!GetTrackedLegacyTransform(LEGACY_TRANSFORM_WORLD, &live) ||
+			live.values[0] != 0.0f || live.values[13] != 0.125f) return false;
+		// A nested shadow lease must block even a clean continuation.
+		// Publication still changes only the live world.
+		if (draw(unit) != Result::Appended || applied) return false;
+		{
+			LegacyShadowSnapshot lease;
+			const auto *snapshot = lease.TryAcquire();
+			if (!snapshot || draw(small) != Result::World || applied ||
+				snapshot->constants.world.values[10] != 1.0f ||
+				!GetTrackedLegacyTransform(LEGACY_TRANSFORM_WORLD, &live) ||
+				std::memcmp(&live, &expected, sizeof(live)) ||
+				owner.m_rigidDrawBatch.Count() != count + 3 || stats.streamedWorlds != hits + 1)
+				return false;
+		}
+		// Re-enter through the full gate, then reject a non-finite world
+		// after retiring the light. The previous world stays published.
+		MeshLightEnvironment empty{};
+		const auto lights = owner.m_laneLights;
+		const bool ok = draw(unit) == Result::Appended && !applied &&
+			draw(invalid, &empty) == Result::Declined && applied && owner.m_laneLights == lights + 1 &&
+			owner.m_rigidDrawBatch.Count() == count + 4 && stats.streamedWorlds == hits + 1 &&
+			GetTrackedLegacyLogicalState(&after) && !after.constants.lights[0].enabled &&
+			!std::memcmp(&before.constants.world, &after.constants.world, sizeof(RenderMatrix4));
+		TrackValidatedLegacyLightEnvironment(before.constants.globalAmbient, before.constants.lights);
+		return ok;
+	}
+#endif
+
+	static bool CheckJoinedRigidPrefix(NativeW3D2 &owner, const void *geometry, const void *category,
+		bool expectJoin, bool expectStream)
+	{
+		const auto draw = [&](const void *key) {
+			return owner.TrySubmitJoinedRigidMesh(geometry, key, 0, 3, 1, 0, 3);
+		};
+		const unsigned int count = owner.m_rigidDrawBatch.Count();
+		const uint64_t joined = owner.m_joinedRigidDraws;
+		if (!count || !HasRigidHint(&owner, true, geometry, category) ||
+			owner.m_asyncResourceFailure || owner.m_deferredFailureSequence)
+			return false;
+		owner.EndGameRigidDrawScope();
+		const bool unpinned = !draw(category);
+		NativeGameRenderOwnerScope pin;
+		bool ok = unpinned && !draw(nullptr) &&
+			!owner.TrySubmitJoinedRigidMesh(geometry, category, UINT_MAX, 3, 1, 0, 3) &&
+			!owner.TrySubmitJoinedRigidMesh(geometry, category, 0, 3, 0, 0, 3);
+		if (!owner.Renderer().IsThreaded())
+			ok = ok && !draw(category) && owner.m_joinedRigidDraws == joined &&
+				owner.m_rigidDrawBatch.Count() == count;
+		else
+		{
+			ok = ok && pin.Get() == &owner && owner.TrySetPinnedRigidWorld(RenderMatrix4());
+			owner.m_asyncResourceFailure = true;
+			const bool asyncRejected = !draw(category);
+			owner.m_asyncResourceFailure = false;
+			owner.m_deferredFailureSequence = 1;
+			const bool deferredRejected = !draw(category);
+			owner.m_deferredFailureSequence = 0;
+			ok = ok && asyncRejected && deferredRejected && owner.m_joinedRigidDraws == joined &&
+				owner.m_rigidDrawBatch.Count() == count && HasRigidHint(&owner, false, nullptr, nullptr);
+			// A new category forces the normal capture handler, then the same
+			// geometry extends it using the compact range. Both retire the hint.
+			ok = ok && draw(geometry) && owner.m_rigidDrawBatch.Count() == 1 &&
+				HasRigidHint(&owner, false, nullptr, nullptr);
+			const uint64_t appends = owner.m_pinnedRigidAppends;
+			owner.m_gameIndexBaseVertex = 1;
+			ok = ok && draw(geometry) && owner.m_gameIndexBaseVertex == 0 &&
+				owner.m_pinnedRigidAppends == appends + 1 && owner.m_rigidDrawBatch.Count() == 2 &&
+				HasRigidHint(&owner, false, nullptr, nullptr) &&
+				draw(category) && owner.m_rigidDrawBatch.Count() == 1 &&
+				owner.m_joinedRigidDraws == joined + 3;
+			// Compare the public mesh scope in separate processes with the
+			// same warm prefix. The first draw appends, then a category
+			// boundary takes the full handler with its temporary hint.
+			const uint64_t worldsBefore = owner.m_pinnedRigidWorlds;
+			const uint64_t appendsBefore = owner.m_pinnedRigidAppends;
+			const uint64_t joinedBefore = owner.m_joinedRigidDraws;
+			const Matrix3D world(true);
+#if defined(_M_X64) || defined(__x86_64__)
+			const bool lane = expectJoin && MeshLanesEnabled();
+			if (expectStream && !lane) return false;
+			const auto streamBefore = owner.m_rigidDrawBatch.Diagnostics().streamedWorlds;
+			const auto cleanBefore = owner.m_rigidDrawBatch.Diagnostics().laneWorlds;
+			const auto laneBefore = owner.m_laneWorlds;
+#endif
+			for (unsigned int i = 0; i < 3; ++i)
+			{
+#if defined(_M_X64) || defined(__x86_64__)
+				if (lane)
+				{
+					GameRigidMeshScope scope;
+					bool applied = true;
+					if (!scope.TryLane(nullptr, world, applied) || applied) return false;
+					scope.Draw(geometry, i == 1 ? geometry : category, 0, 3, 1, 0, 3);
+				}
+				else
+#endif
+				{
+					GameRigidMeshScope scope(world);
+					scope.Draw(geometry, i == 1 ? geometry : category, 0, 3, 1, 0, 3);
+				}
+				ok = ok && owner.m_rigidDrawBatch.Count() == (i ? 1U : 2U) &&
+					HasRigidHint(&owner, false, nullptr, nullptr);
+			}
+			const uint64_t worlds = owner.m_pinnedRigidWorlds - worldsBefore;
+			const uint64_t appended = owner.m_pinnedRigidAppends - appendsBefore;
+			const uint64_t consumed = owner.m_joinedRigidDraws - joinedBefore;
+#if defined(_M_X64) || defined(__x86_64__)
+			if (lane)
+			{
+				ok = ok && owner.m_laneWorlds == laneBefore + 3 &&
+					owner.m_rigidDrawBatch.Diagnostics().laneWorlds == cleanBefore + 1;
+				// The category may continue on the same pin only after a
+				// callback-free append. A boundary leaves just the draw.
+				using Result = GameRigidMeshScope::LaneResult;
+				const auto fastBefore = owner.m_laneAppends;
+				const auto reusedBefore = owner.m_laneContinuations;
+				{
+					GameRigidMeshScope run;
+					bool applied = true;
+					const auto submit = [&](const void *key) {
+						return run.TryLaneDraw(nullptr, world, applied, geometry, key, 0, 3, 1, 0, 3);
+					};
+					if (submit(category) != Result::Appended || applied ||
+						submit(category) != Result::Appended || applied ||
+						submit(geometry) != Result::World || applied ||
+						owner.m_rigidDrawBatch.Count() != 3 ||
+						owner.m_laneAppends != fastBefore + 2 ||
+						owner.m_laneContinuations != reusedBefore + 2)
+						return false;
+					run.Draw(geometry, geometry, 0, 3, 1, 0, 3);
+				}
+				ok = ok && owner.m_rigidDrawBatch.Count() == 1 &&
+					HasRigidHint(&owner, false, nullptr, nullptr);
+				const auto hits = owner.m_rigidDrawBatch.Diagnostics().streamedWorlds - streamBefore;
+				std::printf("WORLD_STREAM clean_continuations=%llu\n", hits);
+				if (hits != (expectStream ? 1U : 0U)) return false;
+#if defined(RTS_RENDERER_HAS_D3D11)
+				if (expectStream && !CheckStreamedWorlds(owner, geometry)) return false;
+#endif
+				// The owner can reject before lighting or after it. Only the
+				// latter must retire the light command on ordinary fallback.
+				LegacyLogicalState before, after;
+				if (!GetTrackedLegacyLogicalState(&before)) return false;
+				MeshLightEnvironment empty{};
+				const auto priorLights = owner.m_laneLights;
+				bool applied = true;
+				owner.m_asyncResourceFailure = true;
+				const bool declined = !owner.TrySetMeshLane(&empty, RenderMatrix4(), applied) &&
+					GameRigidMeshScope().TryLaneDraw(&empty, world, applied, geometry, category,
+						0, 3, 1, 0, 3) == Result::Declined;
+				owner.m_asyncResourceFailure = false;
+				ok = ok && declined && !applied && owner.m_laneLights == priorLights;
+				RenderMatrix4 invalid;
+				invalid.values[12] = std::numeric_limits<float>::infinity();
+				ok = ok && !owner.TrySetMeshLane(&empty, invalid, applied) && applied &&
+					owner.m_laneLights == priorLights + 1 && GetTrackedLegacyLogicalState(&after) &&
+					!after.constants.lights[0].enabled && after.constants.globalAmbient.x == 0.f &&
+					!std::memcmp(&before.constants.world, &after.constants.world, sizeof(RenderMatrix4));
+				TrackValidatedLegacyLightEnvironment(before.constants.globalAmbient, before.constants.lights);
+			}
+#endif
+			std::printf("RIGID_JOIN pinned_worlds=%llu pinned_appends=%llu joined_draws=%llu\n",
+				worlds, appended, consumed);
+			ok = ok && worlds == 3 && appended == 1 && consumed == (expectJoin ? 3U : 0U);
+		}
+		return owner.BeginGameRigidDrawScope(geometry, category) == RENDER_RESULT_OK &&
+			!draw(category) && HasRigidHint(&owner, true, geometry, category) && ok;
+	}
+
+	static bool CheckJoinedDrawRejection(NativeW3D2 &owner, const void *geometry, const void *category,
+		bool expectJoin)
+	{
+		const uint64_t rejected = owner.m_rigidDrawBatch.Metrics().rejectedDraws;
+		const uint64_t joined = owner.m_joinedRigidDraws;
+		// The retained XYZ declaration requires ordinary dispatch. Its six
+		// vertices cannot cover base 4 plus three vertices. Count capture
+		// attempts to detect accidental replay after this admitted failure.
+		{
+			const Matrix3D world(true);
+			GameRigidMeshScope scope(world);
+			scope.Draw(geometry, category, 4, 3, 1, 0, 3);
+		}
+		return owner.m_gameIndexBaseVertex == 4 && !owner.m_rigidDrawBatch.Count() &&
+			HasRigidHint(&owner, false, nullptr, nullptr) &&
+			owner.m_rigidDrawBatch.Metrics().rejectedDraws == rejected + 1 &&
+			owner.m_joinedRigidDraws == joined + (expectJoin ? 1U : 0U) &&
+			GetFrameFailure(&owner.Renderer()) == RENDER_RESULT_INVALID_ARGUMENT;
+	}
+
+	static bool CheckLiveCommandReadiness(NativeW3D2 &owner)
+	{
+		if (!owner.Resources().IsOwnerThread() || owner.m_rigidDrawBatch.Count() ||
+			owner.m_asyncResourceFailure || owner.m_deferredFailureSequence ||
+			!owner.ReadyForPinnedCommand(true))
+			return false;
+		owner.m_asyncResourceFailure = true;
+		const bool rejectedAsync = !owner.ReadyForPinnedCommand(false);
+		owner.m_asyncResourceFailure = false;
+		owner.m_deferredFailureSequence = 1;
+		const bool rejectedDeferred = !owner.ReadyForPinnedCommand(false);
+		owner.m_deferredFailureSequence = 0;
+
+		// Empty batches still have an epoch side effect. At exhaustion the
+		// virtual hint teardown must also force fresh ownership validation.
+		const uint64_t savedEpoch = owner.m_rigidContextEpoch;
+		owner.m_rigidContextEpoch = 7;
+		bool recheck = true;
+		const bool ordinary = owner.FlushRigidForCommand(recheck) == RENDER_RESULT_OK &&
+			owner.m_rigidContextEpoch == 8 && recheck == !NativeW3DOwnerQueue::InlineReadyEnabled();
+		owner.m_rigidContextEpoch = ~static_cast<uint64_t>(0);
+		recheck = true;
+		const bool exhausted = owner.FlushRigidForCommand(recheck) == RENDER_RESULT_OK && recheck;
+		owner.m_rigidContextEpoch = savedEpoch;
+		return ordinary && exhausted && rejectedAsync && rejectedDeferred &&
+			owner.ReadyForPinnedCommand(true);
+	}
+#endif
 
 	static NativeW3DSubmissionSequence DeferredFailure(NativeW3D2 *owner)
 	{
@@ -90,6 +1617,13 @@ public:
 			device->getDebugResourceStatistics(statistics);
 	}
 
+#if defined(_WIN64)
+	static bool SupportsImmutableShadows(NativeW3DRenderer &renderer)
+	{
+		return renderer.m_state && renderer.m_state->Device() &&
+			renderer.m_state->Device()->supportsImmutableShadowBatch();
+	}
+#endif
 	static bool IsThreaded(NativeW3DRenderer *renderer)
 	{
 		return renderer != 0 && renderer->m_state != 0 &&
@@ -871,6 +2405,60 @@ int TestSortedScratchRendering(NativeW3D2 *owner)
 	};
 	unsigned int queuedDraws = 0;
 	const RenderResult queuedBegin = owner->Renderer().BeginFrame();
+	if (queuedBegin == RENDER_RESULT_OK)
+	{
+		NativeSortedGeometrySink &sink = *owner;
+		const NativeSortedRun valid = {0, 0, 3, 0, 3};
+		const NativeSortedRun invalid[] = {
+			{1, 0, 3, 0, 3}, {0, 1, 2, 0, 3}, {0, 0, 0, 0, 3},
+			{0, 0, ~0U, 0, 3}, {0, 0, 3, 0, 2}, {0, 0, 3, ~0U, 3},
+			{0, 0, 3, 1, 3}, {0, 0, 3, 0, 0}
+		};
+		for (const NativeSortedRun &bad : invalid)
+		{
+			const NativeSortedRun runs[] = {valid, bad};
+			unsigned int accepted = ~0U;
+			const RenderResult rejected = sink.SubmitNativeSortedPassRuns(
+				NativeSortedPass(), NativeSortedBatch(&draw, 1, runs, 2),
+				queuedVertices, sizeof(queuedVertices), indices, sizeof(indices), &accepted);
+			result |= Check(rejected == RENDER_RESULT_INVALID_ARGUMENT && accepted == 0,
+				"native sorted run preflight rejects a malformed tail before any draw");
+		}
+		const NativeSortedRun runs[] = {valid, {0, 0, 3, 3, 3}};
+		const unsigned short sharedIndices[] = {0, 1, 2, 2, 1, 0};
+		NativeSortedDraw source(draw);
+		unsigned int accepted = 0;
+		const RenderResult shared = sink.SubmitNativeSortedPassRuns(
+			NativeSortedPass(), NativeSortedBatch(&source, 1, runs, 2),
+			queuedVertices, sizeof(queuedVertices), sharedIndices, sizeof(sharedIndices), &accepted);
+		result |= Check(shared == RENDER_RESULT_OK && accepted == 2 && source.packet.startIndex == 3,
+			"native sorted submission resolves both ranges of one source");
+
+		// A source texture mismatch is an admission failure after the two
+		// transient uploads, unlike a malformed range rejected by preflight.
+		// Advance through one whole publication and one additional draw.
+		NativeSortedDraw sources[] = {draw, draw};
+		sources[1].packet.texturePresenceMask = 1;
+		NativeSortedRun many[66];
+		unsigned short repeated[66 * 3];
+		for (unsigned int i = 0; i < 66; ++i)
+		{
+			many[i] = {i == 65 ? 1U : 0U, 0, 3, i * 3, 3};
+			for (unsigned int j = 0; j < 3; ++j) repeated[i * 3 + j] = indices[j];
+		}
+		result |= Check(sink.SubmitNativeSortedPassRuns(NativeSortedPass(),
+			NativeSortedBatch(sources, 2, many, 66), queuedVertices, sizeof(queuedVertices),
+			repeated, sizeof(repeated), &accepted) == RENDER_RESULT_INVALID_ARGUMENT &&
+			accepted == 65 && sources[0].packet.startIndex == 64 * 3 &&
+			sources[1].packet.startIndex == 65 * 3,
+			"texture rejection preserves the acknowledged prefix across publication");
+		sources[1].packet.texturePresenceMask = 0;
+		many[65].source = 0;
+		result |= Check(sink.SubmitNativeSortedPassRuns(NativeSortedPass(),
+			NativeSortedBatch(sources + 1, 1, many + 65, 1), queuedVertices, sizeof(queuedVertices),
+			repeated, sizeof(repeated), &accepted) == RENDER_RESULT_OK && accepted == 1,
+			"retry submits only the unacknowledged sorted tail");
+	}
 	const RenderResult queuedSubmit = queuedBegin == RENDER_RESULT_OK ?
 		owner->SubmitNativeSortedBatch(&draw, 1, queuedVertices,
 			sizeof(queuedVertices), indices, sizeof(indices), &queuedDraws) :
@@ -912,21 +2500,1063 @@ int TestSortedScratchRendering(NativeW3D2 *owner)
 		owner->SubmitNativeSortedBatch(&draw, 1, rightVertices,
 			sizeof(rightVertices), indices, sizeof(indices), &rightDraws) :
 		RENDER_RESULT_INVALID_ARGUMENT;
+	// Overlap two exact ranges of one compact source. The second range
+	// must win at the center while both previous transient draws survive.
+	LegacyLogicalState centerState = scratchState;
+	centerState.pipeline.depthStencil.depthFunction = RENDER_COMPARE_ALWAYS;
+	NativeSortedDraw center(centerState, draw.packet);
+	const NativeVertex overlap[] = {
+		{-0.2f, -0.4f, 0.0f, 0xffff0000U}, {0.0f, 0.4f, 0.0f, 0xffff0000U},
+		{0.2f, -0.4f, 0.0f, 0xffff0000U}, {-0.2f, -0.4f, 0.0f, 0xff0000ffU},
+		{0.0f, 0.4f, 0.0f, 0xff0000ffU}, {0.2f, -0.4f, 0.0f, 0xff0000ffU}
+	};
+	const unsigned short overlapIndices[] = {0, 1, 2, 0, 1, 2};
+	const NativeSortedRun overlapRuns[] = {{0, 0, 3, 0, 3}, {0, 3 * sizeof(NativeVertex), 3, 3, 3}};
+	unsigned int centerDraws = 0;
+	NativeSortedGeometrySink &visibleSink = *owner;
+	const RenderResult centerResult = rightResult == RENDER_RESULT_OK ?
+		visibleSink.SubmitNativeSortedPassRuns(NativeSortedPass(),
+			NativeSortedBatch(&center, 1, overlapRuns, 2), overlap, sizeof(overlap),
+			overlapIndices, sizeof(overlapIndices), &centerDraws) : RENDER_RESULT_INVALID_ARGUMENT;
 	GameRenderCommand endCommand = {};
 	endCommand.type = GAME_RENDER_COMMAND_END_RENDER;
 	endCommand.value0 = 1;
-	const RenderResult endResult = rightResult == RENDER_RESULT_OK ?
+	const RenderResult endResult = centerResult == RENDER_RESULT_OK ?
 		owner->ExecuteGameRenderCommand(endCommand) :
 		RENDER_RESULT_INVALID_ARGUMENT;
 	const bool captureSucceeded = owner->ConsumeGameBackBufferCaptureSuccess();
-	result |= Check(leftDraws == 1 && rightDraws == 1 &&
+	result |= Check(leftDraws == 1 && rightDraws == 1 && centerDraws == 2 &&
 		endResult == RENDER_RESULT_OK && captureSucceeded &&
 		HasNativeCapturePixel(16, 32, 0, 0, 255) &&
-		HasNativeCapturePixel(48, 32, 0, 255, 0),
-		"successive sorted scratch updates preserve both rendered batches");
+		HasNativeCapturePixel(48, 32, 0, 255, 0) &&
+		HasNativeCapturePixel(32, 32, 255, 0, 0),
+		"successive sorted scratch updates preserve prior draws and ordered overlap");
 	std::remove("D3D11RendererCapture.tga");
 	return result;
 }
+
+enum class SpriteCase { None, On, Off, NoTitle, NoAdmission };
+enum class MeshCase { None, Off, Mesh, Owner, Both, NoTitle, Writer, WriterNoView, WriterLane, Skin, Mapper, Tread };
+enum class SortPackCase { None, On, Off, NoTitle, Direct, Both };
+
+#if defined(_WIN64)
+bool MakeSpriteTexture(NativeW3D2 &owner, unsigned color, rts::render::GpuHandle &handle)
+{
+	using namespace rts::render;
+	TextureDescriptor texture;
+	texture.width = texture.height = texture.mipCount = texture.arrayCount = 1;
+	texture.dimension = RENDER_TEXTURE_2D;
+	texture.format = RENDER_FORMAT_B8G8R8A8_UNORM;
+	texture.binding = RENDER_TEXTURE_SHADER_RESOURCE;
+	texture.usage = RENDER_USAGE_IMMUTABLE;
+	TextureSubresourceData pixel;
+	pixel.data = &color;
+	pixel.rowPitch = pixel.slicePitch = sizeof(color);
+	return owner.Resources().CreateTexture(texture, &pixel, 1, &handle) == RENDER_RESULT_OK;
+}
+
+enum class BillboardCase { None, Enabled, Disabled, NoView };
+static BillboardCase billboardCase = BillboardCase::None;
+
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+bool CheckPinnedStateEdits(NativeW3D2 &owner)
+{
+	using namespace rts::render;
+	ResetTrackedLegacyState();
+	if (owner.SetGameRenderState(GAME_RENDER_STATE_ALPHA_REFERENCE, 256) != RENDER_RESULT_INVALID_ARGUMENT ||
+		HasTrackedLegacyPipelineState()) return false;
+	LegacyLogicalState state;
+	LegacyFogConstants fog;
+	fog.start = 4.f;
+	fog.end = 80.f;
+	TrackLegacyFog(fog);
+	if (owner.SetGameRenderState(GAME_RENDER_STATE_FOG_ENABLE, 1) != RENDER_RESULT_OK ||
+		!GetTrackedLegacyLogicalState(&state) || !state.constants.fog.enabled ||
+		state.constants.fog.start != 0.f || state.constants.fog.end != 1.f) return false;
+	ResetTrackedLegacyState();
+	if (owner.SetGameRenderState(GAME_RENDER_STATE_TEXTURE_FACTOR, 0xaabbccddU) != RENDER_RESULT_OK ||
+		!GetTrackedLegacyLogicalState(&state) || state.pipeline.textureFactor != 0xaabbccddU)
+		return false;
+	LegacyBillboardPipeline proof;
+	const auto &material = state.constants.material;
+	if (!proof.Capture() || !proof.Current(material) ||
+		owner.SetGameRenderState(GAME_RENDER_STATE_CULL_MODE, ~0U) != RENDER_RESULT_INVALID_ARGUMENT ||
+		owner.SetGameRenderState(GAME_RENDER_STATE_SHADE_MODE, GAME_RENDER_SHADE_FLAT) != RENDER_RESULT_UNSUPPORTED ||
+		!proof.Current(material)) return false;
+	// Successful setters invalidate earlier snapshots even with no field
+	// change. An invalid command must never invalidate the same proof.
+	if (owner.SetGameRenderState(GAME_RENDER_STATE_SHADE_MODE, GAME_RENDER_SHADE_GOURAUD) != RENDER_RESULT_OK ||
+		proof.Current(material) || !proof.Capture() ||
+		owner.SetGameRenderState(GAME_RENDER_STATE_TEXTURE_FACTOR, 0xaabbccddU) != RENDER_RESULT_OK ||
+		proof.Current(material)) return false;
+	TrackLegacyFog(fog);
+	return owner.SetGameRenderState(GAME_RENDER_STATE_CULL_MODE, GAME_RENDER_CULL_CLOCKWISE) == RENDER_RESULT_OK &&
+		owner.SetGameRenderState(GAME_RENDER_STATE_STENCIL_READ_MASK, 0x80808080U) == RENDER_RESULT_OK &&
+		owner.SetGameRenderState(GAME_RENDER_STATE_FOG_ENABLE, 1) == RENDER_RESULT_OK &&
+		owner.SetGameRenderState(GAME_RENDER_STATE_AMBIENT_COLOR, 0x00ff00U) == RENDER_RESULT_OK &&
+		GetTrackedLegacyLogicalState(&state) &&
+		state.pipeline.textureFactor == 0xaabbccddU && state.pipeline.rasterizer.frontCounterClockwise &&
+		state.pipeline.rasterizer.cullMode == RENDER_CULL_BACK && state.pipeline.depthStencil.stencilReadMask == 0x80U &&
+		state.pipeline.fogMode == RENDER_FOG_LINEAR && state.constants.fog.enabled &&
+		state.constants.fog.start == 4.f && state.constants.fog.end == 80.f &&
+		state.constants.globalAmbient.x == 0.f && state.constants.globalAmbient.y == 1.f &&
+		state.constants.globalAmbient.z == 0.f && state.constants.globalAmbient.w == 1.f;
+}
+
+int TestMeshLease(HWND window, MeshCase mode)
+{
+	using namespace rts::render;
+	using Access = NativeW3DRecoveryTestAccess;
+	const unsigned writer = mode == MeshCase::Writer || mode == MeshCase::WriterLane ||
+		mode == MeshCase::Skin || mode == MeshCase::Mapper || mode == MeshCase::Tread;
+	const unsigned probe = writer || mode == MeshCase::WriterNoView;
+	const unsigned stream = mode == MeshCase::Mesh || mode == MeshCase::Both || probe;
+	const bool fastOwner = mode == MeshCase::Owner || mode == MeshCase::Both || probe;
+	{
+		struct CustomOwner final : NativeW3D2
+		{
+			mutable unsigned initialized = 0, operational = 0;
+			bool IsInitialized() const override { ++initialized; return false; }
+			bool IsOperational() const override { ++operational; return true; }
+#if defined(RTS_RENDERER_HAS_D3D11)
+			unsigned binds = 0, reads = 0;
+			RenderResult BindGameTexture(unsigned, GameRenderHandle) override
+			{
+				++binds;
+				RenderMatrix4 view;
+				return ReadPinnedBillboardView(view);
+			}
+			RenderResult ReadGameTransform(unsigned slot, RenderMatrix4 &) override
+			{
+				++reads;
+				return slot == GAME_TRANSFORM_VIEW ? RENDER_RESULT_FAILED : RENDER_RESULT_INVALID_ARGUMENT;
+			}
+#endif
+		} custom;
+		if (!custom.IsReadyForRendering() || custom.NativeW3D2::IsOperational() ||
+			custom.operational != 1 || custom.initialized != 1)
+			return Check(false, "custom owner readiness retains both virtual dispatch boundaries");
+#if defined(RTS_RENDERER_HAS_D3D11)
+		if (typedCase != TypedCase::None)
+		{
+			GameRenderCommand command = {};
+			command.type = GAME_RENDER_COMMAND_SET_TEXTURE_STAGE_STATE;
+			RenderResult result = RENDER_RESULT_OK;
+			if (NativeW3D2::TrySubmitPinnedState(&custom, command, result) ||
+				custom.BindPinnedTexture(0, {}) != RENDER_RESULT_FAILED || custom.binds != 1 ||
+				custom.reads != 1 || custom.operational != 3)
+				return Check(false, "virtual texture bind can reenter a checked view read and return its failure");
+		}
+#endif
+	}
+	NativeW3D2 owner;
+	NativeW3DRendererDescriptor descriptor;
+	descriptor.width = descriptor.height = 64;
+	descriptor.enableVsync = false;
+	descriptor.allowSoftwareFallback = true;
+	const auto initialized = owner.Initialize(window, descriptor);
+	if (initialized == RENDER_RESULT_UNSUPPORTED) return 77;
+	auto &renderer = owner.Renderer();
+	if (initialized != RENDER_RESULT_OK || !renderer.IsThreaded() || !renderer.SupportsRigidInstancing())
+		return Check(false, "mesh lease fixture requires a threaded owner with rigid rendering");
+	Access::MeasureMesh(owner);
+	if (owner.SetGameRenderState(GAME_RENDER_STATE_TEXTURE_FACTOR, 0xaabbccddU) != RENDER_RESULT_OK ||
+		Access::StateEdits(owner))
+		return Check(false, "unpinned state edit uses the ordinary publication path");
+	struct Vertex { float x, y, z, nx, ny, nz, u, v; };
+	const Vertex vertices[] = {
+		{-.22f, -.8f, .5f, 0, 0, 1, 0, 0},
+		{    0,  .8f, .5f, 0, 0, 1, 0, 0},
+		{ .22f, -.8f, .5f, 0, 0, 1, 0, 0}
+	};
+	const unsigned short indices[] = {0, 1, 2};
+	GpuHandle vb, ib, white, yellow;
+	BufferDescriptor buffer;
+	buffer.binding = RENDER_BUFFER_VERTEX;
+	buffer.usage = RENDER_USAGE_DEFAULT;
+	buffer.byteCount = sizeof(vertices);
+	buffer.stride = sizeof(Vertex);
+	if (owner.Resources().CreateBuffer(buffer, vertices, sizeof(vertices), &vb) != RENDER_RESULT_OK)
+		return Check(false, "create rigid mesh vertices");
+	buffer.binding = RENDER_BUFFER_INDEX;
+	buffer.byteCount = sizeof(indices);
+	buffer.stride = sizeof(unsigned short);
+	if (owner.Resources().CreateBuffer(buffer, indices, sizeof(indices), &ib) != RENDER_RESULT_OK ||
+		!MakeSpriteTexture(owner, 0xffffffffU, white) || !MakeSpriteTexture(owner, 0xffffff00U, yellow))
+		return Check(false, "create mesh indices and textures");
+	NativeGameRenderOwnerScope pin;
+	if (pin.Get() != &owner) return Check(false, "pin the concrete mesh owner");
+#if defined(RTS_RENDERER_HAS_D3D11)
+	if (!Access::CheckPinnedReadiness(owner, vb, white))
+		return Check(false, "pinned readiness observes live target, resources and backend recovery");
+#endif
+	const auto position = [&](float x) {
+		RenderMatrix4 world;
+		world.values[12] = x;
+		return owner.SetGameWorldMatrix(world) == RENDER_RESULT_OK;
+	};
+	const auto texture = [&](GpuHandle handle) {
+		const GameRenderHandle binding = {handle.index(), handle.generation()};
+		return owner.BindGameTexture(0, binding) == RENDER_RESULT_OK;
+	};
+	const auto prefix = [&](unsigned base) {
+		ResetTrackedLegacyState();
+		LegacyPipelineState pipeline;
+		pipeline.rasterizer.cullMode = RENDER_CULL_NONE;
+		pipeline.depthStencil.depthEnable = pipeline.depthStencil.depthWrite = false;
+		auto &stage = pipeline.textureStages[0];
+		stage.colorOperation = stage.alphaOperation = RENDER_TEXTURE_OP_SELECT_ARGUMENT_1;
+		stage.colorArgument1 = stage.alphaArgument1 = RENDER_TEXTURE_ARG_TEXTURE_FACTOR;
+		pipeline.textureFactor = 0xffff0000U;
+		TrackLegacyPipelineState(pipeline);
+		GameRenderCommand vertex = {}, index = {};
+		vertex.type = GAME_RENDER_COMMAND_SET_VERTEX_BUFFER;
+		vertex.resource0 = {vb.index(), vb.generation()};
+		vertex.value0 = GAME_VERTEX_XYZNUV1;
+		vertex.value1 = sizeof(Vertex);
+		index.type = GAME_RENDER_COMMAND_SET_INDEX_BUFFER;
+		index.resource0 = {ib.index(), ib.generation()};
+		index.value0 = RENDER_FORMAT_R16_UINT;
+		if (renderer.BeginFrame() != RENDER_RESULT_OK ||
+			renderer.SetViewport(RenderViewport(0, 0, 64, 64, 0, 1)) != RENDER_RESULT_OK ||
+			renderer.ClearExternal(RENDER_CLEAR_COLOR | RENDER_CLEAR_DEPTH, RenderFloat4(), 1, 0) != RENDER_RESULT_OK ||
+			owner.ExecuteGameRenderCommand(vertex) != RENDER_RESULT_OK ||
+			owner.ExecuteGameRenderCommand(index) != RENDER_RESULT_OK)
+			return false;
+		if (probe)
+		{
+			// Force distinct full records on the ordinary path to grow the
+			// producer arena before testing a resident, non-splitting write.
+			if (!position(-4.f)) return false;
+			GameRenderCommand warm = {};
+			warm.type = GAME_RENDER_COMMAND_DRAW_TRIANGLES;
+			warm.value1 = 1;
+			warm.value3 = 3;
+			for (unsigned i = 1; i <= 5; ++i)
+			{
+				pipeline.textureFactor = 0xffff0000U | i;
+				TrackLegacyPipelineState(pipeline);
+				if (owner.ExecuteGameRenderCommand(warm) != RENDER_RESULT_OK) return false;
+			}
+			pipeline.textureFactor = 0xffff0000U;
+			TrackLegacyPipelineState(pipeline);
+		}
+		if (!position(-.75f) || owner.BeginGameRigidDrawScope(vertices, indices) != RENDER_RESULT_OK)
+			return false;
+		const auto result = owner.SubmitGameMesh(base, 0, 1, 0, 3);
+		owner.EndGameRigidDrawScope();
+		return result == RENDER_RESULT_OK && Access::PendingRigidDraws(&owner) == 1;
+	};
+	std::vector<unsigned char> reference, pixels(64 * 64 * 4);
+	for (unsigned typed = 0; typed < 2; ++typed)
+	{
+		// The generic command decoder is independent of the typed mesh lease.
+		const auto draw = [&] {
+			if (typed) return owner.SubmitGameMesh(0, 0, 1, 0, 3);
+			GameRenderCommand mesh = {};
+			mesh.type = GAME_RENDER_COMMAND_DRAW_MESH_TRIANGLES;
+			mesh.value1 = 1;
+			mesh.value3 = 3;
+			return owner.ExecuteGameRenderCommand(mesh);
+		};
+		if (!prefix(0)) return Check(false, "retain a red prefix after the rigid hint ends");
+		LegacyPipelineState lit;
+		lit.rasterizer.cullMode = RENDER_CULL_NONE;
+		lit.depthStencil.depthEnable = lit.depthStencil.depthWrite = false;
+		TrackLegacyPipelineState(lit);
+		LegacyVertexMaterialState material;
+		material.lightingEnable = true;
+		GameRenderCommand set = {};
+		set.type = GAME_RENDER_COMMAND_SET_MATERIAL;
+		set.input = &material;
+		set.inputBytes = sizeof(material);
+		GameRenderCommand stage = {};
+		stage.type = GAME_RENDER_COMMAND_SET_TEXTURE_STAGE_STATE;
+		stage.value1 = GAME_TEXTURE_STAGE_COORDINATE_INDEX;
+		if (owner.ExecuteGameRenderCommand(set) != RENDER_RESULT_OK ||
+			owner.ExecuteGameRenderCommand(stage) != RENDER_RESULT_OK)
+			return Check(false, "prepare a pinned material and texture coordinate");
+		stage.value1 = GAME_TEXTURE_STAGE_TRANSFORM_FLAGS;
+		stage.value2 = 2;
+		LegacyLightState lights[LEGACY_LIGHT_COUNT];
+		if (owner.ExecuteGameRenderCommand(stage) != RENDER_RESULT_OK ||
+			!Access::OwnerCounts(owner, fastOwner, typed + 1) ||
+			owner.SetGameLightEnvironmentSnapshot(RenderFloat4(0, 1, 0, 1), lights) != RENDER_RESULT_OK ||
+			!texture(yellow) || !position(-.25f) || Access::PendingRigidDraws(&owner) != 1 ||
+			draw() != RENDER_RESULT_OK || Access::PendingRigidDraws(&owner) ||
+			!Access::WriterCounts(owner, 0, typed * probe, 0) ||
+			!Access::MeshCounts(owner, typed * stream, 0, 0))
+			return Check(false, "ordinary mesh emits the pending prefix before the first leased state");
+		auto &last = lights[LEGACY_LIGHT_COUNT - 1];
+		last.enabled = true;
+		last.ambient = RenderFloat4(0, 0, 1, 1);
+		if (owner.SetGameLightEnvironmentSnapshot(RenderFloat4(), lights) != RENDER_RESULT_OK ||
+			!texture(white) || !position(.25f) || draw() != RENDER_RESULT_OK ||
+			!Access::MeshCounts(owner, typed * stream, typed * stream, 0))
+			return Check(false, "partial mesh state refreshes world, last light and texture");
+		{
+			LegacyMeshSnapshot outer;
+			const auto *saved = outer.TryAcquire();
+			last.enabled = false;
+			if (!saved || owner.SetGameLightEnvironmentSnapshot(RenderFloat4(1, 1, 1, 1), lights) != RENDER_RESULT_OK ||
+				!texture(yellow) || !position(.75f) || draw() != RENDER_RESULT_OK ||
+				!Access::WriterCounts(owner, typed * writer, typed * (2 * probe - writer), 0) ||
+				!Access::MeshCounts(owner, typed * stream, typed * stream, typed * stream) ||
+				saved->constants.world.values[12] != .25f || !saved->constants.lights[LEGACY_LIGHT_COUNT - 1].enabled)
+				return Check(false, "nested mesh uses live state without overwriting the outer lease");
+		}
+		const GameRenderHandle none = {};
+		RenderFormat format = RENDER_FORMAT_UNKNOWN;
+		if (owner.BindGameTexture(0, none) != RENDER_RESULT_OK ||
+			renderer.EndFrame(false) != RENDER_RESULT_OK || renderer.FinalizeEndedFrame(false) != RENDER_RESULT_OK ||
+			renderer.DrainThreaded() != RENDER_RESULT_OK ||
+			renderer.CaptureBackBuffer(pixels.data(), pixels.size(), 64 * 4, &format) != RENDER_RESULT_OK ||
+			Access::ServiceCompletions(&owner) != RENDER_RESULT_OK)
+			return Check(false, "drain mesh submissions and read the real backbuffer");
+		const auto rgb = [&](unsigned x, unsigned r, unsigned g, unsigned b) {
+			const auto *p = &pixels[(32 * 64 + x) * 4];
+			const bool bgra = format == RENDER_FORMAT_B8G8R8A8_UNORM;
+			return (bgra || format == RENDER_FORMAT_R8G8B8A8_UNORM) &&
+				p[bgra ? 2 : 0] == r && p[1] == g && p[bgra ? 0 : 2] == b;
+		};
+		if (!rgb(8, 255, 0, 0) || !rgb(24, 0, 255, 0) || !rgb(40, 0, 0, 255) ||
+			!rgb(56, 255, 255, 0) || (typed && reference != pixels))
+			return Check(false, "typed and generic mesh frames agree on all four independent colors and every pixel");
+		reference = pixels;
+	}
+
+	// Prefix capture accepts a structurally valid mesh. Only the physical
+	// submission discovers that its base is past the end of the vertex buffer.
+	if (!prefix(3) || owner.SubmitGameMesh(0, 0, 1, 0, 3) != RENDER_RESULT_INVALID_ARGUMENT ||
+		!Access::MeshFailureLatched(owner) || owner.FlushGameRigidDraws() != RENDER_RESULT_INVALID_ARGUMENT ||
+		!Access::WriterCounts(owner, writer, 3 * probe - writer, 0) ||
+		!Access::MeshCounts(owner, 2 * stream, stream, stream))
+		return Check(false, "failed prefix is consumed once and blocks an otherwise valid mesh");
+	GameRenderCommand end = {};
+	end.type = GAME_RENDER_COMMAND_END_RENDER;
+	const auto sequence = renderer.CurrentThreadedFrameSequence();
+	if (!sequence || owner.ExecuteGameRenderCommand(end) != RENDER_RESULT_INVALID_ARGUMENT || renderer.IsFrameOpen() ||
+		renderer.LastThreadedSubmissionSequence() != sequence || renderer.DrainThreaded() != RENDER_RESULT_INVALID_ARGUMENT ||
+		owner.BeginGameDisplayIteration() != RENDER_RESULT_INVALID_ARGUMENT ||
+		owner.BeginGameDisplayIteration() != RENDER_RESULT_OK ||
+		owner.FlushGameRigidDraws() != RENDER_RESULT_OK)
+		return Check(false, "failed mesh frame closes and clears its consumed rigid latch");
+	if (probe)
+	{
+		if (!prefix(0) || owner.FlushGameRigidDraws() != RENDER_RESULT_OK || !texture(white) ||
+			!Access::RejectStaleMesh(owner, mode == MeshCase::Skin) ||
+			!Access::WriterCounts(owner, writer, 4 - 2 * writer, writer))
+			return Check(false, "stale texture generation fails once before mesh packet publication");
+		const auto rejected = renderer.CurrentThreadedFrameSequence();
+		ThreadedRenderFrameCompletion completion;
+		const GameRenderHandle none = {};
+		if (owner.BindGameTexture(0, none) != RENDER_RESULT_OK || !rejected ||
+			owner.ExecuteGameRenderCommand(end) != RENDER_RESULT_INVALID_ARGUMENT || renderer.IsFrameOpen() ||
+			renderer.LastThreadedSubmissionSequence() != rejected || renderer.DrainThreaded() != RENDER_RESULT_OK ||
+			Access::PollCompletions(&owner, rejected, &completion) != RENDER_RESULT_OK ||
+			completion.sequence != rejected || completion.presented || !completion.operational ||
+			completion.result != RENDER_RESULT_OK || completion.resourceFailure ||
+			completion.displayRejection != RENDER_RESULT_INVALID_ARGUMENT ||
+			owner.BeginGameDisplayIteration() != RENDER_RESULT_OK)
+			return Check(false, "retire the rejected mesh frame once without a present or resource failure");
+	}
+#if defined(RTS_RENDERER_HAS_D3D11)
+	if (mode == MeshCase::Mapper || mode == MeshCase::Tread)
+	{
+		TextureDescriptor desc;
+		desc.width = 2;
+		desc.height = desc.mipCount = desc.arrayCount = 1;
+		desc.dimension = RENDER_TEXTURE_2D;
+		desc.format = RENDER_FORMAT_B8G8R8A8_UNORM;
+		desc.binding = RENDER_TEXTURE_SHADER_RESOURCE;
+		desc.usage = RENDER_USAGE_IMMUTABLE;
+		const unsigned colors[] = {0xff00ff00U, 0xff0000ffU};
+		TextureSubresourceData image;
+		image.data = colors;
+		image.rowPitch = image.slicePitch = sizeof(colors);
+		GpuHandle pair;
+		const GameRenderHandle none = {};
+		RenderFormat format = RENDER_FORMAT_UNKNOWN;
+		if (owner.Resources().CreateTexture(desc, &image, 1, &pair) != RENDER_RESULT_OK ||
+			!prefix(0) || !texture(pair) ||
+			(typedCase != TypedCase::None && !Access::CheckTypedSetters(owner)) ||
+			!Access::CheckMapperStream(owner, pin, mode == MeshCase::Tread) ||
+			!Access::CheckMapWriteBoundaries(owner, pin) ||
+			owner.BindGameTexture(0, none) != RENDER_RESULT_OK ||
+			renderer.EndFrame(false) != RENDER_RESULT_OK || renderer.FinalizeEndedFrame(false) != RENDER_RESULT_OK ||
+			renderer.DrainThreaded() != RENDER_RESULT_OK ||
+			renderer.CaptureBackBuffer(pixels.data(), pixels.size(), 64 * 4, &format) != RENDER_RESULT_OK ||
+			Access::ServiceCompletions(&owner) != RENDER_RESULT_OK || !owner.Resources().Destroy(pair))
+			return Check(false, "mapper pin nesting, live admission, completion service and matrix patches");
+		const bool bgra = format == RENDER_FORMAT_B8G8R8A8_UNORM;
+		for (unsigned x : {8U, 24U, 40U})
+		{
+			const auto *p = &pixels[(32 * 64 + x) * 4];
+			if ((!bgra && format != RENDER_FORMAT_R8G8B8A8_UNORM) ||
+				p[bgra ? 2 : 0] != (x == 8 ? 255 : 0) || p[1] != (x == 24 ? 255 : 0) ||
+				p[bgra ? 0 : 2] != (x == 40 ? 255 : 0))
+				return Check(false, "retain red prefix and select green then blue from one transformed texture");
+		}
+		if (!prefix(0) || (typedCase == TypedCase::None ? owner.FlushGameRigidDraws() != RENDER_RESULT_OK :
+			!Access::CheckTypedFlushAndFailure(owner)) ||
+			!Access::RejectBadMapper(owner, pin))
+			return Check(false, "invalid mapper commands are consumed and latch their original failure");
+		const auto rejected = renderer.CurrentThreadedFrameSequence();
+		ThreadedRenderFrameCompletion completion;
+		if (!rejected || owner.ExecuteGameRenderCommand(end) != RENDER_RESULT_INVALID_ARGUMENT ||
+			renderer.IsFrameOpen() || renderer.DrainThreaded() != RENDER_RESULT_OK ||
+			Access::PollCompletions(&owner, rejected, &completion) != RENDER_RESULT_OK ||
+			completion.sequence != rejected || completion.presented || !completion.operational ||
+			completion.result != RENDER_RESULT_OK || completion.resourceFailure ||
+			completion.displayRejection != RENDER_RESULT_INVALID_ARGUMENT ||
+			owner.BeginGameDisplayIteration() != RENDER_RESULT_OK)
+			return Check(false, "retire rejected mapper commands once without a present or resource failure");
+	}
+	if (mode == MeshCase::Skin)
+	{
+		RenderFormat format = RENDER_FORMAT_UNKNOWN;
+		if (!prefix(0) || !Access::CheckSkinSubmit(owner) ||
+			renderer.EndFrame(false) != RENDER_RESULT_OK || renderer.FinalizeEndedFrame(false) != RENDER_RESULT_OK ||
+			renderer.DrainThreaded() != RENDER_RESULT_OK ||
+			renderer.CaptureBackBuffer(pixels.data(), pixels.size(), 64 * 4, &format) != RENDER_RESULT_OK ||
+			Access::ServiceCompletions(&owner) != RENDER_RESULT_OK)
+			return Check(false, "skin writer observes each barrier, live binding, world and nested lease after recovery");
+		const bool bgra = format == RENDER_FORMAT_B8G8R8A8_UNORM;
+		for (unsigned x : {8U, 32U})
+		{
+			const auto *p = &pixels[(32 * 64 + x) * 4];
+			if ((!bgra && format != RENDER_FORMAT_R8G8B8A8_UNORM) ||
+				p[bgra ? 2 : 0] != 255 || p[1] || p[bgra ? 0 : 2])
+				return Check(false, "draw the rigid prefix and identity skins at their independent positions");
+		}
+	}
+#endif
+	if (mode == MeshCase::WriterLane)
+	{
+		// Reuse the same owner after both failures. The three ordinary
+		// meshes must stay in the writer with independent world matrices.
+		ThreadedRenderMetrics before, after;
+		if (!renderer.GetThreadedMetrics(&before) || !prefix(0) || owner.FlushGameRigidDraws() != RENDER_RESULT_OK)
+			return Check(false, "warm the packet after a rejected frame");
+		for (float x : {-.25f, .25f, .75f})
+			if (!position(x) || owner.SubmitGameMesh(0, 0, 1, 0, 3) != RENDER_RESULT_OK)
+				return Check(false, "submit consecutive meshes through the pinned writer");
+		RenderFormat format = RENDER_FORMAT_UNKNOWN;
+		if (!Access::WriterCounts(owner, 4, 2, 1) || renderer.EndFrame(false) != RENDER_RESULT_OK ||
+			renderer.FinalizeEndedFrame(false) != RENDER_RESULT_OK || renderer.DrainThreaded() != RENDER_RESULT_OK ||
+			renderer.CaptureBackBuffer(pixels.data(), pixels.size(), 64 * 4, &format) != RENDER_RESULT_OK ||
+			Access::ServiceCompletions(&owner) != RENDER_RESULT_OK || !renderer.GetThreadedMetrics(&after) ||
+			after.packetLaneWrites < before.packetLaneWrites + 2 || after.packetLaneProbes < before.packetLaneProbes + 2)
+			return Check(false, "two or more resident writes and leased comparisons survive recovery");
+		const bool bgra = format == RENDER_FORMAT_B8G8R8A8_UNORM;
+		for (unsigned x : {8U, 24U, 40U, 56U})
+		{
+			const auto *p = &pixels[(32 * 64 + x) * 4];
+			if ((!bgra && format != RENDER_FORMAT_R8G8B8A8_UNORM) ||
+				p[bgra ? 2 : 0] != 255 || p[1] || p[bgra ? 0 : 2])
+				return Check(false, "rigid prefix and all three resident mesh positions must be red");
+		}
+	}
+	const auto beforeEdits = Access::StateEdits(owner);
+	const bool edited = CheckPinnedStateEdits(owner) &&
+		Access::StateEdits(owner) == beforeEdits + (fastOwner ? 8U : 0U);
+	ResetTrackedLegacyState();
+	return Check(edited, "pinned pipeline edits publish exactly on success and preserve unrelated fields") |
+		Check(owner.Resources().Destroy(white) && owner.Resources().Destroy(yellow) &&
+			owner.Resources().Destroy(vb) && owner.Resources().Destroy(ib), "release mesh lease resources");
+}
+#endif
+
+int TestTypedParticlePixels(NativeW3D2 &owner, SpriteCase mode)
+{
+	using namespace rts::render;
+	using Access = NativeW3DRecoveryTestAccess;
+	struct Vertex { float x, y, z, nx, ny, nz; unsigned color; float uv[4]; };
+	static_assert(sizeof(Vertex) == 44);
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && defined(RTS_RENDERER_HAS_D3D11)
+	const bool probeLane = billboardCase != BillboardCase::None;
+	const bool activeLane = billboardCase == BillboardCase::Enabled;
+	if (typedCase != TypedCase::None) Access::MeasureMesh(owner);
+	if (probeLane && !Access::MeasureBillboard(owner, activeLane || billboardCase == BillboardCase::NoView))
+		return Check(false, "strict title and option gates for the billboard lane");
+#endif
+	GpuHandle red, green;
+	if (!MakeSpriteTexture(owner, 0xffff0000U, red) || !MakeSpriteTexture(owner, 0xff00ff00U, green))
+		return Check(false, "create immutable textured particle inputs");
+	const GameRenderHandle left = {red.index(), red.generation()};
+	const GameRenderHandle right = {green.index(), green.generation()};
+	const GameRenderHandle none = {};
+	ResetTrackedLegacyState();
+	LegacyPipelineState pipeline;
+	pipeline.rasterizer.cullMode = RENDER_CULL_NONE;
+	pipeline.depthStencil.depthEnable = pipeline.depthStencil.depthWrite = false;
+	auto &stage = pipeline.textureStages[0];
+	stage.colorOperation = stage.alphaOperation = RENDER_TEXTURE_OP_SELECT_ARGUMENT_1;
+	stage.colorArgument1 = stage.alphaArgument1 = RENDER_TEXTURE_ARG_TEXTURE;
+	TrackLegacyPipelineState(pipeline);
+	auto &renderer = owner.Renderer();
+	const auto begin = [&] {
+		return renderer.BeginFrame() == RENDER_RESULT_OK &&
+			owner.SetGameViewport(RenderViewport(0, 0, 64, 64, 0, 1)) == RENDER_RESULT_OK &&
+			renderer.ClearExternal(RENDER_CLEAR_COLOR | RENDER_CLEAR_DEPTH, RenderFloat4(), 1, 0) == RENDER_RESULT_OK;
+	};
+	const auto bind = [&](GameRenderHandle handle) {
+#if defined(RTS_HAS_MAPPER_STREAM) && defined(RTS_RENDERER_HAS_D3D11)
+		if (typedCase != TypedCase::None) return owner.BindPinnedTexture(0, handle, fusionCase >= 0);
+#endif
+		return owner.BindGameTexture(0, handle);
+	};
+	const auto draw = [&](float x, bool stale = false, const RenderMatrix4 *camera = nullptr,
+		const GameRenderHandle *warmTexture = nullptr) {
+		Vertex quad[] = {
+			{x - .25f, -.5f, .5f, 0, 0, 1, 0xffffffffU, {}},
+			{x - .25f,  .5f, .5f, 0, 0, 1, 0xffffffffU, {}},
+			{x + .25f,  .5f, .5f, 0, 0, 1, 0xffffffffU, {}},
+			{x + .25f, -.5f, .5f, 0, 0, 1, 0xffffffffU, {}}
+		};
+		unsigned short indices[] = {0, 1, 2, 2, 3, 0};
+		const GameSortedIndexedTrianglesUPData data = {
+			quad, sizeof(quad), indices, sizeof(indices), camera ? *camera : RenderMatrix4()};
+		const bool passed = stale ? Access::RejectStaleSprite(owner, data) :
+			Access::SubmitSprite(owner, data, warmTexture) == RENDER_RESULT_OK;
+		std::memset(quad, 0, sizeof(quad));
+		std::memset(indices, 0, sizeof(indices));
+		return passed;
+	};
+
+	// Grow the real queue and geometry pages without an owner pin. A warm
+	// ordinary append here is essential to distinguish it from streaming.
+	if (!begin() || bind(left) != RENDER_RESULT_OK)
+		return Check(false, "begin typed sprite frame with a live texture");
+	for (unsigned int i = 0; i < 16; ++i)
+		if (!draw(3.f)) return Check(false, "warm the ordinary particle queue");
+	const auto warm = Access::Particles(owner);
+	const bool admitted = mode != SpriteCase::NoAdmission;
+	const bool stream = mode == SpriteCase::On;
+	if (warm.streamed || (warm.appended != 0) != admitted || warm.empty ||
+		owner.FlushGameSortedTriangles() != RENDER_RESULT_OK || !Access::Particles(owner).empty)
+		return Check(false, "unpinned particles use ordinary admission and retain no pending group");
+
+	NativeGameRenderOwnerScope pin;
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && defined(RTS_RENDERER_HAS_D3D11)
+	if (fusionCase >= 0 && !Access::CheckEffectFusion(owner))
+		return Check(false, "pinned shader matches live winding, state, loss and rigid barrier behavior");
+	if (probeLane && !Access::CheckBillboardReads(owner, activeLane))
+		return Check(false, "unpaid and completed view barriers, completion service and epoch exhaustion");
+#endif
+	if (pin.Get() != &owner || bind(left) != RENDER_RESULT_OK ||
+		!draw(3.f) || !draw(-.5f) || bind(right) != RENDER_RESULT_OK ||
+		!draw(3.f) || !draw(.5f))
+		return Check(false, "queue a fresh anchor and a visible same-texture quad per binding");
+	const auto visible = Access::Particles(owner);
+	std::printf("SPRITE_STREAM appended=%llu streamed=%llu\n",
+		visible.appended - warm.appended, visible.streamed);
+	if (visible.empty || visible.streamed != (stream ? 2U : 0U) ||
+		visible.appended != warm.appended + (admitted ? 2U : 0U))
+		return Check(false, "only opted-in pinned particles on the concrete owner may stream");
+	{
+		LegacyBillboardSnapshot nested;
+		if (!nested.TryAcquire(RenderMatrix4()) || !draw(3.f) ||
+			Access::Particles(owner).streamed != visible.streamed ||
+			Access::Particles(owner).appended != visible.appended)
+			return Check(false, "nested billboard lease forces ordinary capture");
+	}
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && defined(RTS_RENDERER_HAS_D3D11)
+	if (probeLane && !Access::BillboardCounts(owner, activeLane, 5))
+		return Check(false, "only two warm appends, four eligible second barriers and one nested fallback");
+	if (fusionCase >= 0 && !Access::CheckEffectBindService(owner, right))
+		return Check(false, "effect bind shares owner only after a clean poll and drops it during service");
+	if (warmCase >= 0 && !Access::CheckWarmBillboards(owner, right))
+		return Check(false, "warm views require a clean command and live shader readiness");
+#endif
+	if (bind(none) != RENDER_RESULT_OK ||
+		owner.Resources().Destroy(red) || owner.Resources().Destroy(green) ||
+		owner.FlushGameSortedTriangles() != RENDER_RESULT_OK || !Access::Particles(owner).empty)
+		return Check(false, "both unbound allocations stay pinned through sorted replay");
+	owner.RequestGameBackBufferCapture();
+	GameRenderCommand end = {};
+	end.type = GAME_RENDER_COMMAND_END_RENDER;
+	end.value0 = 1;
+	if (owner.ExecuteGameRenderCommand(end) != RENDER_RESULT_OK || !owner.ConsumeGameBackBufferCaptureSuccess() ||
+		!HasNativeCapturePixel(16, 32, 0, 0, 255) || !HasNativeCapturePixel(48, 32, 0, 255, 0) ||
+		!HasNativeCapturePixel(32, 32, 0, 0, 0) || !owner.Resources().Destroy(green))
+		return Check(false, "only the two copied, independently textured warm quads contribute pixels");
+
+	// Hit a fresh red anchor, then present an invalid generation at the
+	// same slot. Neither the stream nor ordinary retention can accept it.
+	if (!begin() || bind(left) != RENDER_RESULT_OK)
+		return Check(false, "bind a live texture before testing stale generation");
+	auto expectedStreams = visible.streamed + (stream ? 1U : 0U);
+#if defined(RTS_HAS_MAPPER_STREAM) && defined(RTS_RENDERER_HAS_D3D11)
+	if (activeLane && pointCase != PointCase::None)
+	{
+		if (!Access::CheckPointFallbacks(owner, draw))
+			return Check(false, "point continuation respects scalar validation, backend loss, traps and poll service");
+		++expectedStreams;
+	}
+	else
+#endif
+	{
+		if (!draw(3.f, false, nullptr, warmCase == 1 ? &left : nullptr))
+			return Check(false, "seed the live texture anchor with both original draw barriers");
+	}
+	if (!draw(-.5f)) return Check(false, "a fresh pinned draw can stream again after service");
+	const auto valid = Access::Particles(owner);
+	if (valid.streamed != expectedStreams || !draw(.5f, true) ||
+		Access::Particles(owner).streamed != valid.streamed || Access::Particles(owner).appended != valid.appended ||
+		Access::Particles(owner).empty || owner.Resources().Destroy(red) ||
+		bind(none) != RENDER_RESULT_OK || owner.FlushGameSortedTriangles() != RENDER_RESULT_OK ||
+		!Access::Particles(owner).empty)
+		return Check(false, "same-slot stale generation fails without consuming or releasing the valid prefix");
+	const auto sequence = renderer.CurrentThreadedFrameSequence();
+	end.value0 = 0;
+	ThreadedRenderFrameCompletion completion;
+	const int failed = Check(sequence && owner.ExecuteGameRenderCommand(end) == RENDER_RESULT_INVALID_ARGUMENT &&
+		!renderer.IsFrameOpen() && renderer.LastThreadedSubmissionSequence() == sequence &&
+		renderer.DrainThreaded() == RENDER_RESULT_OK &&
+		Access::PollCompletions(&owner, sequence, &completion) == RENDER_RESULT_OK &&
+		completion.sequence == sequence && !completion.presented && completion.operational &&
+		completion.result == RENDER_RESULT_OK && !completion.resourceFailure &&
+		completion.displayRejection == RENDER_RESULT_INVALID_ARGUMENT &&
+		owner.BeginGameDisplayIteration() == RENDER_RESULT_OK && owner.Resources().Destroy(red) &&
+		bind(left) == RENDER_RESULT_INVALID_ARGUMENT &&
+		owner.BeginGameDisplayIteration() == RENDER_RESULT_OK,
+		"failed display retires once without presenting and releases the final texture ticket");
+#if defined(RTS_HAS_MAPPER_STREAM) && defined(RTS_RENDERER_HAS_D3D11)
+	if (!failed && fusionCase == 1)
+		return Check(Access::CheckRejectedEffectBits(owner), "invalid fused bits retain only the completed cull");
+#endif
+	return failed;
+}
+
+#if defined(_M_X64) || defined(__x86_64__)
+int TestSortedGrowth(NativeW3D2 &owner, const rts::render::NativeSortedDraw &draw)
+{
+	using namespace rts::render;
+	using Access = NativeW3DRecoveryTestAccess;
+	auto &renderer = owner.Renderer();
+	auto &resources = owner.Resources();
+	const char *option = std::getenv("RTS_SORTED_GROWTH");
+	const bool enabled = option && !std::strcmp(option, "1");
+	const auto valid = [&](unsigned written, unsigned capacity) {
+		if (Access::ServiceCompletions(&owner) != RENDER_RESULT_OK) return false;
+		const auto pair = Access::SortedScratch(owner);
+		NativeW3DBufferDescription vb, ib;
+		GpuHandle handle;
+		const unsigned stride = draw.packet.vertexStride;
+		return resources.DescribeBuffer(pair.vertex, &vb) == RENDER_RESULT_OK &&
+			resources.DescribeBuffer(pair.index, &ib) == RENDER_RESULT_OK &&
+			vb.descriptor.byteCount == capacity * 4 * stride &&
+			ib.descriptor.byteCount == capacity * 6 * sizeof(unsigned short) &&
+			resources.AcquireVertexBufferRange(pair.vertex, stride, 0, 0, written * 4, &handle) == RENDER_RESULT_OK &&
+			resources.AcquireVertexBufferRange(pair.vertex, stride, 0, written * 4, 1, &handle) == RENDER_RESULT_INVALID_ARGUMENT &&
+			resources.AcquireIndexBufferRange(pair.index, RENDER_FORMAT_R16_UINT, 0, 0, written * 6, &handle) == RENDER_RESULT_OK &&
+			resources.AcquireIndexBufferRange(pair.index, RENDER_FORMAT_R16_UINT, 0, written * 6, 1, &handle) == RENDER_RESULT_INVALID_ARGUMENT;
+	};
+
+	// The pixel fixture ended with a deferred upload of 256 quads. Submit a
+	// slightly larger span, keeping the draw itself at one degenerate quad.
+	const auto warm = Access::SortedScratch(owner);
+	if (!valid(256, enabled ? 512 : 256)) return Check(false, "exact deferred sprite prefix");
+	unsigned accepted = 0;
+	const auto submit = [&](unsigned count) {
+		std::vector<unsigned char> vertices(count * 4 * draw.packet.vertexStride);
+		std::vector<unsigned short> indices(count * 6);
+		return owner.SubmitNativeSortedBatch(&draw, 1, vertices.data(), vertices.size(),
+			indices.data(), indices.size() * sizeof(unsigned short), &accepted);
+	};
+	const auto frame = [&](unsigned count, unsigned capacity) {
+		if (renderer.BeginFrame() != RENDER_RESULT_OK) return false;
+		const RenderResult result = submit(count);
+		const RenderResult end = renderer.EndFrame(false);
+		return end == RENDER_RESULT_OK && renderer.FinalizeEndedFrame(false) == RENDER_RESULT_OK &&
+			renderer.DrainThreaded() == RENDER_RESULT_OK && result == RENDER_RESULT_OK &&
+			accepted == 1 && valid(count, capacity);
+	};
+	if (!frame(257, enabled ? 512 : 257))
+		return Check(false, "sorted scratch growth publishes just the new initialized prefix");
+	const auto grown = Access::SortedScratch(owner);
+	if ((grown.vertex == warm.vertex) != enabled || (grown.index == warm.index) != enabled)
+		return Check(false, "only the reserved pair avoids both retirements");
+	if (!enabled) return 0;
+
+	if (!frame(513, 1024) || resources.IsValid(warm.vertex) || resources.IsValid(warm.index) ||
+		!frame(256, 1024))
+		return Check(false, "larger reserves retire both old handles and shorter DISCARD revokes the tail");
+	const auto current = Access::SortedScratch(owner);
+	// Grow past the second bucket. Refusal to retire the old VB must fail
+	// the frame, keep the pair and roll back the new partially filled VB.
+	RenderResourceStatistics before, after;
+	if (Access::GetResourceStatistics(&renderer, &before) != RENDER_RESULT_OK ||
+		Access::ConfigureResourceFault(&renderer, RENDER_RESOURCE_FAULT_BUFFER_DESTRUCTION,
+			1, RENDER_RESULT_FAILED) != RENDER_RESULT_OK || renderer.BeginFrame() != RENDER_RESULT_OK)
+		return Check(false, "arm sorted growth retirement refusal");
+	const RenderResult failed = submit(1025);
+	const RenderResult end = renderer.EndFrame(false);
+	const auto retained = Access::SortedScratch(owner);
+	return Check(failed == RENDER_RESULT_FAILED && !accepted && end == RENDER_RESULT_FAILED &&
+		renderer.DrainThreaded() == RENDER_RESULT_OK && retained.vertex == current.vertex &&
+		retained.index == current.index && Access::GetResourceStatistics(&renderer, &after) == RENDER_RESULT_OK &&
+		after.liveHandles == before.liveHandles && after.bufferCount == before.bufferCount,
+		"failed sorted growth rolls back the candidate without publishing it");
+}
+#endif
+
+int TestDeferredSpritePixels(NativeW3D2 &owner, SortPackCase mode)
+{
+#if defined(_M_X64) || defined(__x86_64__)
+	using namespace rts::render;
+	struct Vertex { float x, y, z, nx, ny, nz; unsigned color; float uv[4]; };
+	static_assert(sizeof(Vertex) == 44);
+	NativeDrawPacket packet;
+	packet.indexed = true;
+	packet.vertexStride = sizeof(Vertex);
+	packet.vertexFormat = RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1;
+	packet.vertexCount = 4;
+	packet.indexCount = 6;
+	if (!DecodeLegacyFvfVertexLayout(GAME_VERTEX_XYZNDUV2, sizeof(Vertex), &packet.vertexLayout))
+		return Check(false, "decode production sprite declaration");
+	const unsigned short indices[] = {0, 1, 2, 2, 3, 0};
+	const unsigned colors[] = {0x80ff0000U, 0x8000ff00U, 0x800000ffU, 0x80ffff00U};
+	const float depths[] = {.125f, .5f, .5f, .875f};
+	LegacyLogicalState state;
+	const bool textured = mode != SortPackCase::None;
+	GpuHandle textures[2], retired;
+	// Fixed function, texture-only, color writes, source alpha. Alternate
+	// the destination field below without changing any other logical bytes.
+	constexpr unsigned spriteBits = (1U << 16) | (2U << 14) | (1U << 4);
+	if (textured)
+	{
+		if (!MakeSpriteTexture(owner, 0x80000060U, retired) || !owner.Resources().Destroy(retired) ||
+			!MakeSpriteTexture(owner, 0x80600000U, textures[0]) ||
+			!MakeSpriteTexture(owner, 0x80006000U, textures[1]) ||
+			!DecodeLegacyShaderBits(spriteBits | (5U << 5), &state.pipeline))
+			return Check(false, "prepare live and retired sprite textures and the alpha shader");
+		packet.texturePresenceMask = state.texturePresenceMask = 1;
+	}
+	state.pipeline.rasterizer.cullMode = RENDER_CULL_NONE;
+	state.pipeline.depthStencil.depthEnable = false;
+	state.pipeline.depthStencil.depthWrite = false;
+	state.pipeline.blend.blendEnable = true;
+	state.pipeline.blend.sourceColor = RENDER_BLEND_SOURCE_ALPHA;
+	state.pipeline.blend.destinationColor = RENDER_BLEND_INVERSE_SOURCE_ALPHA;
+	auto &renderer = owner.Renderer();
+	std::vector<unsigned char> reference, pixels(64 * 64 * 4);
+	RenderFormat referenceFormat = RENDER_FORMAT_UNKNOWN;
+	uint64_t targets = 0, viewports = 0, warmTargets = 0, warmViewports = 0;
+	for (unsigned image = 0; image < 4; ++image)
+	{
+		// Frame zero creates the transient pair on the ordinary path.
+		// Every subsequent frame uses that pair on the render owner.
+		// Reverse depth once as a blend-order negative control.
+		if (renderer.BeginFrame() != RENDER_RESULT_OK ||
+			renderer.SetViewport(RenderViewport(0, 0, 64, 64, 0, 1)) != RENDER_RESULT_OK ||
+			renderer.ClearExternal(RENDER_CLEAR_COLOR | RENDER_CLEAR_DEPTH, RenderFloat4(), 1, 0) != RENDER_RESULT_OK)
+			return Check(false, "begin deferred sprite frame");
+		if (image == 3)
+		{
+			// The buffers are warm, but the last binding needs a 65th state.
+			// The real facade must decline without recording a redundant
+			// viewport or render target change before the normal draw.
+			using Batch = DeferredSortedSprites;
+			constexpr unsigned count = Batch::MaxStates + 1;
+			std::vector<LegacyLogicalState> states(count, state);
+			std::vector<Batch::Binding> bindings(count);
+			std::vector<triangle_order::CompactTriangle> order(count);
+			std::vector<Batch::Source> sources(count);
+			std::vector<unsigned char> vertices(4 * sizeof(Vertex));
+			std::vector<unsigned short> original(3 * count);
+			for (unsigned i = 0; i < count; ++i)
+			{
+				bindings[i] = {&states[i], packet.textures, packet.texturePresenceMask, i};
+				order[i] = {i, 0, .5f};
+				sources[i] = {static_cast<unsigned short>(3 * i), 3, 0, static_cast<unsigned short>(i)};
+				std::memcpy(&original[3 * i], indices, 3 * sizeof(unsigned short));
+			}
+			const Batch batch{packet, vertices, order, sources, original, bindings, _mm_getcsr()};
+			NativeSortedPass pass;
+			pass.captured = true;
+			pass.viewport = RenderViewport(0, 0, 32, 32, 0, 1);
+			bool accepted = true;
+			NativeSortedGeometrySink &sink = owner;
+			if (sink.TrySubmitNativeDeferredSprites(pass, batch, accepted) != RENDER_RESULT_OK || accepted)
+				return Check(false, "decline the warm over-capacity batch");
+			if (textured)
+			{
+				// Now the state fits. Only the very last texture is stale.
+				// The valid replay below must still have the warm target and
+				// viewport counts, one upload and exactly the reference pixels.
+				for (auto &binding : bindings) binding.state = &state;
+				GpuHandle stale[LEGACY_TEXTURE_STAGE_COUNT] = {};
+				stale[0] = retired;
+				bindings.back().textures = stale;
+				accepted = true;
+				if (sink.TrySubmitNativeDeferredSprites(pass, batch, accepted) != RENDER_RESULT_OK || accepted)
+					return Check(false, "decline a retired texture at the end of a warm sprite batch");
+			}
+		}
+		for (unsigned tile = 0; tile < 64; ++tile)
+		for (unsigned layer = 0; layer < 4; ++layer)
+		{
+			const float x = -.875f + .25f * (tile % 8), y = -.875f + .25f * (tile / 8);
+			const float depth = textured ? (layer * 64 + tile + 1) / 512.f : depths[layer];
+			const float z = image == 2 ? 1.f - depth : depth;
+			const unsigned color = colors[layer];
+			if (textured)
+			{
+				// Every sorted layer changes texture at each tile while
+				// retaining one state. Layer boundaries revisit A/B/A/B.
+				const bool additive = (layer & 1U) != 0;
+				packet.textures[0] = textures[(tile + layer) & 1U];
+				state.pipeline.shaderBits = spriteBits | ((additive ? 1U : 5U) << 5);
+				state.pipeline.blend.destinationAlpha = state.pipeline.blend.destinationColor =
+					additive ? RENDER_BLEND_ONE : RENDER_BLEND_INVERSE_SOURCE_ALPHA;
+			}
+			else state.constants.world.values[12] = (tile + layer) % 2 ? .015625f : -.015625f;
+			const Vertex quad[] = {
+				{x - .1f, y - .1f, z, 0, 0, 1, color, {}},
+				{x - .1f, y + .1f, z, 0, 0, 1, color, {}},
+				{x + .1f, y + .1f, z, 0, 0, 1, color, {}},
+				{x + .1f, y - .1f, z, 0, 0, 1, color, {}}
+			};
+			if (owner.QueueGameSortedTriangles(state, packet, quad, sizeof(quad),
+				indices, sizeof(indices), nullptr) != RENDER_RESULT_OK)
+				return Check(false, "capture sorted sprites");
+		}
+		if (textured && (owner.Resources().Destroy(textures[0]) || owner.Resources().Destroy(textures[1])))
+			return Check(false, "pending deferred sprites must retain both textures");
+		RenderFormat format = RENDER_FORMAT_UNKNOWN;
+		if (owner.FlushGameSortedTriangles() != RENDER_RESULT_OK ||
+			renderer.EndFrame(false) != RENDER_RESULT_OK || renderer.FinalizeEndedFrame(false) != RENDER_RESULT_OK ||
+			renderer.DrainThreaded() != RENDER_RESULT_OK ||
+			renderer.CaptureBackBuffer(pixels.data(), pixels.size(), 64 * 4, &format) != RENDER_RESULT_OK)
+			return Check(false, "drain and read back deferred sprites");
+		if (!image)
+		{
+			reference = pixels;
+			referenceFormat = format;
+		}
+		else if (format != referenceFormat || (image == 2 ? pixels == reference : pixels != reference))
+			return Check(false, "only reversing layer depths may change deferred pixels");
+		ThreadedRenderMetrics metrics;
+		if (!renderer.GetThreadedMetrics(&metrics) || metrics.deferredSpriteUploads != image ||
+			metrics.deferredSpriteTriangles != image * 512U || (image && !metrics.deferredSpriteDraws))
+			return Check(false, "deferred owner executed every warm sprite cohort");
+		if (textured)
+		{
+			// All 256 quads remain distinct draws. Each warm layer reuses
+			// its first state 63 times. Only the second visit to each blend
+			// can reuse its slot, and only with a proven MXCSR publication.
+			const unsigned packed = mode == SortPackCase::On || mode == SortPackCase::Both ? image : 0U;
+			const unsigned direct = mode == SortPackCase::Direct || mode == SortPackCase::Both ? image * 255U : 0U;
+#if defined(_MSC_VER) && defined(_M_X64)
+			const unsigned blends = 2U * packed;
+#else
+			const unsigned blends = 0;
+#endif
+			std::printf("SORT_PACK image=%u draws=%llu ordinary=%llu identical=%llu blend=%llu direct=%llu\n",
+				image, static_cast<unsigned long long>(metrics.deferredSpriteDraws),
+				static_cast<unsigned long long>(metrics.deferredSpritePackOrdinary),
+				static_cast<unsigned long long>(metrics.deferredSpritePackIdentical),
+				static_cast<unsigned long long>(metrics.deferredSpritePackBlend),
+				static_cast<unsigned long long>(metrics.deferredSpriteDirectRuns));
+			if (metrics.deferredSpriteDraws != image * 256U ||
+				metrics.deferredSpritePackOrdinary != 4U * packed - blends ||
+				metrics.deferredSpritePackIdentical != 252U * packed ||
+				metrics.deferredSpritePackBlend != blends || metrics.deferredSpriteDirectRuns != direct)
+				return Check(false, "owner sprite state calls match the exact opt-in and layer transitions");
+		}
+		if (image == 1)
+		{
+			warmTargets = metrics.spriteTargetCalls - targets;
+			warmViewports = metrics.spriteViewportCalls - viewports;
+			if (!warmTargets || !warmViewports) return Check(false, "observe ordinary replay bindings");
+		}
+		if (image == 3 && (metrics.spriteTargetCalls - targets != warmTargets ||
+			metrics.spriteViewportCalls - viewports != warmViewports))
+			return Check(false, "declined transaction did not issue any target or viewport commands");
+		targets = metrics.spriteTargetCalls;
+		viewports = metrics.spriteViewportCalls;
+	}
+	if (textured && (!owner.Resources().Destroy(textures[0]) || !owner.Resources().Destroy(textures[1])))
+		return Check(false, "both deferred textures retire after the final readback");
+	return textured ? 0 : TestSortedGrowth(owner, NativeSortedDraw(state, packet));
+#else
+	(void)owner;
+	(void)mode;
+	return 77;
+#endif
+}
+
+int TestSortedCohortParity(HWND window, bool enabled, bool deferred, SpriteCase sprites, SortPackCase sortPack)
+{
+	using namespace rts::render;
+	NativeW3D2 owner;
+	NativeW3DRendererDescriptor descriptor;
+	descriptor.width = descriptor.height = 64;
+	descriptor.enableVsync = false;
+	char hardware[2] = {};
+	const bool hardwareOnly = GetEnvironmentVariableA("RTS_TEST_HARDWARE_ONLY", hardware, sizeof(hardware)) == 1 &&
+		hardware[0] == '1';
+	descriptor.allowSoftwareFallback = !hardwareOnly;
+	const RenderResult initialized = owner.Initialize(window, descriptor);
+	if (initialized == RENDER_RESULT_UNSUPPORTED && !hardwareOnly) return 77;
+	NativeW3DRenderer &renderer = owner.Renderer();
+	if (initialized != RENDER_RESULT_OK || !renderer.IsThreaded())
+		return Check(false, "sorted cohort fixture needs the threaded native backend");
+	if (sprites != SpriteCase::None)
+	{
+		const int result = TestTypedParticlePixels(owner, sprites);
+		std::remove("D3D11RendererCapture.tga");
+		ResetTrackedLegacyState();
+		return result | Check(owner.Shutdown() == RENDER_RESULT_OK, "shut down the typed particle fixture");
+	}
+	if (deferred) return TestDeferredSpritePixels(owner, sortPack);
+
+	NativeDrawPacket packet;
+	packet.indexed = true;
+	packet.vertexStride = packet.vertexLayout.stride = sizeof(NativeVertex);
+	packet.vertexLayout.elementCount = 2;
+	packet.vertexLayout.elements[0].semantic = RENDER_VERTEX_SEMANTIC_POSITION;
+	packet.vertexLayout.elements[0].format = RENDER_VERTEX_DATA_FLOAT3;
+	packet.vertexLayout.elements[1].semantic = RENDER_VERTEX_SEMANTIC_DIFFUSE;
+	packet.vertexLayout.elements[1].format = RENDER_VERTEX_DATA_COLOR_BGRA8;
+	packet.vertexLayout.elements[1].byteOffset = 12;
+	packet.vertexCount = 4;
+	packet.indexCount = 3;
+
+	// Each 8x8 tile receives three differently colored translucent triangles.
+	// Independent vertex/index offsets and four alternating state identities
+	// make both range decoding and ordering observable in the full readback.
+	const unsigned count = 3 * 64;
+	const unsigned colors[] = { 0x80ff0000U, 0x8000ff00U, 0x800000ffU };
+	std::vector<unsigned char> reference, pixels(64 * 64 * 4);
+	RenderFormat referenceFormat = RENDER_FORMAT_UNKNOWN;
+	ThreadedRenderMetrics before, after;
+	for (unsigned image = 0; image < 6; ++image)
+	{
+		const bool expanded = image < 3;
+		const bool reversed = image == 2;
+		const bool retry = image == 5;
+		if (retry && !renderer.GetThreadedMetrics(&before)) return Check(false, "read pre-retry metrics");
+		// Cycle through more distinct source addresses than the encoder can
+		// retain during warm-up. Each packet then has space for the four
+		// unique states of the measured run even when it starts with uploads.
+		std::vector<LegacyLogicalState> states(expanded ? 16 : 4);
+		std::vector<NativeSortedDraw> sources, scalar;
+		std::vector<NativeSortedRun> runs(count);
+		std::vector<NativeVertex> vertices(count * 4);
+		std::vector<unsigned short> indices(count * 3);
+		for (unsigned i = 0; i < states.size(); ++i)
+		{
+			LegacyLogicalState &state = states[i];
+			state.pipeline.rasterizer.cullMode = RENDER_CULL_NONE;
+			state.pipeline.depthStencil.depthEnable = false;
+			state.pipeline.depthStencil.depthWrite = false;
+			state.pipeline.blend.blendEnable = true;
+			state.pipeline.blend.sourceColor = RENDER_BLEND_SOURCE_ALPHA;
+			state.pipeline.blend.destinationColor = RENDER_BLEND_INVERSE_SOURCE_ALPHA;
+			state.constants.world.values[12] = (i & 1) ? .015625f : -.015625f;
+			state.constants.world.values[13] = (i & 2) ? .015625f : -.015625f;
+			if (!expanded) sources.emplace_back(state, packet);
+		}
+		for (unsigned i = 0; i < count; ++i)
+		{
+			const unsigned slot = reversed ? count - 1 - i : i;
+			const unsigned layer = slot / 64;
+			const unsigned tile = slot % 64;
+			const unsigned source = (tile + layer) % 4;
+			const unsigned base = (count - 1 - slot) * 4;
+			const unsigned start = ((slot * 5 + 2) % count) * 3;
+			const float x = -.875f + .25f * (tile % 8);
+			const float y = -.875f + .25f * (tile / 8);
+			vertices[base] = { x - .10f, y - .10f, .5f, colors[layer] };
+			vertices[base + 1] = { x - .04f, y + .10f, .5f, colors[layer] };
+			vertices[base + 2] = { x + .10f, y - .10f, .5f, colors[layer] };
+			vertices[base + 3] = { x + .04f, y + .10f, .5f, colors[layer] };
+			indices[start] = 0;
+			indices[start + 1] = (tile & 2) ? 1 : 3;
+			indices[start + 2] = 2;
+			const unsigned offset = base * sizeof(NativeVertex);
+			runs[i] = { source, offset, 4, start, 3 };
+			if (expanded)
+			{
+				scalar.emplace_back(states[source + (i / 4 % 4) * 4], packet);
+				scalar.back().packet.vertexOffset = offset;
+				scalar.back().packet.startIndex = start;
+			}
+		}
+		if (renderer.BeginFrame() != RENDER_RESULT_OK ||
+			renderer.SetViewport(RenderViewport(0, 0, 64, 64, 0, 1)) != RENDER_RESULT_OK ||
+			renderer.ClearExternal(RENDER_CLEAR_COLOR | RENDER_CLEAR_DEPTH, RenderFloat4(), 1, 0) != RENDER_RESULT_OK)
+			return Check(false, "begin sorted parity frame");
+		unsigned accepted = 0;
+		NativeSortedGeometrySink &sink = owner;
+		auto submit = [&](const NativeSortedBatch &batch) {
+			return sink.SubmitNativeSortedPassRuns(NativeSortedPass(), batch,
+				vertices.data(), vertices.size() * sizeof(NativeVertex),
+				indices.data(), indices.size() * sizeof(unsigned short), &accepted);
+		};
+		if (expanded)
+		{
+			// No compact runs. Also warm the queue before the no-growth path.
+			if (submit(NativeSortedBatch(scalar.data(), count)) != RENDER_RESULT_OK || accepted != count)
+				return Check(false, "expanded sorted reference submits every draw");
+		}
+		else
+		{
+			unsigned begin = 0;
+			if (retry)
+			{
+				// Reject a missing texture after two complete publications. A
+				// duplicate prefix during retry would change the blended pixels.
+				begin = 128;
+				const unsigned saved = runs[begin].source;
+				sources.emplace_back(states[saved], packet);
+				sources.back().packet.texturePresenceMask = 1;
+				runs[begin].source = 4;
+				if (submit(NativeSortedBatch(sources.data(), 5, runs.data(), count)) != RENDER_RESULT_INVALID_ARGUMENT ||
+					accepted != begin || sources.back().packet.startIndex != runs[begin].startIndex)
+					return Check(false, "late sorted rejection preserves the exact accepted prefix");
+				runs[begin].source = saved;
+			}
+			if (submit(NativeSortedBatch(sources.data(), 4, runs.data() + begin, count - begin)) != RENDER_RESULT_OK ||
+				accepted != count - begin)
+				return Check(false, "compact sorted submission accepts only the remaining draws");
+		}
+		// The sink's borrow has ended, even if the owner is still executing.
+		for (auto &state : states) state.constants.world.values[12] = 8;
+		std::memset(vertices.data(), 0, vertices.size() * sizeof(NativeVertex));
+		std::memset(indices.data(), 0, indices.size() * sizeof(unsigned short));
+		sources.clear();
+		scalar.clear();
+		runs.clear();
+		RenderFormat format = RENDER_FORMAT_UNKNOWN;
+		if (renderer.EndFrame(false) != RENDER_RESULT_OK || renderer.FinalizeEndedFrame(false) != RENDER_RESULT_OK ||
+			renderer.DrainThreaded() != RENDER_RESULT_OK ||
+			renderer.CaptureBackBuffer(pixels.data(), pixels.size(), 64 * 4, &format) != RENDER_RESULT_OK)
+			return Check(false, "drain and read back sorted native frame");
+		if (!image)
+		{
+			reference = pixels;
+			referenceFormat = format;
+		}
+		else if (format != referenceFormat || (reversed ? pixels == reference : pixels != reference))
+			return Check(false, "only reversing the transparent reference may change sorted pixels");
+		if (reversed && (!renderer.GetThreadedMetrics(&before) || before.sortedCohorts || before.sortedCohortDraws))
+			return Check(false, "expanded reference bypasses cohort admission");
+		if (retry && enabled && (!renderer.GetThreadedMetrics(&after) ||
+			after.sortedCohortDraws - before.sortedCohortDraws != count))
+			return Check(false, "cohort executes both the accepted prefix and retried tail exactly once");
+	}
+	if (!renderer.GetThreadedMetrics(&after)) return Check(false, "read sorted execution counters");
+	std::printf("SORTED_COHORT enabled=%u cohorts=%llu draws=%llu\n", enabled ? 1U : 0U,
+		static_cast<unsigned long long>(after.sortedCohorts),
+		static_cast<unsigned long long>(after.sortedCohortDraws));
+	return Check(enabled ? after.sortedCohorts > 0 && after.sortedCohortDraws >= 64 :
+		!after.sortedCohorts && !after.sortedCohortDraws, "sorted backend counters agree with opt-in");
+}
+#endif
 
 struct PollCompletionFromWorkerRequest
 {
@@ -1292,9 +3922,66 @@ int TestPinnedCompletionPolling(HWND window)
 		"subsequent frame boundary drains queued cleanup");
 	{
 		NativeGameRenderOwnerScope scope;
+#ifdef _WIN64
+		RenderMatrix4 world, actualWorld;
+		world.values[12] = 17.0f;
+		result |= Check(scope.Get() == &owner && !ThreadedCompletionQueueEmpty(device) &&
+			!NativeW3DRecoveryTestAccess::ReadyForJoinedDraw(&owner) &&
+			!NativeW3DRecoveryTestAccess::TryRigidWorld(owner, world) &&
+			!ThreadedCompletionQueueEmpty(device) &&
+			owner.SetGameWorldMatrix(world) == RENDER_RESULT_OK &&
+			ThreadedCompletionQueueEmpty(device),
+			"typed mesh admission drains the pinned pending completion");
+		world.values[12] = 23.0f;
+		result |= Check(owner.SetGameWorldMatrix(world) == RENDER_RESULT_OK &&
+			GetTrackedLegacyTransform(LEGACY_TRANSFORM_WORLD, &actualWorld) &&
+			actualWorld.values[12] == 23.0f && ThreadedCompletionQueueEmpty(device),
+			"pinned typed mesh accepts a second transform on an empty queue");
+		result |= Check(NativeW3DRecoveryTestAccess::CheckLiveCommandReadiness(owner),
+			"warm command admission observes both failure channels and preserves empty flush boundaries");
+#endif
 		result |= Check(NativeW3DRecoveryTestAccess::ServiceCompletions(&owner) ==
 			RENDER_RESULT_OK, "subsequent service obtains a fresh poll borrow");
 	}
+#ifdef _WIN64
+	// The generic particle path alternates transform writes with reads that
+	// flush rigid work. Neither the pin nor the previous command proves that
+	// a new completion has not arrived.
+	result |= Check(!NativeW3DRecoveryTestAccess::ReadyForPinnedCommand(&owner) &&
+		owner.Renderer().BeginFrame() == RENDER_RESULT_OK &&
+		owner.Renderer().EndFrame(false) == RENDER_RESULT_OK &&
+		owner.Renderer().FinalizeEndedFrame(false) == RENDER_RESULT_OK &&
+		owner.Renderer().DrainThreaded() == RENDER_RESULT_OK,
+		"an unpinned owner cannot borrow command readiness");
+	{
+		NativeGameRenderOwnerScope scope;
+		RenderMatrix4 view, observed;
+		view.values[12] = 42.5f;
+		GameRenderCommand set = {};
+		set.type = GAME_RENDER_COMMAND_SET_TRANSFORM;
+		set.value0 = LEGACY_TRANSFORM_VIEW;
+		set.input = &view;
+		set.inputBytes = sizeof(view);
+		GameRenderCommand get = {};
+		get.type = GAME_RENDER_COMMAND_GET_TRANSFORM;
+		get.value0 = LEGACY_TRANSFORM_VIEW;
+		get.output = &observed;
+		get.outputBytes = sizeof(observed);
+		result |= Check(scope.Get() == &owner && !ThreadedCompletionQueueEmpty(device) &&
+			!NativeW3DRecoveryTestAccess::ReadyForPinnedCommand(&owner) &&
+			owner.ExecuteGameRenderCommand(set) == RENDER_RESULT_OK &&
+			ThreadedCompletionQueueEmpty(device) &&
+			NativeW3DRecoveryTestAccess::ReadyForPinnedCommand(&owner) &&
+			owner.ExecuteGameRenderCommand(get) == RENDER_RESULT_OK &&
+			!std::memcmp(view.values, observed.values, sizeof(view.values)),
+			"generic command publishes a queued completion before the next pinned read");
+		observed.values[12] = -1.0f;
+		get.resource1.index = 1;
+		result |= Check(owner.ExecuteGameRenderCommand(get) == RENDER_RESULT_INVALID_ARGUMENT &&
+			observed.values[12] == -1.0f && owner.BeginGameDisplayIteration() == RENDER_RESULT_OK,
+			"empty pinned mailbox never authorizes a malformed secondary handle");
+	}
+#endif
 	factoryContext.failUpdate = true;
 	for (unsigned int path = 0; path != 2; ++path)
 	{
@@ -1327,6 +4014,10 @@ int TestPinnedCompletionPolling(HWND window)
 			matched.sequence == firstFailure && matched.result == RENDER_RESULT_FAILED &&
 			NativeW3DRecoveryTestAccess::DeferredFailure(&owner) == firstFailure,
 			"pinned polling retains the first FIFO failure and wanted failure record");
+#ifdef _WIN64
+		result |= Check(!NativeW3DRecoveryTestAccess::ReadyForPinnedCommand(&owner),
+			"an empty mailbox cannot bypass an unpublished failure");
+#endif
 		result |= Check(owner.BeginGameDisplayIteration() == RENDER_RESULT_FAILED &&
 			NativeW3DRecoveryTestAccess::DeferredFailure(&owner) == 0,
 			"ordinary display boundary consumes the retained failure before resource-only test");
@@ -1395,7 +4086,11 @@ int TestPinnedOwnedRecoveryFailure(HWND window)
 	{
 		NativeGameRenderOwnerScope scope;
 		result |= Check(scope.Get() == &owner &&
+#ifdef _WIN64
+			owner.SetGameWorldMatrix(RenderMatrix4()) != RENDER_RESULT_OK &&
+#else
 			NativeW3DRecoveryTestAccess::ServiceCompletions(&owner) != RENDER_RESULT_OK &&
+#endif
 			!owner.Renderer().HasBackendState() &&
 			NativeW3DRecoveryTestAccess::BorrowCompletionDevice(&owner.Renderer()) == 0 &&
 			hook.releaseCalls == 1 && hook.reacquireCalls == 0,
@@ -1608,6 +4303,9 @@ int TestBorrowedThreadedCapture(HWND window)
 			rts::render::RENDER_RESULT_OK,
 		"borrowed threaded owner accepts a frame after backend clear failure");
 
+	rts::render::ThreadedRenderMetrics beforeFailure, afterFailure;
+	result |= Check(owner.Renderer().GetThreadedMetrics(&beforeFailure),
+		"serial capture fixture observes owner metrics before the facade rejection");
 	const rts::render::RenderResult failedFrameBegin = owner.Renderer().BeginFrame();
 	rts::render::NativeW3DRecoveryTestAccess::RecordFrameFailure(
 		&owner.Renderer(), rts::render::RENDER_RESULT_FAILED);
@@ -1617,6 +4315,11 @@ int TestBorrowedThreadedCapture(HWND window)
 		producerFailure == rts::render::RENDER_RESULT_FAILED &&
 		!owner.Renderer().IsFrameOpen(),
 		"borrowed threaded producer frame failure seals the packet");
+	result |= Check(owner.Renderer().GetThreadedMetrics(&afterFailure) &&
+		afterFailure.submittedFrames == beforeFailure.submittedFrames + 1 &&
+		afterFailure.completedFrames == beforeFailure.completedFrames + 1 &&
+		afterFailure.failedFrames == beforeFailure.failedFrames + 1,
+		"facade rejection produces one failed owner completion");
 	result |= Check(owner.Renderer().BeginFrame() == rts::render::RENDER_RESULT_OK &&
 		owner.ExecuteGameRenderCommand(endCommand) == rts::render::RENDER_RESULT_OK,
 		"borrowed threaded owner accepts a frame after producer failure");
@@ -2853,6 +5556,36 @@ int TestLightEnvironmentCommand(NativeW3D2 *owner)
 		result |= Check(!state.constants.lights[i].enabled &&
 			state.constants.lights[i].diffuse.x == 0.0f,
 			"empty environment clears previously enabled lights");
+#ifdef _WIN64
+	const RenderFloat4 ambient(0.25f, 0.5f, 0.75f, 1.0f);
+	lights[1].enabled = true;
+	lights[1].type = RENDER_LIGHT_POINT;
+	lights[1].position.y = 13.0f;
+	lights[1].attenuation2 = 0.125f;
+	result |= Check(owner->SetGameLightEnvironmentSnapshot(ambient, lights) == RENDER_RESULT_OK,
+		"typed environment accepts a complete array");
+	lights[1] = LegacyLightState();
+	RenderResult foreign = RENDER_RESULT_OK;
+	std::thread foreignCaller([&]() {
+		foreign = owner->SetGameLightEnvironmentSnapshot(RenderFloat4(), lights);
+	});
+	foreignCaller.join();
+	result |= Check(foreign == RENDER_RESULT_INVALID_ARGUMENT &&
+		GetTrackedLegacyLogicalState(&state) && state.constants.globalAmbient.y == 0.5f &&
+		state.constants.lights[1].enabled && state.constants.lights[1].position.y == 13.0f &&
+		state.constants.lights[1].attenuation2 == 0.125f,
+		"typed environment owns values and rejects a foreign thread without publication");
+	RenderFloat4 invalid = ambient;
+	invalid.z = std::numeric_limits<float>::quiet_NaN();
+	result |= Check(owner->SetGameLightEnvironmentSnapshot(invalid, lights) == RENDER_RESULT_INVALID_ARGUMENT &&
+		GetTrackedLegacyLogicalState(&state) && state.constants.globalAmbient.z == 0.75f &&
+		state.constants.lights[1].enabled,
+		"invalid typed ambient changes no light slot");
+	result |= Check(owner->BeginGameDisplayIteration() == RENDER_RESULT_OK &&
+		owner->SetGameLightEnvironmentSnapshot(RenderFloat4(), lights) == RENDER_RESULT_OK &&
+		GetTrackedLegacyLogicalState(&state) && !state.constants.lights[1].enabled,
+		"typed empty environment clears an old point light");
+#endif
 	ResetTrackedLegacyState();
 	return result;
 }
@@ -3440,6 +6173,99 @@ int TestTextureStageGetterValidity(NativeW3D2 *owner)
 	return result;
 }
 
+#ifdef _WIN64
+int TestTypedSpriteCommands(NativeW3D2 *owner)
+{
+	using namespace rts::render;
+	int result = 0;
+	ResetTrackedLegacyState();
+	SeedTrackedLegacyPipelineState();
+	const unsigned int pixel = 0xffffffffU;
+	TextureDescriptor texture;
+	texture.width = texture.height = texture.mipCount = texture.arrayCount = 1;
+	texture.dimension = RENDER_TEXTURE_2D;
+	texture.format = RENDER_FORMAT_B8G8R8A8_UNORM;
+	texture.binding = RENDER_TEXTURE_SHADER_RESOURCE;
+	texture.usage = RENDER_USAGE_IMMUTABLE;
+	TextureSubresourceData texel;
+	texel.data = &pixel;
+	texel.rowPitch = texel.slicePitch = sizeof(pixel);
+	GpuHandle gpu;
+	if (owner->Resources().CreateTexture(texture, &texel, 1, &gpu) != RENDER_RESULT_OK)
+		return Check(false, "create a typed sprite texture");
+	const GameRenderHandle handle = { gpu.index(), gpu.generation() };
+	const GameRenderHandle none = {};
+	GameRenderCommand command = {};
+	command.type = GAME_RENDER_COMMAND_SET_TEXTURE;
+	command.resource0 = handle;
+	LegacyLogicalState state;
+	result |= Check(owner->ExecuteGameRenderCommand(command) == RENDER_RESULT_OK &&
+		GetTrackedLegacyLogicalState(&state) && state.texturePresenceMask == 1U &&
+		owner->BindGameTexture(0, none) == RENDER_RESULT_OK &&
+		GetTrackedLegacyLogicalState(&state) && state.texturePresenceMask == 0U &&
+		owner->BindGameTexture(0, handle) == RENDER_RESULT_OK &&
+		GetTrackedLegacyLogicalState(&state) && state.texturePresenceMask == 1U,
+		"typed binding and clearing share the ordinary texture stage");
+
+	RenderMatrix4 camera, read;
+	camera.values[12] = 31.25f;
+	TrackLegacyTransform(LEGACY_TRANSFORM_VIEW, camera.values);
+	GameSortedIndexedTrianglesUPData data = {};
+	const float vertices[] = {0,0,0, 1,0,0, 0,1,0};
+	const unsigned short indices[] = {0, 1, 2};
+	data.vertices = vertices;
+	data.vertexBytes = sizeof(vertices);
+	data.indices = indices;
+	data.indexBytes = sizeof(indices);
+	data.billboardView = camera;
+	RenderResult foreignRead = RENDER_RESULT_OK, foreignBind = RENDER_RESULT_OK,
+		foreignDraw = RENDER_RESULT_OK;
+	std::thread foreign([&]() {
+		foreignRead = owner->ReadGameTransform(LEGACY_TRANSFORM_VIEW, read);
+		foreignBind = owner->BindGameTexture(0, none);
+		foreignDraw = owner->DrawGameSortedIndexedUP(1, 3, 12, GAME_VERTEX_XYZ, data, true);
+	});
+	foreign.join();
+	result |= Check(foreignRead == RENDER_RESULT_INVALID_ARGUMENT &&
+		foreignBind == RENDER_RESULT_INVALID_ARGUMENT && foreignDraw == RENDER_RESULT_INVALID_ARGUMENT &&
+		read.values[12] == 0.0f && GetTrackedLegacyLogicalState(&state) && state.texturePresenceMask == 1U &&
+		owner->ReadGameTransform(LEGACY_TRANSFORM_VIEW, read) == RENDER_RESULT_OK &&
+		std::memcmp(camera.values, read.values, sizeof(camera.values)) == 0,
+		"foreign sprite operations reject without reading or replacing live state");
+	data.billboardView.values[12] = 0.0f;
+	result |= Check(owner->DrawGameSortedIndexedUP(1, 3, 12, GAME_VERTEX_XYZ, data, true) ==
+		RENDER_RESULT_INVALID_ARGUMENT, "typed draw rejects a stale camera");
+	// Give the live state and the supplied view identical invalid bytes so
+	// that the stale-camera check alone cannot make this test pass.
+	for (unsigned int lane = 0; lane < 16; ++lane)
+	{
+		data.billboardView = camera;
+		data.billboardView.values[lane] = lane & 1U ?
+			std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+		result |= Check(owner->BeginGameDisplayIteration() == RENDER_RESULT_OK &&
+			TrackLegacyTransform(LEGACY_TRANSFORM_VIEW, data.billboardView.values) &&
+			owner->DrawGameSortedIndexedUP(1, 3, 12, GAME_VERTEX_XYZ, data, true) ==
+				RENDER_RESULT_INVALID_ARGUMENT, "typed draw rejects a matching nonfinite camera");
+	}
+	TrackLegacyTransform(LEGACY_TRANSFORM_VIEW, camera.values);
+	data.billboardView = camera;
+	--data.indexBytes;
+	result |= Check(owner->BeginGameDisplayIteration() == RENDER_RESULT_OK &&
+		owner->DrawGameSortedIndexedUP(1, 3, 12, GAME_VERTEX_XYZ, data, true) ==
+		RENDER_RESULT_INVALID_ARGUMENT, "typed draw rejects truncated index data");
+	command.resource0 = none;
+	result |= Check(owner->BeginGameDisplayIteration() == RENDER_RESULT_OK &&
+		owner->ExecuteGameRenderCommand(command) == RENDER_RESULT_OK &&
+		owner->Resources().Destroy(gpu) &&
+		owner->BindGameTexture(0, handle) == RENDER_RESULT_INVALID_ARGUMENT &&
+		GetTrackedLegacyLogicalState(&state) && state.texturePresenceMask == 0U,
+		"a retired texture cannot replace the cleared stage");
+	owner->BeginGameDisplayIteration();
+	ResetTrackedLegacyState();
+	return result;
+}
+#endif
+
 int TestGetTransformWithInvalidPipeline(NativeW3D2 *owner)
 {
 	int result = 0;
@@ -3527,6 +6353,14 @@ int TestGetTransformWithInvalidPipeline(NativeW3D2 *owner)
 		owner->ExecuteGameRenderCommand(primitiveUp) : begin;
 	const RenderResult deferred = immediate == RENDER_RESULT_OK ?
 		owner->ExecuteGameRenderCommand(command) : immediate;
+#ifdef _WIN64
+	sorted.billboardView.values[12] = 31.25f;
+	result |= Check(deferred == RENDER_RESULT_OK &&
+		TrackLegacyTransform(LEGACY_TRANSFORM_VIEW, sorted.billboardView.values) &&
+		owner->DrawGameSortedIndexedUP(1, 3, 3 * sizeof(float), GAME_VERTEX_XYZ, sorted, true) ==
+			RENDER_RESULT_OK && GetTrackedLegacyTransform(LEGACY_TRANSFORM_VIEW, &actual) &&
+		actual.values[12] == 31.25f, "typed billboard leaves the live camera intact");
+#endif
 	// Both submissions own the previously captured logical state. Resetting the
 	// global tracker cannot change an admitted immediate or deferred draw.
 	ResetTrackedLegacyState();
@@ -3542,6 +6376,50 @@ int TestGetTransformWithInvalidPipeline(NativeW3D2 *owner)
 		"valid immediate and sorted UP draws execute owned captured state after a tracker reset");
 	ResetTrackedLegacyState();
 	SeedTrackedLegacyPipelineState();
+	return result;
+}
+
+int TestPlainTransformPreservesFiniteBits(NativeW3D2 *owner)
+{
+	using namespace rts::render;
+	int result = 0;
+	if (!owner || !owner->IsOperational())
+		return Check(false, "finite matrix test has an operational owner");
+	RenderMatrix4 world, output;
+	for (unsigned int i = 0; i < 16; ++i)
+		result |= Check(world.values[i] == (i % 5 == 0 ? 1.0f : 0.0f),
+			"world transform starts with the identity");
+	// Include signed zeros, subnormal endpoints and exponents on both
+	// sides of the normal boundary. Never do arithmetic on the tiny inputs.
+	const unsigned int bits[] = {
+		0U, 0x80000000U, 0x00000001U, 0x807fffffU,
+		0x00800000U, 0x80800000U, 0x7f7fffffU, 0xff7fffffU,
+		0x007fffffU, 0x80000001U, 0x00800001U, 0x80800001U,
+		0x3f800000U, 0xbf800000U, 0x3f000000U, 0x3f000001U
+	};
+	static_assert(sizeof(bits) == sizeof(world.values), "matrix bits");
+	GameRenderCommand command = {};
+	command.type = GAME_RENDER_COMMAND_SET_TRANSFORM;
+	command.value0 = LEGACY_TRANSFORM_WORLD;
+	command.input = &world;
+	command.inputBytes = sizeof(world);
+	for (unsigned int offset = 0; offset < 16; ++offset)
+	{
+		for (unsigned int i = 0; i < 16; ++i)
+			std::memcpy(&world.values[i], &bits[(i + offset) % 16], sizeof(float));
+		result |= Check(owner->ExecuteGameRenderCommand(command) == RENDER_RESULT_OK &&
+			GetTrackedLegacyTransform(LEGACY_TRANSFORM_WORLD, &output) &&
+			std::memcmp(world.values, output.values, sizeof(world.values)) == 0,
+			"all finite matrix lanes retain their exact representation");
+	}
+	// Exercise the all-normal vector path with an explicitly reset matrix.
+	world.setIdentity();
+	world.values[3] = (std::numeric_limits<float>::max)();
+	world.values[11] = -(std::numeric_limits<float>::min)();
+	result |= Check(owner->ExecuteGameRenderCommand(command) == RENDER_RESULT_OK &&
+		GetTrackedLegacyTransform(LEGACY_TRANSFORM_WORLD, &output) &&
+		std::memcmp(world.values, output.values, sizeof(world.values)) == 0,
+		"normal values at the exponent limits are finite");
 	return result;
 }
 
@@ -3854,6 +6732,18 @@ int TestRigidDrawScopeOwnerThread(HWND window)
 		owner.BeginGameRigidDrawScope(&geometry, &category) == RENDER_RESULT_OK &&
 		NativeW3DRecoveryTestAccess::HasRigidHint(&owner, true, &geometry, &category),
 		"owner opens a valid rigid hint");
+#ifdef _WIN64
+	RenderResult foreignWorld = RENDER_RESULT_OK, foreignMesh = RENDER_RESULT_OK;
+	std::thread foreign([&]() {
+		foreignWorld = owner.SetGameWorldMatrix(RenderMatrix4());
+		foreignMesh = owner.SubmitGameMesh(0, 0, 1, 0, 3);
+	});
+	foreign.join();
+	result |= Check(foreignWorld == RENDER_RESULT_INVALID_ARGUMENT &&
+		foreignMesh == RENDER_RESULT_INVALID_ARGUMENT &&
+		NativeW3DRecoveryTestAccess::HasRigidHint(&owner, true, &geometry, &category),
+		"foreign typed mesh commands cannot mutate the rigid hint");
+#endif
 	RenderResult foreignBegin = RENDER_RESULT_OK;
 	bool beginJoined = false;
 	try
@@ -3898,8 +6788,15 @@ int TestRigidDrawScopeOwnerThread(HWND window)
 	return result;
 }
 
-int TestCompactShadowVolumeCommand(HWND window)
+int TestCompactShadowVolumeCommand(HWND window, bool requireImmutable = false, int joinMode = -1,
+	bool expectStream = false, int packMode = -1, int drawMode = -1)
 {
+#ifndef _WIN64
+	if (requireImmutable) return Check(false, "immutable shadows require the x64 backend");
+#endif
+#if !defined(_WIN64) || (!defined(_CPPRTTI) && !defined(__cpp_rtti))
+	if (joinMode >= 0) return 77;
+#endif
 	using namespace rts::render;
 #ifdef _WIN64
 	CountingResizeHook recoveryHook; // Outlive the owner even on a failed rebuild.
@@ -3999,6 +6896,9 @@ int TestCompactShadowVolumeCommand(HWND window)
 	// If the backend supports rigid batching, leave a green draw pending. The
 	// red shadow draw overlaps it and must be emitted after that prefix.
 	const bool rigidSupported = owner.Renderer().SupportsRigidInstancing();
+	if (joinMode >= 0)
+		result |= Check(rigidSupported && owner.Renderer().IsThreaded(),
+			"rigid join comparison requires a threaded device with instancing");
 	if (rigidSupported)
 	{
 		GameRenderCommand bind = {};
@@ -4020,6 +6920,51 @@ int TestCompactShadowVolumeCommand(HWND window)
 			scope == RENDER_RESULT_OK && owner.ExecuteGameRenderCommand(rigid) == RENDER_RESULT_OK &&
 			NativeW3DRecoveryTestAccess::PendingRigidDraws(&owner) == 1,
 			"shadow command fixture queues an eligible rigid prefix");
+#ifdef _WIN64
+		rigid.type = GAME_RENDER_COMMAND_DRAW_MESH_TRIANGLES;
+		rigid.value4 = 0;
+		result |= Check(owner.ExecuteGameRenderCommand(rigid) == RENDER_RESULT_OK &&
+			NativeW3DRecoveryTestAccess::PendingRigidDraws(&owner) == 2,
+			"mesh base vertex command extends an identical pending rigid draw");
+		result |= Check(owner.SetGameWorldMatrix(RenderMatrix4()) == RENDER_RESULT_OK &&
+			owner.SubmitGameMesh(0, 3, 1, 0, 3) == RENDER_RESULT_OK &&
+			NativeW3DRecoveryTestAccess::PendingRigidDraws(&owner) == 3,
+			"typed world and mesh commands retain the accepting rigid prefix");
+		if (owner.Renderer().IsThreaded())
+			result |= Check(NativeW3DRecoveryTestAccess::CheckPinnedRigidPrefix(owner, &vertices, &indices),
+				"pinned rigid append requires current ownership, health, geometry and lighting");
+		if (joinMode >= 0 || !owner.Renderer().IsThreaded())
+			result |= Check(NativeW3DRecoveryTestAccess::CheckJoinedRigidPrefix(
+				owner, &vertices, &indices, joinMode == 1, expectStream),
+				"joined mesh checks live ownership and failure state, retains base and retires every hint");
+#if defined(RTS_RENDERER_HAS_D3D11) && (defined(_M_X64) || defined(__x86_64__))
+		if (packMode >= 0)
+			result |= Check(NativeW3DRecoveryTestAccess::CheckPackedPrefixes(
+				owner, &vertices, &indices, packMode == 1, drawMode),
+				"packed rigid starts and transitions preserve the lease, hint, retained base and draw count");
+		else
+#endif
+		{
+			// The first typed command after a lighting boundary captures a new
+			// prefix even when only an unused light changes. Follow with a normal
+			// append and an enveloped command to exercise both admission routes.
+			LegacyLightState unused;
+			unused.phi = 0.125f;
+			result |= Check(TrackLegacyLight(LEGACY_LIGHT_COUNT - 1, unused) &&
+				owner.SubmitGameMesh(0, 3, 1, 0, 3) == RENDER_RESULT_OK &&
+				NativeW3DRecoveryTestAccess::PendingRigidDraws(&owner) == 1 &&
+				owner.SubmitGameMesh(0, 3, 1, 0, 3) == RENDER_RESULT_OK &&
+				NativeW3DRecoveryTestAccess::PendingRigidDraws(&owner) == 2,
+				"bound typed mesh captures the new state before appending");
+			result |= Check(TrackLegacyLight(LEGACY_LIGHT_COUNT - 1, LegacyLightState()) &&
+				owner.ExecuteGameRenderCommand(rigid) == RENDER_RESULT_OK &&
+				NativeW3DRecoveryTestAccess::PendingRigidDraws(&owner) == 1 &&
+				owner.SubmitGameMesh(0, 3, 1, 0, 3) == RENDER_RESULT_OK &&
+				owner.SubmitGameMesh(0, 3, 1, 0, 3) == RENDER_RESULT_OK &&
+				NativeW3DRecoveryTestAccess::PendingRigidDraws(&owner) == 3,
+				"enveloped mesh restores the rigid prefix before the shadow barrier");
+		}
+#endif
 	}
 	pipeline.textureFactor = 0xffff0000U;
 	pipeline.vertexProgram = RENDER_LEGACY_VERTEX_TREES;
@@ -4048,6 +6993,104 @@ int TestCompactShadowVolumeCommand(HWND window)
 		"later ordinary draw uses the shadow command's retained buffers and base vertex");
 
 #ifdef _WIN64
+	{
+		// No producer upload or buffer bind. A rejected stencil-only run must
+		// leave world untouched. An accepted one sets the final world while
+		// retaining the buffers and nonzero base used by the next normal draw.
+		GpuHandle texture;
+		if (requireImmutable)
+		{
+			result |= Check(owner.Renderer().IsThreaded() &&
+				NativeW3DRecoveryTestAccess::SupportsImmutableShadows(owner.Renderer()),
+				"opted-in threaded backend must expose the immutable geometry stream");
+			const unsigned int magenta = 0xffff00ffU;
+			TextureDescriptor desc;
+			desc.width = desc.height = desc.mipCount = desc.arrayCount = 1;
+			desc.dimension = RENDER_TEXTURE_2D;
+			desc.format = RENDER_FORMAT_B8G8R8A8_UNORM;
+			desc.binding = RENDER_TEXTURE_SHADER_RESOURCE;
+			desc.usage = RENDER_USAGE_IMMUTABLE;
+			TextureSubresourceData texel;
+			texel.data = &magenta;
+			texel.rowPitch = texel.slicePitch = sizeof(magenta);
+			result |= Check(owner.Resources().CreateTexture(desc, &texel, 1, &texture) == RENDER_RESULT_OK,
+				"create a non-null texture for the immutable shadow continuation");
+		}
+		const auto block = ImmutableShadowGeometry::Create(vertices, 3, indices + 3, 3);
+		const ImmutableShadowDraw draws[2] = {
+			{block, {1,0,0,0, 0,1,0,0, 0,0,1,0}},
+			{block, {1,0,0,1.125f, 0,1,0,0, 0,0,1,0}}
+		};
+		const bool began = block && begin();
+		if (requireImmutable)
+		{
+			const GameRenderHandle handle = {texture.index(), texture.generation()};
+			result |= Check(began && texture.isValid() && owner.BindGameTexture(0, handle) == RENDER_RESULT_OK,
+				"bind the continuation texture before the immutable draw");
+		}
+		result |= Check(began && !TryDrawGameImmutableShadowBatch(draws, 2) &&
+			GetTrackedLegacyLogicalState(&tracked) &&
+			std::memcmp(&tracked.constants.world, &world, sizeof(world)) == 0 &&
+			NativeW3DRecoveryTestAccess::HasShadowBindings(&owner, vb, ib, 3),
+			"immutable color draw rejects before changing retained bindings or world");
+		LegacyPipelineState stencil = pipeline;
+		stencil.depthStencil.stencilEnable = true;
+		stencil.blend.colorWriteMask = 0;
+		TrackLegacyPipelineState(stencil);
+		const bool expectDraw = requireImmutable ||
+			NativeW3DRecoveryTestAccess::SupportsImmutableShadows(owner.Renderer());
+		const RenderMatrix4 expected = expectDraw ? ImmutableShadowWorld(draws[1]) : world;
+		result |= Check(began && TryDrawGameImmutableShadowBatch(draws, 2) == expectDraw &&
+			GetTrackedLegacyLogicalState(&tracked) && (!requireImmutable || tracked.texturePresenceMask == 1U) &&
+			std::memcmp(&tracked.constants.world, &expected, sizeof(expected)) == 0 &&
+			NativeW3DRecoveryTestAccess::HasShadowBindings(&owner, vb, ib, 3),
+			"immutable stencil draw publishes its final transform only after admission");
+		if (block) block->Release();
+		LegacyPipelineState continuation = pipeline;
+		if (requireImmutable)
+		{
+			// Sample the retained 1x1 texture, not the green texture factor.
+			continuation.textureStages[0].colorArgument1 = RENDER_TEXTURE_ARG_TEXTURE;
+			continuation.textureStages[0].alphaArgument1 = RENDER_TEXTURE_ARG_TEXTURE;
+		}
+		TrackLegacyPipelineState(continuation);
+		result |= Check(began && owner.ExecuteGameRenderCommand(ordinary) == RENDER_RESULT_OK &&
+			capture() && HasNativeCapturePixel(expectDraw ? 48 : 16, 32,
+				requireImmutable ? 255 : 0, requireImmutable ? 0 : 255, requireImmutable ? 255 : 0) &&
+			HasNativeCapturePixel(expectDraw ? 16 : 48, 32, 0, 0, 0),
+			"ordinary draw uses retained XYZ/R16 buffers, texture and final world");
+		if (requireImmutable)
+		{
+			const GameRenderHandle none = {};
+			result |= Check(owner.BindGameTexture(0, none) == RENDER_RESULT_OK &&
+				owner.Resources().Destroy(texture), "release the continuation texture");
+			TrackLegacyPipelineState(pipeline);
+		}
+		result |= Check(TrackLegacyTransform(LEGACY_TRANSFORM_WORLD, world.values), "restore original world");
+	}
+
+	// Color writes deliberately reject the stencil-only shader. The ordinary
+	// fallback must still issue both volumes with distinct transforms, then
+	// leave the last retained world and base vertex available to its successor.
+	RenderShadowVolume volumes[2] = {};
+	volumes[0].world.values[12] = 0.35f;
+	volumes[1].world = world;
+	volumes[1].vertexStart = 3;
+	for (unsigned int i = 0; i < 2; ++i)
+		volumes[i].vertexCount = volumes[i].indexCount = volumes[i].indexStart = 3;
+	GameRenderCommand group = shadow;
+	group.type = GAME_RENDER_COMMAND_DRAW_SHADOW_BATCH;
+	group.value4 = 2;
+	group.input = volumes;
+	group.inputBytes = sizeof(volumes);
+	result |= Check(begin() && owner.ExecuteGameRenderCommand(group) == RENDER_RESULT_OK &&
+		NativeW3DRecoveryTestAccess::HasShadowBindings(&owner, vb, ib, 3) &&
+		GetTrackedLegacyLogicalState(&tracked) &&
+		std::memcmp(&tracked.constants.world, &world, sizeof(world)) == 0 &&
+		capture() && HasNativeCapturePixel(16, 32, 0, 255, 0) &&
+		HasNativeCapturePixel(48, 32, 0, 255, 0),
+		"shadow batch fallback preserves both worlds and the final retained bindings");
+
 	// Fence a faulted copy, leaving the threaded producer frame open. Enter
 	// the owner directly to model removal after the client's readiness check.
 	// Neither a polling loop nor an actual adapter reset is needed.
@@ -4141,6 +7184,49 @@ int TestCompactShadowVolumeCommand(HWND window)
 	result |= Check(recoverOnDraw(true), "compact shadow draw services open-frame removal and renders again");
 	if (!result)
 		result |= Check(recoverOnDraw(false), "ordinary shadow draw services open-frame removal and renders again");
+#if defined(RTS_RENDERER_HAS_D3D11) && (defined(_M_X64) || defined(__x86_64__))
+	if (!result && drawMode >= 0)
+	{
+		// Start each comparison with the same initialized R16/XYZNUV1 pair.
+		// The following shadow sequence installs its own retained bindings.
+		const auto mixed = [&](bool lit, bool badTail) {
+			GameRenderCommand vertex = {}, index = {};
+			vertex.type = GAME_RENDER_COMMAND_SET_VERTEX_BUFFER;
+			vertex.resource0.index = rigidVb.index();
+			vertex.resource0.generation = rigidVb.generation();
+			vertex.value0 = GAME_VERTEX_XYZNUV1;
+			vertex.value1 = sizeof(RigidVertex);
+			index.type = GAME_RENDER_COMMAND_SET_INDEX_BUFFER;
+			index.resource0 = shadow.resource1;
+			index.value0 = RENDER_FORMAT_R16_UINT;
+			return begin() && owner.ExecuteGameRenderCommand(vertex) == RENDER_RESULT_OK &&
+				owner.ExecuteGameRenderCommand(index) == RENDER_RESULT_OK &&
+				NativeW3DRecoveryTestAccess::CheckMixedDrawStream(owner, &vertices, &indices,
+					drawMode == 1, lit, badTail);
+		};
+		const auto rendered = [&](bool lit) {
+			return mixed(lit, false) && capture() && HasNativeCapturePixel(16, 32, 0, 255, 0) &&
+				HasNativeCapturePixel(48, 32, 0, 255, 0) && HasNativeCapturePixel(32, 32, 0, 0, 0);
+		};
+		result |= Check(rendered(false), "one pin preserves both worlds across mixed ranges");
+		if (!result)
+			result |= Check(rendered(true), "one pin preserves both worlds across a warmed light promotion");
+		if (!result)
+		{
+			GameRenderCommand end = {};
+			end.type = GAME_RENDER_COMMAND_END_RENDER;
+			const bool rejected = mixed(true, true);
+			const auto sequence = owner.Renderer().CurrentThreadedFrameSequence();
+			result |= Check(rejected && sequence && owner.ExecuteGameRenderCommand(end) ==
+				RENDER_RESULT_INVALID_ARGUMENT && !owner.Renderer().IsFrameOpen() &&
+				owner.Renderer().LastThreadedSubmissionSequence() == sequence &&
+				owner.Renderer().DrainThreaded() == RENDER_RESULT_INVALID_ARGUMENT &&
+				owner.BeginGameDisplayIteration() == RENDER_RESULT_INVALID_ARGUMENT &&
+				owner.BeginGameDisplayIteration() == RENDER_RESULT_OK,
+				"invalid tail latches without replay, closes one failed frame and recovers");
+		}
+	}
+#endif
 	if (result)
 	{
 		(void)owner.Shutdown();
@@ -4229,6 +7315,18 @@ int TestCompactShadowVolumeCommand(HWND window)
 			"malformed world, stale or swapped handles and wrong stride preserve retained state");
 		(void)owner.Renderer().DrainThreaded();
 	}
+#ifdef _WIN64
+	if (joinMode >= 0)
+	{
+		const bool began = begin();
+		const bool rejected = began && NativeW3DRecoveryTestAccess::CheckJoinedDrawRejection(
+			owner, &vertices, &indices, joinMode == 1);
+		const RenderResult ended = began ? owner.Renderer().EndFrame(false) : RENDER_RESULT_FAILED;
+		result |= Check(rejected && ended == RENDER_RESULT_INVALID_ARGUMENT,
+			"an admitted mesh failure records once, retires the hint and fails the frame");
+		(void)owner.Renderer().DrainThreaded();
+	}
+#endif
 	const bool recoveredBegin = begin();
 	const RenderResult recoveredDraw = recoveredBegin ? owner.ExecuteGameRenderCommand(shadow) : RENDER_RESULT_FAILED;
 	const RenderResult recoveredEnd = recoveredBegin ? owner.Renderer().EndFrame(false) : RENDER_RESULT_FAILED;
@@ -4265,6 +7363,138 @@ int TestCompactShadowVolumeCommand(HWND window)
 	return result;
 }
 
+#ifdef _WIN64
+int TestSortedStreakAdmission(HWND window)
+{
+	using namespace rts::render;
+	// Intercept only the queue boundary, leaving the production admission,
+	// state capture, binding copies and dispatch in place.
+	struct Probe final : NativeW3D2
+	{
+		unsigned int calls = 0;
+		bool verified = true;
+		bool leased = false;
+		bool rebind = false;
+		RenderResult reply = RENDER_RESULT_OK;
+		RenderMatrix4 expectedView;
+		float xyz[9] = {0,0,0, 1,0,0, 0,1,0};
+		unsigned short indices[3] = {0,1,2};
+		const GameBoundingSphere sphere{12, 34, 56, 78};
+
+		RenderResult QueueGameSortedTriangles(const LegacyLogicalState &state,
+			const NativeDrawPacket &packet, const void *vb, size_t vbBytes,
+			const void *ib, size_t ibBytes, const GameBoundingSphere *bounds) override
+		{
+			++calls;
+			const auto identity = LegacyBillboardSnapshot::Identity(state);
+			verified &= bounds && bounds->centerX == sphere.centerX &&
+				bounds->centerY == sphere.centerY && bounds->centerZ == sphere.centerZ &&
+				bounds->radius == sphere.radius && packet.indexed && packet.vertexCount == 3 &&
+				packet.vertexStride == 12 && packet.vertexLayout.stride == 12 &&
+				!packet.startIndex && !packet.minimumVertexIndex && !packet.baseVertex &&
+				packet.indexCount == 3 && packet.indexFormat == RENDER_FORMAT_R16_UINT &&
+				!std::memcmp(state.constants.view.values, expectedView.values, sizeof(expectedView.values)) &&
+				vbBytes == sizeof(xyz) && ibBytes == sizeof(indices) &&
+				!std::memcmp(vb, xyz, sizeof(xyz)) && !std::memcmp(ib, indices, sizeof(indices));
+			leased = identity != 0;
+			if (rebind)
+			{
+				rebind = false;
+				const float replacement[9] = {3,0,0, 4,0,0, 3,1,0};
+				const unsigned short reverse[3] = {2,1,0};
+				RenderMatrix4 camera;
+				camera.values[12] = 37.0f;
+				verified &= leased &&
+					BindGameSortedIndex(reverse, 3) == RENDER_RESULT_OK &&
+					BindGameSortedVertex(replacement, 3, 12, GAME_VERTEX_XYZ) == RENDER_RESULT_OK &&
+					SetGameViewMatrix(camera) == RENDER_RESULT_OK &&
+					!std::memcmp(vb, xyz, sizeof(xyz)) && !std::memcmp(ib, indices, sizeof(indices)) &&
+					!std::memcmp(state.constants.view.values, expectedView.values, sizeof(expectedView.values)) &&
+					LegacyBillboardSnapshot::Identity(state) == identity;
+				std::memcpy(xyz, replacement, sizeof(xyz));
+				std::memcpy(indices, reverse, sizeof(indices));
+				expectedView = camera;
+			}
+			return reply;
+		}
+	} owner;
+	NativeW3DRendererDescriptor descriptor;
+	descriptor.width = descriptor.height = 64;
+	descriptor.enableVsync = false;
+	descriptor.allowSoftwareFallback = true;
+	const RenderResult initialized = owner.Initialize(window, descriptor);
+	if (initialized == RENDER_RESULT_UNSUPPORTED) return 77;
+	if (initialized != RENDER_RESULT_OK) return Check(false, "initialize streak admission probe");
+	int result = 0;
+	{
+		NativeGameRenderOwnerScope pin;
+		ResetTrackedLegacyState();
+		SeedTrackedLegacyPipelineState();
+		result |= Check(pin.Get() == &owner &&
+			owner.BindGameSortedIndex(owner.indices, 3) == RENDER_RESULT_OK &&
+			owner.BindGameSortedVertex(owner.xyz, 3, 12, GAME_VERTEX_XYZ) == RENDER_RESULT_OK,
+			"typed streak binds independent CPU images");
+		bool foreignRejected = false;
+		std::thread foreign([&] {
+			foreignRejected = owner.BindGameSortedIndex(owner.indices, 3) == RENDER_RESULT_INVALID_ARGUMENT &&
+				owner.BindGameSortedVertex(owner.xyz, 3, 12, GAME_VERTEX_XYZ) == RENDER_RESULT_INVALID_ARGUMENT &&
+				owner.SetGameViewMatrix(RenderMatrix4()) == RENDER_RESULT_INVALID_ARGUMENT &&
+				owner.DrawGameSortedStreak(owner.sphere, 1, 3) == RENDER_RESULT_INVALID_ARGUMENT;
+		});
+		foreign.join();
+		result |= Check(foreignRejected && !owner.calls, "foreign streak operations never reach the queue");
+		owner.rebind = true;
+		result |= Check(owner.DrawGameSortedStreak(owner.sphere, 1, 3) == RENDER_RESULT_OK &&
+			owner.verified && owner.leased && owner.calls == 1,
+			"streak keeps sphere, state and both pinned images through a reentrant rebind");
+		result |= Check(owner.DrawGameSortedStreak(owner.sphere, 1, 3) == RENDER_RESULT_OK &&
+			owner.verified && !owner.leased && owner.calls == 2,
+			"nonidentity view uses the replacement bindings and live transform exactly once");
+		owner.expectedView = RenderMatrix4();
+		result |= Check(owner.SetGameViewMatrix(owner.expectedView) == RENDER_RESULT_OK,
+			"restore identity for nested streak admission");
+		{
+			LegacyBillboardSnapshot nested;
+			result |= Check(nested.TryAcquire(owner.expectedView) &&
+				owner.DrawGameSortedStreak(owner.sphere, 1, 3) == RENDER_RESULT_OK &&
+				owner.verified && !owner.leased && owner.calls == 3,
+				"an outstanding snapshot forces one ordinary capture");
+		}
+		MarkLegacyStatePublicationFailure();
+		result |= Check(owner.DrawGameSortedStreak(owner.sphere, 1, 3) == RENDER_RESULT_OK &&
+			owner.verified && !owner.leased && owner.calls == 4 && HasLegacyStatePublicationFailure(),
+			"publication failure forbids lease reuse and preserves the ordinary capture and latch");
+		ResetLegacyStatePublicationFailure();
+		GameRenderCommand base = {};
+		base.type = GAME_RENDER_COMMAND_SET_INDEX_BUFFER_OFFSET;
+		base.value0 = 1;
+		float shifted[12] = {};
+		std::memcpy(shifted + 3, owner.xyz, sizeof(owner.xyz));
+		result |= Check(owner.BindGameSortedVertex(shifted, 4, 12, GAME_VERTEX_XYZ) == RENDER_RESULT_OK &&
+			owner.ExecuteGameRenderCommand(base) == RENDER_RESULT_OK &&
+			owner.DrawGameSortedStreak(owner.sphere, 1, 3) == RENDER_RESULT_OK &&
+			owner.verified && !owner.leased && owner.calls == 5,
+			"generic base change selects the correct retained CPU subrange");
+		result |= Check(owner.BindGameSortedIndex(owner.indices, 3) == RENDER_RESULT_OK &&
+			owner.BindGameSortedVertex(owner.xyz, 3, 12, GAME_VERTEX_XYZ) == RENDER_RESULT_OK &&
+			owner.BindGameSortedIndex(nullptr, 3) == RENDER_RESULT_INVALID_ARGUMENT &&
+			owner.BindGameSortedVertex(owner.xyz, 65536, 12, GAME_VERTEX_XYZ) == RENDER_RESULT_INVALID_ARGUMENT &&
+			owner.DrawGameSortedStreak(owner.sphere, 2, 3) == RENDER_RESULT_INVALID_ARGUMENT &&
+			owner.DrawGameSortedStreak(owner.sphere, 1, 4) == RENDER_RESULT_INVALID_ARGUMENT &&
+			owner.calls == 5 && owner.BeginGameDisplayIteration() == RENDER_RESULT_OK,
+			"invalid bindings and overlong draws never reach the sorted queue");
+		owner.reply = RENDER_RESULT_FAILED;
+		result |= Check(owner.DrawGameSortedStreak(owner.sphere, 1, 3) == RENDER_RESULT_FAILED &&
+			owner.verified && owner.leased && owner.calls == 6 &&
+			owner.BeginGameDisplayIteration() == RENDER_RESULT_OK,
+			"failed binds retain previous images and a queue failure never retries the draw");
+		ResetTrackedLegacyState();
+	}
+	result |= Check(owner.Shutdown() == RENDER_RESULT_OK, "shutdown streak admission probe");
+	return result;
+}
+#endif
+
 int TestCpuSortingImmediateTriangles(HWND window)
 {
 	using namespace rts::render;
@@ -4278,6 +7508,9 @@ int TestCpuSortingImmediateTriangles(HWND window)
 	int result = Check(initialized == RENDER_RESULT_OK,
 		"CPU sorting immediate fixture initializes production owner");
 	if (result) return result;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	NativeW3DRecoveryTestAccess::MeasureMesh(owner);
+#endif
 	struct Vertex
 	{
 		float x, y, z, nx, ny, nz;
@@ -4375,6 +7608,40 @@ int TestCpuSortingImmediateTriangles(HWND window)
 		HasNativeCapturePixel(16, 32, 255, 0, 0) &&
 		HasNativeCapturePixel(48, 32, 0, 255, 0),
 		"generic CPU sorting draw honors retained origins and nonzero base vertex");
+#ifdef _WIN64
+	{
+		NativeGameRenderOwnerScope pin;
+		const GameBoundingSphere bounds(0, 0, 0, 2);
+		result |= Check(pin.Get() == &owner && begin() &&
+			owner.BindGameSortedIndex(indices, 12) == RENDER_RESULT_OK &&
+			owner.BindGameSortedVertex(vertices, 8, sizeof(Vertex), GAME_VERTEX_XYZNDUV2) == RENDER_RESULT_OK &&
+			owner.DrawGameSortedStreak(bounds, 4, 8) == RENDER_RESULT_OK &&
+			owner.BindGameSortedIndex(indices, 6) == RENDER_RESULT_OK &&
+			owner.BindGameSortedVertex(vertices, 4, sizeof(Vertex), GAME_VERTEX_XYZNDUV2) == RENDER_RESULT_OK &&
+			owner.FlushGameSortedTriangles() == RENDER_RESULT_OK && capture() &&
+			HasNativeCapturePixel(16, 32, 255, 0, 0) && HasNativeCapturePixel(48, 32, 0, 255, 0),
+			"sorted streak retains both colored quads after smaller bindings replace its inputs");
+	}
+	GameRenderCommand mesh = {};
+	mesh.type = GAME_RENDER_COMMAND_DRAW_MESH_TRIANGLES;
+	mesh.value0 = 5; mesh.value1 = 2; mesh.value3 = 4; mesh.value4 = 2;
+	result |= Check(begin() && bind(2, 5, 0, indices, 12) &&
+		owner.ExecuteGameRenderCommand(mesh) == RENDER_RESULT_OK &&
+		draw(11, 2, 4, 4) == RENDER_RESULT_OK && capture() &&
+		HasNativeCapturePixel(16, 32, 255, 0, 0) &&
+		HasNativeCapturePixel(48, 32, 0, 255, 0),
+		"mesh draw sets and retains a nonzero base vertex for immediate CPU sorting geometry");
+	result |= Check(begin() && bind(2, 5, 0, indices, 12) &&
+		owner.SubmitGameMesh(2, 5, 2, 0, 4) == RENDER_RESULT_OK &&
+		draw(11, 2, 4, 4) == RENDER_RESULT_OK && capture() &&
+		HasNativeCapturePixel(16, 32, 255, 0, 0) &&
+		HasNativeCapturePixel(48, 32, 0, 255, 0),
+		"typed mesh preserves base vertex and immediate CPU sorting order");
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	result |= Check(NativeW3DRecoveryTestAccess::MeshCounts(owner, 0, 0, 0),
+		"paired CPU sorting buffers bypass the GPU mesh lease entirely");
+#endif
+#endif
 	const unsigned short subrange[6] = { 2, 3, 4, 2, 4, 5 };
 	result |= Check(begin() && bind(2, 5, 0, subrange, 6) &&
 		draw(5, 2, 2, 4) == RENDER_RESULT_OK && capture() &&
@@ -4735,6 +8002,21 @@ int TestPublicCopyPreflight(HWND window, bool typedOnly = false)
 		lease.isValid() && owner.ExecuteGameRenderCommand(end) == RENDER_RESULT_OK &&
 		owner.Renderer().DrainThreaded() == RENDER_RESULT_OK && preserved(),
 		"valid public layer copy resumes after rejection without resource/device recovery");
+	// Unlike display preflight, a rejected texture pass invalidates its own
+	// output. Its synchronous close also consumes that exact failure.
+	GameRenderCommand closePass = {};
+	closePass.type = GAME_RENDER_COMMAND_END_TEXTURE_RENDER_PASS;
+	closePass.value0 = RENDER_RESULT_INVALID_ARGUMENT;
+	result |= Check(owner.BeginGameDisplayIteration() == RENDER_RESULT_OK &&
+		owner.ExecuteGameRenderCommand(begin) == RENDER_RESULT_OK &&
+		owner.ExecuteGameRenderCommand(closePass) == RENDER_RESULT_INVALID_ARGUMENT &&
+		!owner.Renderer().IsFrameOpen() && preserved(),
+		"failed texture close reports the rejection and preserves independent resources");
+	closePass.value0 = RENDER_RESULT_OK;
+	result |= Check(owner.BeginGameDisplayIteration() == RENDER_RESULT_OK &&
+		owner.ExecuteGameRenderCommand(begin) == RENDER_RESULT_OK &&
+		owner.ExecuteGameRenderCommand(closePass) == RENDER_RESULT_OK && preserved(),
+		"acknowledged texture rejection permits immediate clear and retry");
 	result |= Check(typedLayer.Reset() == RENDER_RESULT_OK &&
 		typedMainCopy.Reset() == RENDER_RESULT_OK && typedLayerCopy.Reset() == RENDER_RESULT_OK,
 		"typed borrowed copy owners release before production owner shutdown");
@@ -4757,9 +8039,154 @@ int main(int argc, char **argv)
 		std::strcmp(argv[1], "--shadow-volume-command-serial") == 0;
 	const bool shadowParallel = argc == 2 &&
 		std::strcmp(argv[1], "--shadow-volume-command-parallel") == 0;
+	const bool immutableParallel = argc == 2 &&
+		std::strcmp(argv[1], "--immutable-shadow-volume-parallel") == 0;
+	const bool joinOff = argc == 2 && std::strcmp(argv[1], "--rigid-join-off") == 0;
+	// The title enables the joined world path alongside mixed and lit draws.
+	const bool rigidDefaults = argc == 2 && std::strcmp(argv[1], "--rigid-defaults") == 0;
+	const bool streamOn = rigidDefaults || (argc == 2 && std::strcmp(argv[1], "--world-stream-on") == 0);
+	const bool streamOff = argc == 2 && std::strcmp(argv[1], "--world-stream-off") == 0;
+	const bool writerTest = argc == 2 && std::strcmp(argv[1], "--rigid-run-writer") == 0;
+	const bool pageTest = writerTest || (argc == 2 && std::strcmp(argv[1], "--rigid-page") == 0);
+	const bool drawOn = rigidDefaults || pageTest || (argc == 2 && std::strcmp(argv[1], "--draw-stream-on") == 0);
+	const bool drawOff = argc == 2 && std::strcmp(argv[1], "--draw-stream-off") == 0;
+	const bool packOn = drawOn || drawOff || (argc == 2 && std::strcmp(argv[1], "--rigid-pack-on") == 0);
+	const bool packOff = argc == 2 && std::strcmp(argv[1], "--rigid-pack-off") == 0;
+	const bool packOther = argc == 2 && std::strcmp(argv[1], "--rigid-pack-no-title") == 0;
+	const int packMode = packOn ? 1 : (packOff || packOther) ? 0 : -1;
+	if (streamOn || streamOff || packMode >= 0)
+	{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && defined(RTS_RENDERER_HAS_D3D11)
+		if (!packOther) rts::performance::SelectZeroHourDefaults();
+#if defined(RTS_HAS_MESH_TASK_PAGE) && !defined(RTS_DEBUG) && !defined(WWDEBUG)
+		if (pageTest) {
+			rigidPage = rts::render::RigidPageEnabled();
+			lightChain = rts::performance::IsOne(std::getenv("RTS_LIGHT_CHAIN")) ? 1 : 0;
+			if (rigidPage != rts::performance::IsOne(std::getenv("RTS_RIGID_PAGE"))) return 1;
+			if (writerTest) {
+				rigidWriter = rts::render::RigidRunWriterEnabled();
+				if (!rigidWriter) return 1;
+				rigidPage = true;
+			}
+		}
+#else
+		if (pageTest) return 77;
+#endif
+#else
+		return 77;
+#endif
+	}
+	const bool joinOn = streamOn || streamOff || packMode >= 0 ||
+		(argc == 2 && std::strcmp(argv[1], "--rigid-join-on") == 0);
+	const bool cohortOff = argc == 2 && std::strcmp(argv[1], "--sorted-cohort-off") == 0;
+	const bool cohortOn = argc == 2 && std::strcmp(argv[1], "--sorted-cohort-on") == 0;
+	SortPackCase sortPack = SortPackCase::None;
+	SpriteCase sprites = SpriteCase::None;
+	MeshCase meshes = MeshCase::None;
+	if (argc == 2)
+	{
+		if (!std::strcmp(argv[1], "--mesh-lease-off")) meshes = MeshCase::Off;
+		if (!std::strcmp(argv[1], "--mesh-lease-on")) meshes = MeshCase::Mesh;
+		if (!std::strcmp(argv[1], "--mesh-lease-owner")) meshes = MeshCase::Owner;
+		if (!std::strcmp(argv[1], "--mesh-lease-both")) meshes = MeshCase::Both;
+		if (!std::strcmp(argv[1], "--mesh-lease-no-title")) meshes = MeshCase::NoTitle;
+		if (!std::strcmp(argv[1], "--mesh-lease-writer")) meshes = MeshCase::Writer;
+		if (!std::strcmp(argv[1], "--mesh-lease-writer-lane")) meshes = MeshCase::WriterLane;
+		if (!std::strcmp(argv[1], "--mesh-lease-skin")) meshes = MeshCase::Skin;
+		if (!std::strcmp(argv[1], "--mesh-lease-mapper")) meshes = MeshCase::Mapper;
+		if (!std::strcmp(argv[1], "--mesh-lease-tread-stream")) meshes = MeshCase::Tread;
+		if (!std::strcmp(argv[1], "--mesh-lease-writer-no-view")) meshes = MeshCase::WriterNoView;
+		if (!std::strcmp(argv[1], "--sort-pack-on")) sortPack = SortPackCase::On;
+		if (!std::strcmp(argv[1], "--sort-pack-off")) sortPack = SortPackCase::Off;
+		if (!std::strcmp(argv[1], "--sort-pack-direct")) sortPack = SortPackCase::Direct;
+		if (!std::strcmp(argv[1], "--sort-pack-both")) sortPack = SortPackCase::Both;
+		if (!std::strcmp(argv[1], "--sort-pack-no-title")) sortPack = SortPackCase::NoTitle;
+		if (!std::strcmp(argv[1], "--sprite-stream-on")) sprites = SpriteCase::On;
+		if (!std::strcmp(argv[1], "--sprite-stream-off")) sprites = SpriteCase::Off;
+		if (!std::strcmp(argv[1], "--sprite-stream-no-title")) sprites = SpriteCase::NoTitle;
+		if (!std::strcmp(argv[1], "--sprite-stream-no-admission")) sprites = SpriteCase::NoAdmission;
+#ifdef _WIN64
+		if (!std::strcmp(argv[1], "--mesh-lease-typed-state") ||
+			!std::strcmp(argv[1], "--mesh-lease-typed-state-off")) {
+			meshes = MeshCase::Mapper;
+			typedCase = std::strstr(argv[1], "-off") ? TypedCase::Disabled : TypedCase::Enabled;
+		}
+		if (!std::strcmp(argv[1], "--billboard-lane-typed-state") ||
+			!std::strcmp(argv[1], "--billboard-lane-typed-state-off")) {
+			sprites = SpriteCase::On;
+			billboardCase = BillboardCase::Enabled;
+			typedCase = std::strstr(argv[1], "-off") ? TypedCase::Disabled : TypedCase::Enabled;
+		}
+		if (!std::strcmp(argv[1], "--billboard-lane-warm") ||
+			!std::strcmp(argv[1], "--billboard-lane-warm-typed") ||
+			!std::strcmp(argv[1], "--billboard-lane-warm-off") ||
+			!std::strcmp(argv[1], "--billboard-lane-warm-no-title")) {
+			const bool noTitle = std::strstr(argv[1], "-no-title") != nullptr;
+			sprites = noTitle ? SpriteCase::NoTitle : SpriteCase::On;
+			billboardCase = noTitle ? BillboardCase::Disabled : BillboardCase::Enabled;
+			typedCase = std::strstr(argv[1], "-typed") ? TypedCase::Enabled : TypedCase::Disabled;
+			warmCase = noTitle || std::strstr(argv[1], "-off") ? 0 : 1;
+#if defined(_DEBUG) || defined(DEBUG_CRASHING) || defined(WWDEBUG) || defined(ENABLE_WWPROFILE)
+			warmCase = 0;
+#endif
+		}
+		if (!std::strcmp(argv[1], "--billboard-lane-fusion") ||
+			!std::strcmp(argv[1], "--billboard-lane-fusion-typed") ||
+			!std::strcmp(argv[1], "--billboard-lane-fusion-off") ||
+			!std::strcmp(argv[1], "--billboard-lane-fusion-no-title")) {
+			const bool noTitle = std::strstr(argv[1], "-no-title") != nullptr;
+			sprites = noTitle ? SpriteCase::NoTitle : SpriteCase::On;
+			billboardCase = noTitle ? BillboardCase::Disabled : BillboardCase::Enabled;
+			typedCase = std::strstr(argv[1], "-typed") ? TypedCase::Enabled : TypedCase::Disabled;
+			fusionCase = noTitle || std::strstr(argv[1], "-off") ? 0 : 1;
+		}
+		if (!std::strcmp(argv[1], "--billboard-lane-point-continue") ||
+			!std::strcmp(argv[1], "--billboard-lane-point-continue-typed") ||
+			!std::strcmp(argv[1], "--billboard-lane-point-continue-off") ||
+			!std::strcmp(argv[1], "--billboard-lane-point-continue-no-title")) {
+			const bool noTitle = std::strstr(argv[1], "-no-title") != nullptr;
+			sprites = noTitle ? SpriteCase::NoTitle : SpriteCase::On;
+			billboardCase = noTitle ? BillboardCase::Disabled : BillboardCase::Enabled;
+			typedCase = std::strstr(argv[1], "-typed") ? TypedCase::Enabled : TypedCase::Disabled;
+			pointCase = noTitle || std::strstr(argv[1], "-off") ? PointCase::Disabled : PointCase::Enabled;
+		}
+		if (!std::strcmp(argv[1], "--billboard-lane")) {
+			sprites = SpriteCase::On;
+			billboardCase = BillboardCase::Enabled;
+		}
+		if (!std::strcmp(argv[1], "--billboard-lane-off")) {
+			sprites = SpriteCase::On;
+			billboardCase = BillboardCase::Disabled;
+		}
+		if (!std::strcmp(argv[1], "--billboard-lane-no-view")) {
+			sprites = SpriteCase::Off;
+			billboardCase = BillboardCase::NoView;
+		}
+		if (!std::strcmp(argv[1], "--billboard-lane-no-title") ||
+			!std::strcmp(argv[1], "--billboard-lane-typed-state-no-title")) {
+			sprites = SpriteCase::NoTitle;
+			billboardCase = BillboardCase::Disabled;
+			if (std::strstr(argv[1], "-typed-state")) typedCase = TypedCase::Disabled;
+		}
+#endif
+	}
+	const bool deferred = sortPack != SortPackCase::None ||
+		(argc == 2 && std::strcmp(argv[1], "--deferred-sprites") == 0);
+	if (sprites != SpriteCase::None || sortPack != SortPackCase::None || meshes != MeshCase::None)
+	{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && \
+	defined(RTS_RENDERER_HAS_D3D11) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+		if (sprites != SpriteCase::NoTitle && sortPack != SortPackCase::NoTitle && meshes != MeshCase::NoTitle)
+			rts::performance::SelectZeroHourDefaults();
+#else
+		return 77;
+#endif
+	}
 	// Startup policy is immutable after any execution owner starts. Run each
 	// production mode in its own process, before even the invalid-window probe.
-	if ((explicitSerial || explicitParallel || copySerial || copyParallel || shadowSerial || shadowParallel) &&
+	if ((explicitSerial || explicitParallel || copySerial || copyParallel || shadowSerial || shadowParallel ||
+		immutableParallel || cohortOff || cohortOn || deferred || joinOff || joinOn || sprites != SpriteCase::None ||
+		meshes != MeshCase::None) &&
 		!rts::SetPipelineExecutionMode((explicitSerial || copySerial || shadowSerial) ?
 			rts::PIPELINE_EXECUTION_SERIAL : rts::PIPELINE_EXECUTION_PARALLEL))
 		return 1;
@@ -4783,6 +8210,30 @@ int main(int argc, char **argv)
 		std::fprintf(stderr, "FAIL: could not create hidden native window\n");
 		return 1;
 	}
+#if defined(_WIN64)
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	if (meshes != MeshCase::None)
+	{
+		int meshResult = TestMeshLease(window, meshes);
+		if (!meshResult) meshResult = TestCpuSortingImmediateTriangles(window);
+		DestroyWindow(window);
+		return meshResult;
+	}
+#endif
+	if (argc == 2 && std::strcmp(argv[1], "--emitter-batch") == 0)
+	{
+		int emitterResult = TestSortedStreakAdmission(window);
+		if (emitterResult == 0) emitterResult = TestCpuSortingImmediateTriangles(window);
+		DestroyWindow(window);
+		return emitterResult;
+	}
+	if (cohortOff || cohortOn || deferred || sprites != SpriteCase::None)
+	{
+		const int parity = TestSortedCohortParity(window, cohortOn, deferred, sprites, sortPack);
+		DestroyWindow(window);
+		return parity;
+	}
+#endif
 	if (explicitSerial || explicitParallel)
 	{
 		const int recoveryResult = TestExplicitRecoveryWithOpenFrame(window);
@@ -4809,10 +8260,11 @@ int main(int argc, char **argv)
 		DestroyWindow(window);
 		return immediateResult;
 	}
-	if (shadowSerial || shadowParallel ||
+	if (shadowSerial || shadowParallel || immutableParallel || joinOff || joinOn ||
 		(argc == 2 && std::strcmp(argv[1], "--shadow-volume-command") == 0))
 	{
-		const int shadowResult = TestCompactShadowVolumeCommand(window);
+		const int shadowResult = TestCompactShadowVolumeCommand(window, immutableParallel,
+			joinOn ? 1 : joinOff ? 0 : -1, streamOn, packMode, drawOn ? 1 : drawOff ? 0 : -1);
 		DestroyWindow(window);
 		return shadowResult;
 	}
@@ -4883,6 +8335,9 @@ int main(int argc, char **argv)
 		result |= TestTextureFilterCommand(&w3d);
 		result |= TestNativeCommandsPreservePipelineState(&w3d);
 		result |= TestTextureStageGetterValidity(&w3d);
+#ifdef _WIN64
+		result |= TestTypedSpriteCommands(&w3d);
+#endif
 		result |= TestGetTransformWithInvalidPipeline(&w3d);
 		{
 			using namespace rts::render;
@@ -5048,6 +8503,7 @@ int main(int argc, char **argv)
 			}
 			TrackLegacyPipelineState(saved);
 		}
+		result |= TestPlainTransformPreservesFiniteBits(&w3d);
 		result |= TestPlainTransformRejectsNonfiniteValues(&w3d);
 		result |= TestStencilStateEncoding(&w3d);
 		const bool usesDedicatedThreadedOwner =

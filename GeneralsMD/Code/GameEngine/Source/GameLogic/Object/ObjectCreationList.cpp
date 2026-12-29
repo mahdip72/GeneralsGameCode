@@ -724,6 +724,9 @@ static void parseFrictionPerSec( INI* ini, void * /*instance*/, void *store, con
 //-------------------------------------------------------------------------------------------------
 class GenericObjectCreationNugget : public ObjectCreationNugget
 {
+#if defined(_WIN64)
+	friend class ObjectCreationList;
+#endif
 	MEMORY_POOL_GLUE_WITH_USERLOOKUP_CREATE(GenericObjectCreationNugget, "GenericObjectCreationNugget")
 public:
 
@@ -1527,6 +1530,25 @@ static const FieldParse TheObjectCreationListFieldParse[] =
 };
 
 //-------------------------------------------------------------------------------------------------
+#if defined(_WIN64)
+unsigned ObjectCreationList::getDebrisModelNames(const char **names, unsigned capacity) const
+{
+	unsigned count = 0;
+	for (const auto *entry : m_nuggets)
+	{
+		const auto *debris = dynamic_cast<const GenericObjectCreationNugget *>(entry);
+		if (!debris || debris->m_nameAreObjects || debris->m_debrisToGenerate <= 0 ||
+			debris->m_minLODRequired > TheGameLODManager->getStaticLODLevel()) continue;
+		for (const auto &name : debris->m_names)
+		{
+			if (count == capacity) return count;
+			names[count++] = name.str();
+		}
+	}
+	return count;
+}
+#endif
+
 void ObjectCreationList::clear()
 {
 	// do NOT delete the nuggets -- they're owned by the Store.

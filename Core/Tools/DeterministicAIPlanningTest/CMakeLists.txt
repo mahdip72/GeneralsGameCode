@@ -66,6 +66,26 @@ add_test(NAME core_deterministic_ai_planning_tests
     COMMAND core_deterministic_ai_planning_tests --local-capacity)
 set_tests_properties(core_deterministic_ai_planning_tests PROPERTIES TIMEOUT 30)
 
+if(WIN32 AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT IS_VS6_BUILD
+        AND (CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64" OR CMAKE_GENERATOR_PLATFORM STREQUAL "x64"
+            OR (NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")))
+    # Compile the actual Zero Hour templates without dragging in the runtime
+    # allocator, string library and Win32 globals through STLTypedefs.h.
+    set(sparse_fixture "${CMAKE_CURRENT_BINARY_DIR}/SparseConditionOrder")
+    file(GENERATE OUTPUT "${sparse_fixture}/Common/STLTypedefs.h" CONTENT "#pragma once\n")
+    set(sparse_target core_sparse_condition_order_generalsmd_tests)
+    add_executable(${sparse_target} SparseConditionOrderTest.cpp)
+    target_include_directories(${sparse_target} PRIVATE
+        "${sparse_fixture}" "${CMAKE_SOURCE_DIR}/GeneralsMD/Code/GameEngine/Include"
+        "${CMAKE_SOURCE_DIR}/Core/Libraries/Include")
+    target_compile_definitions(${sparse_target} PRIVATE _CRT_SECURE_NO_WARNINGS)
+    set_target_properties(${sparse_target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+    foreach(mode IN ITEMS 0 1 11)
+        add_test(NAME "${sparse_target}_${mode}" COMMAND ${sparse_target} "${mode}")
+        set_tests_properties("${sparse_target}_${mode}" PROPERTIES TIMEOUT 30 ENVIRONMENT "RTS_LOGIC_ROWS=${mode}")
+    endforeach()
+endif()
+
 if(WIN32)
     add_test(NAME core_ai_planning_publication_transaction_tests
         COMMAND powershell -NoProfile -ExecutionPolicy Bypass

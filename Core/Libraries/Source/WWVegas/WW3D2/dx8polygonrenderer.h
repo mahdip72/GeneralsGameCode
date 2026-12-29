@@ -3,7 +3,11 @@
 
 #include "WWLib/always.h"
 #include "dx8list.h"
+#include "NativeCategoryPlan.h"
 
+#ifdef _WIN64
+namespace rts { namespace render { class GameRigidMeshScope; } }
+#endif
 class MeshModelClass;
 class SphereClass;
 class DX8TextureCategoryClass;
@@ -22,6 +26,9 @@ class DX8PolygonRendererClass : public MultiListObjectClass
 	unsigned vertex_index_range;
 	bool strip;
 	unsigned pass;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	rts::render::CategoryRangeRevision rangeRevision;
+#endif
 
 public:
 	DX8PolygonRendererClass(unsigned index_count,
@@ -33,6 +40,22 @@ public:
 	virtual ~DX8PolygonRendererClass() override;
 
 	void Render(int base_vertex_offset);
+#ifdef _WIN64
+	bool Is_Strip() const { return strip; }
+#if defined(_M_X64) || defined(__x86_64__)
+#if !defined(_M_ARM64EC)
+	unsigned long long Get_Category_Range_Revision() { return rangeRevision.Get(); }
+#endif
+	struct RigidRange { unsigned short startIndex, triangles, minVertex, vertices; };
+	RigidRange Get_Rigid_Range() const
+	{
+		return { static_cast<unsigned short>(index_offset), static_cast<unsigned short>(index_count / 3),
+			static_cast<unsigned short>(min_vertex_index), static_cast<unsigned short>(vertex_index_range) };
+	}
+#endif
+	void Render_Rigid(rts::render::GameRigidMeshScope &scope,
+		int base_vertex_offset, const void *category);
+#endif
 	void Render_Sorted(int base_vertex_offset,
 		const SphereClass &bounding_sphere);
 	void Set_Vertex_Index_Range(unsigned min_vertex_index_,
@@ -45,6 +68,9 @@ public:
 	DX8TextureCategoryClass *Get_Texture_Category() { return texture_category; }
 	void Set_Texture_Category(DX8TextureCategoryClass *tc)
 	{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+		rangeRevision.Reset();
+#endif
 		texture_category = tc;
 	}
 

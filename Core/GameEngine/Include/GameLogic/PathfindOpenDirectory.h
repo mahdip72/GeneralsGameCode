@@ -6,18 +6,29 @@
 #endif
 
 class PathfindCell;
+#if defined(_WIN64) || defined(RTS_TEST_PATH_BUCKETS)
+#define RTS_HAVE_PATH_BUCKETS
+class PathfindCellInfo;
+#endif
 
-// The intrusive list remains authoritative. In fixed mode, index the last
+// Normally the intrusive list is authoritative. In fixed mode, index the last
 // listed cell at every occupied 16-bit total cost. Higher masks let us skip
 // missing costs without walking cells or scanning a large range of words.
 class PathfindOpenDirectory
 {
 public:
-	PathfindOpenDirectory() : m_index(NULL) {}
+	PathfindOpenDirectory() : m_index(NULL)
+#ifdef RTS_HAVE_PATH_BUCKETS
+		, m_storage(NULL), m_buckets(NULL)
+#endif
+	{}
 	~PathfindOpenDirectory()
 	{
 #if !defined(MEMORYPOOL_OVERRIDE_MALLOC)
 		std::free(m_index);
+#ifdef RTS_HAVE_PATH_BUCKETS
+		std::free(m_storage);
+#endif
 #endif
 	}
 
@@ -36,6 +47,18 @@ public:
 
 	void reset()
 	{
+#ifdef RTS_HAVE_PATH_BUCKETS
+		// Forced resets abandon the entire list. Drop pointers without
+		// following links into records which may already have been freed.
+		if (m_buckets) {
+			while (m_index->groups) {
+				const unsigned key = firstKey();
+				m_buckets[key].first = m_buckets[key].last = NULL;
+				vacate(key);
+			}
+			m_buckets = NULL;
+		}
+#endif
 		// A clear parent bit makes its entire subtree inaccessible, including
 		// stale cell addresses. Record initializes a child before publishing it.
 		if (m_index)
@@ -44,6 +67,10 @@ public:
 
 	PathfindCell *predecessor(unsigned short cost) const
 	{
+#ifdef RTS_HAVE_PATH_BUCKETS
+		if (m_buckets)
+			return NULL; // The temporary queue shares masks, not predecessor links.
+#endif
 		if (!m_index)
 			return NULL;
 		const unsigned key = findKey(cost);
@@ -55,19 +82,7 @@ public:
 		if (!m_index)
 			return;
 
-		const unsigned block = cost >> 6;
-		const unsigned group = block >> 6;
-		const Word groupBit = bit(group);
-		const Word blockBit = bit(block);
-		if (!(m_index->groups & groupBit)) {
-			m_index->blocks[group] = 0;
-			m_index->groups |= groupBit;
-		}
-		if (!(m_index->blocks[group] & blockBit)) {
-			m_index->costs[block] = 0;
-			m_index->blocks[group] |= blockBit;
-		}
-		m_index->costs[block] |= bit(cost);
+		occupy(cost);
 		m_index->last[cost] = cell;
 	}
 
@@ -88,6 +103,31 @@ public:
 			return;
 		}
 
+		vacate(key);
+	}
+
+	enum { noKey = 65536 };
+
+private:
+	void occupy(unsigned cost)
+	{
+		const unsigned block = cost >> 6;
+		const unsigned group = block >> 6;
+		const Word groupBit = bit(group);
+		const Word blockBit = bit(block);
+		if (!(m_index->groups & groupBit)) {
+			m_index->blocks[group] = 0;
+			m_index->groups |= groupBit;
+		}
+		if (!(m_index->blocks[group] & blockBit)) {
+			m_index->costs[block] = 0;
+			m_index->blocks[group] |= blockBit;
+		}
+		m_index->costs[block] |= bit(cost);
+	}
+
+	void vacate(unsigned key)
+	{
 		const unsigned block = key >> 6;
 		const unsigned group = block >> 6;
 		m_index->costs[block] &= ~bit(key);
@@ -98,9 +138,6 @@ public:
 		}
 	}
 
-	enum { noKey = 65536 };
-
-private:
 	PathfindOpenDirectory(const PathfindOpenDirectory &);
 	PathfindOpenDirectory &operator=(const PathfindOpenDirectory &);
 
@@ -117,6 +154,70 @@ private:
 		PathfindCell *last[noKey];
 	};
 	Index *m_index;
+
+#ifdef RTS_HAVE_PATH_BUCKETS
+	friend class PathfindCell;
+	friend class PathfindCellList;
+	struct Bucket
+	{
+		PathfindCellInfo *first, *last;
+	};
+	Bucket *m_storage, *m_buckets;
+
+	// Ordinary fixed searches can borrow the existing masks after their
+	// first long prefix. Storage is only allocated on the first migration.
+	// Empty slots are always cleared during removal, flattening and reset.
+	bool activateBuckets()
+	{
+#if !defined(MEMORYPOOL_OVERRIDE_MALLOC)
+		if (!m_index || m_buckets)
+			return false;
+		if (!m_storage)
+			m_storage = static_cast<Bucket *>(std::calloc(noKey, sizeof(Bucket)));
+		if (!m_storage)
+			return false;
+		m_buckets = m_storage;
+		m_index->groups = 0;
+		return true;
+#else
+		return false;
+#endif
+	}
+
+	static unsigned lowest(Word mask)
+	{
+#if defined(_MSC_VER) && defined(_M_X64)
+		unsigned long position;
+		_BitScanForward64(&position, mask);
+		return position;
+#elif defined(__GNUC__) || defined(__clang__)
+		return __builtin_ctzll(mask);
+#else
+		unsigned position = 0;
+		while (!(mask & 1)) { mask >>= 1; ++position; }
+		return position;
+#endif
+	}
+
+	// Caller guarantees nonempty. Only deleting the last member of
+	// the minimum bucket requires a new minimum.
+	unsigned firstKey() const
+	{
+		const unsigned group = lowest(m_index->groups);
+		const unsigned block = (group << 6) + lowest(m_index->blocks[group]);
+		return (block << 6) + lowest(m_index->costs[block]);
+	}
+
+	// Called just after vacating the minimum. No lower key can remain,
+	// so an occupied bit in this word beats every other word.
+	unsigned afterMinimum(unsigned key) const
+	{
+		const Word rest = m_index->costs[key >> 6];
+		if (rest)
+			return (key & ~63u) + lowest(rest);
+		return m_index->groups ? firstKey() : static_cast<unsigned>(noKey);
+	}
+#endif
 
 	static Word bit(unsigned index) { return Word(1) << (index & 63); }
 

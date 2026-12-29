@@ -48,6 +48,12 @@
 //         Includes
 //-----------------------------------------------------------------------------
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
+#if defined(_WIN64)
+#include "Lib/NativePerformanceWin.h"
+#include "Lib/RadarShroudUpdate.h"
+#include <cstdio>
+#include <optional>
+#endif
 
 #include "Common/ActionManager.h"
 #include "Common/DiscreteCircle.h"
@@ -83,6 +89,16 @@
 #include "GameClient/ControlBar.h"
 
 #if defined(_WIN64)
+#include "GameLogic/PartitionContactPages.h"
+#if defined(_M_X64)
+#include "GameLogic/PartitionQueryRings.h"
+#include "GameLogic/PartitionQueryRows.h"
+#include "GameLogic/LogicPack.h"
+#if RTS_ZEROHOUR && !defined(_M_ARM64EC)
+#include "GameLogic/LogicDefaultOptions.h"
+#endif
+#include <stdio.h>
+#endif
 #include "GameNetwork/MultiplayerSimulationRuntimePolicy.h"
 #include "Lib/CollisionCandidateKernel.h"
 #include "Lib/FrameTimingDiagnostics.h"
@@ -125,6 +141,69 @@ const Real HUGE_DIST_SQR = (HUGE_DIST*HUGE_DIST);
 
 //-----------------------------------------------------------------------------
 static PartitionContactList* TheContactList = nullptr;
+
+#if defined(_WIN64) && defined(_M_X64)
+namespace {
+struct SpatialStreamOptions
+{
+	PartitionQueryRings rings;
+	PartitionQueryRings::Counts counts = {};
+	char directory[MAX_PATH];
+	bool enabled;
+	bool pack;
+	bool contactHash = false;
+	bool emptyCell = false;
+
+	SpatialStreamOptions()
+	{
+		enabled = rts::performance::Enabled("RTS_SPATIAL_STREAM");
+		pack = rts::performance::Enabled("RTS_SPATIAL_PACK");
+#if !defined(_M_ARM64EC)
+		contactHash = pack && rts::performance::UseNativeDefaults() &&
+			rts::performance::IsOne(std::getenv("RTS_CONTACT_HASH"));
+#if RTS_ZEROHOUR
+		emptyCell = zh_logic_defaults::emptyCell(rts::performance::UseNativeDefaults(), enabled,
+			zh_logic_defaults::readSetting("RTS_EMPTY_CELL"));
+#endif
+#endif
+		if (enabled || pack) {
+			const DWORD n = GetEnvironmentVariableA("RTS_PRODUCER_CPU_PHASE_DIR", directory, sizeof(directory));
+			if (n && n < sizeof(directory))
+				rings.counts = &counts;
+		}
+	}
+
+	~SpatialStreamOptions()
+	{
+		if (!rings.counts)
+			return;
+		char path[MAX_PATH + 48];
+		_snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\spatial-stream-%lu.csv", directory, GetCurrentProcessId());
+		FILE *file = nullptr;
+		if (fopen_s(&file, path, "wx") != 0)
+			return;
+		fprintf(file, "rings_built,rings_reused,empty_offsets_skipped,interrupted_rings,repeated_contacts_skipped,"
+			"small_footprints_reused,packed_pairs,packed_duplicates,packed_spills,packed_singles,packed_rows\n"
+			"%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", counts.builds, counts.hits, counts.skipped,
+			counts.interruptions, counts.repeatedContacts, counts.reusedFootprints,
+			counts.packedPairs, counts.packedDuplicates, counts.packedSpills, counts.packedSingles, counts.packedRows);
+		fclose(file);
+	}
+};
+
+static SpatialStreamOptions &spatialOptions()
+{
+	static SpatialStreamOptions options;
+	return options;
+}
+
+static PartitionQueryRings *spatialQueryRings()
+{
+	SpatialStreamOptions &options = spatialOptions();
+	return options.enabled ? &options.rings : nullptr;
+}
+}
+#endif
 
 //-----------------------------------------------------------------------------
 //         Local Types
@@ -559,6 +638,72 @@ static Bool xy_collideTest_Circle_Circle(const CollideInfo *a, const CollideInfo
 }
 
 //-----------------------------------------------------------------------------
+#if defined(_WIN64) && defined(_M_X64) && !defined(INTENSE_DEBUG)
+static bool ordinaryRectPair(const CollideInfo *a, const CollideInfo *b)
+{
+	// Require default rounding, masked exceptions and ordinary subnormals.
+	// Only the six sticky exception flags may differ from the default.
+	if ((_mm_getcsr() & ~0x3fu) != _MM_MASK_MASK)
+		return false;
+	const auto unusual = [](__m128 values) {
+		const __m128i magnitude = _mm_and_si128(_mm_castps_si128(values), _mm_set1_epi32(0x7fffffff));
+		return _mm_cmpgt_epi32(magnitude, _mm_set1_epi32(0x49800000)); // 2^20
+	};
+	const __m128i first = unusual(_mm_setr_ps(a->position.x, a->position.y,
+		a->geom.getMajorRadius(), a->geom.getMinorRadius()));
+	const __m128i second = unusual(_mm_setr_ps(b->position.x, b->position.y,
+		b->geom.getMajorRadius(), b->geom.getMinorRadius()));
+	const __m128i angles = unusual(_mm_setr_ps(a->angle, b->angle, 0.0f, 0.0f));
+	return !_mm_movemask_epi8(_mm_or_si128(angles, _mm_or_si128(first, second)));
+}
+
+static void accumulateRectCorners(const CollideInfo *source, const CollideInfo *target,
+	Coord2D *avg, Int *avgTot)
+{
+	// Preserve the two ordered additions per coordinate in rectToFourPoints.
+	// The sign masks select TL, TR, BL, BR in increasing lane order.
+	const Real c = Cos(source->angle);
+	const Real s = Sin(source->angle);
+	const Real major = source->geom.getMajorRadius();
+	const Real minor = source->geom.getMinorRadius();
+	const __m128 left = _mm_castsi128_ps(_mm_setr_epi32(INT_MIN, 0, INT_MIN, 0));
+	const __m128 top = _mm_castsi128_ps(_mm_setr_epi32(INT_MIN, INT_MIN, 0, 0));
+	const __m128 bottom = _mm_castsi128_ps(_mm_setr_epi32(0, 0, INT_MIN, INT_MIN));
+	const __m128 x = _mm_add_ps(_mm_add_ps(_mm_set1_ps(source->position.x),
+		_mm_xor_ps(left, _mm_set1_ps(major * c))), _mm_xor_ps(top, _mm_set1_ps(minor * s)));
+	const __m128 y = _mm_add_ps(_mm_add_ps(_mm_set1_ps(source->position.y),
+		_mm_xor_ps(bottom, _mm_set1_ps(minor * c))), _mm_xor_ps(left, _mm_set1_ps(major * s)));
+
+	const __m128 tc = _mm_set1_ps(Cos(-target->angle));
+	const __m128 ts = _mm_set1_ps(Sin(-target->angle));
+	const __m128 dx = _mm_sub_ps(x, _mm_set1_ps(target->position.x));
+	const __m128 dy = _mm_sub_ps(y, _mm_set1_ps(target->position.y));
+	const __m128 rx = _mm_sub_ps(_mm_mul_ps(dx, tc), _mm_mul_ps(dy, ts));
+	const __m128 ry = _mm_add_ps(_mm_mul_ps(dx, ts), _mm_mul_ps(dy, tc));
+	const Real width = target->geom.getMajorRadius();
+	const Real height = target->geom.getGeomType() == GEOMETRY_SPHERE ? width : target->geom.getMinorRadius();
+	const __m128 sign = _mm_castsi128_ps(_mm_set1_epi32(INT_MIN));
+	const __m128 insideX = _mm_cmple_ps(_mm_andnot_ps(sign, rx), _mm_set1_ps(width));
+	const __m128 insideY = _mm_cmple_ps(_mm_andnot_ps(sign, ry), _mm_set1_ps(height));
+	unsigned mask = _mm_movemask_ps(_mm_and_ps(insideX, insideY));
+	if (mask)
+	{
+		alignas(16) Real xs[4], ys[4];
+		_mm_store_ps(xs, x);
+		_mm_store_ps(ys, y);
+		// A horizontal reduction would round the contact point differently.
+		unsigned long lane;
+		while (_BitScanForward(&lane, mask))
+		{
+			avg->x += xs[lane];
+			avg->y += ys[lane];
+			++*avgTot;
+			mask &= mask - 1;
+		}
+	}
+}
+#endif
+
 /**
 	2d utility routine for rect collisions testing.
 */
@@ -568,11 +713,30 @@ static Bool xy_collideTest_Rect_Rect(const CollideInfo *a, const CollideInfo *b,
 	Coord2D avg; avg.x = avg.y = 0.0f;
 	Int avgTot = 0;
 
-	rectToFourPoints(a, pts);
-	testRotatedPointsAgainstRect(pts, b, &avg, &avgTot);
+#if defined(_WIN64) && defined(_M_X64) && !defined(INTENSE_DEBUG)
+	zh_logic::Pack *pack = zh_logic::pack();
+	if (pack && ordinaryRectPair(a, b))
+	{
+		accumulateRectCorners(a, b, &avg, &avgTot);
+		accumulateRectCorners(b, a, &avg, &avgTot);
+		if (pack->counts)
+		{
+			++pack->counts->rectPairs;
+			pack->counts->cornerHits += avgTot;
+		}
+	}
+	else
+#endif
+	{
+#if defined(_WIN64) && defined(_M_X64) && !defined(INTENSE_DEBUG)
+		if (pack && pack->counts) ++pack->counts->rectFallbacks;
+#endif
+		rectToFourPoints(a, pts);
+		testRotatedPointsAgainstRect(pts, b, &avg, &avgTot);
 
-	rectToFourPoints(b, pts);
-	testRotatedPointsAgainstRect(pts, a, &avg, &avgTot);
+		rectToFourPoints(b, pts);
+		testRotatedPointsAgainstRect(pts, a, &avg, &avgTot);
+	}
 
 	if (avgTot > 0)
 	{
@@ -997,6 +1161,9 @@ PartitionManager *ThePartitionManager = nullptr;  ///< the object manager single
 
 class PartitionContactListNode : public MemoryPoolObject
 {
+#if defined(_WIN64)
+	friend struct PartitionContactPage<PartitionContactListNode>;
+#endif
 	MEMORY_POOL_GLUE_WITH_USERLOOKUP_CREATE(PartitionContactListNode, "PartitionContactListNode" )
 
 public:
@@ -1531,17 +1698,106 @@ private:
 	*/
 	enum { PartitionContactList_SOCKET_COUNT = 5381 };
 
+#if defined(_WIN64) && defined(_M_X64)
+	// The owner prepends contacts and never unlinks them. Keep the oldest
+	// prefix in append order, with one-based indices for the same hash
+	// chains. After overflow the legacy list holds every newer contact.
+	struct ContactPack
+	{
+		enum { Capacity = 8192 };
+		struct Pair { PartitionData *first, *second; };
+		Pair pairs[Capacity];
+		unsigned short heads[PartitionContactList_SOCKET_COUNT], next[Capacity];
+		unsigned used, limit;
+		bool busy;
+		bool hashByAddress;
+		PartitionQueryRings::Counts *counts;
+
+		unsigned bucket(PartitionData *owner, Int ownerID, PartitionData *other, const Object *participant) const;
+
+		bool contains(unsigned hash, PartitionData *a, PartitionData *b) const
+		{
+			for (unsigned n = heads[hash]; n; n = next[n - 1]) {
+				const Pair &p = pairs[n - 1];
+				if ((p.first == a && p.second == b) || (p.first == b && p.second == a))
+					return true;
+			}
+			return false;
+		}
+
+		bool appendIfNew(unsigned hash, PartitionData *a, PartitionData *b)
+		{
+			if (contains(hash, a, b)) {
+				if (counts) ++counts->packedDuplicates;
+				return false;
+			}
+			pairs[used] = { a, b };
+			next[used] = heads[hash];
+			heads[hash] = static_cast<unsigned short>(++used);
+			if (counts) ++counts->packedPairs;
+			return true;
+		}
+	};
+	ContactPack *m_pack = nullptr;
+	bool m_packEligible;
+#endif
+
+	static void processPair(PartitionData *&first, PartitionData *&second);
 
 	PartitionContactListNode* m_contactHash[PartitionContactList_SOCKET_COUNT];
 	PartitionContactListNode* m_contactList;
+#if defined(_WIN64)
+	typedef PartitionContactPages<PartitionContactListNode> ContactPages;
+	ContactPages m_pages;
+#endif
 
 public:
 
+#if defined(_WIN64)
+	explicit PartitionContactList(ContactPages::CreatePage create = ContactPages::Page::create)
+		: m_pages(create)
+#else
 	PartitionContactList()
+#endif
 	{
 		memset(m_contactHash, 0, sizeof(m_contactHash));
 		m_contactList = nullptr;
+#if defined(_WIN64) && defined(_M_X64)
+		m_packEligible = create == ContactPages::Page::create;
+#endif
 	}
+
+#if defined(_WIN64) && defined(_M_X64)
+	bool beginPackedPass(PartitionQueryRings::Counts *counts, bool hashByAddress,
+		unsigned limit = ContactPack::Capacity)
+	{
+		// PartitionManager owns a single serial pass. A nested pass or
+		// a custom page allocator keeps the original storage and hooks.
+		static ContactPack scratch = {};
+		if (!m_packEligible || m_pack || m_contactList || scratch.busy ||
+			!limit || limit > ContactPack::Capacity)
+			return false;
+		scratch.busy = true;
+		scratch.used = 0;
+		scratch.limit = limit;
+		scratch.hashByAddress = hashByAddress;
+		scratch.counts = counts;
+		memset(scratch.heads, 0, sizeof(scratch.heads));
+		m_pack = &scratch;
+		return true;
+	}
+
+	bool packed() const { return m_pack != nullptr; }
+	bool addPackedContact(PartitionData *owner, Int ownerID, PartitionData *other);
+
+	bool canCollectPacked(unsigned members) const
+	{
+		if (!m_pack || members > m_pack->limit - m_pack->used)
+			return false;
+		if (m_pack->counts) ++m_pack->counts->packedRows;
+		return true;
+	}
+#endif
 
 	~PartitionContactList()
 	{
@@ -2025,10 +2281,31 @@ void PartitionCell::removeCashValue( Int playerIndex, UnsignedInt cashValue )
 }
 
 //-----------------------------------------------------------------------------
+#if defined(_WIN64) && defined(_M_X64)
+typedef PartitionQueryRows<PartitionCell, CellAndObjectIntersection, PartitionData> ClosestObjectRows;
+
+static ClosestObjectRows *closestObjectRows()
+{
+	static ClosestObjectRows rows;
+	static const bool enabled = [] {
+		return rts::performance::Enabled("RTS_SPATIAL_BATCH");
+	}();
+	return enabled ? &rows : nullptr;
+}
+#endif
+
 void PartitionCell::friend_addToCellList(CellAndObjectIntersection *coi)
 {
 	if (coi)
 	{
+#if defined(_WIN64) && defined(_M_X64)
+		if (ClosestObjectRows *rows = closestObjectRows())
+			rows->invalidate(this);
+		if (!m_firstCoiInCell) {
+			if (PartitionQueryRings *rings = spatialQueryRings())
+				rings->invalidate();
+		}
+#endif
 		coi->friend_addToCellList(&m_firstCoiInCell);
 		++m_coiCount;
 	}
@@ -2039,8 +2316,18 @@ void PartitionCell::friend_removeFromCellList(CellAndObjectIntersection *coi)
 {
 	if (coi)
 	{
+#if defined(_WIN64) && defined(_M_X64)
+		if (ClosestObjectRows *rows = closestObjectRows())
+			rows->invalidate(this);
+#endif
 		coi->friend_removeFromCellList(&m_firstCoiInCell);
 		--m_coiCount;
+#if defined(_WIN64) && defined(_M_X64)
+		if (!m_firstCoiInCell) {
+			if (PartitionQueryRings *rings = spatialQueryRings())
+				rings->invalidate();
+		}
+#endif
 	}
 }
 
@@ -2547,7 +2834,11 @@ void PartitionData::doSmallFill(
 	Real radius
 )
 {
-	DEBUG_ASSERTCRASH(m_coiInUseCount == 0, ("expected no coi in use here"));
+#if defined(_WIN64) && defined(_M_X64)
+	PartitionQueryRings *stream = spatialQueryRings();
+	if (!stream)
+#endif
+		removeAllTouchedCells();
 
 	Real halfCellSize = ThePartitionManager->getCellSize() * 0.5f;
 	if (radius > halfCellSize)
@@ -2563,6 +2854,52 @@ void PartitionData::doSmallFill(
 	DEBUG_ASSERTCRASH(absInt(cx2-cx1)<=1,("bad cx"));
 	DEBUG_ASSERTCRASH(absInt(cy2-cy1)<=1,("bad cy"));
 
+#if defined(_WIN64) && defined(_M_X64)
+	if (stream)
+	{
+		// Verify the entire clipped footprint in fill order before touching
+		// any link. No callbacks run between removal and refill. If all
+		// links match, only the prepend order can have an observable effect.
+		const auto unchanged = [&]() {
+			if (m_coiInUseCount <= 0 || m_coiInUseCount > 4 || m_coiInUseCount > m_coiArrayCount ||
+				ThePartitionManager->m_immutableSpatialMemberCount < static_cast<UnsignedInt>(m_coiInUseCount))
+				return false;
+			Int index = 0;
+			for (Int x = cx1; x <= cx2; ++x)
+				for (Int y = cy1; y <= cy2; ++y)
+				{
+					PartitionCell *cell = ThePartitionManager->getCellAt(x, y);
+					if (!cell)
+						continue;
+					if (index == m_coiInUseCount || m_coiArray[index].getCell() != cell ||
+						m_coiArray[index].getModule() != this)
+						return false;
+					const UnsignedInt *counts = ThePartitionManager->m_immutableSpatialCellMemberCounts;
+					if (counts && !counts[y * ThePartitionManager->m_cellCountX + x])
+						return false;
+					++index;
+				}
+			return index == m_coiInUseCount;
+		};
+		if (unchanged())
+		{
+			for (Int i = 0; i < m_coiInUseCount; ++i)
+			{
+				CellAndObjectIntersection *coi = &m_coiArray[i];
+				PartitionCell *cell = coi->getCell();
+				if (cell->getFirstCoiInCell() != coi)
+				{
+					cell->friend_removeFromCellList(coi);
+					cell->friend_addToCellList(coi);
+				}
+			}
+			if (stream->counts) ++stream->counts->reusedFootprints;
+			return;
+		}
+		removeAllTouchedCells();
+	}
+#endif
+	DEBUG_ASSERTCRASH(m_coiInUseCount == 0, ("expected no coi in use here"));
 	for (Int x = cx1; x <= cx2; x++)
 	{
 		for (Int y = cy1; y <= cy2; y++)
@@ -2701,6 +3038,18 @@ void PartitionData::addPossibleCollisions(PartitionContactList *ctList,
 				rts::RecordCollisionCandidateOwnerFallback(false, true);
 				finishCollisionPerformanceBatch(performanceLedger, performanceBatch,
 					rts::performance::KERNEL_PERFORMANCE_NOT_ADMITTED);
+			}
+			else if (occupantCount < rts::COLLISION_CANDIDATE_MINIMUM_PARALLEL_INPUTS &&
+				!shadowRequested && !performanceBatch.valid() &&
+				s_partitionCollisionNativeTestHooks == nullptr &&
+				referenceLedger->runMode() == rts::performance::KERNEL_REFERENCE_DISABLED &&
+				!rts::frame_timing::IsActive())
+			{
+				// This count can only reach the serial contact loop. With no
+				// capture consumer, traverse the live cells below in the same
+				// order instead of copying every occupant and reading it back.
+				// No contact callbacks run until the entire dirty list is done.
+				rts::RecordCollisionCandidateIneligibleSlice();
 			}
 			else
 			{
@@ -3210,6 +3559,42 @@ void PartitionData::addPossibleCollisions(PartitionContactList *ctList,
 			PARTITION_COLLISION_TEST_FALLBACK_BEGIN,
 			static_cast<UnsignedInt>(m_coiInUseCount), 0, 0, 0, true);
 	#endif
+#if defined(_WIN64) && defined(_M_X64)
+	// Repeated footprint overlaps within this one owner walk can only
+	// rediscover an inserted pair. No contact callback runs until the
+	// dirty list is drained. Preserve every attempt for proof consumers.
+	PartitionQueryRings *contactStream = m_coiInUseCount > 1 && !nativeObserver.contactObserver() &&
+		!s_partitionCollisionNativeTestHooks ? spatialQueryRings() : nullptr;
+	PartitionData *recent[16];
+	if (contactStream)
+		memset(recent, 0, sizeof(recent));
+	ClosestObjectRows *contactRows = ctList && ctList->packed() && !observeDeferredFullFallback &&
+		!nativeObserver.contactObserver() && !s_partitionCollisionNativeTestHooks ? closestObjectRows() : nullptr;
+	// The owner identity is stable across the reserve-checked row walk.
+	// Ghost modules can still be encountered in the participant list.
+	if (contactRows && !getObject())
+		contactRows = nullptr;
+	const Int packedOwnerID = contactRows ? static_cast<Int>(getObject()->getID()) : 0;
+	const auto collect = [&](PartitionData *that, bool packed) {
+		if (!that || that == this)
+			return;
+		PartitionData **seen = nullptr;
+		if (contactStream) {
+			// Aliasing only evicts a hint. Never infer identity from
+			// the slot, and never memoize failed insertions.
+			const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(that);
+			seen = &recent[((address >> 4) ^ (address >> 8)) & 15];
+			if (*seen == that) {
+				if (contactStream->counts) ++contactStream->counts->repeatedContacts;
+				return;
+			}
+		}
+		const bool inserted = packed ? ctList->addPackedContact(this, packedOwnerID, that) :
+			ctList->addToContactList(this, that);
+		if (inserted && seen)
+			*seen = that;
+	};
+#endif
 	CellAndObjectIntersection *myCoi = m_coiArray;
 	for (Int i = m_coiInUseCount; i > 0; --i, ++myCoi)
 	{
@@ -3217,11 +3602,23 @@ void PartitionData::addPossibleCollisions(PartitionContactList *ctList,
 		if (cell->getCoiCount() < 2)
 			continue;
 
+#if defined(_WIN64) && defined(_M_X64)
+		if (contactRows && ctList->canCollectPacked(cell->getCoiCount())) {
+			contactRows->collectStable(cell, [&](PartitionData *that) { collect(that, true); });
+			continue;
+		}
+#endif
 		for (CellAndObjectIntersection *coi = cell->getFirstCoiInCell(); coi; coi = coi->getNextCoi())
 		{
 			PartitionData *that = coi->getModule();
 			if (this != that)
 			{
+#if defined(_WIN64) && defined(_M_X64)
+				if (contactStream && that) {
+					collect(that, false);
+					continue;
+				}
+#endif
 				#if defined(_WIN64)
 				Object *ownerObject = observeDeferredFullFallback ? getObject() : nullptr;
 				Object *participantObject = observeDeferredFullFallback && that != nullptr ?
@@ -3360,13 +3757,13 @@ void PartitionData::updateCellsTouched()
 		return;
 	}
 
-	removeAllTouchedCells();
 	if (isSmall)
 	{
 		doSmallFill(pos.x, pos.y, majorRadius);
 	}
 	else
 	{
+		removeAllTouchedCells();
 		switch(geom)
 		{
 			case GEOMETRY_SPHERE:
@@ -3682,6 +4079,36 @@ inline UnsignedInt hash2ints(Int a, Int b)
 }
 
 //-----------------------------------------------------------------------------
+#if defined(_WIN64) && defined(_M_X64)
+inline unsigned PartitionContactList::ContactPack::bucket(PartitionData *owner, Int ownerID,
+	PartitionData *other, const Object *participant) const
+{
+	if (!hashByAddress)
+		return hash2ints(ownerID, participant->getID()) % PartitionContactList_SOCKET_COUNT;
+
+	// Addresses select a chain only. The complete unordered pointer pair
+	// decides membership, and callbacks walk the append array, never heads.
+	// Detachment nulls both entries before either address can be reused.
+	const unsigned a = static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(owner) >> 3);
+	const unsigned b = static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(other) >> 3);
+	const unsigned mixed = a < b ? a * 0x9e3779b1u + b : b * 0x9e3779b1u + a;
+	return mixed % PartitionContactList_SOCKET_COUNT;
+}
+
+bool PartitionContactList::addPackedContact(PartitionData *owner, Int ownerID, PartitionData *other)
+{
+	// The collector excludes self and null pairs, reserves a full cell
+	// before arrival, and never invokes callbacks while traversing it.
+	if (!m_pack || m_pack->used >= m_pack->limit)
+		return addToContactList(owner, other);
+	Object *participant = other->getObject();
+	if (!participant)
+		return false;
+	const unsigned hash = m_pack->bucket(owner, ownerID, other, participant);
+	return m_pack->appendIfNew(hash, owner, other);
+}
+#endif
+
 Bool PartitionContactList::containsContact(PartitionData *obj,
 	PartitionData *other) const
 {
@@ -3691,6 +4118,10 @@ Bool PartitionContactList::containsContact(PartitionData *obj,
 	Object *otherObject = other->getObject();
 	if (objObject == nullptr || otherObject == nullptr)
 		return FALSE;
+#if defined(_WIN64) && defined(_M_X64)
+	if (m_pack && m_pack->contains(m_pack->bucket(obj, objObject->getID(), other, otherObject), obj, other))
+		return TRUE;
+#endif
 	UnsignedInt hashValue = hash2ints(objObject->getID(),
 		otherObject->getID()) % PartitionContactList_SOCKET_COUNT;
 	for (PartitionContactListNode *contact = m_contactHash[hashValue];
@@ -3719,7 +4150,19 @@ Bool PartitionContactList::addToContactList( PartitionData *obj, PartitionData *
 	if (obj_obj == nullptr || other_obj == nullptr)
 		return FALSE;
 
-	// compute hash index based on object's ids.
+#if defined(_WIN64) && defined(_M_X64)
+	if (m_pack) {
+		const unsigned hash = m_pack->bucket(obj, obj_obj->getID(), other, other_obj);
+		if (m_pack->used < m_pack->limit)
+			return m_pack->appendIfNew(hash, obj, other);
+		if (m_pack->contains(hash, obj, other)) {
+			if (m_pack->counts) ++m_pack->counts->packedDuplicates;
+			return FALSE;
+		}
+	}
+#endif
+
+	// Spills retain the legacy object-ID buckets, even for an address-keyed prefix.
 	UnsignedInt hashValue = hash2ints(obj_obj->getID(), other_obj->getID());
 	hashValue %= PartitionContactList_SOCKET_COUNT;
 
@@ -3735,7 +4178,16 @@ Bool PartitionContactList::addToContactList( PartitionData *obj, PartitionData *
 	}
 
 	// new hit
+#if defined(_WIN64) && defined(_M_X64)
+	if (m_pack && m_pack->counts) ++m_pack->counts->packedSpills;
+#endif
+#if defined(_WIN64)
+	PartitionContactListNode *ncd = m_pages.append();
+	if (!ncd)
+		ncd = newInstance(PartitionContactListNode);
+#else
 	PartitionContactListNode *ncd = newInstance(PartitionContactListNode);
+#endif
 	ncd->m_obj = obj;
 	ncd->m_other = other;
 	ncd->m_hashValue = hashValue;
@@ -3800,6 +4252,15 @@ aggcount,aggtotal/(aggcount*PartitionContactList_SOCKET_COUNT),(aggfull*100)/(ag
 //-----------------------------------------------------------------------------
 void PartitionContactList::removeSpecificPartitionData(PartitionData* data)
 {
+#if defined(_WIN64) && defined(_M_X64)
+	if (m_pack) {
+		for (unsigned i = 0; i < m_pack->used; ++i) {
+			auto &p = m_pack->pairs[i];
+			if (p.first == data || p.second == data)
+				p.first = p.second = nullptr;
+		}
+	}
+#endif
 	for (PartitionContactListNode* cd = m_contactList; cd; cd = cd->m_next)
 	{
 		if (cd->m_obj == data || cd->m_other == data)
@@ -3813,77 +4274,101 @@ void PartitionContactList::removeSpecificPartitionData(PartitionData* data)
 //-----------------------------------------------------------------------------
 void PartitionContactList::resetContactList()
 {
+#if defined(_WIN64) && defined(_M_X64)
+	if (m_pack) {
+		m_pack->counts = nullptr;
+		m_pack->busy = false;
+		m_pack = nullptr;
+	}
+#endif
 	// remove items from hash table
+#if defined(_WIN64)
+	PartitionContactListNode *end = m_pages.last();
+#else
+	PartitionContactListNode *end = nullptr;
+#endif
 	PartitionContactListNode* cdnext;
-	for (PartitionContactListNode* cd = m_contactList; cd; cd = cdnext)
+	for (PartitionContactListNode* cd = m_contactList; cd != end; cd = cdnext)
 	{
 		cdnext = cd->m_next;
 		deleteInstance(cd);
 	}
+#if defined(_WIN64)
+	m_pages.reset();
+#endif
 
 	memset(m_contactHash, 0, sizeof(m_contactHash));
 	m_contactList = nullptr;
 }
 
 //-----------------------------------------------------------------------------
+void PartitionContactList::processPair(PartitionData *&first, PartitionData *&second)
+{
+	if (first == nullptr || second == nullptr)
+		return;
+
+	// we know that their partitions overlap; determine if they REALLY collide
+	// before proceeding...
+	CollideLocAndNormal cinfo;
+	if (!first->friend_collidesWith(second, &cinfo))
+		return;
+
+	Object* obj = first->getObject();
+	Object* other = second->getObject();
+
+	if( obj->getStatusBits().test( OBJECT_STATUS_NO_COLLISIONS ) ||
+			other->getStatusBits().test( OBJECT_STATUS_NO_COLLISIONS ) )
+		return;
+
+	DEBUG_ASSERTCRASH(!(obj->isKindOf(KINDOF_IMMOBILE) && other->isKindOf(KINDOF_IMMOBILE)),
+		("we should never have collisions between two immobile things reported"));
+
+	// the onCollide() calls can remove the object(s) from the partition mgr,
+	// thus destroying the partitiondata for 'em. go ahead and null these out here
+	// so we won't be tempted to use 'em (since they might be bogus).
+	first = nullptr;
+	second = nullptr;
+
+	obj->onCollide(other, &cinfo.loc, &cinfo.normal);
+	flipCoord3D(&cinfo.normal);
+
+	// The first callback may already have absorbed a pilot into a transport.
+	if (!obj->isDestroyed() && !other->isDestroyed())
+		other->onCollide(obj, &cinfo.loc, &cinfo.normal);
+
+	//
+	// NOTE: it is VERY IMPORTANT (for performance reasons) to not re-dirty immobile things.
+	//
+	// NOTE also that we re-get partitiondata from the object, since it might have been
+	// removed from the partition system by the onCollide call...
+	//
+	if (!obj->isDestroyed() && obj->friend_getPartitionData() != nullptr && !obj->isKindOf(KINDOF_IMMOBILE))
+	{
+//DEBUG_LOG(("%d: re-dirtying collision of %s %08lx with %s %08lx",TheGameLogic->getFrame(),obj->getTemplate()->getName().str(),obj,other->getTemplate()->getName().str(),other));
+		obj->friend_getPartitionData()->makeDirty(false);
+	}
+	if (!other->isDestroyed() && other->friend_getPartitionData() != nullptr && !other->isKindOf(KINDOF_IMMOBILE))
+	{
+//DEBUG_LOG(("%d: re-dirtying collision of %s %08lx with %s %08lx [other]",TheGameLogic->getFrame(),other->getTemplate()->getName().str(),other,obj->getTemplate()->getName().str(),obj));
+		other->friend_getPartitionData()->makeDirty(false);
+	}
+}
+
 void PartitionContactList::processContactList()
 {
+#if defined(_WIN64) && defined(_M_X64)
+	// Freeze only the original range, exactly like taking the list head.
+	// Read each pair live: earlier callbacks can detach a later participant.
+	unsigned remaining = m_pack ? m_pack->used : 0;
+#endif
 	for (PartitionContactListNode* cd = m_contactList; cd; cd = cd->m_next)
-	{
-		if (cd->m_obj == nullptr || cd->m_other == nullptr)
-			continue;
-
-		// we know that their partitions overlap; determine if they REALLY collide
-		// before proceeding...
-		CollideLocAndNormal cinfo;
-		if (!cd->m_obj->friend_collidesWith(cd->m_other, &cinfo))
-			continue;
-
-		Object* obj = cd->m_obj->getObject();
-		Object* other = cd->m_other->getObject();
-
-		if( obj->getStatusBits().test( OBJECT_STATUS_NO_COLLISIONS ) ||
-				other->getStatusBits().test( OBJECT_STATUS_NO_COLLISIONS ) )
-			continue;
-
-		DEBUG_ASSERTCRASH(!(obj->isKindOf(KINDOF_IMMOBILE) && other->isKindOf(KINDOF_IMMOBILE)),
-			("we should never have collisions between two immobile things reported"));
-
-		// the onCollide() calls can remove the object(s) from the partition mgr,
-		// thus destroying the partitiondata for 'em. go ahead and null these out here
-		// so we won't be tempted to use 'em (since they might be bogus).
-		cd->m_obj = nullptr;
-		cd->m_other = nullptr;
-
-		obj->onCollide(other, &cinfo.loc, &cinfo.normal);
-		flipCoord3D(&cinfo.normal);
-
- 		//Before checking the "other" case, make sure that the previous collision didn't
- 		//absorb him. This becomes a conflict for pilots giving veterancy to transports
- 		//and pilots entering transports. Both would occur if these isDestroyed checks
- 		//were missing.
- 		if( !obj->isDestroyed() && !other->isDestroyed() )
- 		{
- 			other->onCollide(obj, &cinfo.loc, &cinfo.normal);
- 		}
-
-		//
-		// NOTE: it is VERY IMPORTANT (for performance reasons) to not re-dirty immobile things.
-		//
-		// NOTE also that we re-get partitiondata from the object, since it might have been
-		// removed from the partition system by the onCollide call...
-		//
-		if (!obj->isDestroyed() && obj->friend_getPartitionData() != nullptr && !obj->isKindOf(KINDOF_IMMOBILE))
-		{
-//DEBUG_LOG(("%d: re-dirtying collision of %s %08lx with %s %08lx",TheGameLogic->getFrame(),obj->getTemplate()->getName().str(),obj,other->getTemplate()->getName().str(),other));
-			obj->friend_getPartitionData()->makeDirty(false);
-		}
-		if (!other->isDestroyed() && other->friend_getPartitionData() != nullptr && !other->isKindOf(KINDOF_IMMOBILE))
-		{
-//DEBUG_LOG(("%d: re-dirtying collision of %s %08lx with %s %08lx [other]",TheGameLogic->getFrame(),other->getTemplate()->getName().str(),other,obj->getTemplate()->getName().str(),obj));
-			other->friend_getPartitionData()->makeDirty(false);
-		}
+		processPair(cd->m_obj, cd->m_other);
+#if defined(_WIN64) && defined(_M_X64)
+	while (remaining) {
+		auto &p = m_pack->pairs[--remaining];
+		processPair(p.first, p.second);
 	}
+#endif
 }
 
 //-----------------------------------------------------------------------------
@@ -4046,6 +4531,10 @@ void PartitionManager::reset()
 //-----------------------------------------------------------------------------
 void PartitionManager::shutdown()
 {
+#if defined(_WIN64) && defined(_M_X64)
+	if (PartitionQueryRings *rings = spatialQueryRings())
+		rings->invalidate();
+#endif
 	m_updatedSinceLastReset = false;
 	removeAllDirtyModules();
 
@@ -4101,6 +4590,10 @@ void PartitionManager::update()
 		}
 
 		PartitionContactList ctList;
+#if defined(_WIN64) && defined(_M_X64)
+		if (spatialOptions().pack && !s_partitionCollisionNativeTestHooks)
+			ctList.beginPackedPass(spatialOptions().rings.counts, spatialOptions().contactHash);
+#endif
 		TheContactList = &ctList;
 		UnsignedInt collisionOwnerOrdinal = 0;
 		while (m_dirtyModules)
@@ -4360,11 +4853,119 @@ void PartitionManager::unRegisterGhostObject( GhostObject* object )
 #endif
 }
 
+#if defined(_WIN64)
+namespace {
+// Include the complete partition walk and the final radar unlock. The
+// per-surface diagnostics in W3DRadar start only after the pixel writes.
+struct RadarRevealTiming
+{
+	struct Row
+	{
+		const char *operation;
+		int player;
+		unsigned logic, cells, walkEnabled;
+		long long begin, end, ticks, maximum, calls;
+	};
+	struct Report
+	{
+		Row maps[256] = {};
+		Row circles = {};
+		unsigned used = 0, dropped = 0;
+
+		~Report()
+		{
+			const char *dir = std::getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+			if (!dir || !*dir) return;
+			char path[1024];
+			const int n = std::snprintf(path, sizeof(path), "%s\\producer-reveals-%lu.csv",
+				dir, GetCurrentProcessId());
+			if (n <= 0 || static_cast<size_t>(n) >= sizeof(path)) return;
+			FILE *out = std::fopen(path, "wx");
+			if (!out) return;
+			LARGE_INTEGER frequency = {};
+			QueryPerformanceFrequency(&frequency);
+			std::fprintf(out, "operation,player,logic,cells,walk_enabled,begin_qpc,end_qpc,"
+				"total_qpc,max_qpc,calls,qpc_frequency\n");
+			for (unsigned i = 0; i <= used; ++i)
+			{
+				const Row &row = i == used ? circles : maps[i];
+				if (!row.calls) continue;
+				std::fprintf(out, "%s,%d,%u,%u,%u,%lld,%lld,%lld,%lld,%lld,%lld\n",
+					row.operation, row.player, row.logic, row.cells, row.walkEnabled,
+					row.begin, row.end, row.ticks, row.maximum, row.calls, frequency.QuadPart);
+			}
+			if (dropped) std::fprintf(out, "overflow,-1,0,0,0,0,0,0,0,%u,%lld\n", dropped, frequency.QuadPart);
+			std::fclose(out);
+		}
+	};
+
+	Row *row = nullptr;
+	LARGE_INTEGER start;
+	RadarRevealTiming(const char *operation, int player, unsigned cells)
+	{
+		static const bool enabled = [] {
+			const char *dir = std::getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+			return dir && *dir;
+		}();
+		if (!enabled) return;
+		static Report report;
+		// Frequent circle calls share one aggregate and cannot displace maps.
+		if (player < 0) row = &report.circles;
+		else if (report.used < sizeof(report.maps) / sizeof(report.maps[0]))
+			row = &report.maps[report.used++];
+		else
+		{
+			++report.dropped;
+			return;
+		}
+		row->operation = operation;
+		row->player = player;
+		row->logic = player >= 0 && TheGameLogic ? TheGameLogic->getFrame() : 0;
+		row->cells = cells;
+		if (!QueryPerformanceCounter(&start)) row = nullptr;
+	}
+	~RadarRevealTiming()
+	{
+		if (!row) return;
+		LARGE_INTEGER stop;
+		if (!QueryPerformanceCounter(&stop) || stop.QuadPart < start.QuadPart) return;
+		if (row->player >= 0)
+		{
+			row->begin = start.QuadPart;
+			row->end = stop.QuadPart;
+		}
+		const long long ticks = stop.QuadPart - start.QuadPart;
+		row->ticks += ticks;
+		if (ticks > row->maximum) row->maximum = ticks;
+		++row->calls;
+	}
+};
+}
+
+// Keep the original per-cell visibility, display and radar calls. Only share
+// the radar surface within one player's walk. Constructing even a null walk
+// ends any outer walk, so leave the scope disengaged when opted out.
+static std::optional<rts::RadarShroudUpdate> beginRadarMapReveal()
+{
+	static const bool enabled = rts::performance::UseNativeDefaults() &&
+		rts::performance::IsOne(rts::performance::Option("RTS_RADAR_UPDATES")) &&
+		rts::performance::IsOne(rts::performance::Option("RTS_RADAR_MAP_UPDATES"));
+	if (!enabled || !TheRadar) return std::nullopt;
+	return std::optional<rts::RadarShroudUpdate>(std::in_place, TheRadar,
+		rts::RadarShroudUpdate::Origin::Map);
+}
+#endif
+
 /**
 	Reveals the map for the given player, but does not override Shroud generation.  (Script)
 */
 void PartitionManager::revealMapForPlayer( Int playerIndex )
 {
+#if defined(_WIN64)
+	RadarRevealTiming total("map", playerIndex, m_totalCellCount);
+	auto radarUpdate = beginRadarMapReveal();
+	if (total.row) total.row->walkEnabled = radarUpdate.has_value();
+#endif
 	// By looking and then stopping on every cell, I clear all Passive Shroud
 	// By adding a looker directly I don't hit the Ally logic of the normal look/doShroudReveal
 	for (int i = 0; i < m_totalCellCount; ++i)
@@ -4379,6 +4980,11 @@ void PartitionManager::revealMapForPlayer( Int playerIndex )
 	*/
 void PartitionManager::revealMapForPlayerPermanently( Int playerIndex )
 {
+#if defined(_WIN64)
+	RadarRevealTiming total("map_permanent", playerIndex, m_totalCellCount);
+	auto radarUpdate = beginRadarMapReveal();
+	if (total.row) total.row->walkEnabled = radarUpdate.has_value();
+#endif
 	// By skipping the removeLooker, I consider myself as actively looking at everything,
 	// so Shroud generation will no longer function
 	// By adding a looker directly I don't hit the Ally logic of the normal look/doShroudReveal
@@ -4556,6 +5162,10 @@ Int PartitionManager::calcMinRadius(const ICoord2D& cur)
 //-----------------------------------------------------------------------------
 void PartitionManager::calcRadiusVec()
 {
+#if defined(_WIN64) && defined(_M_X64)
+	if (PartitionQueryRings *rings = spatialQueryRings())
+		rings->invalidate();
+#endif
 	Real cellSize = getCellSize();
 	Int cx = getCellCountX();
 	Int cy = getCellCountY();
@@ -4664,6 +5274,14 @@ Object *PartitionManager::getClosestObjects(
 
 #ifdef FASTER_GCO
 
+#if defined(_WIN64) && defined(_M_X64)
+	ClosestObjectRows *rows = closestObjectRows();
+	PartitionQueryRings *rings = spatialQueryRings();
+	const bool skipEmpty = rings && spatialOptions().emptyCell;
+	const bool boundaryDistanceOnly = rows && !closestVecArg && dc == FROM_BOUNDINGSPHERE_2D;
+	const bool singles = rows && spatialOptions().pack;
+	auto *singleCounts = singles ? spatialOptions().rings.counts : nullptr;
+#endif
 	Int maxRadius = m_maxGcoRadius;
 	if (maxDist < HUGE_DIST)
 	{
@@ -4695,6 +5313,13 @@ Object *PartitionManager::getClosestObjects(
     const OffsetVec& offsets = m_radiusVec[curRadius];
 		if (offsets.empty())
 			continue;
+#if defined(_WIN64) && defined(_M_X64)
+		const auto visitModule = [&](PartitionData *thisMod)
+		{
+			// Keep each continue in the shared scalar body local to this member.
+			do
+			{
+#else
     for (OffsetVec::const_iterator it = offsets.begin(); it != offsets.end(); ++it)
 		{
 			PartitionCell* thisCell = getCellAt(cellCenterX + it->x, cellCenterY + it->y);
@@ -4704,6 +5329,7 @@ Object *PartitionManager::getClosestObjects(
 			for (CellAndObjectIntersection *thisCoi = thisCell->getFirstCoiInCell(); thisCoi; thisCoi = thisCoi->getNextCoi())
 			{
 				PartitionData *thisMod = thisCoi->getModule();
+#endif
 				Object *thisObj = thisMod->getObject();
 
 				// never compare against ourself.
@@ -4718,6 +5344,17 @@ Object *PartitionManager::getClosestObjects(
 
 				Real thisDistSqr;
 				Coord3D distVec;
+#if defined(_WIN64) && defined(_M_X64)
+				// Direct dispatch exposes the unused vector to dead-code elimination.
+				// Keep the same square root, radius subtraction and strict comparison.
+				if (boundaryDistanceOnly)
+				{
+					if (!distCalcProc_BoundaryAndBoundary_2D(objPos, objToUse, thisObj->getPosition(),
+						thisObj, thisDistSqr, distVec, closestDistSqr))
+						continue;
+				}
+				else
+#endif
 				if (!(*distProc)(objPos, objToUse, thisObj->getPosition(), thisObj, thisDistSqr, distVec, closestDistSqr))
 					continue;
 
@@ -4737,7 +5374,10 @@ Object *PartitionManager::getClosestObjects(
 					// rest of curRadius)
 					closestObj = thisObj;
 					closestDistSqr = thisDistSqr;
-					closestVec = distVec;
+#if defined(_WIN64) && defined(_M_X64)
+					if (!boundaryDistanceOnly)
+#endif
+						closestVec = distVec;
 
 					if (!foundAny)
 					{
@@ -4748,7 +5388,45 @@ Object *PartitionManager::getClosestObjects(
 				}
 
 			}
+#if defined(_WIN64) && defined(_M_X64)
+			while (false);
+		};
+		const auto visit = [&](PartitionCell *thisCell)
+		{
+			// A singleton cannot amortize a captured prefix. Keep advancing
+			// its live link in case the filter changes the list.
+			const bool single = singles && thisCell->getCoiCount() == 1;
+			if (single && singleCounts)
+				++singleCounts->packedSingles;
+			ClosestObjectRows::visitLive(single ? nullptr : rows, thisCell, visitModule);
+		};
+		if (skipEmpty)
+		{
+			// getCellAt checks bounds without loading the cell. Re-read the
+			// dense count at each offset because filters can change coverage.
+			rings->visitWithLookup(this, cellCenterX, cellCenterY, curRadius, offsets, visit,
+				[this](Int x, Int y) -> PartitionCell * {
+					PartitionCell *cell = getCellAt(x, y);
+					if (cell && m_immutableSpatialCellMemberCounts &&
+						!m_immutableSpatialCellMemberCounts[y * m_cellCountX + x])
+					{
+						DEBUG_ASSERTCRASH(!cell->getCoiCount(), ("empty cell has live coverage"));
+						return nullptr;
+					}
+					return cell;
+				});
 		}
+		else if (rings)
+			rings->visit(this, cellCenterX, cellCenterY, curRadius, offsets, visit);
+		else
+		{
+			for (const auto &offset : offsets)
+				if (PartitionCell *cell = getCellAt(cellCenterX + offset.x, cellCenterY + offset.y))
+					visit(cell);
+		}
+#else
+		}
+#endif
   }
 
 #else // not FASTER_GCO
@@ -5373,6 +6051,15 @@ Bool PartitionManager::findPositionAround( const Coord3D *center,
 // allies.  They'll use the RevealWholeDamnMap series, which call addLooker directly.
 void PartitionManager::doShroudReveal(Real centerX, Real centerY, Real radius, PlayerMaskType playerMask)
 {
+#if defined(_WIN64)
+	// Preserve player and cell order. Each circle releases its borrowed
+	// surface before the next player, reader or nested walk.
+	static const bool combineReveals = rts::performance::UseNativeDefaults() &&
+		rts::performance::IsOne(rts::performance::Option("RTS_RADAR_UPDATES")) &&
+		rts::performance::IsOne(rts::performance::Option("RTS_RADAR_REVEAL_UPDATES"));
+	RadarRevealTiming total("circle", -1, 0);
+	if (total.row) total.row->walkEnabled = combineReveals;
+#endif
 	Int cellCenterX, cellCenterY;
 	worldToCell(centerX, centerY, &cellCenterX, &cellCenterY);
 
@@ -5389,7 +6076,16 @@ void PartitionManager::doShroudReveal(Real centerX, Real centerY, Real radius, P
 		const Player *currentPlayer = ThePlayerList->getNthPlayer( currentIndex );
 		if( BitIsSet( playerMask, currentPlayer->getPlayerMask() ) )
 		{
-			circle.drawCircle(hLineAddLooker, reinterpret_cast<void *>(static_cast<intptr_t>(currentIndex)));
+			void *playerIndex = reinterpret_cast<void *>(static_cast<intptr_t>(currentIndex));
+#if defined(_WIN64)
+			if (combineReveals && TheRadar)
+			{
+				rts::RadarShroudUpdate reveal(TheRadar, rts::RadarShroudUpdate::Origin::Reveal);
+				circle.drawCircle(hLineAddLooker, playerIndex);
+				continue;
+			}
+#endif
+			circle.drawCircle(hLineAddLooker, playerIndex);
 		}
 	}
 }
@@ -5405,6 +6101,13 @@ void PartitionManager::processPendingUndoShroudRevealQueue( Bool considerTimesta
 	else
 		compareTime = UINT_MAX;
 
+#if defined(_WIN64)
+	// A timed walk has no intervening radar draw. Keep the individual
+	// visibility transitions and the original FIFO/cell processing order.
+	static const bool combine = rts::performance::UseNativeDefaults() &&
+		rts::performance::IsOne(rts::performance::Option("RTS_RADAR_UPDATES"));
+	rts::RadarShroudUpdate expired(combine && considerTimestamp ? TheRadar : nullptr);
+#endif
 	while( !m_pendingUndoShroudReveals.empty() && (m_pendingUndoShroudReveals.front()->m_data < compareTime) )
 	{
 		SightingInfo *thisInfo = m_pendingUndoShroudReveals.front();

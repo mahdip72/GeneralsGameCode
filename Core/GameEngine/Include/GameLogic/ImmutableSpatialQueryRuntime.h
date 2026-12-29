@@ -58,6 +58,11 @@ struct LiveImmutableSpatialResultView
 // discovery order. Topology is reused only when no touched-cell rebuild ran.
 Bool ShouldCaptureLiveImmutableSpatialArena(Bool alreadyCaptured,
 	Bool dueNormalModule);
+#if defined(_WIN64)
+// A nonzero owner-side token. Any collection reset, including an arena
+// invalidation by a scalar consumer, retires the previous token.
+UnsignedInt GetLiveImmutableSpatialCollectionEpoch();
+#endif
 Bool CaptureLiveImmutableSpatialArena(PartitionManager *manager,
 	UnsignedInt frame);
 // Admission is checked before the owner captures or sorts the arena. A

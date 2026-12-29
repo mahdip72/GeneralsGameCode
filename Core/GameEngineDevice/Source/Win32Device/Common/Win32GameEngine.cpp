@@ -36,6 +36,7 @@
 #include "Common/GameThreadOwnership.h"
 #include "AudioDevice/AudioManagerFactory.h"
 #include "Renderer/OffscreenBenchmark.h"
+#include "Lib/BenchmarkAudio.h"
 
 #include "rts/profile.h"
 
@@ -45,7 +46,12 @@ extern DWORD TheMessageTime;
 
 AudioManager *Win32GameEngine::createAudioManager(Bool dummy)
 {
+#if defined(_WIN64) && defined(RTS_ZEROHOUR)
+	return AudioManagerFactory::createZeroHour(dummy ||
+		(rts::render::IsOffscreenBenchmarkRequested() && !rts::benchmark_audio::Mix().enabled));
+#else
 	return AudioManagerFactory::create(dummy || rts::render::IsOffscreenBenchmarkRequested());
+#endif
 }
 
 //-------------------------------------------------------------------------------------------------

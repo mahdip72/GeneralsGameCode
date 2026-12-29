@@ -46,6 +46,7 @@
 //         Includes
 //-----------------------------------------------------------------------------
 #include "W3DDevice/GameClient/HeightMap.h"
+#include "Lib/NativePerformance.h"
 #include "W3DDevice/Common/HeightMapTerrainPrepare.h"
 #include "W3DDevice/Common/HeightMapDynamicLightPrepare.h"
 #include "Renderer/RenderSubmissionPolicy.h"
@@ -72,6 +73,8 @@
 
 #if defined(_WIN64)
 #include <xmmintrin.h>
+#include <process.h>
+#include <stdio.h>
 #include <WW3D2/ww3d.h>
 #include "GameLogic/GameLogic.h"
 #endif
@@ -137,7 +140,89 @@ static ShaderClass detailOpaqueShader(SC_DETAIL_BLEND);
 #define ADJUST_FROM_INDEX_TO_REAL(k) ((k-m_map->getBorderSizeInline())*MAP_XY_FACTOR)
 inline Int IABS(Int x) {	if (x>=0) return x; return -x;};
 
+struct HeightMapRenderObjClass::DynamicSources :
+	HeightMapDynamicLightSources<MAX_ENABLED_DYNAMIC_LIGHTS> {};
+
 #if defined(_WIN64)
+#if defined(RTS_W3D_TILE_CAPTURE) && !defined(USE_NORMALS) && !OPTIMIZED_HEIGHTMAP_LIGHTING
+#define RTS_W3D_TILE_INPUTS
+static bool useTileInputs()
+{
+	static const bool enabled = rts::performance::IsOne(rts::performance::Option("RTS_TILE_INPUTS"));
+	return enabled;
+}
+#endif
+
+struct HeightMapRenderObjClass::DynamicTileInputs :
+	HeightMapDynamicLightPublication<HeightMapTerrainWindow, MAX_ENABLED_DYNAMIC_LIGHTS>
+{
+#if defined(RTS_W3D_TILE_INPUTS)
+	HeightMapDynamicLightVertexBounds vertexBounds;
+#endif
+};
+
+// Diagnostic totals count prepared tile publications on the game owner.
+// No per-frame file I/O, and no reliance on the Zero Hour default switch.
+struct TerrainLightTransferTotals
+{
+	unsigned long long calls = 0, failed = 0, fullRequired = 0, unchanged = 0;
+	unsigned long long envelopeBytes = 0, submittedBytes = 0, changedColors = 0;
+
+	void record(bool ok, const rts::render::NativeTerrainLightReceipt &receipt, unsigned envelope)
+	{
+		++calls;
+		if (!ok) { ++failed; return; }
+		if (!receipt.stable) ++fullRequired;
+		if (!receipt.submitted) ++unchanged;
+		envelopeBytes += (receipt.stable ? envelope : HEIGHTMAP_VERTEX_NUM) * sizeof(VERTEX_FORMAT);
+		submittedBytes += receipt.submitted * sizeof(VERTEX_FORMAT);
+		changedColors += receipt.changed;
+	}
+
+	~TerrainLightTransferTotals()
+	{
+		const char *directory = getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+		if (!directory || !*directory) return;
+		char path[512];
+		const int length = snprintf(path, sizeof(path), "%s\\terrain-light-%d.csv", directory, _getpid());
+		if (length <= 0 || length >= int(sizeof(path))) return;
+		if (FILE *file = fopen(path, "wx"))
+		{
+			fprintf(file, "calls,failed,full_required,unchanged,envelope_bytes,submitted_bytes,changed_colors\n"
+				"%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+				calls, failed, fullRequired, unchanged, envelopeBytes, submittedBytes, changedColors);
+			fclose(file);
+		}
+	}
+};
+
+static bool FastTerrainLightEnabled()
+{
+	static const bool enabled = []() {
+		const char *value = rts::performance::Option("RTS_TERRAIN_FAST_LIGHT");
+		return value && value[0] == '1' && !value[1];
+	}();
+	return enabled;
+}
+
+enum class TerrainTileStatus { Write, Current, Failed };
+
+static TerrainTileStatus CheckTerrainLightTile(DX8VertexBufferClass *buffer,
+	unsigned stride, unsigned generation)
+{
+	// Preserve the lock's rigid ordering barrier, even if the write is empty.
+	if (rts::render::FlushGameRigidDraws() != rts::render::RENDER_RESULT_OK)
+		return TerrainTileStatus::Failed;
+	rts::render::GpuHandle validated;
+	if (buffer && !buffer->Engine_Refs() && buffer->Get_Generation() == generation &&
+		buffer->Get_Vertex_Count() == HEIGHTMAP_VERTEX_NUM &&
+		buffer->FVF_Info().Get_FVF_Size() == stride &&
+		buffer->Can_Preserve_Default_Vertices(stride, HEIGHTMAP_VERTEX_NUM) &&
+		buffer->Acquire_Native_Vertex_Buffer(stride, 0, 0, HEIGHTMAP_VERTEX_NUM, &validated))
+		return TerrainTileStatus::Current;
+	return TerrainTileStatus::Write;
+}
+
 // A successful full-tile publication ties these exact worker inputs to one
 // native VB generation. The static backup alone cannot prove a match because
 // dynamic lights write the VB independently. Never cache a partial publication.
@@ -235,6 +320,8 @@ void HeightMapRenderObjClass::freeIndexVertexBuffers()
 #if defined(_WIN64)
 	delete[] m_staticTileInputs;
 	m_staticTileInputs = nullptr;
+	delete[] m_dynamicTileInputs;
+	m_dynamicTileInputs = nullptr;
 #endif
 	delete[] m_vertexBufferBackup;
 	m_vertexBufferBackup = nullptr;
@@ -651,6 +738,9 @@ Int HeightMapRenderObjClass::updateVBWithTerrainPreparation(
 	const unsigned previousGeneration = tile ? tile->generation : 0;
 	if (tile)
 		tile->generation = 0; // All fallback and failure exits invalidate reuse.
+	if (m_dynamicTileInputs)
+		m_dynamicTileInputs[(originY / VERTEX_BUFFER_TILE_LENGTH) * m_numVBTilesX +
+			originX / VERTEX_BUFFER_TILE_LENGTH].generation = 0;
 #endif
 	const unsigned width = x1 > x0 ? static_cast<unsigned>(x1-x0) : 0;
 	const unsigned height = y1 > y0 ? static_cast<unsigned>(y1-y0) : 0;
@@ -850,6 +940,11 @@ Int HeightMapRenderObjClass::updateVBSerial(DX8VertexBufferClass	*pVB, VERTEX_FO
 	constexpr const Int cellOffset = 1;
 
 	REF_PTR_SET(m_map, pMap);	//update our heightmap pointer in case it changed since last call.
+#if defined(_WIN64)
+	if (m_dynamicTileInputs)
+		m_dynamicTileInputs[(originY / VERTEX_BUFFER_TILE_LENGTH) * m_numVBTilesX +
+			originX / VERTEX_BUFFER_TILE_LENGTH].generation = 0;
+#endif
 	if (m_vertexBufferTiles && pMap)
 	{
 #ifdef RTS_DEBUG
@@ -1095,6 +1190,11 @@ The vertex locations and texture coords are unchanged.
 */
 Int HeightMapRenderObjClass::updateVBForLight(DX8VertexBufferClass	*pVB, VERTEX_FORMAT *data, Int x0, Int y0, Int x1, Int y1, Int originX, Int originY, W3DDynamicLight *pLights[], Int numLights)
 {
+#if defined(_WIN64)
+	if (m_dynamicTileInputs)
+		m_dynamicTileInputs[(originY / VERTEX_BUFFER_TILE_LENGTH) * m_numVBTilesX +
+			originX / VERTEX_BUFFER_TILE_LENGTH].generation = 0;
+#endif
 
 #if (OPTIMIZED_HEIGHTMAP_LIGHTING)	// (gth) if optimizations are enabled, jump over to the "optimized" version of this function.
 	return updateVBForLightOptimized( pVB, data, x0, y0, x1, y1, originX, originY, pLights, numLights );
@@ -1431,36 +1531,28 @@ Int HeightMapRenderObjClass::updateVBForLightOptimized(DX8VertexBufferClass	*pVB
 	return -1;
 }
 
-Bool HeightMapRenderObjClass::captureDynamicLightBatch(
-	HeightMapDynamicLightBatch &batch, VERTEX_FORMAT *data, Int x0, Int y0,
-	Int x1, Int y1, Int originX, Int originY, W3DDynamicLight *pLights[],
-	Int numLights)
+HeightMapDynamicLightBounds HeightMapRenderObjClass::dynamicLightBounds(
+	const W3DDynamicLight &light)
 {
-	const unsigned width = x1 > x0 ? static_cast<unsigned>(x1 - x0) : 0;
-	const unsigned height = y1 > y0 ? static_cast<unsigned>(y1 - y0) : 0;
-	const unsigned verticesPerRow = VERTEX_BUFFER_TILE_LENGTH * 4;
-	unsigned lightIndex;
-	unsigned cellIndex = 0;
-	HeightMapDynamicLightBounds lightBounds[MAX_ENABLED_DYNAMIC_LIGHTS];
-	HeightMapDynamicLightSceneLight fullLightSnapshots[
-		MAX_ENABLED_DYNAMIC_LIGHTS];
-	HeightMapDynamicLightVertexBounds vertexBounds;
-	unsigned contributingLightCount = 0;
-	bool hasVertexBounds = false;
+	const HeightMapDynamicLightBounds bounds = {
+		light.m_minX, light.m_minY, light.m_maxX, light.m_maxY,
+		light.m_prevMinX, light.m_prevMinY, light.m_prevMaxX, light.m_prevMaxY
+	};
+	return bounds;
+}
 
-	if (!data || !m_map || !pLights || width == 0 || height == 0 ||
-		x0 < originX || y0 < originY ||
-		x1 > originX + VERTEX_BUFFER_TILE_LENGTH ||
-		y1 > originY + VERTEX_BUFFER_TILE_LENGTH || numLights < 0 ||
-		numLights > MAX_ENABLED_DYNAMIC_LIGHTS)
+Bool HeightMapRenderObjClass::captureDynamicLightSources(DynamicSources &sources,
+	W3DDynamicLight *pLights[], Int numLights)
+{
+	if (!pLights || numLights < 0 || numLights > MAX_ENABLED_DYNAMIC_LIGHTS)
 		return false;
-
-	for (lightIndex = 0; lightIndex < static_cast<unsigned>(numLights);
-		++lightIndex)
+	sources.count = static_cast<unsigned>(numLights);
+	// Normalize structure padding for the byte comparison.
+	memset(sources.lights, 0, sources.count * sizeof(sources.lights[0]));
+	for (unsigned lightIndex = 0; lightIndex < sources.count; ++lightIndex)
 	{
 		W3DDynamicLight *light = pLights[lightIndex];
-		HeightMapDynamicLightSceneLight &captured =
-			fullLightSnapshots[lightIndex];
+		HeightMapDynamicLightSceneLight &captured = sources.lights[lightIndex];
 		Vector3 position;
 		Vector3 direction;
 		Vector3 diffuse;
@@ -1471,14 +1563,7 @@ Bool HeightMapRenderObjClass::captureDynamicLightBatch(
 
 		if (!light)
 			return false;
-		lightBounds[lightIndex].minX = light->m_minX;
-		lightBounds[lightIndex].minY = light->m_minY;
-		lightBounds[lightIndex].maxX = light->m_maxX;
-		lightBounds[lightIndex].maxY = light->m_maxY;
-		lightBounds[lightIndex].prevMinX = light->m_prevMinX;
-		lightBounds[lightIndex].prevMinY = light->m_prevMinY;
-		lightBounds[lightIndex].prevMaxX = light->m_prevMaxX;
-		lightBounds[lightIndex].prevMaxY = light->m_prevMaxY;
+		sources.bounds[lightIndex] = dynamicLightBounds(*light);
 		lightType = light->Get_Type();
 		if (lightType == LightClass::POINT)
 			captured.type = HEIGHTMAP_DYNAMIC_LIGHT_POINT;
@@ -1510,10 +1595,21 @@ Bool HeightMapRenderObjClass::captureDynamicLightBatch(
 		captured.ambientGreen = ambient.Y;
 		captured.ambientBlue = ambient.Z;
 	}
-	if (!ValidateHeightMapDynamicLightSceneLights(fullLightSnapshots,
-		static_cast<unsigned>(numLights)) ||
-		!batch.initialize(width, height, 0,
-			static_cast<unsigned>(numLights)))
+	return ValidateHeightMapDynamicLightSceneLights(sources.lights, sources.count);
+}
+
+Bool HeightMapRenderObjClass::captureDynamicLightBatch(
+	HeightMapDynamicLightBatch &batch, VERTEX_FORMAT *data, Int x0, Int y0,
+	Int x1, Int y1, Int originX, Int originY, const DynamicSources &sources)
+{
+	const unsigned width = static_cast<unsigned>(x1 - x0);
+	const unsigned height = static_cast<unsigned>(y1 - y0);
+	const unsigned verticesPerRow = VERTEX_BUFFER_TILE_LENGTH * 4;
+	unsigned cellIndex = 0;
+	HeightMapDynamicLightVertexBounds vertexBounds;
+	unsigned contributingLightCount = 0;
+	bool hasVertexBounds = false;
+	if (!batch.initialize(width, height, 0, sources.count))
 		return false;
 
 	for (Int row = y0; row < y1; ++row)
@@ -1534,7 +1630,7 @@ Bool HeightMapRenderObjClass::captureDynamicLightBatch(
 			const Int xCoord = mapX + m_map->getDrawOrgX() -
 				m_map->getBorderSizeInline();
 			Bool intersects = false;
-			Int maskIndex;
+			unsigned maskIndex;
 			Int previousX = mapX - 1;
 			Int nextX = getXWithOrigin(column + 1) + 1;
 			const Int sourceOffset = (row - originY) * verticesPerRow +
@@ -1545,9 +1641,9 @@ Bool HeightMapRenderObjClass::captureDynamicLightBatch(
 				previousX = -m_map->getDrawOrgX();
 			if (nextX >= m_map->getXExtent() - m_map->getDrawOrgX())
 				nextX = m_map->getXExtent() - m_map->getDrawOrgX() - 1;
-			for (maskIndex = 0; maskIndex < numLights; ++maskIndex)
+			for (maskIndex = 0; maskIndex < sources.count; ++maskIndex)
 			{
-				if (HeightMapDynamicLightCellHit(lightBounds[maskIndex],
+				if (HeightMapDynamicLightCellHit(sources.bounds[maskIndex],
 					xCoord, yCoord))
 				{
 					intersects = true;
@@ -1638,7 +1734,7 @@ Bool HeightMapRenderObjClass::captureDynamicLightBatch(
 		}
 	}
 	if (!hasVertexBounds || !HeightMapSelectDynamicLightContributors(
-		fullLightSnapshots, static_cast<unsigned>(numLights), vertexBounds,
+		sources.lights, sources.count, vertexBounds,
 		batch.lights(), &contributingLightCount))
 		return false;
 	batch.snapshot().lightCount = contributingLightCount;
@@ -1654,50 +1750,181 @@ Int HeightMapRenderObjClass::updateVBForLightWithPreparation(
 	HeightMapDynamicLightBatch &batch = m_dynamicLightBatch;
 	const unsigned width = x1 > x0 ? static_cast<unsigned>(x1 - x0) : 0;
 	const unsigned height = y1 > y0 ? static_cast<unsigned>(y1 - y0) : 0;
-	if (!service || !pVB || !data || width == 0 || height == 0 ||
-		!captureDynamicLightBatch(batch, data, x0, y0, x1, y1, originX,
-			originY, pLights, numLights) || !batch.run(*service))
+	DynamicSources sources;
+	if (!service || !pVB || !data || !m_map || width == 0 || height == 0 ||
+		x0 < originX || y0 < originY || x1 > originX + VERTEX_BUFFER_TILE_LENGTH ||
+		y1 > originY + VERTEX_BUFFER_TILE_LENGTH ||
+		!captureDynamicLightSources(sources, pLights, numLights))
 		return updateVBForLight(pVB, data, x0, y0, x1, y1, originX, originY,
 			pLights, numLights);
 
-	Bool published = false;
+#if defined(_WIN64)
+	const bool fast = FastTerrainLightEnabled();
+	DynamicTileInputs *tile = m_dynamicTileInputs ?
+		&m_dynamicTileInputs[(originY / VERTEX_BUFFER_TILE_LENGTH) * m_numVBTilesX +
+			originX / VERTEX_BUFFER_TILE_LENGTH] : nullptr;
+	HeightMapTerrainWindow window;
+	const unsigned control = _mm_getcsr() & ~0x3fu;
+#if defined(RTS_W3D_TILE_INPUTS)
+	HeightMapDynamicLightTile footprint;
+	HeightMapDynamicLightVertexBounds vertexBounds = {};
+	bool packed = useTileInputs();
+#else
+	const bool packed = false;
+#endif
+	if (tile || packed)
 	{
+		// Prove the complete normal stencil, including clamped and wrapped
+		// right/bottom samples. An interior wrap always recaptures.
+		const Int dx = m_map->getDrawOrgX(), dy = m_map->getDrawOrgY();
+		const Int endX = originX + VERTEX_BUFFER_TILE_LENGTH;
+		const Int endY = originY + VERTEX_BUFFER_TILE_LENGTH;
+		sources.area = { x0, y0, x1, y1 };
+		const bool contiguous = !m_needFullUpdate && TheGlobalData &&
+			!TheGlobalData->m_isWorldBuilder && endX < m_x && endY < m_y &&
+			VERTEX_BUFFER_TILE_LENGTH == HeightMapTerrainWindow::Length &&
+			window.capture(m_map->getDataPtr(), m_map->getXExtent(), m_map->getYExtent(),
+				getXWithOrigin(originX)+dx, getYWithOrigin(originY)+dy,
+				getXWithOrigin(endX-1)+dx, getYWithOrigin(endY-1)+dy,
+				getXWithOrigin(endX)+dx, getYWithOrigin(endY)+dy,
+				m_map->getBorderSizeInline(), false);
+		bool current = contiguous && tile && tile->matches(pVB->Get_Generation(), control, window, sources);
+#if defined(RTS_W3D_TILE_INPUTS)
+		static_assert(int(HeightMapDynamicLightTile::Side) == int(HeightMapTerrainWindow::Length),
+			"One footprint bit per height cell");
+		packed = packed && contiguous;
+		if (packed && !current)
+		{
+			footprint.build(window, sources);
+			if (tile)
+				current = footprint.equivalent(*tile, pVB->Get_Generation(), control, window, sources,
+					tile->vertexBounds);
+		}
+#endif
+		if (current)
+		{
+			const TerrainTileStatus status = CheckTerrainLightTile(pVB,
+				sizeof(VERTEX_FORMAT), tile->generation);
+			if (status == TerrainTileStatus::Current)
+				return 0;
+			if (status == TerrainTileStatus::Failed)
+			{
+				tile->generation = 0;
+				m_needFullUpdate = true;
+				return -1;
+			}
+#if defined(RTS_W3D_TILE_INPUTS)
+			// A flush that could not certify the image is a callback
+			// boundary. Read the live stencil and publish no old proof.
+			if (packed)
+			{
+				packed = false;
+				tile->generation = 0;
+				tile = nullptr;
+			}
+#endif
+		}
+		if (tile) tile->generation = 0;
+		if (!contiguous) tile = nullptr;
+	}
+#else
+	const bool fast = false;
+#endif
+	bool captured;
+#if defined(RTS_W3D_TILE_INPUTS)
+	if (packed)
+	{
+		captured = batch.initialize(width, height, 0, sources.count);
+		if (captured)
+		{
+			footprint.capture(window, data, x0 - originX, y0 - originY, x1 - originX, y1 - originY,
+				batch.inputVertices(), vertexBounds, [](int dx, int dy) {
+					const Vector3 leftToRight(2 * MAP_XY_FACTOR, 0, MAP_HEIGHT_SCALE * dx);
+					const Vector3 backToForward(0, 2 * MAP_XY_FACTOR, MAP_HEIGHT_SCALE * dy);
+					Vector3 normal;
+					Vector3::Normalized_Cross_Product(leftToRight, backToForward, &normal);
+					return HeightMapDynamicLightTile::Normal{normal.X, normal.Y, normal.Z};
+				});
+			captured = HeightMapSelectDynamicLightContributors(sources.lights, sources.count,
+				vertexBounds, batch.lights(), &batch.snapshot().lightCount);
+		}
+	}
+	else
+#endif
+		captured = captureDynamicLightBatch(batch, data, x0, y0, x1, y1, originX, originY, sources);
+	if (!captured || !batch.run(*service, nullptr, fast))
+		return updateVBForLight(pVB, data, x0, y0, x1, y1, originX, originY,
+			pLights, numLights);
+
+	HeightMapDynamicLightUpload upload;
+	if (!upload.plan(VERTEX_BUFFER_TILE_LENGTH, HEIGHTMAP_VERTEX_NUM,
+		static_cast<unsigned>(x0 - originX), static_cast<unsigned>(y0 - originY),
+		width, height))
+	{
+		m_needFullUpdate = true;
+		return -1;
+	}
+	Bool published = false;
+#if defined(_WIN64)
+	if (pVB->Get_Vertex_Count() != HEIGHTMAP_VERTEX_NUM ||
+		pVB->FVF_Info().Get_FVF_Size() != sizeof(VERTEX_FORMAT))
+	{
+		m_needFullUpdate = true;
+		return -1;
+	}
+	static const bool stream = rts::performance::IsOne(rts::performance::Option("RTS_TILE_STREAM"));
+	if (stream && !pVB->Engine_Refs())
+	{
+		const rts::render::NativeTerrainLightUpdate update = {
+			batch.outputVertices(), batch.snapshot().vertexCount,
+			upload.firstVertex, upload.rowStride, upload.rowVertices,
+			sizeof(VERTEX_FORMAT), offsetof(VERTEX_FORMAT, diffuse)
+		};
+		rts::render::NativeTerrainLightReceipt receipt;
+		published = pVB->Update_Terrain_Light(update, receipt);
+		static TerrainLightTransferTotals totals;
+		totals.record(published, receipt, upload.vertexCount);
+	}
+	else
+#endif
+	{
+#if defined(_WIN64)
+		// Both native locks use PRESERVE. Keep the complete write if older
+		// pending updates or a reset could invalidate the untouched region.
+		const bool narrow = upload.vertexCount < HEIGHTMAP_VERTEX_NUM &&
+			pVB->Can_Preserve_Default_Vertices(sizeof(VERTEX_FORMAT), HEIGHTMAP_VERTEX_NUM);
+		const unsigned start = narrow ? upload.firstVertex : 0;
+		DX8VertexBufferClass::AppendLockClass lockVtxBuffer(pVB, start,
+			narrow ? upload.vertexCount : HEIGHTMAP_VERTEX_NUM);
+#else
+		const unsigned start = 0;
 		DX8VertexBufferClass::WriteLockClass lockVtxBuffer(pVB);
+#endif
 		VERTEX_FORMAT *hardware = (VERTEX_FORMAT *)lockVtxBuffer.Get_Vertex_Array();
 		if (!hardware)
 		{
 			m_needFullUpdate = true;
 			return -1;
 		}
-		const unsigned verticesPerRow = VERTEX_BUFFER_TILE_LENGTH * 4;
-		if (hardware)
-		{
-			for (unsigned row = 0; row < height; ++row)
-			{
-				for (unsigned column = 0; column < width; ++column)
-				{
-					const unsigned stagedOffset = (row * width + column) * 4;
-					const Int destinationOffset =
-						(static_cast<Int>(row) + y0 - originY) * verticesPerRow +
-						4 * (static_cast<Int>(column) + x0 - originX);
-					for (unsigned corner = 0; corner < 4; ++corner)
-					{
-						const HeightMapDynamicLightVertex &staged =
-							batch.outputVertices()[stagedOffset + corner];
-						if (staged.applyLighting)
-							hardware[destinationOffset + corner].diffuse =
-								staged.diffuse;
-					}
-				}
-			}
-			published = lockVtxBuffer.Commit();
-		}
+		upload.scatter(hardware + (upload.firstVertex - start), batch.outputVertices());
+		published = lockVtxBuffer.Commit();
 	}
 	if (!published)
 	{
 		m_needFullUpdate = true;
 		return -1;
 	}
+#if defined(_WIN64)
+	// Keep the generation of the committed or proven unchanged image. A hit must
+	// confirm completion and resource authority before skipping any writes.
+	if (tile)
+	{
+#if defined(RTS_W3D_TILE_INPUTS)
+		if (packed) tile->vertexBounds = vertexBounds;
+#endif
+		tile->remember(pVB->Get_Generation(), control, window, sources);
+	}
+#endif
 	return 0;
 }
 
@@ -1905,6 +2132,7 @@ m_vertexBufferTiles(nullptr),
 m_vertexBufferBackup(nullptr),
 #if defined(_WIN64)
 m_staticTileInputs(nullptr),
+m_dynamicTileInputs(nullptr),
 #endif
 m_originX(0),
 m_originY(0),
@@ -2194,6 +2422,16 @@ Int HeightMapRenderObjClass::initHeightData(Int x, Int y, WorldHeightMap *pMap, 
 				for (i=0; i<m_numVertexBufferTiles; ++i)
 					m_staticTileInputs[i].generation = 0;
 		}
+		if (FastTerrainLightEnabled() && m_numVertexBufferTiles > 0 &&
+			static_cast<size_t>(m_numVertexBufferTiles) <=
+				(2u * 1024u * 1024u) / sizeof(DynamicTileInputs))
+		{
+			try { m_dynamicTileInputs = NEW DynamicTileInputs[m_numVertexBufferTiles]; }
+			catch (...) { m_dynamicTileInputs = nullptr; }
+			if (m_dynamicTileInputs)
+				for (i=0; i<m_numVertexBufferTiles; ++i)
+					m_dynamicTileInputs[i].generation = 0;
+		}
 #endif
 
 		for (i=0; i<m_numVertexBufferTiles; i++) {
@@ -2305,16 +2543,7 @@ void HeightMapRenderObjClass::On_Frame_Update()
 #if !OPTIMIZED_HEIGHTMAP_LIGHTING && !defined(USE_NORMALS)
 		HeightMapDynamicLightBounds lightBounds[MAX_ENABLED_DYNAMIC_LIGHTS];
 		for (k = 0; k < numDynaLights; ++k)
-		{
-			lightBounds[k].minX = enabledLights[k]->m_minX;
-			lightBounds[k].minY = enabledLights[k]->m_minY;
-			lightBounds[k].maxX = enabledLights[k]->m_maxX;
-			lightBounds[k].maxY = enabledLights[k]->m_maxY;
-			lightBounds[k].prevMinX = enabledLights[k]->m_prevMinX;
-			lightBounds[k].prevMinY = enabledLights[k]->m_prevMinY;
-			lightBounds[k].prevMaxX = enabledLights[k]->m_prevMaxX;
-			lightBounds[k].prevMaxY = enabledLights[k]->m_prevMaxY;
-		}
+			lightBounds[k] = dynamicLightBounds(*enabledLights[k]);
 #endif
 		//step through each vertex buffer that needs updating
 		for (j=0; j<m_numVBTilesY; j++)
@@ -2436,6 +2665,31 @@ void HeightMapRenderObjClass::On_Frame_Update()
 				// Clear before even attempting a dynamic write, including failed locks.
 				if (m_staticTileInputs)
 					m_staticTileInputs[j*m_numVBTilesX+i].generation = 0;
+#if !OPTIMIZED_HEIGHTMAP_LIGHTING && !defined(USE_NORMALS)
+				if (!hasLightCells && FastTerrainLightEnabled() && !m_needFullUpdate && pVB)
+				{
+					// The separate X/Y broad checks can pick different lights.
+					// A stable image requires no copy if neither footprint hits.
+					const TerrainTileStatus status = CheckTerrainLightTile(pVB,
+						sizeof(VERTEX_FORMAT), pVB->Get_Generation());
+					if (status == TerrainTileStatus::Current)
+					{
+						// The serial loop reads the live bounds after its lock.
+						for (k = 0; k < numDynaLights; ++k)
+						{
+							const HeightMapDynamicLightBounds current =
+								dynamicLightBounds(*enabledLights[k]);
+							if (memcmp(&current, &lightBounds[k], sizeof(current))) break;
+						}
+						if (k == numDynaLights) continue;
+					}
+					if (status == TerrainTileStatus::Failed)
+					{
+						m_needFullUpdate = true;
+						continue;
+					}
+				}
+#endif
 #endif
 				RadarTerrainPrepareService &lightService =
 					GetRadarTerrainPrepareService();
@@ -2448,9 +2702,8 @@ void HeightMapRenderObjClass::On_Frame_Update()
 				updateVBForLight(pVB, pData, xMin, yMin, xMax, yMax, originX,
 					originY, enabledLights, numDynaLights);
 #else
-				// Different lights can pass the broad X and Y checks yet hit no
-				// cell. Keep the serial lock/Commit and retry path for these tiles
-				// without capturing and validating a whole batch of untouched vertices.
+				// Empty tiles without a stable native image still take the
+				// original serial lock/Commit and recovery path.
 				if (hasLightCells && lightService.tryAcquire(5))
 				{
 					lightLeaseHeld = true;

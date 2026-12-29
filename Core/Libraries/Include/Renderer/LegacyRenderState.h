@@ -1,6 +1,10 @@
 #ifndef RTS_RENDERER_LEGACYRENDERSTATE_H
 #define RTS_RENDERER_LEGACYRENDERSTATE_H
 
+#ifdef _WIN64
+class NativeW3D2;
+#endif
+
 namespace rts
 {
 namespace render
@@ -315,6 +319,10 @@ private:
 	struct InitializeDefaults {};
 	explicit LegacyPipelineState(InitializeDefaults);
 	static const LegacyPipelineState &Defaults();
+	// A single, already validated owner command. No callback or retained
+	// pointer may intervene between invalidating snapshots and the edit.
+	friend class ::NativeW3D2;
+	static LegacyPipelineState &BeginValidatedEdit();
 public:
 #endif
 	unsigned int shaderBits;
@@ -486,9 +494,23 @@ void TrackLegacyPipelineState(const LegacyPipelineState &state);
 bool HasTrackedLegacyPipelineState();
 bool GetTrackedLegacyPipelineState(LegacyPipelineState *state);
 #ifdef _WIN64
-// Read-only owner-side comparison, without capturing unrelated light and shader arrays.
-bool MatchesTrackedLegacyBillboardState(const LegacyPipelineState &pipeline,
-	const LegacyMaterialState &material);
+// A local owner-side proof, independent of the texture and material objects'
+// lifetimes. It never pins a resource or replaces the draw's state capture.
+class LegacyBillboardPipeline
+{
+public:
+	bool Capture();
+	unsigned int ShaderBits() const { return shaderBits; }
+	// Diagnostics only. A hit does not authorize any later submission.
+	bool ReusedShaderPublication() const;
+	// Inspect immediately on the owner. No pointer may span a setter or command.
+	const LegacyPipelineState *Current(const LegacyMaterialState &material) const;
+private:
+	unsigned long long revision = 0;
+	unsigned int shaderBits = 0;
+};
+// Exact live comparison under the same caller ownership as a view read.
+bool MatchesTrackedBillboardView(const RenderMatrix4 &camera);
 #endif
 // Read only the tracked rasterizer depth bias without copying pipeline state.
 // A false result leaves the caller's output unchanged.
@@ -503,6 +525,14 @@ bool TrackLegacyPixelShaderConstants(unsigned int startRegister,
 void TrackLegacyMaterial(const LegacyMaterialState &material);
 // The native owner has validated the complete payload before publication.
 void TrackValidatedLegacyVertexMaterial(const LegacyVertexMaterialState &material);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+// Already admitted ordinary commands. A miss leaves all state untouched
+// for the full decoder, including its scalar FP checks and failure path.
+bool TryTrackOrdinaryMaterial(const LegacyVertexMaterialState &material);
+bool TryTrackTextureCoordinate(unsigned int index, unsigned int coordinate,
+	bool normal, bool position, bool reflection);
+bool TryTrackTextureTransformMode(unsigned int index, unsigned int count, bool projected);
+#endif
 bool TrackLegacyLight(unsigned int index, const LegacyLightState &light);
 bool TrackLegacyTextureStage(unsigned int index,
 	const LegacyTextureStageState &textureStage);
@@ -512,6 +542,8 @@ bool GetTrackedLegacyTextureStageIfValid(unsigned int index,
 	LegacyTextureStageState *textureStage);
 bool TrackLegacyTexturePresence(unsigned int index, bool present);
 void TrackLegacyFog(const LegacyFogConstants &fog);
+// Match GetTrackedLegacyLogicalState without copying unrelated constants.
+LegacyFogConstants GetTrackedLegacyFogOrDefault();
 bool TrackLegacyClipPlane(unsigned int index, const float *plane);
 RenderFloat4 DecodeLegacyAmbientColor(unsigned int color);
 void TrackLegacyGlobalAmbient(const RenderFloat4 &ambient);
@@ -519,7 +551,57 @@ bool GetTrackedLegacyLogicalState(LegacyLogicalState *state);
 // Return an owned snapshot even when invalid; callers must check valid before use.
 LegacyLogicalState CaptureTrackedLegacyLogicalState(bool &valid);
 
+// Validated environment command, including every disabled slot.
+void TrackValidatedLegacyLightEnvironment(const RenderFloat4 &ambient,
+	const LegacyLightState *lights);
+
 #ifdef _WIN64
+// The UP producer supplies the exact finite camera used to pack positions.
+// The synchronous admission may read this identity-view snapshot only while
+// the lease is active. A nested draw must capture a separate value instead.
+class LegacyBillboardSnapshot
+{
+public:
+	LegacyBillboardSnapshot() = default;
+	~LegacyBillboardSnapshot();
+	LegacyBillboardSnapshot(const LegacyBillboardSnapshot &) = delete;
+	LegacyBillboardSnapshot &operator=(const LegacyBillboardSnapshot &) = delete;
+	const LegacyLogicalState *TryAcquire(const RenderMatrix4 &camera);
+	static unsigned long long Identity(const LegacyLogicalState &state);
+private:
+	bool acquired = false;
+};
+
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+bool MapperStreamEnabled();
+
+// A producer-only value snapshot for ordinary typed meshes. Never issue
+// a shadow or billboard proof: that would change queue record selection.
+class LegacyMeshSnapshot
+{
+public:
+	LegacyMeshSnapshot() = default;
+	~LegacyMeshSnapshot();
+	LegacyMeshSnapshot(const LegacyMeshSnapshot &) = delete;
+	LegacyMeshSnapshot &operator=(const LegacyMeshSnapshot &) = delete;
+	const LegacyLogicalState *TryAcquire();
+	bool FullCopy() const { return full; }
+	unsigned int PatchedTextureStages() const { return textures; }
+private:
+	friend class ThreadedRenderDevice;
+	friend class LegacyMeshSnapshotTestAccess;
+	// Exact lease only. Excludes world, material through ambient, and presence.
+	static unsigned long long PacketBase(const LegacyLogicalState &state);
+	// Constants outside world, UV0/1 and material through ambient. Neither
+	// pipeline nor texture presence is part of this narrower proof.
+	static unsigned long long FactoredConstants(const LegacyLogicalState &state);
+	bool acquired = false, full = false;
+	unsigned char textures = 0;
+};
+#endif
+
+class MeshWorldStream;
+
 // Synchronous producer only. A nested draw must use its own value snapshot.
 // No reference obtained here may outlive this scope or cross the queue.
 class LegacyShadowSnapshot
@@ -531,7 +613,42 @@ public:
 	LegacyShadowSnapshot &operator=(const LegacyShadowSnapshot &) = delete;
 	const LegacyLogicalState *TryAcquire();
 	static unsigned long long NonWorldIdentity(const LegacyLogicalState &state);
+	// Both serials name immutable snapshot bytes. The base excludes world
+	// and the contiguous material, lights, fog and ambient range.
+	struct DrawProof
+	{
+		unsigned long long nonWorld;
+		unsigned long long base;
+	};
+	static DrawProof Proof(const LegacyLogicalState &state);
 private:
+	friend class GameRigidDrawBatch;
+	friend class MeshLaneLights;
+	// The lighting revision belongs to the live tracker. A clean identity
+	// additionally proves that this publication matched the sealed shadow.
+	struct MeshLighting
+	{
+		unsigned long long revision;
+		unsigned long long clean;
+	};
+	static MeshLighting PublishedMeshLighting();
+	static bool RepeatMeshLighting(const MeshLighting &previous, bool allowDirty,
+		MeshWorldStream *chain);
+	static bool CopyCleanWorld(unsigned long long identity, unsigned long long base, unsigned int textureMask,
+		RenderMatrix4 &world);
+	// Only a batch's private, byte-for-byte owned first state may carry a
+	// proof beyond the shadow lease. Publish it for one synchronous call.
+	struct RigidEmission
+	{
+		RigidEmission(const LegacyLogicalState &state, DrawProof proof);
+		~RigidEmission();
+		RigidEmission(const RigidEmission &) = delete;
+		RigidEmission &operator=(const RigidEmission &) = delete;
+		const LegacyLogicalState &state;
+		const DrawProof proof;
+		const RigidEmission *previous;
+	};
+	static thread_local const RigidEmission *emitting;
 	bool acquired;
 };
 #endif

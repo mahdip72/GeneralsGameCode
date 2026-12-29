@@ -44,6 +44,7 @@ static void drawFramerateBar();
 
 // USER INCLUDES //////////////////////////////////////////////////////////////
 #include "Lib/FrameTimingDiagnostics.h"
+#include "Lib/ProducerCpuPhaseDiagnostics.h"
 #include "Common/FramePacer.h"
 #include "Common/GameThreadOwnership.h"
 #include "Common/ThingFactory.h"
@@ -121,6 +122,8 @@ static void drawFramerateBar();
 #include "Renderer/OffscreenBenchmark.h"
 #include "Renderer/BenchmarkFrameIntegrity.h"
 #include "Lib/RenderedBattleBenchmarkOptions.h"
+#include "Lib/CameraProbe.h"
+#include "Lib/LocalMotionProbe.h"
 #include "Renderer/RenderSubmissionPolicy.h"
 
 #include "GameLogic/ScriptEngine.h"		// For TheScriptEngine - jkmcd
@@ -2142,9 +2145,11 @@ AGAIN:
 //			if(TheGlobalData->m_loadScreenRender != TRUE)
 			{
 				rts::frame_timing::Scope viewUpdateTiming(rts::frame_timing::RendererW3DViewUpdate);
+				rts::producer_cpu::Scope viewCpu(rts::producer_cpu::ClientViewUpdate);
 				updateViews();
 			}
-     		TheParticleSystemManager->update();//LORENZEN AND WILCZYNSKI MOVED THIS FROM ITS NATIVE POSITION, ABOVE
+			rts::producer_cpu::Scope particleTiming(rts::producer_cpu::ParticleTick);
+			TheParticleSystemManager->update();//LORENZEN AND WILCZYNSKI MOVED THIS FROM ITS NATIVE POSITION, ABOVE
                                            //FOR THE PURPOSE OF LETTING THE PARTICLE SYSTEM LOOK UP THE RENDER OBJECT"S
                                            //TRANSFORM MATRIX, WHILE IT IS STILL VALID (HAVING DONE ITS CLIENT TRANSFORMS
                                            //BUT NOT YET RESETTING TOT HE LOGICAL TRANSFORM)
@@ -2152,15 +2157,21 @@ AGAIN:
                                            //MOVE WITH THE CLIENT TRANSFORMS, NOW.
                                            //REVOLUTIONARY!
                                            //-LORENZEN
-
+			particleTiming.finish();
 
 			if (TheWaterRenderObj && TheGlobalData->m_waterType == 2)
+			{
+				rts::producer_cpu::Scope waterTiming(rts::producer_cpu::ClientWaterTargets);
 				renderTargetTexturesReady = TheWaterRenderObj->updateRenderTargetTextures(primaryW3DView->get3DCamera());	//do a render into each texture
+			}
 
 			//Can't render into textures while rendering to screen so these textures need to be updated
 			//before we enter main rendering loop.
 			if (TheW3DProjectedShadowManager && renderTargetTexturesReady)
+			{
+				rts::producer_cpu::Scope shadowTiming(rts::producer_cpu::ClientShadowTargets);
 				TheW3DProjectedShadowManager->updateRenderTargetTextures();
+			}
 		}
 
 		Debug_Statistics::End_Statistics();	//record number of polygons rendered in RenderTargetTextures.
@@ -2210,8 +2221,11 @@ AGAIN:
 				drawViews();
 
 				// Publish completed world draws while the UI is prepared.
+				rts::producer_cpu::Scope worldPublishTiming(rts::producer_cpu::WorldPublish);
 				rts::render::PublishGamePendingDraws();
+				worldPublishTiming.finish();
 
+				rts::producer_cpu::Scope hudDrawTiming(rts::producer_cpu::HudDraw);
 				// draw the user interface
 				TheInGameUI->DRAW();
 
@@ -2328,12 +2342,51 @@ AGAIN:
 					rts::render::BenchmarkCapture().select(TheGameLogic->getFrame(),
 						rts::render::BenchmarkFrames().submitted);
 #endif
+				hudDrawTiming.finish();
+				rts::producer_cpu::Scope displayEndTiming(rts::producer_cpu::DisplayEnd);
 				// render is all done!
 				const bool captureArmed = rendererCaptureFrameGate.arm(
 					rts::render::IsNativeGameRendererActive());
 				if (captureArmed)
 					rts::render::RequestGameBackBufferCapture();
 				const WW3DErrorType endRenderResult = WW3D::End_Render();
+#ifdef RTS_HAS_LOCAL_MOTION
+				if (rts::rendered_battle::ProcessTestOptions().localMotionTrace &&
+					rts::local_motion::Trace().active)
+				{
+					auto &probe = rts::local_motion::Trace();
+					const auto &frames = rts::render::BenchmarkFrames();
+					const auto *history = rts::local_motion::live;
+					LARGE_INTEGER now;
+					if (!history || !TheGameLogic || history->frame != TheGameLogic->getFrame() ||
+						endRenderResult != WW3D_ERROR_OK || !frames.active || !frames.expectDisplay ||
+						!QueryPerformanceCounter(&now))
+						probe.failed = true;
+					else probe.submit(frames.submitted, now.QuadPart, history->frame,
+						rts::skirmish_cadence::AdvanceVisualStep(), history->phase);
+				}
+#endif
+#ifdef RTS_HAS_SKIRMISH_CADENCE
+				if (rts::rendered_battle::ProcessTestOptions().cameraProbe &&
+					rts::camera_probe::Current().active)
+				{
+					auto &probe = rts::camera_probe::Current();
+					const auto &frames = rts::render::BenchmarkFrames();
+					LARGE_INTEGER now;
+					if (endRenderResult != WW3D_ERROR_OK || !frames.active || !frames.expectDisplay ||
+						!TheTacticalView || !TheGameLogic || !QueryPerformanceCounter(&now))
+						probe.failed = true;
+					else
+					{
+						const Coord3D forward = TheTacticalView->get3DCameraDirection();
+						const bool idle = TheTacticalView->isCameraMovementFinished();
+						if (!idle && rts::camera_ease::Current().rotating != probe.ease) probe.failed = true;
+						probe.observe({frames.submitted, now.QuadPart, TheGameLogic->getFrame(), 0,
+							TheTacticalView->getAngle(), 0, forward.x, forward.y, forward.z,
+							rts::skirmish_cadence::AdvanceVisualStep()}, idle);
+					}
+				}
+#endif
 				reportEndRenderFailure(endRenderResult);
 				const bool captureCompleted = captureArmed &&
 					rts::render::ConsumeGameBackBufferCaptureSuccess();

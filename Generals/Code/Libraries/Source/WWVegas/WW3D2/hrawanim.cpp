@@ -56,6 +56,22 @@
 #include "assetmgr.h"
 #include "htree.h"
 #include "WW3D2/RawAnimationFrame.h"
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+#include <typeinfo>
+
+const rts::animation::RawPoseSample *HRawAnimClass::Sample_Pose(int count, float frame)
+{
+	if (count > NumNodes) return nullptr;
+#if defined(SPECIAL_GETVEC_AS_QUAT) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	const NodeMotionStruct *nodes = nullptr;
+	// A subclass may override individual channel readers.
+	if (typeid(*this) == typeid(HRawAnimClass)) nodes = NodeMotion;
+	return rts::animation::SampleRawPose(*this, PoseSource, count, frame, nodes, NumFrames);
+#else
+	return rts::animation::SampleRawPose(*this, PoseSource, count, frame);
+#endif
+}
+#endif
 
 /***********************************************************************************************
  * NodeMotionStruct::NodeMotionStruct -- constructor                                           *
@@ -161,6 +177,9 @@ HRawAnimClass::~HRawAnimClass()
  *=============================================================================================*/
 void HRawAnimClass::Free()
 {
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	PoseSource.Invalidate();
+#endif
 	delete[] NodeMotion;
 	NodeMotion = nullptr;
 }
@@ -285,6 +304,11 @@ int HRawAnimClass::Load_W3D(ChunkLoadClass & cload)
 		cload.Close_Chunk();
 	}
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	// Derived clips can override channel readers and reenter pose sampling.
+	// Only grant a reusable identity to the immutable built-in reader.
+	if (typeid(*this) == typeid(HRawAnimClass)) PoseSource.Loaded();
+#endif
 	return OK;
 
 Error:

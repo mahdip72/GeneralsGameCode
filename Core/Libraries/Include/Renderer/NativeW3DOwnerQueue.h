@@ -110,10 +110,26 @@ public:
 	// is not counted so owner cleanup can retry without orphaning live handles.
 	RenderResult Drain(unsigned int maxCommands, unsigned int *drained);
 
-	bool IsOwnerThread() const;
 	// One authoritative owner/admission check. Pending cleanup remains drainable
 	// independently of this result, including after the owner closes admission.
+#ifdef _WIN64
+	static bool InlineReadyEnabled()
+	{
+		static const bool enabled = ReadInlineReadySetting();
+		return enabled;
+	}
+	bool IsOwnerThread() const
+	{
+		return MatchesOwner(false);
+	}
+	bool IsOwnerAccepting() const
+	{
+		return MatchesOwner(true);
+	}
+#else
+	bool IsOwnerThread() const;
 	bool IsOwnerAccepting() const;
+#endif
 	bool IsBound() const;
 	bool IsAccepting() const;
 	unsigned int Capacity() const;
@@ -124,10 +140,30 @@ private:
 	NativeW3DOwnerQueue &operator=(const NativeW3DOwnerQueue &);
 
 #ifdef _WIN64
+	using OwnerQueryState = unsigned long long;
+	static constexpr OwnerQueryState OwnerQueryAccepting = 1ULL << 32;
+	static constexpr OwnerQueryState OwnerQueryBound = 1ULL << 33;
+	// Distinct even from a zero-initialized, never-bound queue. Published
+	// values contain only a DWORD thread id and the two flag bits.
+	static constexpr OwnerQueryState UnknownThread = ~0ULL;
+
+	static bool ReadInlineReadySetting();
+	bool ResolveOwner(OwnerQueryState &cached, OwnerQueryState current, bool accepting) const;
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)
+	__forceinline
+#endif
+	bool MatchesOwner(bool accepting) const
+	{
+		// The open owner is the common answer for both questions. Cache
+		// only this thread's key. Always acquire this queue's live word.
+		static thread_local OwnerQueryState cached = UnknownThread;
+		const OwnerQueryState current = m_ownerQueryState.load(std::memory_order_acquire);
+		return current == cached || ResolveOwner(cached, current, accepting);
+	}
 	// Keep the packed owner ID and admission flags next to the render state.
 	// Zero rejects both queries, even when allocating or binding the queue
 	// failed. Only BindOwner and Close publish under the queue lock.
-	std::atomic<unsigned long long> m_ownerQueryState{0};
+	std::atomic<OwnerQueryState> m_ownerQueryState{0};
 #endif
 
 	struct Impl;

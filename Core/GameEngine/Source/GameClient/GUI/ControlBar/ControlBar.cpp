@@ -70,6 +70,7 @@
 #include "GameClient/GameClient.h"
 #include "GameClient/GameWindowManager.h"
 #include "GameClient/GameText.h"
+#include "GameClient/Gadget.h"
 #include "GameClient/GadgetPushButton.h"
 #include "GameClient/GadgetProgressBar.h"
 #include "GameClient/GadgetStaticText.h"
@@ -84,6 +85,13 @@
 
 #include "GameNetwork/GameInfo.h"
 
+#if RTS_ZEROHOUR
+#include "Lib/WarningCadence.h"
+#endif
+
+#if RTS_ZEROHOUR && defined(_WIN64)
+#include "Lib/NativePerformance.h"
+#endif
 
 // PUBLIC /////////////////////////////////////////////////////////////////////////////////////////
 ControlBar *TheControlBar = nullptr;
@@ -3229,6 +3237,11 @@ void ControlBar::updateRadarAttackGlow ()
 {
 	if(!m_radarAttackGlowOn || !m_radarAttackGlowWindow)
 		return;
+#if RTS_ZEROHOUR
+	// The glow is a legacy tick counter, not a presentation counter.
+	if (!rts::warning_cadence::ShouldAdvance())
+		return;
+#endif
 	m_remainingRadarAttackGlowFrames--;
 	if(m_remainingRadarAttackGlowFrames <= 0)
 	{
@@ -3583,10 +3596,27 @@ Bool ControlBar::canShowSpecialPowerShortcut() const
 }
 
 //-------------------------------------------------------------------------------------------------
+static bool useHudShortcutPass()
+{
+#if RTS_ZEROHOUR && defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	static const bool enabled = rts::performance::UseNativeDefaults() &&
+		rts::performance::IsOne(std::getenv("RTS_HUD_SHORTCUTS"));
+	return enabled;
+#else
+	return false;
+#endif
+}
+
 void ControlBar::updateSpecialPowerShortcut()
 {
 	if(!m_specialPowerShortcutParent || !m_specialPowerShortcutButtons
 	   || !ThePlayerList || !ThePlayerList->getLocalPlayer())
+		return;
+
+	// A hidden shortcut bar can only open while its master is visible.
+	// Keep evaluating visible bars, including those animating out.
+	if (useHudShortcutPass() && m_specialPowerShortcutParent->winIsHidden() &&
+		(!m_contextParent[CP_MASTER] || m_contextParent[CP_MASTER]->winIsHidden()))
 		return;
 
 	const Bool hasValidShortcutButton = canShowSpecialPowerShortcut();
@@ -3645,7 +3675,12 @@ void ControlBar::updateSpecialPowerShortcut()
 		Object *obj = nullptr;
 		if( spTemplate )
 		{
-			obj = ThePlayerList->getLocalPlayer()->findMostReadyShortcutSpecialPowerOfType( command->getSpecialPowerTemplate()->getSpecialPowerType() );
+			// getCommandAvailability resolves the source itself for these two
+			// commands, even if the caller already supplied one.
+			if (!useHudShortcutPass() ||
+				(command->getCommandType() != GUI_COMMAND_SPECIAL_POWER_FROM_SHORTCUT &&
+				 command->getCommandType() != GUI_COMMAND_SPECIAL_POWER_CONSTRUCT_FROM_SHORTCUT))
+				obj = ThePlayerList->getLocalPlayer()->findMostReadyShortcutSpecialPowerOfType( spTemplate->getSpecialPowerType() );
 			availability = getCommandAvailability( command, obj, win );
 		}
 		else if( command->getCommandType() == GUI_COMMAND_SELECT_ALL_UNITS_OF_TYPE )
@@ -3724,38 +3759,22 @@ void ControlBar::drawSpecialPowerShortcutMultiplierText()
 		if( command == nullptr )
 			continue;
 
-		//draw superweapon ready multipliers
-		for( int i = 0; i < MAX_SPECIAL_POWER_SHORTCUTS; i++ )
+		// The outer loop already selects the button. The stock label handler
+		// only sets its text and DisplayString ignores repeated equal writes.
+		// Keep the first live count (which can initialize shared timers) and
+		// preserve every dispatch and recount for custom window callbacks.
+		const int passes = useHudShortcutPass() && win->winGetSystemFunc() == GadgetPushButtonSystem
+			? 1 : MAX_SPECIAL_POWER_SHORTCUTS;
+		for (int pass = 0; pass < passes; ++pass)
 		{
-			if( !m_shortcutDisplayStrings[ i ] )
-			{
-				//m_shortcutDisplayStrings[ i ] = TheDisplayStringManager->newDisplayString();
-				//m_shortcutDisplayStrings[ i ]->setFont( TheFontLibrary->getFont( "Arial", 16, false ) );
-			}
-
 			const SpecialPowerTemplate *spTemplate = command->getSpecialPowerTemplate();
-			Int numReady = 0;
-			if( spTemplate )
-			{
-				numReady = ThePlayerList->getLocalPlayer()->countReadyShortcutSpecialPowersOfType( spTemplate->getSpecialPowerType() );
-			}
-			if( numReady > 1 ) // Lorenzen changed... Displaying a "1" is superfluous
-			{
-				UnicodeString unibuffer;
+			const Int numReady = spTemplate
+				? ThePlayerList->getLocalPlayer()->countReadyShortcutSpecialPowersOfType( spTemplate->getSpecialPowerType() )
+				: 0;
+			UnicodeString unibuffer;
+			if (numReady > 1)
 				unibuffer.format( L"%d", numReady );
-
-				GadgetButtonSetText( win, unibuffer );
-
-				//m_shortcutDisplayStrings[ i ]->setText( unibuffer );
-				//TheControlBar->m_shortcutDisplayStrings[ i ]->draw( 600, i * 40 + 40, GameMakeColor(255,255,255,255), GameMakeColor(0,0,0,0), 0, 0 );
-			}
-			else
-			{
-				UnicodeString unibuffer;
-				GadgetButtonSetText( win, unibuffer );
-				//TheDisplayStringManager->freeDisplayString( m_shortcutDisplayStrings[ i ] );
-				//m_shortcutDisplayStrings[ i ] = nullptr;
-			}
+			GadgetButtonSetText( win, unibuffer );
 		}
 	}
 }

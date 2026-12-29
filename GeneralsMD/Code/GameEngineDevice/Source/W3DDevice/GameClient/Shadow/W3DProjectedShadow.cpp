@@ -46,6 +46,7 @@
 #include "WW3D2/texproject.h"
 #include "Lib/BaseType.h"
 #include "Lib/FrameTimingDiagnostics.h"
+#include "Lib/ProducerCpuPhaseDiagnostics.h"
 #include "W3DDevice/GameClient/HeightMap.h"
 #include "Common/GlobalData.h"
 #include "W3DDevice/GameClient/W3DProjectedShadow.h"
@@ -60,6 +61,10 @@
 #include "W3DDevice/GameClient/W3DShadow.h"
 #include "W3DDevice/Common/RadarTerrainPrepare.h"
 #include "W3DDevice/Common/ProjectedShadowQueuePolicy.h"
+#include "W3DDevice/Common/ProjectedDecalRows.h"
+#if defined(RTS_HAS_PROJECTED_DECAL_ROWS)
+#include "Lib/NativePerformance.h"
+#endif
 #include "Lib/ProjectedTerrainGridKernel.h"
 #include "Lib/PipelineExecutionPolicy.h"
 #include "Renderer/RenderGameClient.h"
@@ -123,8 +128,49 @@ int nShadowDecalIndicesInBuf=0;	//model vetices in vertex buffer
 int nShadowDecalStartBatchIndex=0;
 int	nShadowDecalPolysInBatch=0;
 int	nShadowDecalVertsInBatch=0;
-int SHADOW_DECAL_VERTEX_SIZE=32768;
-int SHADOW_DECAL_INDEX_SIZE=65536;
+int SHADOW_DECAL_VERTEX_SIZE=ProjectedDecalUploadRange::VertexCapacity;
+int SHADOW_DECAL_INDEX_SIZE=ProjectedDecalUploadRange::IndexCapacity + 1;
+
+#if defined(_WIN64)
+static const bool stageProjectedDecals = []() {
+	char setting[2];
+	return GetEnvironmentVariableA("RTS_SHADOW_DECAL_BATCHING", setting, sizeof(setting)) != 1 ||
+		setting[0] != '0';
+}();
+
+// CPU scratch is private to the renderer owner. The live buffers are never
+// mapped while generating another decal, calling the terrain service or
+// changing texture state. Their capacities are the physical WW3D allocation.
+static ProjectedDecalUploadRange stagedDecals;
+static SHADOW_DECAL_VERTEX stagedDecalVertices[ProjectedDecalUploadRange::VertexCapacity];
+static UnsignedShort stagedDecalIndices[ProjectedDecalUploadRange::IndexCapacity];
+
+struct ProjectedDecalWriter
+{
+	template <class Buffer, class Element>
+	static bool upload(Buffer *buffer, int start, int count, const Element *data)
+	{
+		void *destination = nullptr;
+		if (!buffer || !rts::render::Lock_W3D_Buffer_For_Full_Overwrite(buffer,
+			start * sizeof(Element), count * sizeof(Element),
+			start ? NATIVE_BUFFER_LOCK_NO_OVERWRITE : NATIVE_BUFFER_LOCK_DISCARD,
+			&destination))
+			return false;
+		const bool mapped = destination != nullptr;
+		if (mapped) memcpy(destination, data, count * sizeof(Element));
+		return buffer->Unlock_Buffer() && mapped;
+	}
+
+	bool vertices(int start, int count)
+	{
+		return upload(shadowDecalVertexBufferOwner, start, count, stagedDecalVertices);
+	}
+	bool indices(int start, int count)
+	{
+		return upload(shadowDecalIndexBufferOwner, start, count, stagedDecalIndices);
+	}
+};
+#endif
 
 static void ResetProjectedTerrainStreamAfterUploadFailure()
 {
@@ -134,12 +180,25 @@ static void ResetProjectedTerrainStreamAfterUploadFailure()
 
 static void ResetProjectedDecalStreamAfterUploadFailure()
 {
+#if defined(_WIN64)
+	stagedDecals.clear();
+#endif
 	rts::render::Invalidate_Native_W3D_Stream_Cursors(nShadowDecalVertsInBuf,
 		nShadowDecalIndicesInBuf, nShadowDecalStartBatchVertex,
 		nShadowDecalStartBatchIndex);
 	nShadowDecalPolysInBatch = 0;
 	nShadowDecalVertsInBatch = 0;
 }
+
+#if defined(_WIN64)
+static bool PublishStagedDecals()
+{
+	ProjectedDecalWriter writer;
+	if (stagedDecals.publish(writer)) return true;
+	ResetProjectedDecalStreamAfterUploadFailure();
+	return false;
+}
+#endif
 
 class W3DShadowTexture;	//forward reference
 class W3DShadowTextureManager;	//forward reference
@@ -494,6 +553,9 @@ Bool W3DProjectedShadowManager::ReAcquireResources()
 
 void W3DProjectedShadowManager::ReleaseResources()
 {
+#if defined(_WIN64)
+	ResetProjectedDecalStreamAfterUploadFailure();
+#endif
 	invalidateCachedLightPositions();	//textures need to be updated
 	#if defined(_WIN64)
 	// Projectors retain their temporary render-target references. Drop those
@@ -1060,13 +1122,21 @@ void W3DProjectedShadowManager::flushDecals(W3DShadowTexture *texture, ShadowTyp
 	if (!rts::render::IsGameRendererInitialized() ||
 		shadowDecalVertexBufferOwner == nullptr ||
 		shadowDecalIndexBufferOwner == nullptr)
+	{
+#if defined(_WIN64)
+		ResetProjectedDecalStreamAfterUploadFailure();
+#endif
 		return;	//no render device to render
+	}
 	if (!shadowDecalVertexBufferOwner->Is_Valid() ||
 		!shadowDecalIndexBufferOwner->Is_Valid())
 	{
 		ResetProjectedDecalStreamAfterUploadFailure();
 		return;	//failed writes must not be drawn
 	}
+#if defined(_WIN64)
+	if (!PublishStagedDecals()) return;
+#endif
 
 	VertexMaterialClass *vmat=VertexMaterialClass::Get_Preset(VertexMaterialClass::PRELIT_DIFFUSE);
 	rts::render::SetGameMaterial(vmat);
@@ -1128,6 +1198,63 @@ void testShadowDecal()
 }
 */
 
+enum ProjectedDecalStatus
+{
+	DECAL_NO_DEVICE,
+	DECAL_INVALID_STREAM,
+	DECAL_READY
+};
+
+static inline ProjectedDecalStatus CheckProjectedDecalStatus()
+{
+	if (!rts::render::IsGameRendererInitialized() ||
+		!rts::render::IsGameRenderTargetOperational() ||
+		shadowDecalVertexBufferOwner == nullptr ||
+		shadowDecalIndexBufferOwner == nullptr)
+		return DECAL_NO_DEVICE;
+	if (!shadowDecalVertexBufferOwner->Is_Valid() ||
+		!shadowDecalIndexBufferOwner->Is_Valid())
+		return DECAL_INVALID_STREAM;
+	return DECAL_READY;
+}
+
+static inline ProjectedDecalStatus ReadProjectedDecalStatus()
+{
+#if defined(RTS_HAS_PROJECTED_DECAL_ROWS)
+	if (stageProjectedDecals && rts::performance::UseNativeDefaults())
+	{
+		// All four live queries share one owner acquisition. Drop it before
+		// reading a game object, calling the terrain service or flushing.
+		rts::render::NativeGameRenderOwnerScope pin;
+		return CheckProjectedDecalStatus();
+	}
+#endif
+	return CheckProjectedDecalStatus();
+}
+
+#if defined(RTS_HAS_PROJECTED_DECAL_ROWS)
+// This path never flushes. The existing serial path handles either ring
+// wrapping, a poisoned cursor, and all calls out to the renderer.
+static bool StageProjectedGroundDecal(WorldHeightMap &map, Int x, Int y,
+	Int width, Int height, Int border, const Vector3 &origin,
+	const Vector3 &uAxis, const Vector3 &vAxis, Real uOffset, Real vOffset,
+	unsigned diffuse)
+{
+	if (!rts::decal::Append(map, x, y, width, height, border,
+		MAP_XY_FACTOR, MAP_HEIGHT_SCALE, 0.01f * MAP_XY_FACTOR, origin,
+		uAxis, vAxis, uOffset, vOffset, diffuse, nShadowDecalVertsInBatch,
+		nShadowDecalVertsInBuf, nShadowDecalIndicesInBuf, stagedDecals,
+		stagedDecalVertices, stagedDecalIndices))
+		return false;
+	const Int cells = (width - 1) * (height - 1);
+	nShadowDecalPolysInBatch += cells * 2;
+	nShadowDecalVertsInBuf += width * height;
+	nShadowDecalVertsInBatch += width * height;
+	nShadowDecalIndicesInBuf += cells * 6;
+	return true;
+}
+#endif
+
 #define BRIDGE_OFFSET_FACTOR 1.5f
 Int W3DProjectedShadowManager::queueDecalParallel(W3DProjectedShadow *shadow)
 {
@@ -1159,12 +1286,7 @@ Int W3DProjectedShadowManager::queueDecalParallel(W3DProjectedShadow *shadow)
 		!GetRadarTerrainPrepareService().isInitialized())
 		return -1;
 	if (shadow == 0 || TheTerrainRenderObject == 0 ||
-		!rts::render::IsGameRendererInitialized() ||
-		!rts::render::IsGameRenderTargetOperational() ||
-		shadowDecalVertexBufferOwner == nullptr ||
-		shadowDecalIndexBufferOwner == nullptr ||
-		!shadowDecalVertexBufferOwner->Is_Valid() ||
-		!shadowDecalIndexBufferOwner->Is_Valid() ||
+		ReadProjectedDecalStatus() != DECAL_READY ||
 		SHADOW_DECAL_VERTEX_SIZE <= 0 ||
 		SHADOW_DECAL_INDEX_SIZE <= 0)
 		return -1;
@@ -1174,6 +1296,10 @@ Int W3DProjectedShadowManager::queueDecalParallel(W3DProjectedShadow *shadow)
 
 	borderSize = hmap->getBorderSizeInline();
 	robj = shadow->m_robj;
+#if defined(RTS_HAS_PROJECTED_DECAL_ROWS)
+	bool plainGround = stageProjectedDecals && rts::performance::UseNativeDefaults() &&
+		rts::decal::PlainRoot<MeshClass, HLodClass>(robj);
+#endif
 	if (robj)
 	{
 		objPos = robj->Get_Position();
@@ -1184,9 +1310,14 @@ Int W3DProjectedShadowManager::queueDecalParallel(W3DProjectedShadow *shadow)
 			const Object *object = draw->getObject();
 			PathfindLayerEnum objectLayer;
 			if (object && (objectLayer = object->getLayer()) != LAYER_GROUND)
+			{
+#if defined(RTS_HAS_PROJECTED_DECAL_ROWS)
+				plainGround = false;
+#endif
 				layerHeight = BRIDGE_OFFSET_FACTOR +
 					TheTerrainLogic->getLayerHeight(objPos.X, objPos.Y,
 						objectLayer);
+			}
 		}
 	}
 	else
@@ -1282,6 +1413,16 @@ Int W3DProjectedShadowManager::queueDecalParallel(W3DProjectedShadow *shadow)
 	numIndex = (endX - startX) * (endY - startY) * 6;
 	cellCount = static_cast<unsigned>(endX - startX) *
 		static_cast<unsigned>(endY - startY);
+#if defined(RTS_HAS_PROJECTED_DECAL_ROWS)
+	// addShadow mirrors the Y size. The conservative preflight therefore
+	// reaches this point even for tiny unit shadows. Only a callback-free
+	// root can reuse this exact clipped rectangle instead of a second visit.
+	if (plainGround && cellCount < PROJECTED_TERRAIN_GRID_MIN_PARALLEL_CELLS &&
+		StageProjectedGroundDecal(*hmap, startX, startY, vertsPerRow,
+			vertsPerColumn, borderSize, objPos, uVector, vVector,
+			uOffset, vOffset, shadow->m_diffuse))
+		return PROJECTED_SHADOW_QUEUE_COMPLETED;
+#endif
 	if (numVerts > SHADOW_DECAL_VERTEX_SIZE ||
 		numIndex > SHADOW_DECAL_INDEX_SIZE ||
 		cellCount < PROJECTED_TERRAIN_GRID_MIN_PARALLEL_CELLS)
@@ -1326,6 +1467,11 @@ Int W3DProjectedShadowManager::queueDecalParallel(W3DProjectedShadow *shadow)
 		return -1;
 
 	{
+#if defined(_WIN64)
+		// Preserve the existing parallel path's retry contract. Finish any
+		// contiguous serial prefix before this direct upload uses the ring.
+		if (!PublishStagedDecals()) return PROJECTED_SHADOW_QUEUE_RETRY_SERIAL;
+#endif
 		SHADOW_DECAL_VERTEX *pvVertices = 0;
 		UnsignedShort *pvIndices = 0;
 		if (!shadowDecalVertexBufferOwner->Lock_Buffer(
@@ -1412,13 +1558,10 @@ void W3DProjectedShadowManager::queueDecal(W3DProjectedShadow *shadow)
 
 	if (TheTerrainRenderObject)
 	{
-		if (!rts::render::IsGameRendererInitialized() ||
-			!rts::render::IsGameRenderTargetOperational() ||
-			shadowDecalVertexBufferOwner == nullptr ||
-			shadowDecalIndexBufferOwner == nullptr)
+		const ProjectedDecalStatus status = ReadProjectedDecalStatus();
+		if (status == DECAL_NO_DEVICE)
 			return;	//no render device to render
-		if (!shadowDecalVertexBufferOwner->Is_Valid() ||
-			!shadowDecalIndexBufferOwner->Is_Valid())
+		if (status == DECAL_INVALID_STREAM)
 			ResetProjectedDecalStreamAfterUploadFailure();
 
 		WorldHeightMap *hmap=TheTerrainRenderObject->getMap();
@@ -1600,6 +1743,41 @@ void W3DProjectedShadowManager::queueDecal(W3DProjectedShadow *shadow)
 		SHADOW_DECAL_VERTEX* pvVertices;
 		UnsignedShort *pvIndices;
 
+#if defined(_WIN64)
+		if (stageProjectedDecals)
+		{
+#if defined(RTS_HAS_PROJECTED_DECAL_ROWS)
+			if (rts::performance::UseNativeDefaults() && !layerHeight &&
+				StageProjectedGroundDecal(*hmap, startX, startY, vertsPerRow,
+					vertsPerColumn, borderSize, objPos, uVector, vVector,
+					uOffset, vOffset, shadow->m_diffuse))
+				return;
+#endif
+			if (rts::render::Native_W3D_Stream_Needs_Discard(nShadowDecalVertsInBuf,
+				ProjectedDecalUploadRange::VertexCapacity, numVerts) ||
+				rts::render::Native_W3D_Stream_Needs_Discard(nShadowDecalIndicesInBuf,
+					ProjectedDecalUploadRange::IndexCapacity, numIndex))
+			{
+				flushDecals(shadow->m_shadowTexture[0], shadow->m_type);
+				// A failed flush poisons both cursors. Recheck each independently.
+				if (rts::render::Native_W3D_Stream_Needs_Discard(nShadowDecalVertsInBuf,
+					ProjectedDecalUploadRange::VertexCapacity, numVerts))
+					nShadowDecalVertsInBuf = nShadowDecalStartBatchVertex = 0;
+				if (rts::render::Native_W3D_Stream_Needs_Discard(nShadowDecalIndicesInBuf,
+					ProjectedDecalUploadRange::IndexCapacity, numIndex))
+					nShadowDecalIndicesInBuf = nShadowDecalStartBatchIndex = 0;
+			}
+			pvVertices = stagedDecalVertices + stagedDecals.vertexCount;
+			pvIndices = stagedDecalIndices + stagedDecals.indexCount;
+			if (!stagedDecals.append(nShadowDecalVertsInBuf, numVerts,
+				nShadowDecalIndicesInBuf, numIndex))
+			{
+				ResetProjectedDecalStreamAfterUploadFailure();
+				return;
+			}
+		}
+		else
+#endif
 		if (rts::render::Native_W3D_Stream_Needs_Discard(
 			nShadowDecalVertsInBuf, SHADOW_DECAL_VERTEX_SIZE, numVerts))	//check if room for model verts
 		{	//flush the buffer by drawing the contents and re-locking again
@@ -1682,38 +1860,43 @@ void W3DProjectedShadowManager::queueDecal(W3DProjectedShadow *shadow)
 			}
 		}
 
-		if (!shadowDecalVertexBufferOwner->Unlock_Buffer())
+#if defined(_WIN64)
+		if (!stageProjectedDecals)
+#endif
 		{
-			ResetProjectedDecalStreamAfterUploadFailure();
-			return;
-		}
-
-		if (rts::render::Native_W3D_Stream_Needs_Discard(
-			nShadowDecalIndicesInBuf, SHADOW_DECAL_INDEX_SIZE, numIndex))	//check if room for model verts
-		{	//flush the buffer by drawing the contents and re-locking again
-			flushDecals(shadow->m_shadowTexture[0], shadow->m_type);
-
-			if (!shadowDecalIndexBufferOwner->Lock_Buffer(0,
-				numIndex*sizeof(short), NATIVE_BUFFER_LOCK_DISCARD,
-				reinterpret_cast<void **>(&pvIndices)))
+			if (!shadowDecalVertexBufferOwner->Unlock_Buffer())
 			{
 				ResetProjectedDecalStreamAfterUploadFailure();
 				return;
 			}
 
-			nShadowDecalStartBatchIndex=0;
-			nShadowDecalPolysInBatch=0;	//reset number of polys in texture batch
-			nShadowDecalVertsInBatch=0;
-			nShadowDecalIndicesInBuf=0;
-		}
-		else
-		{	if (!shadowDecalIndexBufferOwner->Lock_Buffer(
-				nShadowDecalIndicesInBuf*sizeof(short), numIndex*sizeof(short),
-				NATIVE_BUFFER_LOCK_NO_OVERWRITE,
-				reinterpret_cast<void **>(&pvIndices)))
-			{
-				ResetProjectedDecalStreamAfterUploadFailure();
-				return;
+			if (rts::render::Native_W3D_Stream_Needs_Discard(
+				nShadowDecalIndicesInBuf, SHADOW_DECAL_INDEX_SIZE, numIndex))	//check if room for model verts
+			{	//flush the buffer by drawing the contents and re-locking again
+				flushDecals(shadow->m_shadowTexture[0], shadow->m_type);
+
+				if (!shadowDecalIndexBufferOwner->Lock_Buffer(0,
+					numIndex*sizeof(short), NATIVE_BUFFER_LOCK_DISCARD,
+					reinterpret_cast<void **>(&pvIndices)))
+				{
+					ResetProjectedDecalStreamAfterUploadFailure();
+					return;
+				}
+
+				nShadowDecalStartBatchIndex=0;
+				nShadowDecalPolysInBatch=0;	//reset number of polys in texture batch
+				nShadowDecalVertsInBatch=0;
+				nShadowDecalIndicesInBuf=0;
+			}
+			else
+			{	if (!shadowDecalIndexBufferOwner->Lock_Buffer(
+					nShadowDecalIndicesInBuf*sizeof(short), numIndex*sizeof(short),
+					NATIVE_BUFFER_LOCK_NO_OVERWRITE,
+					reinterpret_cast<void **>(&pvIndices)))
+				{
+					ResetProjectedDecalStreamAfterUploadFailure();
+					return;
+				}
 			}
 		}
 
@@ -1746,7 +1929,11 @@ void W3DProjectedShadowManager::queueDecal(W3DProjectedShadow *shadow)
 			}
 		}
 
-		if (!shadowDecalIndexBufferOwner->Unlock_Buffer())
+		if (
+#if defined(_WIN64)
+			!stageProjectedDecals &&
+#endif
+			!shadowDecalIndexBufferOwner->Unlock_Buffer())
 		{
 			ResetProjectedDecalStreamAfterUploadFailure();
 			return;
@@ -1981,8 +2168,12 @@ Int W3DProjectedShadowManager::renderShadows(RenderInfoClass & rinfo)
 
 	//Dynamic streams require a discard at each frame boundary, so overflow the
 	//counter before the first decal upload.
+#if defined(_WIN64)
+	ResetProjectedDecalStreamAfterUploadFailure();
+#else
 	nShadowDecalVertsInBuf = 0xffff;
 	nShadowDecalIndicesInBuf = 0xffff;
+#endif
 
 	if (TheGlobalData->m_useShadowDecals)
 	{
@@ -2102,6 +2293,7 @@ Int W3DProjectedShadowManager::renderShadows(RenderInfoClass & rinfo)
 		{
 			// This also drains ordinary scene meshes queued before shadow projection.
 			// Keep it separate from decal flushing without changing either draw order.
+			rts::producer_cpu::Scope producerCpuMeshDrain(rts::producer_cpu::SceneProjectedMeshDrain);
 			rts::frame_timing::Scope meshDrainTiming(rts::frame_timing::RendererProjectedSceneMeshDrain);
 			rts::render::FlushGameRenderMeshes();	//draw all the shadow receiving objects
 		}

@@ -13,6 +13,7 @@ AudioManager *TheAudio = nullptr;
 Bool g_nativeAudioShroudedForTest = FALSE;
 Bool g_nativeAudioDeadObjectForTest = FALSE;
 Bool g_nativeAudioNullPositionForTest = FALSE;
+Real g_nativeAudioGeneratedDelayForTest = -1.0f;
 Coord3D g_nativeAudioObjectPositionForTest = { 0.0f, 0.0f, 0.0f };
 Bool isAudioEventShroudedForLocalPlayer(const Coord3D *)
 {
@@ -162,7 +163,14 @@ void AudioEventRTS::decreaseLoopCount()
 }
 Bool AudioEventRTS::hasMoreLoops() const { return m_loopCount >= 0; }
 void AudioEventRTS::setAudioEventInfo(const AudioEventInfo *info) const { m_eventInfo = info; }
-const AudioEventInfo *AudioEventRTS::getAudioEventInfo() const { return m_eventInfo; }
+const AudioEventInfo *AudioEventRTS::getAudioEventInfo() const
+{
+	// Unnamed descriptors are synthetic fixtures. Named events follow the
+	// same lazy invalidation rule as the game, even across priority scans.
+	if (m_eventInfo && !m_eventInfo->m_audioName.isEmpty()
+		&& !(m_eventInfo->m_audioName == m_eventName)) m_eventInfo = nullptr;
+	return m_eventInfo;
+}
 void AudioEventRTS::setPlayingHandle(AudioHandle handle) { m_playingHandle = handle; }
 AudioHandle AudioEventRTS::getPlayingHandle() { return m_playingHandle; }
 void AudioEventRTS::setHandleToKill(AudioHandle handle) { m_killThisHandle = handle; }
@@ -227,6 +235,7 @@ AudioEventInfo::~AudioEventInfo() = default;
 void AudioEventRTS::generateFilename()
 {
 	if (m_eventInfo != nullptr) {
+		if (g_nativeAudioGeneratedDelayForTest >= 0.0f) m_delay = g_nativeAudioGeneratedDelayForTest;
 		// Fixtures supply resolved paths, but the source field must match the
 		// production event type: streams never fall back to the sample list.
 		if (m_eventInfo->m_soundType == AT_Music || m_eventInfo->m_soundType == AT_Streaming) {

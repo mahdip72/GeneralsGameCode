@@ -8,6 +8,9 @@ function(add_native_material_override_test target_name title)
         "${generated_dir}/material-values.inc"
         "${generated_dir}/mapper.inc"
         "${generated_dir}/owner-material.inc")
+    if(title STREQUAL "GeneralsMD")
+        list(APPEND generated_inputs "${generated_dir}/mapper-stream.inc")
+    endif()
     set(title_source "${CMAKE_SOURCE_DIR}/${title}/Code/Libraries/Source/WWVegas/WW3D2")
     add_custom_command(
         OUTPUT ${generated_inputs} "${generated_dir}/extraction-receipt.json"
@@ -49,3 +52,45 @@ endfunction()
 # Both source contracts exist even in a single-title product configuration.
 add_native_material_override_test(g_native_material_override_tests Generals)
 add_native_material_override_test(z_native_material_override_tests GeneralsMD)
+if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    add_test(NAME z_native_material_tread_world COMMAND z_native_material_override_tests --tread-world)
+    set_tests_properties(z_native_material_tread_world PROPERTIES
+        ENVIRONMENT "RTS_ZH_OPTIMIZATIONS=1;RTS_TREAD_WORLD=1;RTS_MESH_VISIT=1"
+        TIMEOUT 30 SKIP_RETURN_CODE 77)
+    set(tread_env "RTS_ZH_OPTIMIZATIONS=1;RTS_COMMAND_STREAM=1;RTS_OWNER_STREAM=1;RTS_OWNER_VIEW=1")
+    add_test(NAME z_native_tread_stream COMMAND z_native_material_override_tests --tread-stream enabled)
+    set_tests_properties(z_native_tread_stream PROPERTIES ENVIRONMENT "RTS_TREAD_STREAM=1"
+        TIMEOUT 30 SKIP_RETURN_CODE 77)
+    add_test(NAME z_native_tread_stream_disabled COMMAND z_native_material_override_tests --tread-stream disabled)
+    set_tests_properties(z_native_tread_stream_disabled PROPERTIES ENVIRONMENT "RTS_TREAD_STREAM=0"
+        TIMEOUT 30 SKIP_RETURN_CODE 77)
+    foreach(option IN ITEMS TREAD_MATERIAL MAP_WRITES MAPPER_STREAM OWNER_VIEW ZH_OPTIMIZATIONS)
+        add_test(NAME z_native_tread_stream_without_${option}
+            COMMAND z_native_material_override_tests --tread-stream disabled)
+        set_tests_properties(z_native_tread_stream_without_${option} PROPERTIES
+            ENVIRONMENT "RTS_TREAD_STREAM=1;RTS_${option}=0" TIMEOUT 30 SKIP_RETURN_CODE 77)
+    endforeach()
+    add_test(NAME z_native_tread_material_unstreamed
+        COMMAND z_native_material_override_tests --tread-material unstreamed)
+    set_tests_properties(z_native_tread_material_unstreamed PROPERTIES
+        ENVIRONMENT "${tread_env};RTS_TREAD_MATERIAL=1;RTS_MAPPER_STREAM=0"
+        TIMEOUT 30 SKIP_RETURN_CODE 77)
+    foreach(mode IN ITEMS enabled default disabled)
+        set(value "")
+        if(mode STREQUAL "enabled")
+            set(value "1")
+        elseif(mode STREQUAL "disabled")
+            set(value "0")
+        endif()
+        add_test(NAME z_native_mapper_callback_${mode}
+            COMMAND z_native_material_override_tests --mapper-callback ${mode})
+        add_test(NAME z_native_tread_material_${mode}
+            COMMAND z_native_material_override_tests --tread-material ${mode})
+        set_tests_properties(z_native_tread_material_${mode} PROPERTIES
+            ENVIRONMENT "${tread_env};RTS_TREAD_MATERIAL=${value};RTS_MAPPER_STREAM=1"
+            TIMEOUT 30 SKIP_RETURN_CODE 77)
+        set_tests_properties(z_native_mapper_callback_${mode} PROPERTIES
+            ENVIRONMENT "RTS_ZH_OPTIMIZATIONS=1;RTS_COMMAND_STREAM=1;RTS_OWNER_STREAM=1;RTS_OWNER_VIEW=1;RTS_MAPPER_STREAM=${value}"
+            TIMEOUT 30 SKIP_RETURN_CODE 77)
+    endforeach()
+endif()

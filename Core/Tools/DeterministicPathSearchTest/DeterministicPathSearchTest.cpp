@@ -3348,9 +3348,25 @@ bool TestNativeCompletedQuotaSourceConsumer()
 	return RunNativeCompletedQuotaRole(trace, false) && RunNativeCompletedQuotaRole(trace, true);
 }
 
-// These are intentionally narrow lifecycle probes.  The title queue owns the
-// batch context beyond processPathfindQueue's stack frame, so a timed-out
-// source must remain collectible after the synchronous call has returned.
+// The scheduler releases capacity before the worker retires its final
+// group slot. A zero global outstanding count alone cannot authorize
+// collection of a timed-out batch. Keep its source alive until the real
+// owner-side collector observes group completion.
+template<class Batch>
+bool CollectRetainedPathBatch(Batch &batch, rts::JobSystem &jobs)
+{
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!batch.collectPerformanceReference(jobs))
+	{
+		if (std::chrono::steady_clock::now() >= deadline)
+			return false;
+		std::this_thread::yield();
+	}
+	return jobs.outstandingJobCount() == 0;
+}
+
+// This fixture keeps the batch context alive after its synchronous wait
+// returns. A timed-out source must remain collectible until its group retires.
 void TestNativeDirectRetainedTitleContext()
 {
 	using namespace rts::performance;
@@ -3380,8 +3396,7 @@ void TestNativeDirectRetainedTitleContext()
 	// group; its copied source record must not be a stack-local dependency.
 	rts_direct_path_release_test_pause(1);
 	rts_direct_path_set_test_pause_mask(0);
-	WaitForNativePathDrain(runtime.jobs);
-	assert(retained->collectPerformanceReference(runtime.jobs));
+	assert(CollectRetainedPathBatch(*retained, runtime.jobs));
 	assert(!validated.valid());
 	retained.reset();
 
@@ -3556,8 +3571,7 @@ void TestNativeOrdinaryRetainedTitleContext()
 	assert(retained->executionSnapshot().submittedRangeJobCount == 1);
 	rts_direct_path_release_test_pause(4);
 	rts_direct_path_set_test_pause_mask(0);
-	WaitForNativePathDrain(runtime.jobs);
-	assert(retained->collectPerformanceReference(runtime.jobs));
+	assert(CollectRetainedPathBatch(*retained, runtime.jobs));
 	assert(!validated.valid());
 	retained.reset();
 

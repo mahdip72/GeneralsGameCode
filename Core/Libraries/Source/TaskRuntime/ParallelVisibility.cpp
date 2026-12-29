@@ -104,6 +104,65 @@ private:
 	VisibilityTestObserver m_observer;
 #endif
 };
+
+// Most views need only a few jobs. Avoid initializing 256 handles and
+// submissions for each of them. Keep the original bound on large batches
+// and fence all admitted work before returning.
+template<unsigned MAX_JOBS>
+bool prepareRanges(JobSystem &system, const VisibilityFrame &frame,
+	VisibilityInput *inputs, VisibilityResult *results, unsigned count,
+	unsigned jobCount, ParallelVisibilityMetrics &metrics)
+{
+	if (!jobCount || jobCount > MAX_JOBS) return false;
+	JobSubmission submissions[MAX_JOBS];
+	JobHandle handles[MAX_JOBS];
+	RangeTelemetry telemetry[MAX_JOBS];
+	const JobGroup group = system.createGroup();
+	bool prepared = false;
+	unsigned created = 0;
+	if (group.isValid())
+	{
+		for (; created < jobCount; ++created)
+		{
+			JobRange range;
+			JobSystem::rangeForIndex(count, jobCount, created, range);
+			const unsigned first = range.begin;
+			const unsigned length = range.end - range.begin;
+			VisibilityJob *job = consumeFault(3) ? 0 : new (std::nothrow) VisibilityJob(
+				frame, inputs + first, results + first, length, telemetry + created,
+				consumeFault(5));
+			if (job == 0) break;
+			submissions[created].job = job;
+			submissions[created].priority = JOB_PRIORITY_FRAME_CRITICAL;
+		}
+	}
+	if (created == jobCount && !consumeFault(4) &&
+		system.trySubmitBatch(submissions, jobCount, group, handles))
+	{
+		metrics.submittedJobs = jobCount;
+		if (consumeFault(6)) system.cancel(group);
+		const JobMetricCounter waitStart = nowNanoseconds();
+		system.wait(group); // Valid owner-created group; drains even on failure.
+		metrics.waitNanoseconds = nowNanoseconds() - waitStart;
+		prepared = !group.failed() && !group.wasCancelled();
+		const std::thread::id owner = std::this_thread::get_id();
+		for (unsigned j = 0; j < jobCount; ++j)
+		{
+			if (telemetry[j].completed) ++metrics.completedJobs;
+			else prepared = false;
+			if (telemetry[j].thread == owner || telemetry[j].thread == std::thread::id()) continue;
+			unsigned previous = 0;
+			while (previous < j && telemetry[previous].thread != telemetry[j].thread) ++previous;
+			if (previous == j) ++metrics.workerThreadsUsed;
+		}
+	}
+	else
+	{
+		// Batch rejection transfers no ownership and admits no jobs.
+		for (unsigned j = 0; j < created; ++j) delete submissions[j].job;
+	}
+	return prepared;
+}
 #endif
 }
 
@@ -264,55 +323,11 @@ bool ParallelVisibilityWorkspace::prepare(const VisibilityFrame &frame, unsigned
 	if (parallel && count >= MIN_PARALLEL_OBJECTS && !system.isWorkerThread() &&
 		system.ensureStarted() && system.workerCount() > 1)
 	{
-		enum { MAX_JOBS = 256, MIN_GRAIN = 512 };
-		// MAX_OBJECTS / MIN_GRAIN bounds metadata, not the worker count.
+		enum { SMALL_VIEW = 8, MIN_GRAIN = 512, MAX_JOBS = MAX_OBJECTS / MIN_GRAIN };
 		const unsigned jobCount = JobSystem::chooseRangeCount(count, MIN_GRAIN, system.workerCount());
-		JobSubmission submissions[MAX_JOBS];
-		JobHandle handles[MAX_JOBS];
-		RangeTelemetry telemetry[MAX_JOBS];
-		const JobGroup group = system.createGroup();
-		unsigned created = 0;
-		if (group.isValid())
-		{
-			for (; created < jobCount; ++created)
-			{
-				JobRange range;
-				JobSystem::rangeForIndex(count, jobCount, created, range);
-				const unsigned first = range.begin;
-				const unsigned length = range.end - range.begin;
-				VisibilityJob *job = consumeFault(3) ? 0 : new (std::nothrow) VisibilityJob(
-					frame, m_inputs + first, m_results + first, length, telemetry + created,
-					consumeFault(5));
-				if (job == 0) break;
-				submissions[created].job = job;
-				submissions[created].priority = JOB_PRIORITY_FRAME_CRITICAL;
-			}
-		}
-		if (created == jobCount && !consumeFault(4) &&
-			system.trySubmitBatch(submissions, jobCount, group, handles))
-		{
-			m_metrics.submittedJobs = jobCount;
-			if (consumeFault(6)) system.cancel(group);
-			const JobMetricCounter waitStart = nowNanoseconds();
-			system.wait(group); // Valid owner-created group; drains even on failure.
-			m_metrics.waitNanoseconds = nowNanoseconds() - waitStart;
-			prepared = !group.failed() && !group.wasCancelled();
-			const std::thread::id owner = std::this_thread::get_id();
-			for (unsigned j = 0; j < jobCount; ++j)
-			{
-				if (telemetry[j].completed) ++m_metrics.completedJobs;
-				else prepared = false;
-				if (telemetry[j].thread == owner || telemetry[j].thread == std::thread::id()) continue;
-				unsigned previous = 0;
-				while (previous < j && telemetry[previous].thread != telemetry[j].thread) ++previous;
-				if (previous == j) ++m_metrics.workerThreadsUsed;
-			}
-		}
-		else
-		{
-			// Batch rejection transfers no ownership and admits no jobs.
-			for (unsigned j = 0; j < created; ++j) delete submissions[j].job;
-		}
+		prepared = jobCount <= SMALL_VIEW ?
+			prepareRanges<SMALL_VIEW>(system, frame, m_inputs, m_results, count, jobCount, m_metrics) :
+			prepareRanges<MAX_JOBS>(system, frame, m_inputs, m_results, count, jobCount, m_metrics);
 	}
 #else
 	(void)parallel;

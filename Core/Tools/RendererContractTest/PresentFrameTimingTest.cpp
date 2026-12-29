@@ -2,6 +2,7 @@
 #include "../../Libraries/Source/Renderer/PresentFrameTiming.h"
 #include "../../Libraries/Source/Renderer/OffscreenBenchmarkCapture.h"
 #include "../../Libraries/Include/Renderer/BenchmarkFrameIntegrity.h"
+#include "../../Libraries/Include/Lib/BenchmarkAudio.h"
 #include <vector>
 #include <string>
 #include <thread>
@@ -57,6 +58,239 @@ void ActualPresent(Gpu& gpu, Present& present, long result = 0)
 	const uint64_t start = BeginPresentTiming(gpu, present);
 	EndPresentTiming(gpu, present, start, result, 0, 0, 1920, 1080);
 }
+#ifdef RTS_HAS_PRESENT_CADENCE
+namespace cd = rts::cadence;
+int CadenceAuthorization()
+{
+	int result = Check(!cd::ProducerFrame::Submission().id && !cd::Tick().load(), "outside a producer update");
+	result |= Check(cd::BudgetStillFits(8500, 10000, 1500) &&
+		!cd::BudgetStillFits(8501, 10000, 1500) && !cd::BudgetStillFits(10001, 10000, 1) &&
+		!cd::BudgetStillFits(0, 10000, 1500), "preemption after computing a relative delay cannot extend its deadline");
+	const auto paired = cd::PlanHold(cd::Paired, 2000, 1000000);
+	result |= Check(paired.timer == 1200 && paired.required == 1950 &&
+		cd::BudgetStillFits(8050, 10000, paired.required) && !cd::BudgetStillFits(8051, 10000, paired.required),
+		"an early timer target cannot relax the post-arm deadline check");
+	result |= Check(!cd::PlanHold(cd::Paired, 1949, 1000000).timer &&
+		!cd::PlanHold(cd::Paired, 2001, 1000000).timer && !cd::PlanHold(cd::Paired, 2000, 0).timer &&
+		cd::PlanHold(cd::Paired, 19500, 10000000).timer == 12000 &&
+		cd::PlanHold(cd::Trial, 1600, 1000000).timer == 1550 &&
+		!cd::PlanHold(cd::Observe, 1600, 1000000).timer && !cd::PlanHold(cd::Off, 1600, 1000000).timer,
+		"paired admission requires fresh slack and a valid clock, with other modes unchanged");
+	{
+		cd::ProducerFrame frame(cd::Active);
+		const auto first = cd::ProducerFrame::Submission();
+		result |= Check(first.id && !cd::Tick().load(), "submitting a display does not predict a tick");
+		frame.beginTick(cd::Paused);
+		result |= Check(!cd::Tick().load(), "gate rechecked after messages");
+		frame.beginTick(cd::Active);
+		result |= Check(cd::Tick().load() == first.id, "only the live logic step authorizes its display");
+		const auto second = cd::ProducerFrame::Submission();
+		frame.beginTick(cd::Active);
+		result |= Check(!cd::Tick().load() && second.gate == cd::Multiple, "multiple displays revoke the proof");
+	}
+	{
+		cd::ProducerFrame parent(cd::Fixture);
+		cd::ProducerFrame::Submission();
+		parent.beginTick(cd::Fixture);
+		{
+			cd::ProducerFrame nested(cd::Fixture);
+			result |= Check(cd::ProducerFrame::Submission().gate == cd::Multiple && !cd::Tick().load(),
+				"nested update immediately revokes its parent");
+		}
+		parent.beginTick(cd::Fixture);
+		result |= Check(!cd::Tick().load(), "unwinding cannot reauthorize a nested update");
+	}
+	{
+		cd::ProducerFrame frame(cd::Inactive);
+		cd::ProducerFrame::Submission();
+		frame.beginTick(cd::Inactive);
+		result |= Check(!cd::Tick().load(), "ordinary background updates never authorize a hold");
+	}
+	return result;
+}
+
+int CadenceRetirement()
+{
+	auto signal = std::make_shared<cd::Retirement>();
+	const HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+	if (!ready || !signal->event) {
+		if (ready) CloseHandle(ready);
+		return Check(false, "trial cancellation fixture initialized");
+	}
+	int result = 0;
+	std::thread waiter;
+	DWORD status = WAIT_FAILED;
+	uint64_t id = 0;
+	{
+		cd::ProducerFrame frame(cd::Active);
+		id = cd::ProducerFrame::Submission(signal).id;
+		frame.beginTick(cd::Active);
+		waiter = std::thread([&] {
+			if (!signal->arm(id)) return;
+			SetEvent(ready);
+			// No packet acquisition, shutdown or timer can wake this wait.
+			status = WaitForSingleObject(signal->event, 5000);
+		});
+		result |= Check(WaitForSingleObject(ready, 5000) == WAIT_OBJECT_0, "owner armed before retirement");
+		signal->interrupt(id + 1);
+		result |= Check(signal->armed.load() == id, "a different token cannot cancel this owner");
+	}
+	waiter.join();
+	CloseHandle(ready);
+	result |= Check(status == WAIT_OBJECT_0 && !signal->armed.load() && !cd::Tick().load(),
+		"retiring the producer frame wakes a live owner without further queue work");
+	result |= Check(!signal->arm(id), "retirement before arming cannot lose the cancellation");
+	const std::weak_ptr<cd::Retirement> lifetime = signal;
+	{
+		cd::ProducerFrame frame(cd::Active);
+		id = cd::ProducerFrame::Submission(signal).id;
+		frame.beginTick(cd::Active);
+		result |= Check(signal->arm(id), "event reusable after cancellation");
+		signal.reset();
+		result |= Check(!lifetime.expired(), "frame safely outlives final queue reference");
+	}
+	return result | Check(lifetime.expired(), "event released when both owners finish");
+}
+
+int CadenceOpportunities()
+{
+	const uint64_t hz = 1000000;
+	const uint64_t offsets[] = {0, 15000, 23000, 31000, 46000, 54000, 62000};
+	const auto sample = [&](unsigned index, cd::Gate gate, bool flat) {
+		CadenceRow r{};
+		r.token = r.sequence = index + 1;
+		r.tick = (index % 3 == 0) ? r.token : 0;
+		r.ready = hz + (flat ? 10000 * index : offsets[index]);
+		r.gate = gate;
+		return r;
+	};
+	int result = 0;
+	const auto prime = [&](cd::Gate gate, bool flat, cd::Mode mode = cd::Trial) {
+		CadencePolicy policy(mode);
+		for (unsigned i = 0; i < 6; ++i) {
+			auto row = sample(i, gate, flat);
+			row.reason = policy.plan(row, hz, gate == cd::Active, 0);
+			result |= Check(!row.requested, "one complete cycle is insufficient");
+			if (i == 3) result |= Check(!strcmp(row.reason, flat ? "flat" : "confirm"), "cycle qualification");
+			policy.finish(row, hz, row.ready, row.ready + 20, S_OK);
+		}
+		return policy;
+	};
+	const auto baseline = prime(cd::Active, false);
+	auto policy = baseline;
+	auto row = sample(6, cd::Active, false);
+	row.reason = policy.plan(row, hz, true, 0);
+	result |= Check(!strcmp(row.reason, "candidate") && row.period == 10333 && row.requested == 1600,
+		"repeatable 15/8/8 ms cycle permits only bounded pre-tick slack");
+	auto fixture = sample(6, cd::Fixture, false);
+	prime(cd::Fixture, false).plan(fixture, hz, false, 0);
+	result |= Check(fixture.requested == 1600, "isolated battle fixture can sample in background");
+	auto flat = sample(6, cd::Active, true);
+	prime(cd::Active, true).plan(flat, hz, true, 0);
+	result |= Check(!flat.requested, "stable cadence has no opportunity");
+	prime(cd::Active, true, cd::Paired).plan(flat, hz, true, 0);
+	result |= Check(!flat.requested, "paired mode also leaves even intervals alone");
+
+	for (const auto gate : {cd::Active, cd::Fixture}) {
+		const bool foreground = gate == cd::Active;
+		auto paired = prime(gate, false, cd::Paired);
+		auto shortFrame = sample(6, gate, false);
+		paired.plan(shortFrame, hz, foreground, 0);
+		result |= Check(shortFrame.requested == 2000, "paired policy has a two millisecond deadline");
+		shortFrame.wait = cd::TimedOut;
+		shortFrame.waitBegin = shortFrame.ready + 2;
+		shortFrame.waitEnd = shortFrame.ready + 1870;
+		for (unsigned scenario = 0; scenario < 7; ++scenario) {
+			auto test = paired;
+			auto attempt = shortFrame;
+			if (scenario == 1) attempt.waitEnd = attempt.ready + 2201;
+			if (scenario == 2) attempt.wait = cd::Interrupted;
+			if (scenario == 3) attempt.wait = cd::Pressure;
+			if (scenario == 4) attempt.finalResult = E_FAIL;
+			if (scenario == 5) attempt.waitBegin = 0;
+			if (scenario == 6) attempt.waitEnd = attempt.waitBegin + 499;
+			test.finish(attempt, hz, attempt.waitEnd, attempt.waitEnd + 10, S_OK);
+			auto next = sample(1, gate, false);
+			next.ready += 62000;
+			next.token = next.sequence = 8;
+			const char *reason = test.plan(next, hz, foreground, 0);
+			result |= Check(!next.requested && !strcmp(reason, scenario ? "cooldown" : "no_tick"),
+				"only a timely measured watchdog return can preserve pacing evidence");
+			if (scenario) continue;
+			test.finish(next, hz, next.ready, next.ready + 10, S_OK);
+			for (unsigned i = 2; i <= 3; ++i) {
+				next = sample(i, gate, false);
+				next.ready += 62000;
+				next.token += 6;
+				next.sequence = next.token;
+				if (next.tick) next.tick = next.token;
+				test.plan(next, hz, foreground, 0);
+				test.finish(next, hz, next.ready, next.ready + 10, S_OK);
+			}
+			result |= Check(next.requested == 2000, "the next confirmed cycle is eligible without accumulated delay");
+		}
+		auto other = sample(6, foreground ? cd::Fixture : cd::Active, false);
+		auto changed = prime(gate, false, cd::Paired);
+		result |= Check(!strcmp(changed.plan(other, hz, !foreground, 0), "sample") && !other.requested,
+			"background fixture evidence and interactive evidence stay separate");
+	}
+
+	// Four intervals this cycle instead of three. A 10 ms incoming gap
+	// has room to move against a repeatable 15 ms following gap.
+	auto varied = prime(cd::Active, false, cd::Paired);
+	auto extra = sample(6, cd::Active, false);
+	extra.tick = 0;
+	varied.plan(extra, hz, true, 0);
+	varied.finish(extra, hz, extra.ready, extra.ready + 10, S_OK);
+	auto tick = extra;
+	tick.token = tick.tick = tick.sequence = 8;
+	tick.ready += 10000;
+	auto late = tick;
+	late.ready += 500;
+	auto checkLate = varied;
+	result |= Check(!strcmp(checkLate.plan(late, hz, true, 0), "late") && !late.requested,
+		"paired mode never delays an already late frame");
+	varied.plan(tick, hz, true, 0);
+	result |= Check(tick.period == 10250 && tick.requested == 2000, "neighbor gaps survive a changing display count");
+
+	for (unsigned scenario = 0; scenario < 12; ++scenario) {
+		auto check = baseline;
+		auto r = sample(6, cd::Active, false);
+		switch (scenario) {
+		case 0: --r.tick; break;
+		case 1: ++r.sequence; break;
+		case 2: ++r.token; ++r.tick; break;
+		case 3: r.gate = cd::Capped; break;
+		case 4: r.gate = cd::Paused; break;
+		case 5: r.gate = cd::Serial; break;
+		case 6: r.gate = cd::Fixture; break;
+		case 7: r.ready += 3000; break;
+		case 8: r.ready -= 8000; break;
+		}
+		check.plan(r, scenario == 9 ? 0 : hz, scenario != 10, scenario == 11 ? 1 : 0);
+		result |= Check(!r.requested, "no hold on stale tick, gap, gate, late, clock, background or vsync");
+	}
+	for (unsigned scenario = 0; scenario < 7; ++scenario) {
+		auto check = policy;
+		auto r = row;
+		const auto start = r.ready + (scenario == 0 ? 2400 : 1600);
+		const auto end = start + (scenario == 1 ? 2200 : 10);
+		if (scenario == 2) r.wait = cd::Interrupted;
+		if (scenario == 3) r.wait = cd::Pressure;
+		if (scenario == 4) r.finalResult = E_FAIL;
+		if (scenario == 6) r.wait = cd::TimedOut;
+		check.finish(r, hz, start, end, scenario == 5 ? DXGI_STATUS_OCCLUDED : S_OK);
+		for (unsigned i = 0; i <= 30; ++i) {
+			auto next = sample(6, cd::Active, false);
+			const char *reason = check.plan(next, hz, true, 0);
+			result |= Check(!next.requested && !strcmp(reason, i < 30 ? "cooldown" : "sample"),
+				"late wake, blocked present, interruption or failure require cooldown and fresh evidence");
+		}
+	}
+	return result;
+}
+#endif
+
 int ClockModesAndOutcomes()
 {
 	int result = 0;
@@ -233,6 +467,8 @@ int OffscreenReadbackWait()
 
 int StrictOffscreenOptIn()
 {
+	const wchar_t *mix = L"GGC_BENCHMARK_OFFSCREEN_MIX";
+	Environment mixEnvironment(mix);
 	const wchar_t *name = L"GGC_BENCHMARK_OFFSCREEN";
 	const wchar_t *capture = L"GGC_BENCHMARK_OFFSCREEN_CAPTURE";
 	const wchar_t *logic = L"GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC";
@@ -246,6 +482,8 @@ int StrictOffscreenOptIn()
 		result |= Check((!mode || SetEnvironmentVariableW(name, mode)) &&
 			!rts::render::IsOffscreenBenchmarkRequested() && IsValidOffscreenBenchmarkSelection(),
 			"ordinary startup accepts a missing or disabled master flag");
+		result |= Check(SetEnvironmentVariableW(mix, L"1") && !IsValidOffscreenBenchmarkSelection() &&
+			SetEnvironmentVariableW(mix, 0), "silent mixing cannot activate a visible run");
 		result |= Check(SetEnvironmentVariableW(capture, L"1") &&
 			!rts::render::IsOffscreenBenchmarkCaptureRequested() && !IsValidOffscreenBenchmarkSelection(),
 			"capture alone cannot activate offscreen mode or start a visible run");
@@ -276,6 +514,57 @@ int StrictOffscreenOptIn()
 	}
 	result |= Check(SetEnvironmentVariableW(name, L"1") && rts::render::IsOffscreenBenchmarkRequested() &&
 		IsValidOffscreenBenchmarkSelection(), "offscreen timing needs only the master flag");
+	for (const wchar_t *value : invalid)
+		result |= Check(SetEnvironmentVariableW(mix, value) && !IsValidOffscreenBenchmarkSelection(),
+			"a malformed audio opt-in cannot select a dummy-audio run");
+	result |= Check(SetEnvironmentVariableW(mix, L"1") && IsValidOffscreenBenchmarkSelection() &&
+		SetEnvironmentVariableW(capture, L"1") && SetEnvironmentVariableW(frame, L"42") &&
+		!IsValidOffscreenBenchmarkSelection() && SetEnvironmentVariableW(mix, L"0") &&
+		IsValidOffscreenBenchmarkSelection() && SetEnvironmentVariableW(capture, 0) &&
+		SetEnvironmentVariableW(frame, 0), "the mix lane is exclusive to offscreen timing");
+#if defined(_WIN64)
+	{
+		struct Master {
+			float gain = 1.0f;
+			bool reject = false, ignore = false;
+			HRESULT SetVolume(float volume, unsigned set)
+			{
+				if (reject || set != 0) return E_FAIL;
+				if (!ignore) gain = volume;
+				return S_OK;
+			}
+			void GetVolume(float *volume) { *volume = gain; }
+		} master;
+		rts::benchmark_audio::Session session;
+		session.enabled = true;
+		result |= Check(session.mute(master) && master.gain == 0.0f && !session.valid(),
+			"a muted master alone does not prove source playback");
+		session.started = 1;
+		session.submitted = 1;
+		result |= Check(!session.valid(), "all masters must close");
+		session.finish(master);
+		session.bufferStarted();
+		result |= Check(!session.valid(), "warmup playback alone cannot validate the audio interval");
+		session.measure(true);
+		session.bufferStarted();
+		result |= Check(!session.valid(), "an incomplete audio interval cannot pass");
+		session.measure(false);
+		session.bufferStarted();
+		result |= Check(session.valid() && session.played == 1, "only measured playback callbacks count");
+		master.gain = 1.0f;
+		master.ignore = true;
+		result |= Check(!session.mute(master) && !session.valid(), "unchanged gain latches a failure");
+		master.ignore = false;
+		result |= Check(session.mute(master), "reopening silences the replacement master");
+		session.finish(master);
+		result |= Check(!session.valid(), "a failed mute survives reopening");
+		rts::benchmark_audio::Session second;
+		second.enabled = true;
+		master.reject = true;
+		result |= Check(!second.mute(master) && second.failed && second.opened == 0,
+			"a rejected mute cannot admit a source even if the old gain was zero");
+	}
+#endif
 	result |= Check(SetEnvironmentVariableW(logic, L"1") && !IsValidOffscreenBenchmarkSelection() &&
 		SetEnvironmentVariableW(logic, 0), "logic capture requires an enabled capture");
 	result |= Check(SetEnvironmentVariableW(capture, L"1") &&
@@ -357,6 +646,9 @@ int OffscreenConfigurationAndCsv(const wchar_t *directory)
 {
 	D3D11PresentFrameTiming capture;
 	int result = Check(capture.attachDevice(true) && capture.enabled(), "offscreen requires capture on device attachment");
+#ifdef RTS_HAS_PRESENT_CADENCE
+	result |= Check(!capture.pilot(), "offscreen excludes cadence even with the trial enabled");
+#endif
 	result |= Check(!capture.attachDevice(), "an offscreen owner cannot switch to native Present within a session");
 	const uint64_t submitted = capture.clock(), frequency = capture.cpuFrequency();
 	capture.record(submitted, submitted, frequency, 0, 1, 2, 1920, 1080);
@@ -419,6 +711,56 @@ int OffscreenConfigurationAndCsv(const wchar_t *directory)
 	else result |= Check(false, "offscreen report is readable");
 	return result | Check(DeleteFileW(path) != FALSE, "exact task-owned offscreen file removed");
 }
+#ifdef RTS_HAS_PRESENT_CADENCE
+int CadenceCsv(const wchar_t *directory)
+{
+	D3D11PresentFrameTiming capture;
+	if (!capture.attachDevice() || !capture.enabled() || !capture.pilot())
+		return Check(false, "diagnostic mode attached to native timing session");
+	for (unsigned i = 1; i <= 2; ++i) {
+		cd::ProducerFrame frame(cd::Fixture);
+		const auto token = cd::ProducerFrame::Submission();
+		frame.beginTick(cd::Fixture);
+		cd::Owner owner(token, i, nullptr, nullptr);
+		capture.beginFrame();
+		capture.pilot()->ready(nullptr, 0);
+		Gpu gpu;
+		const auto start = BeginPresentTiming(gpu, capture);
+		EndPresentTiming(gpu, capture, start, S_OK, 0, 0, 1920, 1080);
+		capture.pilot()->completed(start, S_OK, i == 1 ? S_OK : E_FAIL);
+	}
+	int result = Check(!cd::Tick().load() && !cd::Owner::Current(), "producer and owner scopes retired");
+	result |= Check(capture.writeOnShutdown() && !capture.pilot(), "owner closes pilot after export");
+	wchar_t path[MAX_PATH + 128];
+	WIN32_FIND_DATAW found;
+	_snwprintf_s(path, _countof(path), _TRUNCATE, L"%ls\\present-frame-timing-*.csv", directory);
+	const HANDLE normal = FindFirstFileW(path, &found);
+	if (normal != INVALID_HANDLE_VALUE) {
+		FindClose(normal);
+		_snwprintf_s(path, _countof(path), _TRUNCATE, L"%ls\\%ls", directory, found.cFileName);
+		result |= Check(DeleteFileW(path) != FALSE, "original Present report retained and cleaned separately");
+	} else result |= Check(false, "ordinary Present export survives cadence diagnostics");
+	_snwprintf_s(path, _countof(path), _TRUNCATE, L"%ls\\cadence-*.csv", directory);
+	const HANDLE files = FindFirstFileW(path, &found);
+	if (files == INVALID_HANDLE_VALUE) return result | Check(false, "cadence report published separately");
+	FindClose(files);
+	_snwprintf_s(path, _countof(path), _TRUNCATE, L"%ls\\%ls", directory, found.cFileName);
+	FILE *file = nullptr;
+	if (!_wfopen_s(&file, path, L"rb") && file) {
+		char line[1024];
+		result |= Check(fgets(line, sizeof(line), file) && strstr(line, "present_hresult,final_hresult,success\n"),
+			"separate report includes raw and resolved outcomes");
+		result |= Check(fgets(line, sizeof(line), file) && !strncmp(line, "1,1,1,1,", 8) &&
+			strstr(line, ",1,fixture,sample,none,") && strstr(line, ",0,0,1\n"), "ordinal, tick and success matched");
+		result |= Check(fgets(line, sizeof(line), file) && !strncmp(line, "1,1,2,2,", 8) &&
+			strstr(line, ",0,-2147467259,0\n"), "final failure cannot hide behind successful Present");
+		result |= Check(!fgets(line, sizeof(line), file) && !ferror(file), "exactly one row per Present");
+		fclose(file);
+	} else result |= Check(false, "cadence report readable");
+	return result | Check(DeleteFileW(path) != FALSE, "owned cadence report removed");
+}
+#endif
+
 int NativeConfigurationAndCsv()
 {
 	Environment environment(L"RTS_PRESENT_FRAME_TIMING_DIR");
@@ -498,7 +840,34 @@ int NativeConfigurationAndCsv()
 	}
 	result |= Check(fileCount == 1 && !capture.enabled(), "repeat shutdown creates no duplicate export");
 	}
+#ifdef RTS_HAS_PRESENT_CADENCE
+	const char *option = "RTS_PRESENT_CADENCE";
+	const char *prior = std::getenv(option);
+	const std::string saved = prior ? prior : "";
+	const bool native = rts::performance::UseNativeDefaults();
+	rts::performance::UseNativeDefaults() = true;
+	{
+		Environment noCapture(L"RTS_PRESENT_FRAME_TIMING_DIR");
+		result |= Check(!_putenv_s(option, "1"), "select observation without capture");
+		D3D11PresentFrameTiming observe;
+		result |= Check(observe.attachDevice() && !observe.pilot(), "observation alone requires capture");
+		result |= Check(!_putenv_s(option, "3"), "activate paired policy");
+		D3D11PresentFrameTiming interactive;
+		result |= Check(interactive.attachDevice() && !interactive.enabled() && interactive.pilot(),
+			"interactive pacing can run without recording diagnostics");
+		result |= Check(interactive.writeOnShutdown() && !interactive.pilot(), "interactive policy released");
+		D3D11PresentFrameTiming hidden;
+		result |= Check(!hidden.attachDevice(true) && !hidden.pilot(), "paired policy excluded offscreen");
+	}
+	result |= Check(!_putenv_s(option, "2"), "activate trial for offscreen exclusion");
+#endif
 	result |= OffscreenConfigurationAndCsv(absolute);
+#ifdef RTS_HAS_PRESENT_CADENCE
+	result |= Check(!_putenv_s(option, "1"), "activate owner diagnostics");
+	result |= CadenceCsv(absolute);
+	result |= Check(!_putenv_s(option, saved.c_str()), "restore cadence setting");
+	rts::performance::UseNativeDefaults() = native;
+#endif
 	result |= OffscreenImage(absolute);
 	result |= Check(RemoveDirectoryW(absolute) != FALSE, "owned empty test leaf removed");
 	return result;
@@ -507,6 +876,9 @@ int NativeConfigurationAndCsv()
 int main()
 {
 	int result = ClockModesAndOutcomes(); result |= IndependentQueryCoverage();
+#ifdef RTS_HAS_PRESENT_CADENCE
+	result |= CadenceAuthorization(); result |= CadenceRetirement(); result |= CadenceOpportunities();
+#endif
 #if defined(_WIN64)
 	using rts::render::BenchmarkDisplayAttempt;
 	rts::render::BenchmarkFrameIntegrity observed;

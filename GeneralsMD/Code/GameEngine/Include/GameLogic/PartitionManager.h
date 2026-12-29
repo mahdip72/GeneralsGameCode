@@ -189,9 +189,17 @@ class PartitionContactList;
 class CellAndObjectIntersection	// not MPO: we allocate these in arrays
 {
 private:
+#if defined(_WIN64)
+	// Forward queries read this pair for every overlap, including duplicates.
+	PartitionData *m_module;
+	CellAndObjectIntersection *m_nextCoi;
+	PartitionCell *m_cell;
+	CellAndObjectIntersection *m_prevCoi;
+#else
 	PartitionCell							*m_cell;									///< the cell being touched
 	PartitionData							*m_module;								///< the module (and thus, Object) touching
 	CellAndObjectIntersection *m_prevCoi, *m_nextCoi;		///< if in use, next/prev in this cell. if not in use, next/prev free in this module.
+#endif
 
 public:
 
@@ -372,6 +380,10 @@ class PartitionData : public MemoryPoolObject
 {
 	MEMORY_POOL_GLUE_WITH_USERLOOKUP_CREATE(PartitionData, "PartitionDataPool" )
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	friend struct NativeClientHints;
+#endif
+
 private:
 
 	enum DirtyStatus
@@ -381,8 +393,17 @@ private:
 		NEED_CELL_UPDATE_AND_COLLISION_CHECK
 	};
 
+#if defined(_WIN64)
+	// The vptr and ghost pointer occupy the first 16 bytes. Keep the
+	// owner and query marker together on the next 16-byte boundary.
+	GhostObject										*m_ghostObject;							///< Temporary object used when real object is gone but player thinks it's there because of fog.
+	Object											*m_object;								///< Object this module is for
+	Int													m_doneFlag;
+	DirtyStatus									m_dirtyStatus;
+#else
 	Object											*m_object;								///< Object this module is for
 	GhostObject										*m_ghostObject;							///< Temporary object used when real object is gone but player thinks it's there because of fog.
+#endif
 	PartitionData								*m_next;									///< next module in master list
 	PartitionData								*m_prev;									///< prev module in master list
 	PartitionData								*m_nextDirty;
@@ -391,8 +412,10 @@ private:
 	Int													m_coiArrayCount;					///< number of COIs allocated (may be more than are in use)
 	Int													m_coiInUseCount;					///< number of COIs that are actually in use
 	CellAndObjectIntersection		*m_coiArray;							///< The array of COIs
+#if !defined(_WIN64)
 	Int													m_doneFlag;
 	DirtyStatus									m_dirtyStatus;
+#endif
 	ObjectShroudStatus					m_shroudedness[MAX_PLAYER_COUNT];
 	ObjectShroudStatus					m_shroudednessPrevious[MAX_PLAYER_COUNT];	///<previous frames value of m_shroudedness
 	Bool												m_everSeenByPlayer[MAX_PLAYER_COUNT];		///<whether this object has ever been seen by a given player.

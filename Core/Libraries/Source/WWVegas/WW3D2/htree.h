@@ -44,6 +44,9 @@
 #include "WWMath/vector3.h"
 #include "WW3D2/w3d_file.h"
 #include "WWDebug/wwdebug.h"
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+#include "WW3D2/NativeRawPose.h"
+#endif
 
 class HAnimClass;
 class HAnimComboClass;
@@ -86,6 +89,31 @@ public:
 
 	WWINLINE const char *		Get_Name()								const { return Name; }
 	WWINLINE int					Num_Pivots()							const { return NumPivots; }
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	void Prefetch_Client_Control(int bone) const
+	{
+		if (bone <= 0 || bone >= NumPivots || !Pivot) return;
+		const auto &pivot = Pivot[bone];
+		_mm_prefetch(reinterpret_cast<const char *>(&pivot.WorldSpaceTranslation), _MM_HINT_T0);
+#ifndef LAZY_CAP_MTX_ALLOC
+		_mm_prefetch(reinterpret_cast<const char *>(&pivot.CapTransform), _MM_HINT_T0);
+#endif
+	}
+	unsigned long long Skin_Pose_Id() const { return AppliedPose.ResultId(); }
+	// Borrow [0, Num_Pivots()) only during a synchronous skin write. Never
+	// retain this array across a callback, pose update or hierarchy change.
+	const PivotClass *Skin_Pivots() const { return Pivot; }
+	template<class Page>
+	void Seed_Pivots(Page &page, unsigned long long id, float frame, int sampled, const Matrix3D &root) const
+	{
+		page.SeedPivots(id, frame, sampled, AppliedPose.ResultId(), AppliedPose.LayoutId(),
+			root, ScaleFactor, Pivot, NumPivots);
+	}
+	unsigned long long Pose_Changes_Since(unsigned long long previous) const
+	{
+		return AppliedPose.ChangesSince(previous);
+	}
+#endif
 	int					Get_Bone_Index(const char * name)	const;
 	const char *		Get_Bone_Name(int boneid)				const;
 	int					Get_Parent_Index(int bone_indx)		const;
@@ -160,6 +188,15 @@ private:
 	int					NumPivots;
 	PivotClass *		Pivot;
 	float					ScaleFactor;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	rts::animation::AppliedTreePose AppliedPose;
+#endif
+	void Invalidate_Applied_Pose()
+	{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		AppliedPose.Invalidate();
+#endif
+	}
 
 	void					Free();
 	bool					read_pivots(ChunkLoadClass & cload,bool pre30);

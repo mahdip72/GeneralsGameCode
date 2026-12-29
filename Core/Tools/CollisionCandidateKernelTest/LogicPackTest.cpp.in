@@ -1,0 +1,174 @@
+/*
+** Command & Conquer Generals Zero Hour(tm)
+** SPDX-License-Identifier: GPL-3.0-or-later
+*/
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#undef RTS_ZEROHOUR
+#define RTS_ZEROHOUR 1
+#undef INTENSE_DEBUG
+#include "GameLogic/LogicPack.h"
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdlib>
+#include <limits>
+#include <random>
+#include <vector>
+
+using Real = float;
+using Bool = bool;
+using Int = int;
+static zh_logic::Pack *active;
+static void check(bool ok, const char *message)
+{
+	if (!ok) {
+		fprintf(stderr, "logic pack mismatch: %s\n", message);
+		std::exit(1);
+	}
+}
+
+@_circle@
+
+struct Coord2D { Real x, y; };
+struct Coord3D {
+	Real x, y, z;
+	void normalize()
+	{
+		const Real length = sqrtf(x*x + y*y + z*z);
+		if (length > 0) { x /= length; y /= length; z /= length; }
+	}
+};
+static void vecDiff_2D(const Coord3D *a, const Coord3D *b, Coord3D *v)
+{
+	*v = {a->x - b->x, a->y - b->y, 0};
+}
+enum { GEOMETRY_BOX, GEOMETRY_SPHERE };
+struct Shape {
+	Real major, minor;
+	int type = GEOMETRY_BOX;
+	Real getMajorRadius() const { return major; }
+	Real getMinorRadius() const { return minor; }
+	int getGeomType() const { return type; }
+};
+struct CollideInfo { Coord3D position; Shape geom; Real angle; };
+struct CollideLocAndNormal { Coord3D loc, normal; };
+
+static std::vector<unsigned> trig;
+static Real Cos(Real angle)
+{
+	trig.push_back(0);
+	trig.push_back(std::bit_cast<unsigned>(angle));
+	return cosf(angle);
+}
+static Real Sin(Real angle)
+{
+	trig.push_back(1);
+	trig.push_back(std::bit_cast<unsigned>(angle));
+	return sinf(angle);
+}
+@_scalar@
+@_pair@
+
+static void comparePair(const CollideInfo &a, const CollideInfo &b, zh_logic::Pack &pack)
+{
+	const unsigned saved = _mm_getcsr();
+	CollideLocAndNormal expected{{3, -4, -0.0f}, {1, -2, 9}}, actual = expected;
+	active = nullptr;
+	trig.clear();
+	const bool first = xy_collideTest_Rect_Rect(&a, &b, &expected);
+	const auto trace = trig;
+	_mm_setcsr(saved);
+	active = &pack;
+	trig.clear();
+	const auto hits = pack.counts->cornerHits;
+	const auto pairs = pack.counts->rectPairs;
+	const bool second = xy_collideTest_Rect_Rect(&a, &b, &actual);
+	check(first == second && trace == trig && trace.size() == 16, "hit or trig order");
+	using Bits = std::array<unsigned, 6>;
+	check(std::bit_cast<Bits>(expected) == std::bit_cast<Bits>(actual), "contact bits");
+	trig.clear();
+	check(first == xy_collideTest_Rect_Rect(&a, &b, nullptr), "null output");
+	if (pack.counts->rectPairs != pairs) {
+		Coord2D points[4], sum{};
+		Int count = 0;
+		rectToFourPoints(&a, points);
+		testRotatedPointsAgainstRect(points, &b, &sum, &count);
+		rectToFourPoints(&b, points);
+		testRotatedPointsAgainstRect(points, &a, &sum, &count);
+		check(pack.counts->cornerHits - hits == static_cast<unsigned>(2 * count), "corner count");
+	}
+	_mm_setcsr(saved);
+}
+
+static void testPairs(zh_logic::Pack &pack)
+{
+	const unsigned saved = _mm_getcsr();
+	_mm_setcsr(0x1f80);
+	const CollideInfo unit{{0, 0, 1}, {1, 1}, 0};
+	for (float x : {0.0f, -0.0f, 2.0f, -2.0f, std::nextafter(2.0f, 0.0f),
+		std::nextafter(2.0f, 3.0f), 100.0f, std::numeric_limits<float>::denorm_min()}) {
+		for (float angle : {0.0f, -0.0f, 0.5f, -1.5f, 3.14159265f}) {
+			const CollideInfo other{{x, -0.0f, -3}, {1, 1}, angle};
+			comparePair(unit, other, pack);
+			comparePair(other, unit, pack);
+		}
+	}
+	std::mt19937 rng(400521);
+	auto value = [&]() { return (static_cast<int>(rng() % 65536) - 32768) / 32768.0f; };
+	for (int i = 0; i < 30000; ++i) {
+		const Real x = value() * 8192, y = value() * 8192;
+		CollideInfo a{{x, y, value()}, {fabsf(value()) * 32, fabsf(value()) * 32}, value() * 3.2f};
+		CollideInfo b{{x + value() * 60, y + value() * 60, value()},
+			{fabsf(value()) * 32, fabsf(value()) * 32}, value() * 3.2f};
+		if (i % 7 == 0) b.geom.type = GEOMETRY_SPHERE;
+		if (i % 19 == 0) a.geom.minor = 0;
+		comparePair(a, b, pack);
+	}
+	check(pack.counts->rectPairs && pack.counts->cornerHits && !pack.counts->rectFallbacks, "activation");
+	for (float x : {std::numeric_limits<float>::quiet_NaN(),
+		std::numeric_limits<float>::infinity(), 2.0e6f})
+		comparePair(unit, {{x, 0, 0}, {1, 1}, 0}, pack);
+	_mm_setcsr(0x1f80 | _MM_ROUND_DOWN);
+	comparePair(unit, unit, pack);
+	_mm_setcsr(0x1f80 | _MM_FLUSH_ZERO_ON);
+	comparePair(unit, unit, pack);
+	check(pack.counts->rectFallbacks == 10, "unusual input or rounding fallback");
+	_mm_setcsr(saved);
+}
+
+using Rows = std::vector<std::array<int, 3>>;
+static void record(int first, int last, int y, void *out)
+{
+	static_cast<Rows *>(out)->push_back({first, last, y});
+}
+static void testCircles(zh_logic::Pack &pack)
+{
+	for (int radius = 0; radius <= 128; ++radius)
+	for (int x : {-17, 0, 32768}) {
+		active = nullptr;
+		DiscreteCircle baseline(x, 3, radius);
+		active = &pack;
+		DiscreteCircle trial(x, 3, radius);
+		check(baseline.getEdgeCount() == trial.getEdgeCount() &&
+			baseline.getEdges().capacity() == trial.getEdges().capacity(), "circle size or capacity");
+		Rows expected, actual;
+		baseline.drawCircle(record, &expected);
+		trial.drawCircle(record, &actual);
+		check(expected == actual && expected.size() == static_cast<unsigned>(radius*2 + 1),
+			"circle callback order");
+	}
+	check(pack.counts->circles == 64 * 3 && pack.counts->circleFallbacks == 65 * 3 &&
+		pack.counts->duplicateRows > 0, "circle coverage");
+}
+
+int main()
+{
+	zh_logic::Counts counts{};
+	zh_logic::Pack pack{&counts};
+	testPairs(pack);
+	testCircles(pack);
+	active = nullptr;
+	return 0;
+}

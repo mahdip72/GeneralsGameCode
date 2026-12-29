@@ -1,0 +1,295 @@
+/*
+** Command & Conquer Generals Zero Hour(tm)
+** Copyright 2026 TheSuperHackers
+** SPDX-License-Identifier: GPL-3.0-or-later
+*/
+#include "Lib/ImmutableSpatialQueryRuntime.h"
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+namespace prefix
+{
+// Model an eligible owner without starting workers. The fixture supplies
+// due owners and cost decisions. The linked runtime counts the outcomes.
+namespace rts
+{
+using namespace ::rts;
+struct JobSystem
+{
+	static JobSystem &instance() { static JobSystem jobs; return jobs; }
+	bool isRunning() const { return true; }
+	unsigned workerCount() const { return 4; }
+	bool isWorkerThread() const { return false; }
+	bool isCurrentThread(::rts::JobOwnerRole owner) const { return owner == JOB_OWNER_GAME; }
+};
+constexpr int MULTIPLAYER_SIMULATION_KERNEL_SPATIAL = 0;
+bool ShouldPrepareLiveSimulationKernelOffThread(int) { return true; }
+}
+
+using UnsignedInt = unsigned;
+using Int = int;
+using Bool = bool;
+using Real = float;
+#ifndef TRUE
+constexpr Bool TRUE = true, FALSE = false;
+#endif
+struct UpdateModule {};
+struct Coord3D {};
+struct PartitionManager {};
+@api@
+@states@
+@should_capture@
+
+#define CHECK(condition) do { if (!(condition)) { \
+	std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); \
+	std::exit(1); } } while (false)
+
+struct Fixture
+{
+	// No live arena or reference ledger is needed for the invalidation path.
+	struct Inactive { bool valid() const { return false; } } m_referenceBatch, m_referenceAttempt;
+	bool m_visitEnabled = false, m_repeatInvalidation = false, m_performanceBatchActive = false;
+	unsigned finishes = 0;
+	void finishPerformanceBatch(int) { ++finishes; m_performanceBatchActive = false; }
+	int fallbackPerformanceDisposition() const { return 0; }
+	void invalidateCache() {}
+	const rts::ImmutableSpatialArenaHeader *arenaHeader() const { std::abort(); }
+	rts::ImmutableSpatialGeneration m_generation{1, 1, 1};
+	rts::ImmutableSpatialCollectionCompletion m_performanceCompletion{};
+	rts::ImmutableSpatialJobSystemMetrics m_lastJobMetrics, m_consumerJobMetrics[2];
+	Bool m_consumerDisabled[2]{}, m_consumerMetricsClaimed[2]{}, m_ready = false;
+	Bool m_failedMetricsClaimed = false, m_batchFailureStale = false;
+	UnsignedInt m_batchEpoch = 1, m_queryCount = 0, m_resultCapacity = 0, m_outputCount = 0;
+	UnsignedInt m_captureFrame = 0;
+	PartitionManager managerStorage, *ThePartitionManager = &managerStorage, *m_captureManager = nullptr;
+	LiveImmutableSpatialCollectionState m_collectionState = LIVE_SPATIAL_COLLECTION_IDLE;
+	Fixture &liveSpatialRuntime() { return *this; }
+	@invalidation@
+	@publish@
+	@clear@
+	@consumers@
+	@metrics@
+	@unexpected@
+	@epoch@
+	@preflight@
+	@no_capture@
+	@query_start@
+		std::abort(); // No owner may consume an authoritative result in this test.
+	}
+
+	using Owners = std::vector<UpdateModule *>;
+	Owners m_sleepyUpdates, s_immutableSpatialQueries, s_immutableSpatialHeap;
+	UnsignedInt now = 123, admissions = 0, closes = 0;
+	LiveImmutableSpatialCollectionPreflightResult cost = LIVE_IMMUTABLE_SPATIAL_COLLECTION_POLICY_FALLBACK;
+	Bool isImmutableSpatialQueryQueueable(UpdateModule *, UnsignedInt) { return true; }
+	UnsignedInt countImmutableSpatialQueryCollection(const Owners &heap, Owners &queries, UnsignedInt, ...)
+	{
+		++admissions;
+		queries = heap;
+		return static_cast<UnsignedInt>(queries.size());
+	}
+	LiveImmutableSpatialCollectionPreflightResult PreflightLiveImmutableSpatialQueryCollectionCost(
+		PartitionManager *, UnsignedInt, ...) { return cost; }
+	Bool CaptureLiveImmutableSpatialArena(PartitionManager *, UnsignedInt) { std::abort(); }
+	void prepareImmutableSpatialQueryCollection(const Owners &, UnsignedInt, UnsignedInt) { std::abort(); }
+	void EndLiveImmutableSpatialQueryCollection() { ++closes; }
+
+	@locals@
+	void before(UpdateModule *u)
+	{
+		@check@
+@admission@
+#endif
+	}
+	void after(UpdateModule *u)
+	{
+		@finish@
+		m_sleepyUpdates.erase(m_sleepyUpdates.begin());
+	}
+	LiveImmutableSpatialQueryResult scan(UpdateModule *u, LiveImmutableSpatialConsumer consumer)
+	{
+		LiveImmutableSpatialResultView view;
+		Coord3D position;
+		return query(u, ThePartitionManager, &position, 100, now, consumer, &view);
+	}
+};
+
+constexpr auto pdl = LIVE_IMMUTABLE_SPATIAL_POINT_DEFENSE_LASER;
+constexpr auto heal = LIVE_IMMUTABLE_SPATIAL_HEALING;
+constexpr auto scalar = LIVE_IMMUTABLE_SPATIAL_QUERY_POLICY_FALLBACK;
+constexpr auto rejected = LIVE_IMMUTABLE_SPATIAL_QUERY_UNEXPECTED_FALLBACK;
+
+void repeatedInvalidation()
+{
+	Fixture baseline, fast;
+	fast.m_visitEnabled = true;
+	for (Fixture *f : {&baseline, &fast}) {
+		f->m_generation = {11, ~0u, ~0u - 1};
+		f->m_batchEpoch = ~0u - 1;
+		f->invalidateFacts();
+		CHECK(f->finishes == 1 && f->collectionEpoch() == ~0u);
+		f->invalidateTopology();
+		CHECK(f->m_generation.topology == 1 && f->collectionEpoch() == 1);
+		f->invalidateFacts();
+		CHECK(f->m_generation.facts == 1 && f->collectionEpoch() == 2);
+		for (unsigned i = 0; i < 4096; ++i) {
+			if (i % 3) f->invalidateFacts();
+			else f->invalidateTopology();
+			CHECK(f->m_performanceCompletion.batchEpoch == f->collectionEpoch());
+		}
+	}
+	CHECK(fast.finishes == 1 && baseline.finishes == 4099);
+	CHECK(fast.m_generation.facts == baseline.m_generation.facts);
+	CHECK(fast.m_generation.topology == baseline.m_generation.topology);
+	CHECK(fast.collectionEpoch() == baseline.collectionEpoch());
+
+	for (Fixture *f : {&baseline, &fast}) {
+		// A capture can be in progress while the query collection is idle.
+		const unsigned priorFinishes = f->finishes;
+		f->m_performanceBatchActive = true;
+		f->invalidateFacts();
+		CHECK(!f->m_performanceBatchActive && f->finishes == priorFinishes + 1);
+		f->m_ready = true;
+		f->invalidateTopology();
+		CHECK(!f->m_ready && f->finishes == priorFinishes + 2);
+
+		// Invalid queue admission can leave idle directly, even without a
+		// fresh capture. The next invalidation still has to clear the error.
+		f->m_collectionState = LIVE_SPATIAL_COLLECTION_FAILED;
+		f->m_failedMetricsClaimed = true;
+		f->m_lastJobMetrics.submittedJobs = 3;
+		f->invalidateFacts();
+		CHECK(!f->m_failedMetricsClaimed && f->m_lastJobMetrics.submittedJobs == 0);
+		f->publishNoCaptureState(LIVE_IMMUTABLE_SPATIAL_COLLECTION_POLICY_FALLBACK,
+			f->ThePartitionManager, f->now);
+		CHECK(!f->m_repeatInvalidation);
+		UpdateModule owner;
+		CHECK(f->scan(&owner, pdl) == scalar);
+		f->invalidateTopology();
+		f->invalidateTopology();
+		CHECK(f->scan(&owner, pdl) == rejected);
+
+		// Exercise real completion storage, including its private bitmap.
+		f->clearCollection();
+		CHECK(!f->m_repeatInvalidation);
+		f->m_collectionState = LIVE_SPATIAL_COLLECTION_READY;
+		f->m_ready = f->m_performanceBatchActive = true;
+		auto &completion = f->m_performanceCompletion;
+		completion.expectedConsumers = 2;
+		rts::ImmutableSpatialConsumerCompletionToken token;
+		token.batchEpoch = f->collectionEpoch();
+		token.queryOrdinal = 1;
+		CHECK(completion.complete(rts::IMMUTABLE_SPATIAL_CONSUMER_HEALING, token, false));
+		f->m_consumerJobMetrics[1].ranges = 17;
+		f->m_consumerMetricsClaimed[1] = true;
+		f->invalidateFacts();
+		f->invalidateTopology();
+		CHECK(!f->m_ready && !f->m_performanceBatchActive && !completion.pending(token));
+		CHECK(completion.allConsumersCommitted && !completion.completedConsumers &&
+			!completion.expectedConsumers && !f->m_consumerMetricsClaimed[1]);
+		CHECK(!f->m_consumerJobMetrics[1].ranges);
+		auto probe = completion;
+		probe.expectedConsumers = 2;
+		token.batchEpoch = f->collectionEpoch();
+		CHECK(probe.pending(token));
+		f->invalidateLifecycle();
+		CHECK(f->m_generation.lifecycle == 12 && !f->m_repeatInvalidation);
+	}
+	CHECK(fast.collectionEpoch() == baseline.collectionEpoch());
+}
+
+void run(void (Fixture::*invalidate)())
+{
+	UpdateModule a, b, c, d;
+	// Control: directly consume the now invalid policy prefix. Every remaining
+	// matching owner still has to be counted as an unexpected stale rejection.
+	rts::ResetImmutableSpatialRuntimeMetrics();
+	Fixture old;
+	old.m_sleepyUpdates = {&a, &b, &c};
+	old.before(&a);
+	CHECK(old.scan(&a, pdl) == scalar);
+	(old.*invalidate)();
+	old.after(&a);
+	CHECK(old.immutableSpatialPreparedOrdinal < old.s_immutableSpatialQueries.size());
+	CHECK(old.s_immutableSpatialQueries[old.immutableSpatialPreparedOrdinal] == &b);
+	CHECK(old.scan(&b, pdl) == rejected && old.scan(&c, pdl) == rejected);
+	auto control = rts::GetImmutableSpatialRuntimeMetrics().pointDefenseLaser;
+	CHECK(control.eligibleQueries == 3 && control.expectedFallbacks == 1);
+	CHECK(control.staleRejections == 2 && control.unexpectedFallbacks == 2);
+
+	// Same due sequence with the real owner checks. Each invalidating callback
+	// forces fresh admission, while the untouched b -> c prefix is reused.
+	rts::ResetImmutableSpatialRuntimeMetrics();
+	Fixture f;
+	f.m_batchEpoch = ~0u - 1; // First invalidation wraps and must skip zero.
+	f.m_sleepyUpdates = {&a, &b, &c, &d};
+	f.before(&a);
+	CHECK(f.scan(&a, pdl) == scalar);
+	(f.*invalidate)();
+	f.after(&a);
+	CHECK(f.collectionEpoch() == 1);
+	f.before(&b);
+	CHECK(f.admissions == 2 && f.closes == 1 && f.scan(&b, pdl) == scalar);
+	f.after(&b);
+	f.before(&c);
+	CHECK(f.admissions == 2 && f.scan(&c, pdl) == scalar);
+	(f.*invalidate)();
+	f.after(&c);
+	f.before(&d);
+	CHECK(f.admissions == 3 && f.scan(&d, heal) == scalar);
+	f.after(&d);
+	CHECK(f.closes == 3 && !f.immutableSpatialArenaCaptured);
+	const auto report = rts::GetImmutableSpatialRuntimeMetrics();
+	CHECK(report.capturedArenas == 0 && report.collectionSubmittedJobs == 0);
+	CHECK(report.pointDefenseLaser.eligibleQueries == 3 && report.pointDefenseLaser.expectedFallbacks == 3);
+	CHECK(report.healing.eligibleQueries == 1 && report.healing.expectedFallbacks == 1);
+	CHECK(!report.pointDefenseLaser.unexpectedFallbacks && !report.healing.unexpectedFallbacks);
+
+	// A new admission failure must not inherit the previous policy epoch.
+	f.m_sleepyUpdates = {&a, &b, &c, &d};
+	f.before(&a);
+	(f.*invalidate)();
+	f.after(&a);
+	f.cost = LIVE_IMMUTABLE_SPATIAL_COLLECTION_FAILED;
+	f.before(&b);
+	CHECK(f.scan(&b, pdl) == rejected && f.immutableSpatialPolicyEpoch == 0);
+	(f.*invalidate)();
+	f.after(&b);
+	f.before(&c);
+	CHECK(f.admissions == 5 && f.scan(&c, pdl) == rejected);
+	auto failed = rts::GetImmutableSpatialRuntimeMetrics().pointDefenseLaser;
+	CHECK(failed.validationFailures == 1 && failed.staleRejections == 1 && failed.unexpectedFallbacks == 2);
+
+	// A prepared batch loses its backing arena. A matching owner still
+	// reaches the stale check without a retry, even when eligible for work.
+	Fixture prepared;
+	prepared.m_sleepyUpdates = prepared.s_immutableSpatialQueries = {&a, &b};
+	prepared.immutableSpatialArenaCaptured = true;
+	prepared.m_collectionState = LIVE_SPATIAL_COLLECTION_READY;
+	prepared.m_ready = true;
+	(prepared.*invalidate)();
+	prepared.after(&a);
+	prepared.before(&b);
+	CHECK(prepared.admissions == 0 && prepared.scan(&b, pdl) == rejected);
+	CHECK(rts::GetImmutableSpatialRuntimeMetrics().pointDefenseLaser.staleRejections == 2);
+
+	// An unrelated change to heap order retains the existing mismatch path.
+	Fixture changed;
+	changed.m_sleepyUpdates = {&a, &b, &c};
+	changed.before(&a);
+	changed.after(&a);
+	changed.m_sleepyUpdates = {&d, &c};
+	changed.before(&d);
+	CHECK(changed.closes == 1 && changed.admissions == 2 && changed.scan(&d, pdl) == scalar);
+}
+}
+
+int main()
+{
+	prefix::repeatedInvalidation();
+	prefix::run(&prefix::Fixture::invalidateFacts);
+	prefix::run(&prefix::Fixture::invalidateTopology);
+	prefix::run(&prefix::Fixture::invalidateLifecycle);
+	return 0;
+}

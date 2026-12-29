@@ -36,6 +36,7 @@
 #include "GameClient/Drawable.h"
 #include "GameClient/GameClient.h"
 #include "GameLogic/GameLogic.h"
+#include "Lib/SkirmishCadence.h"
 #include "W3DDevice/GameClient/W3DDisplay.h"
 #include "W3DDevice/GameClient/Module/W3DTracerDraw.h"
 #include "WW3D2/line3d.h"
@@ -115,7 +116,9 @@ void W3DTracerDraw::doDrawModule(const Matrix3D* transformMtx)
 	{
 
 		Vector3 start( 0.0f, 0.0f, 0.0f );
-		Vector3 stop( m_length, 0.0f, 0.0f );
+		// Reset divides by the previous line length, including the first reset.
+		const Real length = m_length == 0.0f && rts::skirmish_cadence::VisualStepsActive() ? 0.001f : m_length;
+		Vector3 stop( length, 0.0f, 0.0f );
 
 		// create tracer render object for us to manipulate
 		// poolify
@@ -132,6 +135,10 @@ void W3DTracerDraw::doDrawModule(const Matrix3D* transformMtx)
 		m_theTracer->Set_Transform( *transformMtx );
 
 	}
+
+	// The scene keeps the tracer at its last transform and opacity between ticks.
+	if (!rts::skirmish_cadence::AdvanceVisualStep())
+		return;
 
 	UnsignedInt expDate = getDrawable()->getExpirationDate();
 	if (expDate != 0)

@@ -41,6 +41,9 @@
 #include "WW3D2/coltest.h"
 #include "WW3D2/lightenvironment.h"
 #include "Lib/ParallelVisibility.h"
+#if defined(_WIN64) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+#include "Lib/SceneDynamicLights.h"
+#endif
 
 ///////////////////////////////////////////////////////////////////////////////
 // PROTOTYPES /////////////////////////////////////////////////////////////////
@@ -88,7 +91,14 @@ public:
 	void addDynamicLight(W3DDynamicLight * obj);
 	void removeDynamicLight(W3DDynamicLight * obj);
 	RefRenderObjListClass *getLightList() { return &LightList; }
-	RefRenderObjListClass *getDynamicLights() {return &m_dynamicLightList;};
+	RefRenderObjListClass *getDynamicLights()
+	{
+#if defined(_WIN64) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+		// Terrain borrows the mutable list for traversal.
+		m_dynamicLightOrder.invalidate();
+#endif
+		return &m_dynamicLightList;
+	}
 	W3DDynamicLight *getADynamicLight();
 	void setGlobalLight(LightClass *pLight,Int lightIndex=0);
 	LightEnvironmentClass &getDefaultLightEnv() {return m_defaultLightEnv;}
@@ -111,6 +121,9 @@ protected:
 
 protected:
 	RefRenderObjListClass	m_dynamicLightList;
+#if defined(_WIN64) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	rts::SceneDynamicLights<W3DDynamicLight> m_dynamicLightOrder;
+#endif
 	Bool									m_drawTerrainOnly;
 	LightClass						*m_globalLight[LightEnvironmentClass::MAX_LIGHTS];				///< The global directional light (sun, moon) Applies to objects.
 	LightClass						*m_scratchLight; ///< a workspace for copying global lights and modifying // MLorenzen

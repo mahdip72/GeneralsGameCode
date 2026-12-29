@@ -159,6 +159,40 @@ set_target_properties(core_game_rigid_draw_batch_tests PROPERTIES
     CXX_STANDARD 98 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
 add_test(NAME core_game_rigid_draw_batch_tests COMMAND core_game_rigid_draw_batch_tests)
 set_tests_properties(core_game_rigid_draw_batch_tests PROPERTIES TIMEOUT 30)
+if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    target_compile_features(core_game_rigid_draw_batch_tests PRIVATE cxx_std_20)
+    function(add_mapper_stream_case mode value view)
+        set(name "core_game_mapper_stream_${mode}")
+        add_test(NAME ${name} COMMAND core_game_rigid_draw_batch_tests --mapper-stream "${mode}")
+        set_tests_properties(${name} PROPERTIES
+            ENVIRONMENT "RTS_ZH_OPTIMIZATIONS=1;RTS_COMMAND_STREAM=1;RTS_OWNER_STREAM=1;RTS_OWNER_VIEW=${view};RTS_MAPPER_STREAM=${value}"
+            TIMEOUT 30 SKIP_RETURN_CODE 77 LABELS "renderer;native;mapper")
+    endfunction()
+    add_mapper_stream_case(on 1 1)
+    add_mapper_stream_case(off 0 1)
+    add_mapper_stream_case(invalid 10 1)
+    add_mapper_stream_case(no_title 1 1)
+    add_mapper_stream_case(no_view 1 0)
+    add_mapper_stream_case(default "" 1)
+endif()
+
+if(NOT IS_VS6_BUILD)
+    add_executable(core_shadow_resident_upload_tests ShadowResidentUploadTest.cpp)
+    target_include_directories(core_shadow_resident_upload_tests PRIVATE
+        "${CMAKE_SOURCE_DIR}/Core/Libraries/Include")
+    set_target_properties(core_shadow_resident_upload_tests PROPERTIES
+        CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+    add_test(NAME core_shadow_resident_upload_tests COMMAND core_shadow_resident_upload_tests)
+    set_tests_properties(core_shadow_resident_upload_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(core_rigid_range_packing_tests RigidRangePackingTest.cpp)
+    target_include_directories(core_rigid_range_packing_tests PRIVATE
+        "${CMAKE_SOURCE_DIR}/Core/Libraries/Include")
+    set_target_properties(core_rigid_range_packing_tests PROPERTIES
+        CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+    add_test(NAME core_rigid_range_packing_tests COMMAND core_rigid_range_packing_tests)
+    set_tests_properties(core_rigid_range_packing_tests PROPERTIES TIMEOUT 30)
+endif()
 
 if(WIN32 AND NOT IS_VS6_BUILD)
 
@@ -241,7 +275,7 @@ if(WIN32 AND NOT IS_VS6_BUILD)
         d3d11_sampler_fragment(D3D11DomainResult
             "RenderResult TranslateResult(" "\nHRESULT TranslateInjectedFault(")
         d3d11_sampler_fragment(D3D11NormalMultiply
-            "void MultiplyMatrices(" "\nbool IsSeaWaveVertexLayout(")
+            "using detail::MultiplyMatrices;" "\nbool IsSeaWaveVertexLayout(")
         d3d11_sampler_fragment(D3D11ReuseLayoutEquality
             "bool EqualVertexLayouts(const LegacyVertexLayout &left," "\nunsigned int LegacyVertexLayoutFlags(")
         d3d11_sampler_fragment(D3D11RigidVertexLayout
@@ -338,6 +372,23 @@ if(WIN32 AND NOT IS_VS6_BUILD)
     add_test(NAME core_d3d11_index_validation_tests
         COMMAND core_d3d11_index_validation_tests)
     set_tests_properties(core_d3d11_index_validation_tests PROPERTIES TIMEOUT 30)
+    add_test(NAME core_d3d11_transform_product_tests
+        COMMAND core_d3d11_index_validation_tests --transform-products)
+    add_test(NAME core_d3d11_shadow_batch_tests
+        COMMAND core_d3d11_index_validation_tests --shadow-batch)
+    set_tests_properties(core_d3d11_shadow_batch_tests PROPERTIES TIMEOUT 30)
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        add_test(NAME core_d3d11_rigid_range_proof
+            COMMAND core_d3d11_index_validation_tests --rigid-range-proof)
+        set_tests_properties(core_d3d11_rigid_range_proof PROPERTIES
+            TIMEOUT 30 SKIP_RETURN_CODE 77 ENVIRONMENT "RTS_ZH_OPTIMIZATIONS=1"
+            LABELS "renderer;rigid-instancing")
+        add_test(NAME core_d3d11_shadow_defaults
+            COMMAND core_d3d11_index_validation_tests --shadow-defaults)
+        set_tests_properties(core_d3d11_shadow_defaults PROPERTIES
+            TIMEOUT 30 SKIP_RETURN_CODE 77 LABELS "renderer;native;shadow;defaults"
+            ENVIRONMENT_MODIFICATION "RTS_ZH_OPTIMIZATIONS=unset:;RTS_SHADOW_STREAM=unset:;RTS_SHADOW_IMMUTABLE_RUNS=unset:;RTS_VOLUME_PLAN=unset:")
+    endif()
     add_test(NAME core_d3d11_constant_arena_tests
         COMMAND core_d3d11_index_validation_tests --constant-arena)
     set_tests_properties(core_d3d11_constant_arena_tests PROPERTIES TIMEOUT 30)
@@ -354,6 +405,14 @@ if(WIN32 AND NOT IS_VS6_BUILD)
             COMMAND core_d3d11_instancing_parity_tests)
         set_tests_properties(d3d11_instancing_parity PROPERTIES
             TIMEOUT 60 LABELS "renderer;gpu;hardware;rigid-instancing")
+        if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+            add_test(NAME d3d11_rigid_range_reuse
+                COMMAND core_d3d11_instancing_parity_tests --reuse-rigid-ranges)
+            set_tests_properties(d3d11_rigid_range_reuse PROPERTIES
+                TIMEOUT 120 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+                ENVIRONMENT "RTS_ZH_OPTIMIZATIONS=1;RTS_RIGID_RANGE_REUSE=1"
+                LABELS "renderer;gpu;hardware;rigid-instancing")
+        endif()
     endif()
 endif()
 
@@ -392,7 +451,11 @@ if(WIN32)
         if(NOT shadow_duplicate LESS 0)
             message(FATAL_ERROR "Shadow orientation start duplicated: ${shadow_title}")
         endif()
-        string(FIND "${shadow_body}" "\n\t// get the light" shadow_end)
+        if(shadow_title STREQUAL "GeneralsMD")
+            string(FIND "${shadow_body}" "\n\tmeshXform->Get_Translation(&objectCenter);" shadow_end)
+        else()
+            string(FIND "${shadow_body}" "\n\t// get the light" shadow_end)
+        endif()
         if(shadow_end LESS 0)
             message(FATAL_ERROR "Shadow orientation end missing: ${shadow_title}")
         endif()

@@ -33,6 +33,18 @@
 
 // SYSTEM INCLUDES ////////////////////////////////////////////////////////////
 #include <stdlib.h>
+#include "Lib/NativePerformance.h"
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#define RTS_ZH_PLAYER_VISIT
+#include "Lib/ShadowAheadDiagnostics.h"
+#include "Shadow/ShadowOverlapWindow.h"
+#include "WW3D2/NativePlayerVisit.h"
+#include "WW3D2/NativeMeshSchedule.h"
+#include <cstdio>
+#include <memory>
+#include <new>
+#include <process.h>
+#endif
 
 // USER INCLUDES //////////////////////////////////////////////////////////////
 #include "Lib/BaseType.h"
@@ -51,6 +63,7 @@
 #include "GameClient/View.h"
 #include "W3DDevice/GameClient/HeightMap.h"
 #include "W3DDevice/GameClient/W3DScene.h"
+#include "W3DDevice/GameClient/NativeLightPrefix.h"
 #include "W3DDevice/GameClient/W3DDynamicLight.h"
 #include "W3DDevice/GameClient/W3DShadow.h"
 #include "W3DDevice/GameClient/W3DStatusCircle.h"
@@ -62,6 +75,14 @@
 #include "WW3D2/matpass.h"
 #include "WW3D2/shader.h"
 #include "WW3D2/colorspace.h"
+#if defined(RTS_ZH_PLAYER_VISIT) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+#define RTS_ZH_POSE_PAGE
+#include "WW3D2/hlod.h"
+#include "WW3D2/NativePosePage.h"
+#include "LocalMotionScene.h"
+#include <optional>
+#include <typeinfo>
+#endif
 
 #include "WW3D2/shdlib.h"
 
@@ -76,6 +97,276 @@ extern void DoParticles(RenderInfoClass & rinfo);
 
 namespace
 {
+
+#if defined(RTS_ZH_PLAYER_VISIT)
+// Sample whole logic ticks so every selected repeat has an immediate
+// predecessor. Keep all file I/O outside the render loop.
+struct SceneMeshSchedule : rts::mesh_schedule::Probe
+{
+	static constexpr unsigned capacity = 2048;
+	rts::mesh_schedule::Row rows[capacity];
+	unsigned long long passes = 0, samples = 0;
+	unsigned lastFrame = 0;
+	bool busy = false;
+	long long frequency;
+	char path[MAX_PATH + 96];
+
+	static void *operator new(size_t bytes, const std::nothrow_t &) noexcept { return std::malloc(bytes); }
+	static void operator delete(void *p) noexcept { std::free(p); }
+	static void operator delete(void *p, const std::nothrow_t &) noexcept { std::free(p); }
+
+	explicit SceneMeshSchedule(const rts::producer_cpu::State &state) : frequency(state.frequency)
+	{
+		std::snprintf(path, sizeof(path), "%s\\mesh-schedule-%lu-%lu.csv",
+			state.directory, GetCurrentProcessId(), state.owner);
+		clock = []() -> long long {
+			LARGE_INTEGER now;
+			return QueryPerformanceCounter(&now) ? now.QuadPart : -1;
+		};
+	}
+
+	~SceneMeshSchedule()
+	{
+		if (!samples) return;
+		FILE *file = std::fopen(path, "wx");
+		if (!file) { OutputDebugStringA("Mesh schedule CSV could not be created.\n"); return; }
+		std::fprintf(file, "ordinal,frame,repeat,valid,begin_qpc,end_qpc,qpc_frequency,empty_pair_qpc,prepare_qpc,"
+			"categories_qpc,matched_category_envelope_qpc,complete_run_qpc,hit_run_qpc,comparison_qpc,"
+			"flushes,categories,skin_categories,linked_categories,no_run_categories,matched_categories,"
+			"attempts,blocked,world_only,declined,split_draws,complete_runs,complete_draws,"
+			"hits,hit_draws,cold,collisions,size_miss,geometry_miss,unavailable,total_passes,overwritten\n");
+		const auto first = samples > capacity ? samples - capacity : 0;
+		for (auto i = first; i < samples; ++i) {
+			const auto &r = rows[i % capacity];
+			std::fprintf(file, "%llu,%u,%u,%u,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,"
+				"%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%llu,%llu\n",
+				i, r.frame, r.repeat, unsigned(r.valid), r.begin, r.end, frequency, r.emptyPair, r.prepareQpc,
+				r.categoriesQpc, r.envelopeQpc, r.completeQpc, r.hitQpc, r.compareQpc,
+				r.flushes, r.categories, r.skins, r.linked, r.noRun, r.envelopes,
+				r.attempts, r.blocked, r.world, r.declined, r.splitDraws, r.complete, r.draws,
+				r.hits, r.hitDraws, r.cold, r.collisions, r.differentSize, r.differentRows, r.unavailable, passes, first);
+		}
+		const bool failed = std::ferror(file) != 0;
+		if (std::fclose(file) || failed) OutputDebugStringA("Mesh schedule CSV write failed.\n");
+	}
+};
+
+struct ScheduleWindow
+{
+	SceneMeshSchedule *probe = nullptr;
+	static bool Enabled()
+	{
+		static const bool enabled = rts::performance::IsOne(std::getenv("RTS_MESH_SCHEDULE"));
+		return enabled;
+	}
+	void Start()
+	{
+		auto *session = rts::producer_cpu::Selected();
+		if (!session || session->hitchTrace || !rts::performance::UseNativeDefaults()) return;
+		static thread_local std::unique_ptr<SceneMeshSchedule> trace(new(std::nothrow) SceneMeshSchedule(*session));
+		if (!trace) return;
+		if (trace->busy) { trace->row->valid = false; return; }
+		const auto frame = session->frame;
+		const bool repeat = trace->passes && trace->lastFrame == frame;
+		++trace->passes;
+		trace->lastFrame = frame;
+		if (((frame + 1U) * 2654435761U) >> 29) return;
+		probe = trace.get();
+		probe->busy = true;
+		probe->Begin(probe->rows[probe->samples++ % SceneMeshSchedule::capacity], frame, repeat);
+	}
+	~ScheduleWindow() { Finish(); }
+	void Finish()
+	{
+		if (probe) {
+			probe->Finish();
+			probe->busy = false;
+			probe = nullptr;
+		}
+	}
+};
+
+struct SceneShadowAhead : rts::ShadowAheadProbe
+{
+	rts::ShadowOverlapWindow::Counts overlap[2];
+	static void *operator new(size_t bytes, const std::nothrow_t &) noexcept { return std::malloc(bytes); }
+	static void operator delete(void *p) noexcept { std::free(p); }
+	static void operator delete(void *p, const std::nothrow_t &) noexcept { std::free(p); }
+
+	long long frequency = 0;
+	~SceneShadowAhead()
+	{
+		const char *dir = std::getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+		if (!dir || !*dir || !rows[0].displays) return;
+		char path[1024];
+		const int n = std::snprintf(path, sizeof(path), "%s\\shadow-ahead-%d.csv", dir, _getpid());
+		if (n <= 0 || static_cast<size_t>(n) >= sizeof(path)) return;
+		if (FILE *out = std::fopen(path, "wx")) {
+			std::fprintf(out, "display,qpc_frequency,displays,candidates,over_budget,groups,projected_classifications,"
+				"captured,geometry_matches,exact_matches,lead_samples,lead_qpc,work_samples,inverse_through_classify_qpc\n");
+			for (int i = 0; i < 2; ++i) {
+				const auto &r = rows[i];
+				std::fprintf(out, "%s,%lld,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+					i ? "repeat" : "first", frequency, r.displays, r.candidates, r.full, r.groups,
+					r.classified, r.captured, r.geometry, r.exact, r.timed, r.lead, r.samples, r.ticks);
+			}
+			std::fclose(out);
+		}
+		if (!overlap[0].groups && !overlap[1].groups) return;
+		const int m = std::snprintf(path, sizeof(path), "%s\\shadow-overlap-%d.csv", dir, _getpid());
+		if (m <= 0 || static_cast<size_t>(m) >= sizeof(path)) return;
+		if (FILE *out = std::fopen(path, "wx")) {
+			std::fprintf(out, "display,displays,candidates,groups,submitted,matched,late,projected,transformed,classified,"
+				"box_checks,box_mismatches,light_checks,light_mismatches,mask_checks,mask_mismatches\n");
+			for (int i = 0; i < 2; ++i) {
+				const auto &r = overlap[i];
+				std::fprintf(out, "%s,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+					i ? "repeat" : "first", rows[i].displays, r.candidates, r.groups, r.submitted,
+					r.matched, r.late, r.projected, r.transformed, r.classified,
+					r.boxes, r.badBoxes, r.lights, r.badLights, r.masks, r.badMasks);
+			}
+			std::fclose(out);
+		}
+	}
+};
+
+struct ShadowAheadWindow
+{
+	using Probe = rts::ShadowAheadProbe;
+	inline static thread_local unsigned depth = 0;
+	Probe *previous = Probe::active;
+	rts::ShadowOverlapWindow overlap;
+	explicit ShadowAheadWindow(bool primary) : overlap(primary && depth == 0)
+	{
+		Probe::active = nullptr;
+		auto *session = rts::producer_cpu::Selected();
+		if (++depth != 1 || !primary || !session || session->hitchTrace || !rts::performance::UseNativeDefaults()) return;
+		static const bool enabled = rts::performance::IsOne(std::getenv("RTS_SHADOW_AHEAD"));
+		if (!enabled) return;
+		static thread_local std::unique_ptr<SceneShadowAhead> trace(new(std::nothrow) SceneShadowAhead);
+		if (!trace) return;
+		trace->frequency = session->frequency;
+		trace->Begin(session->frame);
+		Probe::active = trace.get();
+		overlap.stats = &trace->overlap[trace->row == &trace->rows[1]];
+	}
+	~ShadowAheadWindow() { Probe::active = previous; --depth; }
+};
+
+struct ScenePlayerVisit
+{
+	// The TLS destructor may run after the game memory manager has stopped.
+	static void *operator new(size_t bytes, const std::nothrow_t &) noexcept { return std::malloc(bytes); }
+	static void operator delete(void *p) noexcept { std::free(p); }
+	static void operator delete(void *p, const std::nothrow_t &) noexcept { std::free(p); }
+
+	rts::render::PlayerVisitTable table{rts::performance::UseNativeDefaults() &&
+		rts::performance::IsOne(std::getenv("RTS_VISIT_TAIL"))};
+	const bool diagnostics = [] {
+		const char *dir = std::getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+		return dir && *dir;
+	}();
+	unsigned long long gathers = 0, matches = 0, objects = 0, leaves = 0;
+
+	static ScenePlayerVisit *current()
+	{
+		if (!rts::render::PlayerVisitEnabled()) return nullptr;
+		static thread_local std::unique_ptr<ScenePlayerVisit> stream(new(std::nothrow) ScenePlayerVisit);
+		return stream.get();
+	}
+
+	~ScenePlayerVisit()
+	{
+		if (!diagnostics) return;
+		const char *dir = std::getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+		if (!dir || !*dir) return;
+		char path[1024];
+		const int n = std::snprintf(path, sizeof(path), "%s\\player-visit-%d.csv", dir, _getpid());
+		if (n <= 0 || static_cast<size_t>(n) >= sizeof(path)) return;
+		if (FILE *output = std::fopen(path, "wx")) {
+			std::fprintf(output, "gather_hints,prior_matches,player_hints,mesh_hints\n%llu,%llu,%llu,%llu\n",
+				gathers, matches, objects, leaves);
+			std::fclose(output);
+		}
+	}
+};
+#endif
+
+#if defined(RTS_ZH_LIGHT_PREFIX)
+const bool useLightPrefix = rts::performance::IsOne(std::getenv("RTS_LIGHT_PREFIX"));
+
+struct SceneLightPrefixes
+{
+	rts::render::SceneLightEnvironment::Prefix regular, infantry;
+	unsigned long long hits = 0, evaluated = 0, declined = 0;
+
+	~SceneLightPrefixes()
+	{
+		const char *dir = std::getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+		if (!dir || !*dir) return;
+		char path[1024];
+		const int n = std::snprintf(path, sizeof(path), "%s\\light-prefix-%d-%lu.csv",
+			dir, _getpid(), GetCurrentThreadId());
+		if (n <= 0 || static_cast<size_t>(n) >= sizeof(path)) return;
+		if (FILE *output = std::fopen(path, "wx")) {
+			std::fprintf(output, "hits,evaluated,declined\n%llu,%llu,%llu\n", hits, evaluated, declined);
+			std::fclose(output);
+		}
+	}
+};
+
+bool AddLightPrefix(rts::render::SceneLightEnvironment &environment, LightClass **lights, int count, bool infantry)
+{
+	static thread_local SceneLightPrefixes cache;
+	using Result = rts::render::SceneLightEnvironment::Result;
+	const Result result = environment.addPrefix(infantry ? cache.infantry : cache.regular, lights, count);
+	if (result == Result::Declined) {
+		++cache.declined;
+		return false;
+	}
+	if (result == Result::Hit) ++cache.hits;
+	else ++cache.evaluated;
+	return true;
+}
+#endif
+
+#if defined(_WIN64) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+const bool indexSceneLights = []() {
+	char value[2];
+	return GetEnvironmentVariableA("RTS_SCENE_LIGHT_INDEX", value, sizeof(value)) != 1 || value[0] != '0';
+}();
+#endif
+
+#if defined(RTS_ZH_SCENE_REUSE)
+struct SceneReuseCounts : rts::SceneDynamicLights<W3DDynamicLight>::Counts
+{
+	static SceneReuseCounts *current()
+	{
+		static const bool trace = [] {
+			const char *dir = std::getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+			return dir && *dir;
+		}();
+		if (!trace) return nullptr;
+		static thread_local SceneReuseCounts counts;
+		return &counts;
+	}
+
+	~SceneReuseCounts()
+	{
+		const char *dir = std::getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+		if (!dir || !*dir || !visits) return;
+		char path[1024];
+		const int n = std::snprintf(path, sizeof(path), "%s\\scene-reuse-%d-%lu.csv",
+			dir, _getpid(), GetCurrentThreadId());
+		if (n <= 0 || static_cast<size_t>(n) >= sizeof(path)) return;
+		if (FILE *file = std::fopen(path, "wx")) {
+			std::fprintf(file, "visits,rebuilds,total_slots,disabled_slots,empty_visits\n%llu,%llu,%llu,%llu,%llu\n",
+				visits, rebuilds, slots, skipped, empty);
+			std::fclose(file);
+		}
+	}
+};
+#endif
 
 void PublishSceneFogState(SceneClass &scene)
 {
@@ -430,6 +721,7 @@ Bool RTS3DScene::prepareVisibility(CameraClass *camera)
 {
 	const rts::JobMetricCounter snapshotStart = rts::VisibilityClockNanoseconds();
 	const Int count = RenderList.Count();
+	const unsigned revision = RenderList.Membership_Revision();
 	m_visibilityWorkspace.recordSceneReference(static_cast<unsigned>(count), false);
 	if (count < rts::ParallelVisibilityWorkspace::MIN_PARALLEL_OBJECTS) return false;
 	if (!m_visibilityWorkspace.reserve(static_cast<unsigned>(count)))
@@ -458,9 +750,11 @@ Bool RTS3DScene::prepareVisibility(CameraClass *camera)
 
 	RefRenderObjListIterator it(&RenderList);
 	unsigned index = 0;
-	for (it.First(); !it.Is_Done(); it.Next(), ++index)
+	for (it.First(); !it.Is_Done(); ++index)
 	{
+		if (index >= static_cast<unsigned>(count) || RenderList.Membership_Revision() != revision) return false;
 		RenderObjClass *robj = it.Peek_Obj();
+		it.Next();
 		rts::VisibilityInput &input = m_visibilityWorkspace.inputs()[index];
 		input.x = input.y = input.z = input.radius = 0.0f;
 		input.flags = 0;
@@ -506,6 +800,7 @@ Bool RTS3DScene::prepareVisibility(CameraClass *camera)
 		input.z = sphere.Center.Z;
 		input.radius = sphere.Radius;
 	}
+	if (index != static_cast<unsigned>(count) || RenderList.Membership_Revision() != revision) return false;
 	const rts::JobMetricCounter snapshotTime = rts::VisibilityClockNanoseconds() - snapshotStart;
 	if (!m_visibilityWorkspace.prepare(frame, static_cast<unsigned>(count))) return false;
 	const rts::JobMetricCounter publicationStart = rts::VisibilityClockNanoseconds();
@@ -519,9 +814,11 @@ Bool RTS3DScene::prepareVisibility(CameraClass *camera)
 	remaining.others = TheGlobalData->m_maxVisibleNonOccluderOrOccludeeObjects > 0 ? TheGlobalData->m_maxVisibleNonOccluderOrOccludeeObjects : 0;
 
 	index = 0;
-	for (it.First(); !it.Is_Done(); it.Next(), ++index)
+	for (it.First(); !it.Is_Done(); ++index)
 	{
+		if (index >= static_cast<unsigned>(count) || RenderList.Membership_Revision() != revision) return false;
 		RenderObjClass *robj = it.Peek_Obj();
+		it.Next();
 		const rts::VisibilityResult &result = m_visibilityWorkspace.results()[index];
 		if ((result.flags & rts::VIS_RESULT_RESET_DRAW_FLAGS) != 0)
 		{
@@ -539,12 +836,14 @@ Bool RTS3DScene::prepareVisibility(CameraClass *camera)
 		}
 		robj->Set_Visible((result.flags & rts::VIS_RESULT_VISIBLE) != 0);
 	}
+	if (index != static_cast<unsigned>(count) || RenderList.Membership_Revision() != revision) return false;
 	m_visibilityWorkspace.recordOwnerTimings(snapshotTime, rts::VisibilityClockNanoseconds() - publicationStart);
 	return true;
 }
 
 void RTS3DScene::Visibility_Check(CameraClass * camera)
 {
+	rts::producer_cpu::Scope producerCpuSceneVisibility(rts::producer_cpu::SceneVisibility);
 #ifdef DIRTY_CONDITION_FLAGS
 	StDrawableDirtyStuffLocker lockDirtyStuff;
 #endif
@@ -757,7 +1056,11 @@ void RTS3DScene::renderOneObject(RenderInfoClass &rinfo, RenderObjClass *robj, I
 		return;	//decals are not lit by this system yet so skip rest of lighting
 	}
 
+#if defined(RTS_ZH_LIGHT_PREFIX)
+	rts::render::SceneLightEnvironment lightEnv;
+#else
 	LightEnvironmentClass lightEnv;
+#endif
 	SphereClass sph = robj->Get_Bounding_Sphere();
 	drawInfo = (DrawableInfo *)robj->Get_User_Data();
 	if (drawInfo)
@@ -865,9 +1168,12 @@ void RTS3DScene::renderOneObject(RenderInfoClass &rinfo, RenderObjClass *robj, I
 		}
 		else // no funny coloring going on, so just add the lights normally
 		{
-			for (Int globalLightIndex = 0; globalLightIndex < m_numGlobalLights; globalLightIndex++)
+#if defined(RTS_ZH_LIGHT_PREFIX)
+			if (!useLightPrefix || !AddLightPrefix(lightEnv, sceneLights, m_numGlobalLights, sceneLights == m_infantryLight))
+#endif
 			{
-				lightEnv.Add_Light(*sceneLights[globalLightIndex]);
+				for (Int globalLightIndex = 0; globalLightIndex < m_numGlobalLights; globalLightIndex++)
+					lightEnv.Add_Light(*sceneLights[globalLightIndex]);
 			}
 		}
 
@@ -938,23 +1244,36 @@ void RTS3DScene::renderOneObject(RenderInfoClass &rinfo, RenderObjClass *robj, I
 			}
 		}
 
-    if( draw && draw->getReceivesDynamicLights() )
-    {
-		  // dynamic lights
-		  RefRenderObjListIterator dynaLightIt(&m_dynamicLightList);
-		  for (dynaLightIt.First(); !dynaLightIt.Is_Done(); dynaLightIt.Next())
-		  {
-			  W3DDynamicLight* pDyna = (W3DDynamicLight*)dynaLightIt.Peek_Obj();
-			  if (!pDyna->isEnabled()) {
-				  continue;
-			  }
-			  SphereClass lSph = pDyna->Get_Bounding_Sphere();
-			  if (pDyna->Get_Type() == LightClass::POINT && !Spheres_Intersect(sph, lSph)) {
-				  continue;
-			  }
-			  lightEnv.Add_Light(*(LightClass*)dynaLightIt.Peek_Obj());
-		  }
-    }
+		if (draw && draw->getReceivesDynamicLights())
+		{
+#if defined(_WIN64) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+			const auto intersects = [&](W3DDynamicLight &light) {
+				// The index admitted only exact W3DDynamicLight objects. Use
+				// the inherited inline accessor, including lazy bounds refresh.
+				const SphereClass &bounds = light.RenderObjClass::Get_Bounding_Sphere();
+				return light.Get_Type() != LightClass::POINT || Spheres_Intersect(sph, bounds);
+			};
+			const auto contribute = [&](W3DDynamicLight &light) { lightEnv.Add_Light(light); };
+			if (!indexSceneLights || !(
+#if defined(RTS_ZH_SCENE_REUSE)
+				W3DSceneLightTracking::tracking() ?
+					m_dynamicLightOrder.visitEnabled<RefRenderObjListIterator>(
+						m_dynamicLightList, intersects, contribute, SceneReuseCounts::current()) :
+#endif
+					m_dynamicLightOrder.visit<RefRenderObjListIterator>(m_dynamicLightList, intersects, contribute)))
+#endif
+			{
+				RefRenderObjListIterator it(&m_dynamicLightList);
+				for (it.First(); !it.Is_Done(); it.Next())
+				{
+					W3DDynamicLight *light = static_cast<W3DDynamicLight *>(it.Peek_Obj());
+					if (!light->isEnabled()) continue;
+					const SphereClass &bounds = light->Get_Bounding_Sphere();
+					if (light->Get_Type() != LightClass::POINT || Spheres_Intersect(sph, bounds))
+						lightEnv.Add_Light(*light);
+				}
+			}
+		}
 
 		lightEnv.Pre_Render_Update(rinfo.Camera.Get_Transform());
 		lightTiming.finish();
@@ -971,6 +1290,10 @@ void RTS3DScene::renderOneObject(RenderInfoClass &rinfo, RenderObjClass *robj, I
 			{
 				if (ss <= OBJECTSHROUD_CLEAR)
 				{
+#ifdef RTS_ZH_POSE_PAGE
+					rts::local_motion::Scene::Watch watch(robj, ss == OBJECTSHROUD_CLEAR ? draw : nullptr,
+						this, rinfo.Camera, localPlayerIndex);
+#endif
 					robj->Render(rinfo);
 				}
 				else
@@ -1007,6 +1330,9 @@ void RTS3DScene::renderOneObject(RenderInfoClass &rinfo, RenderObjClass *robj, I
 /**Draw everything that was submitted from this scene*/
 void RTS3DScene::Flush(RenderInfoClass & rinfo)
 {
+#if defined(RTS_ZH_PLAYER_VISIT)
+	ShadowAheadWindow shadowAhead(m_customPassMode == SCENE_PASS_DEFAULT && Get_Extra_Pass_Polygon_Mode() == EXTRA_PASS_DISABLE);
+#endif
 	rts::frame_timing::Scope sceneFlushTiming(rts::frame_timing::RendererSceneFlush);
 	rts::producer_cpu::Scope producerCpuSceneFlush(rts::producer_cpu::SceneFlush);
 	// TheSuperHackers @bugfix Now always prepares shadows to guarantee correct state before doing any
@@ -1018,12 +1344,15 @@ void RTS3DScene::Flush(RenderInfoClass & rinfo)
 	//don't draw shadows in this mode because they interfere with destination alpha or are invisible (wireframe)
 	if (m_customPassMode == SCENE_PASS_DEFAULT && Get_Extra_Pass_Polygon_Mode() == EXTRA_PASS_DISABLE)
 	{
+		rts::producer_cpu::Scope producerCpuSceneDecals(rts::producer_cpu::SceneDecals);
 		DoShadows(rinfo, false);	//draw all non-stencil shadows (decals) since they fall under other objects.
+		producerCpuSceneDecals.finish();
 		// Publish completed shadow draws while opaque meshes are processed.
 		rts::render::PublishGamePendingDraws();
 	}
 
 	{
+		rts::producer_cpu::Scope producerCpuScenePrimaryOpaque(rts::producer_cpu::ScenePrimaryOpaque);
 		rts::frame_timing::Scope primaryOpaqueMeshFlushTiming(rts::frame_timing::RendererScenePrimaryOpaqueMeshFlush);
 		rts::render::FlushGameRenderMeshes();	//draw all non-translucent objects.
 	}
@@ -1033,6 +1362,7 @@ void RTS3DScene::Flush(RenderInfoClass & rinfo)
 
 	//draw all non-translucent objects which were separated because they are hidden and need custom rendering.
 	{
+		rts::producer_cpu::Scope producerCpuSceneOccluded(rts::producer_cpu::SceneOccluded);
 		rts::frame_timing::Scope occludedFlushTiming(rts::frame_timing::RendererSceneOccludedFlush);
 #ifdef USE_NON_STENCIL_OCCLUSION
 		flushOccludedObjects(rinfo);
@@ -1047,6 +1377,7 @@ void RTS3DScene::Flush(RenderInfoClass & rinfo)
 
 	// Draw the trees last so they alpha blend onto everything correctly.
 	{
+		rts::producer_cpu::Scope producerCpuSceneTrees(rts::producer_cpu::SceneTrees);
 		DoTrees(rinfo);
 	}
 
@@ -1059,12 +1390,14 @@ void RTS3DScene::Flush(RenderInfoClass & rinfo)
 	}
 
 	{
+		rts::producer_cpu::Scope producerCpuSceneStaticLists(rts::producer_cpu::SceneStaticLists);
 		rts::frame_timing::Scope staticSortListsTiming(rts::frame_timing::RendererSceneStaticSortLists);
 		WW3D::Render_And_Clear_Static_Sort_Lists(rinfo);	//draws things like water
 	}
 
 	if (m_customPassMode == SCENE_PASS_DEFAULT && Get_Extra_Pass_Polygon_Mode() == EXTRA_PASS_DISABLE)
 	{
+		rts::producer_cpu::Scope producerCpuSceneTranslucent(rts::producer_cpu::SceneTranslucent);
 		rts::frame_timing::Scope translucentObjectsTiming(rts::frame_timing::RendererSceneTranslucentObjects);
 		flushTranslucentObjects(rinfo);	//draw all translucent meshes which don't need per-polygon sorting.
 	}
@@ -1083,6 +1416,9 @@ void RTS3DScene::Flush(RenderInfoClass & rinfo)
 
 		(void)rts::render::FlushGameSortedTriangles();	//draw sorted translucent polygons like particles.
 	}
+#if defined(_WIN64) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	m_dynamicLightOrder.invalidate();
+#endif
 	rts::render::ClearGameRenderMeshPendingDeletes();
 }
 
@@ -1168,6 +1504,7 @@ void RTS3DScene::updatePlayerColorPasses()
 void RTS3DScene::Render(RenderInfoClass & rinfo)
 {
 	//USE_PERF_TIMER(NonTerrainRender)
+	rts::producer_cpu::Scope prepareTiming(rts::producer_cpu::ClientScenePrepare);
 	PublishSceneFogState(*this);
 
 	//Override the behind building selection if it's not available on current hardware (needs stencil).
@@ -1180,11 +1517,26 @@ void RTS3DScene::Render(RenderInfoClass & rinfo)
 			//Regular rendering pass with no effects
 			updatePlayerColorPasses();///@todo: this probably doesn't need to be done each frame.
 			updateFixedLightEnvironments(rinfo);
+#if defined(RTS_ZH_POSE_PAGE)
+			std::optional<rts::animation::PosePageWindow> pose;
+			if (rts::animation::PosePageEnabled()) pose.emplace();
+			std::optional<rts::local_motion::Scene> motion;
+			if (rts::local_motion::live && rts::local_motion::primaryCamera == &rinfo.Camera &&
+				!m_drawTerrainOnly && !ShaderClass::Is_Backface_Culling_Inverted() &&
+				TheGameLogic && TheGameLogic->getFrame() == rts::local_motion::live->frame &&
+				!TheGameLogic->isGamePaused() && !TheGlobalData->m_loadScreenRender)
+			{
+				rts::local_motion::primaryCamera = nullptr;
+				motion.emplace(rinfo.Camera);
+			}
+#endif
+			prepareTiming.finish();
 			Customized_Render(rinfo);
 			Flush(rinfo);
 		}
 		else if (m_customPassMode == SCENE_PASS_ALPHA_MASK)
 		{
+			prepareTiming.finish();
 			//a projected alpha texture which will later be used to determine where
 			//wireframe should be visible.
 			///@todo: Clearing to black may not be needed if the scene already did the clear.
@@ -1205,6 +1557,7 @@ void RTS3DScene::Render(RenderInfoClass & rinfo)
 	}
 	else
 	{
+		prepareTiming.finish();
 		Bool old_enable=WW3D::Is_Texturing_Enabled();
 		if (Get_Extra_Pass_Polygon_Mode() == EXTRA_PASS_CLEAR_LINE)
 		{
@@ -1308,11 +1661,15 @@ void RTS3DScene::Customized_Render( RenderInfoClass &rinfo )
 {
 	rts::frame_timing::Scope customizedRenderTiming(
 		rts::frame_timing::RendererSceneCustomizedRender);
+	rts::producer_cpu::Scope producerCpuSceneCustomized(rts::producer_cpu::SceneCustomized);
 #ifdef DIRTY_CONDITION_FLAGS
 	StDrawableDirtyStuffLocker lockDirtyStuff;
 #endif
 
 	RenderObjClass *terrainObject=nullptr,*robj;
+#if defined(_WIN64) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	m_dynamicLightOrder.invalidate();
+#endif
 	m_translucentObjectsCount = 0;	//start of new frame so no translucent objects
 	m_occludedObjectsCount = 0;
 
@@ -1329,7 +1686,20 @@ void RTS3DScene::Customized_Render( RenderInfoClass &rinfo )
    }
    Visibility_Checked = false;
 
+#if defined(RTS_ZH_POSE_PAGE)
+	if (auto *window = rts::animation::PosePageWindow::Pending) {
+		if (m_numPotentialOccludees >= 64 && m_numPotentialOccluders && m_potentialOccludees)
+			window->Start([&](auto &page, const auto &stream) {
+				for (int i = 0; i < m_numPotentialOccludees; ++i) {
+					auto *object = m_potentialOccludees[i];
+					if (object && typeid(*object) == typeid(HLodClass))
+						static_cast<HLodClass *>(object)->Seed_Pose_Page(page, stream);
+				}
+			});
+	}
+#endif
 
+	rts::producer_cpu::Scope producerCpuSceneUpdate(rts::producer_cpu::SceneUpdate);
 	RefRenderObjListIterator it(&UpdateList);
 	// allow all objects in the update list to do their "every frame" processing
 	for (it.First(); !it.Is_Done(); it.Next()) {
@@ -1343,10 +1713,12 @@ void RTS3DScene::Customized_Render( RenderInfoClass &rinfo )
 			it.Peek_Obj()->On_Frame_Update();
 		}
 	}
+	producerCpuSceneUpdate.finish();
 
 	//terrain needs to be rendered first
 	if (terrainObject)	// Don't check visibility - terrain is always visible. jba.
 	{
+		rts::producer_cpu::Scope producerCpuSceneTerrain(rts::producer_cpu::SceneTerrain);
 		robj=terrainObject;
 		rinfo.light_environment = nullptr;		// Terrain is self lit.
 		rinfo.Camera.Set_User_Data(this);	//pass the scene to terrain via user data.
@@ -1380,6 +1752,10 @@ void RTS3DScene::Customized_Render( RenderInfoClass &rinfo )
 		rts::render::PublishGamePendingDraws();
 
 	// loop through all render objects in the list:
+	rts::producer_cpu::Scope producerCpuSceneObjects(rts::producer_cpu::SceneObjects);
+#ifdef RTS_ZH_POSE_PAGE
+	rts::local_motion::Scene::take(rinfo.Camera);
+#endif
 	for (it.First(&RenderList); !it.Is_Done();)
 	{
 		// get the render object
@@ -1402,6 +1778,7 @@ void RTS3DScene::Customized_Render( RenderInfoClass &rinfo )
 				renderOneObject(rinfo, robj, localPlayerIndex);
 		}
 	}
+	producerCpuSceneObjects.finish();
 
 	//Tell shadow manager to render shadows at the end of this frame
 	//Don't draw shadows if there is no terrain present.
@@ -1625,13 +2002,62 @@ void RTS3DScene::flushOccludedObjectsIntoStencil(RenderInfoClass & rinfo)
 
 	if (m_numPotentialOccludees && m_numPotentialOccluders)
 	{
+		rts::producer_cpu::Scope producerCpuSceneOccludedPlayers(rts::producer_cpu::SceneOccludedPlayers);
+#if defined(RTS_ZH_PLAYER_VISIT)
+		ScheduleWindow schedule;
+		if (ScheduleWindow::Enabled() && m_customPassMode == SCENE_PASS_DEFAULT &&
+			Get_Extra_Pass_Polygon_Mode() == EXTRA_PASS_DISABLE) schedule.Start();
+		ScenePlayerVisit *visits = ScenePlayerVisit::current();
+		if (auto *probe = rts::ShadowAheadProbe::active) probe->collecting = true;
+		if (auto *window = rts::ShadowOverlapWindow::active) rts::ShadowOverlapCapture::collecting = window->page;
+		const rts::render::PlayerVisitPrefetch hint;
+		const bool reuseHints = visits && rts::render::PlayerHintReuseEnabled();
+		unsigned prepared = 0;
+#endif
+		const auto renderPlayerObject = [&](RenderObjClass *object) {
+#if defined(RTS_ZH_PLAYER_VISIT)
+			if (visits) {
+				rts::render::PlayerVisitTable::Capture capture(visits->table, object, prepared);
+				renderOneObject(rinfo, object, localPlayerIndex);
+				return;
+			}
+#endif
+			renderOneObject(rinfo, object, localPlayerIndex);
+		};
+		const auto flushPlayerMeshes = [&]([[maybe_unused]] int player, [[maybe_unused]] int stencil,
+			[[maybe_unused]] bool translucent = false) {
+#if defined(RTS_ZH_PLAYER_VISIT)
+			if (auto *window = rts::ShadowOverlapWindow::active) window->Flush();
+			if (auto *probe = rts::ShadowAheadProbe::active)
+				probe->Flush([] { LARGE_INTEGER t; return QueryPerformanceCounter(&t) ? t.QuadPart : 0LL; });
+#endif
+			rts::producer_cpu::Scope scope(rts::producer_cpu::ScenePlayerMeshFlush);
+#if defined(RTS_ZH_PLAYER_VISIT)
+			if (schedule.probe) {
+				rts::mesh_schedule::Flush measured(schedule.probe, player, stencil, translucent);
+				rts::render::FlushGameRenderMeshes();
+				return;
+			}
+#endif
+			rts::render::FlushGameRenderMeshes();
+		};
 		//bucket sort all possibly occluded objects by player index/color.
 		Int k=0;
 		for (; k<m_numPotentialOccludees; k++)
 		{
+#if defined(RTS_ZH_PLAYER_VISIT)
+			if (visits && m_numPotentialOccludees - k > 8) {
+				const bool matched = visits->table.gather(m_potentialOccludees[k + 8], hint);
+				if (visits->diagnostics) {
+					++visits->gathers;
+					visits->matches += matched;
+				}
+			}
+#endif
 			robj=m_potentialOccludees[k];
 
-			draw = ((DrawableInfo *)robj->Get_User_Data())->m_drawable;
+			DrawableInfo *info = static_cast<DrawableInfo *>(robj->Get_User_Data());
+			draw = info->m_drawable;
 			Object *object=draw->getObject();
 
 			Int index=object->getControllingPlayer()->getPlayerIndex();
@@ -1643,6 +2069,9 @@ void RTS3DScene::flushOccludedObjectsIntoStencil(RenderInfoClass & rinfo)
 			}
 
 			*lastPlayerObject[index] = robj;
+#if defined(RTS_ZH_PLAYER_VISIT)
+			if (visits) visits->table.remember(robj, draw, object, object->friend_getConstPartitionData(), info);
+#endif
 			lastPlayerObject[index]++;	//increment to next object
 		}
 
@@ -1657,6 +2086,13 @@ void RTS3DScene::flushOccludedObjectsIntoStencil(RenderInfoClass & rinfo)
 		rts::render::SetGameRenderState(rts::render::GAME_RENDER_STATE_STENCIL_FAIL_OPERATION, rts::render::RENDER_STENCIL_KEEP);
 		rts::render::SetGameRenderState(rts::render::GAME_RENDER_STATE_STENCIL_PASS_OPERATION, rts::render::RENDER_STENCIL_REPLACE);
 
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11)
+		static const bool publishPlayers = [] {
+			const char *value = rts::performance::Option("RTS_PLAYER_PUBLISH");
+			return value && value[0] == '1' && !value[1];
+		}();
+		unsigned completedGroups = 0;
+#endif
 		//Find out which player indices are actually used and remap them to
 		//a color index.  Render all objects using the same color index at once.
 		//We render potential occludees first because this allows them to z-sort correctly
@@ -1689,33 +2125,66 @@ void RTS3DScene::flushOccludedObjectsIntoStencil(RenderInfoClass & rinfo)
 
 				//Render all of this player's objects for which we care when they are occluded.
 				RenderObjClass **renderList=&playerObjects[k][0];
+#if defined(RTS_ZH_PLAYER_VISIT)
+				// Carry only the predicted leaf count across the three-object
+				// lookahead. Never reuse a previous player's hints.
+				unsigned lookahead[3] = {};
+#endif
 				for (Int j=0; j<numObjects; j++)
 				{
+#if defined(RTS_ZH_PLAYER_VISIT)
+					unsigned count = 0;
+					if (visits && numObjects - j > 3) {
+						count = visits->table.prepare(renderList[3], hint);
+						if (visits->diagnostics) {
+							++visits->objects;
+							visits->leaves += count;
+						}
+					}
+					if (reuseHints) {
+						prepared = lookahead[j % 3];
+						lookahead[j % 3] = count;
+					}
+#endif
 					DrawableInfo *drawInfo=((DrawableInfo *)(*renderList)->Get_User_Data());
 					if (drawInfo->m_flags & DrawableInfo::ERF_IS_TRANSLUCENT)
 					{
 						// TheSuperHackers @info This only draws the occlusion of translucent objects.
-						rts::render::FlushGameRenderMeshes();	//render all the submitted meshes using current stencil function
+						flushPlayerMeshes(k, thisPlayerColorIndex);	//render all the submitted meshes using current stencil function
 						SHD_FLUSH;
 						//Disable writing to color buffer since translucent objects are rendered at end of frame.
 						rts::render::SetGameRenderState(rts::render::GAME_RENDER_STATE_STENCIL_FUNCTION, rts::render::RENDER_COMPARE_NEVER);	//never allow frame buffer writes.
 						rts::render::SetGameRenderState(rts::render::GAME_RENDER_STATE_STENCIL_FAIL_OPERATION, rts::render::RENDER_STENCIL_REPLACE);	//always replace existing stencil value
-						renderOneObject(rinfo, (*renderList), localPlayerIndex);
-						rts::render::FlushGameRenderMeshes();	//render all the submitted meshes using current stencil function
+						renderPlayerObject(*renderList);
+						flushPlayerMeshes(k, thisPlayerColorIndex, true);	//render all the submitted meshes using current stencil function
 						SHD_FLUSH;
 						rts::render::SetGameRenderState(rts::render::GAME_RENDER_STATE_STENCIL_FAIL_OPERATION, rts::render::RENDER_STENCIL_KEEP);
 						rts::render::SetGameRenderState(rts::render::GAME_RENDER_STATE_STENCIL_FUNCTION, rts::render::RENDER_COMPARE_ALWAYS);
 					}
 					else
 					{
-						renderOneObject(rinfo, (*renderList), localPlayerIndex);
+						renderPlayerObject(*renderList);
 					}
 					renderList++;	//advance to next object
 				}
 
-				rts::render::FlushGameRenderMeshes();	//render all the submitted meshes using current stencil function
+				flushPlayerMeshes(k, thisPlayerColorIndex);	//render all the submitted meshes using current stencil function
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11)
+				// Give the render owner a complete prefix while we prepare later
+				// players. Do not split a translucent override. If no packet is
+				// free the owner leaves this prefix in the producer's hands.
+				++completedGroups;
+				if (publishPlayers && (completedGroups == 1 || completedGroups == 5))
+					rts::render::PublishGamePendingDraws();
+#endif
 			}
 		}
+#if defined(RTS_ZH_PLAYER_VISIT)
+		if (auto *probe = rts::ShadowAheadProbe::active) probe->collecting = false;
+		rts::ShadowOverlapCapture::collecting = nullptr;
+		schedule.Finish();
+#endif
+		producerCpuSceneOccludedPlayers.finish();
 		//Stencil buffer is now filled with color indices of potentially occluded objects.  We now draw
 		//non-occluder or occludee objects such as small rocks, shrubs, etc. which we don't care about
 		//but need to render here so that they don't interfere with building occlusion.
@@ -1929,6 +2398,9 @@ void RTS3DScene::flushTranslucentObjects(RenderInfoClass & rinfo)
 //=============================================================================
 void RTS3DScene::addDynamicLight(W3DDynamicLight * obj)
 {
+#if defined(_WIN64) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	m_dynamicLightOrder.invalidate();
+#endif
 	m_dynamicLightList.Add(obj);
 	UpdateList.Add(obj);
 }
@@ -1964,6 +2436,9 @@ W3DDynamicLight * RTS3DScene::getADynamicLight()
 //=============================================================================
 void RTS3DScene::removeDynamicLight(W3DDynamicLight * obj)
 {
+#if defined(_WIN64) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	m_dynamicLightOrder.invalidate();
+#endif
 	m_dynamicLightList.Remove(obj);
 }
 

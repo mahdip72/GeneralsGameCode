@@ -8,6 +8,10 @@ set(generated_inputs
     "${generated_dir}/command-facade.inc"
     "${generated_dir}/owner-sorted.inc"
     "${generated_dir}/particle-batch-guard.inc"
+    "${generated_dir}/particle-visit.inc"
+    "${generated_dir}/particle-lookup.inc"
+    "${generated_dir}/particle-resume.inc"
+    "${generated_dir}/emitter-commands.inc"
     "${generated_dir}/pointgroup-submit.inc"
     "${generated_dir}/pointgroup-failure.inc")
 set(native_source "${CMAKE_SOURCE_DIR}/Core/Libraries/Source/WWVegas/WW3D2")
@@ -26,6 +30,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/ExtractSubmit.ps1"
         "${title_source}/linegrp.cpp" "${title_source}/linegrp.h"
         "${native_source}/pointgr.cpp"
+        "${native_source}/streakRender.cpp"
         "${CMAKE_SOURCE_DIR}/Core/GameEngineDevice/Source/W3DDevice/GameClient/W3DParticleSys.cpp"
         "${native_source}/nativew3dgameclientcommands.cpp"
         "${native_source}/nativew3d2.cpp"
@@ -48,3 +53,9 @@ set_target_properties(core_native_pointgroup_sorting_tests PROPERTIES
 add_test(NAME core_native_pointgroup_sorting_tests COMMAND core_native_pointgroup_sorting_tests)
 set_tests_properties(core_native_pointgroup_sorting_tests PROPERTIES
     TIMEOUT 90 LABELS "renderer;native;particle;sorting")
+if(MSVC AND NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "ARM")
+    add_test(NAME core_native_particle_title_defaults
+        COMMAND core_native_pointgroup_sorting_tests --particle-defaults CONFIGURATIONS Release)
+    set_tests_properties(core_native_particle_title_defaults PROPERTIES
+        TIMEOUT 30 LABELS "renderer;native;particle")
+endif()

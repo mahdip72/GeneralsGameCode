@@ -28,6 +28,7 @@
 #include <stdlib.h>
 
 #include "W3DDevice/GameClient/W3DDynamicLight.h"
+#include "Lib/SkirmishCadence.h"
 
 W3DDynamicLight::W3DDynamicLight():
 LightClass(LightClass::POINT)
@@ -44,7 +45,8 @@ W3DDynamicLight::~W3DDynamicLight()
 
 void W3DDynamicLight::On_Frame_Update()
 {
-	if (!m_enabled) {
+	// Repeated displays reuse the current color and range without aging the pulse.
+	if (!m_enabled || !rts::skirmish_cadence::AdvanceVisualStep()) {
 		return;
 	}
 	Real factor = 1.0f;

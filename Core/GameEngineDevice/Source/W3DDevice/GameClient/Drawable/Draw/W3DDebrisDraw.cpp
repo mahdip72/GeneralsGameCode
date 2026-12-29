@@ -31,6 +31,7 @@
 
 #include "Common/FileSystem.h"	// this is only here to pull in LOAD_TEST_ASSETS
 #include "Common/GlobalData.h"
+#include "Lib/DebrisCadence.h"
 #include "Common/ThingTemplate.h"
 #include "Common/Xfer.h"
 #include "GameClient/Drawable.h"
@@ -58,6 +59,7 @@ W3DDebrisDraw::W3DDebrisDraw(Thing *thing, const ModuleData* moduleData) : DrawM
 	m_fxFinal = nullptr;
 	m_state = INITIAL;
 	m_frames = 0;
+	m_posed = false;
 	m_shadow = nullptr;
 	m_finalStop = false;
 }
@@ -150,6 +152,10 @@ void W3DDebrisDraw::setModelName(AsciiString name, Color color, ShadowType t)
 //-------------------------------------------------------------------------------------------------
 void W3DDebrisDraw::setAnimNames(AsciiString initial, AsciiString flying, AsciiString finalAnim, const FXList* finalFX)
 {
+	// Loading can reuse a model that still has our manual pose bound.
+	if (m_posed && m_renderObject && m_renderObject->Peek_Animation() == m_anims[m_state])
+		m_renderObject->Set_Animation();
+
 	int i;
 	for (i = 0; i < STATECOUNT; ++i)
 	{
@@ -171,6 +177,7 @@ void W3DDebrisDraw::setAnimNames(AsciiString initial, AsciiString flying, AsciiS
 	m_anims[FINAL] = finalAnim.isEmpty() ? nullptr : W3DDisplay::m_assetManager->Get_HAnim(finalAnim.str());
 	m_state = 0;
 	m_frames = 0;
+	m_posed = false;
 	m_fxFinal = finalFX;
 
 	m_animInitial = initial;
@@ -232,24 +239,20 @@ void W3DDebrisDraw::doDrawModule(const Matrix3D* transformMtx)
 			RenderObjClass::ANIM_MODE_ONCE
 		};
 
-		Int oldState = m_state;
-		Object* obj = getDrawable()->getObject();
-		const Int MIN_FINAL_FRAMES = 3;
-		if (m_state != FINAL && obj != nullptr && !obj->isAboveTerrain() && m_frames > MIN_FINAL_FRAMES)
-		{
-			m_state = FINAL;
-		}
-		else if (m_state < FINAL && (isAnimationComplete(m_renderObject)))
-		{
-			++m_state;
-		}
+		if (rts::debris_cadence::HoldPose(m_renderObject, m_anims[m_state], m_posed))
+			return;
+
+		const Int oldState = m_state;
+		m_state = rts::debris_cadence::NextState(m_state, FINAL, m_frames,
+			getDrawable()->getObject(), m_renderObject, isAnimationComplete);
 		HAnimClass* hanim = m_anims[m_state];
-		if (hanim != nullptr && (hanim != m_renderObject->Peek_Animation() || oldState != m_state))
+		if (rts::debris_cadence::StartPlayback(m_renderObject, hanim, m_posed, oldState != m_state))
 		{
 			RenderObjClass::AnimMode m = TheAnimModes[m_state];
 			if (m_state == FINAL)
 			{
-				FXList::doFXPos(m_fxFinal, getDrawable()->getPosition(), getDrawable()->getTransformMatrix(), 0, nullptr, 0.0f);
+				if (rts::debris_cadence::PlayFinalFX(oldState != FINAL))
+					FXList::doFXPos(m_fxFinal, getDrawable()->getPosition(), getDrawable()->getTransformMatrix(), 0, nullptr, 0.0f);
 				if (m_finalStop)
 					m = RenderObjClass::ANIM_MODE_MANUAL;
 			}

@@ -123,6 +123,100 @@ void TestCounterRngGoldenVector()
 	assert(rts::EqualAICounterRngKey(key, ledger.key));
 }
 
+void TestLiveOffensiveTargetHints()
+{
+	struct Target {
+		unsigned id, owner, flags;
+		Target *next, *prev;
+		unsigned getID() const { return id; }
+		Target *getNextObject() const { return next; }
+		bool isInList(Target **head) const {
+			return prev || next || *head == this;
+		}
+	};
+	struct World {
+		Target *byID[513];
+		Target *findObjectByID(unsigned id) { return id <= 512 ? byID[id] : nullptr; }
+	} world = {};
+	Target targets[512] = {};
+	for (unsigned i = 0; i < 512; ++i) {
+		targets[i].id = i + 1;
+		if (i) {
+			targets[i - 1].next = &targets[i];
+			targets[i].prev = &targets[i - 1];
+		}
+		world.byID[i + 1] = &targets[i];
+	}
+
+	Target *first = targets;
+	unsigned hint = 0, visits = 0;
+	auto check = [&](unsigned owner) {
+		bool expected = false;
+		for (Target *p = first; p; p = p->next) {
+			// Construction and reconstruction (bits 4 and 5) are eligible.
+			if (p->owner == owner && (p->flags & 0x3cfu) == 0) {
+				expected = true;
+				break;
+			}
+		}
+		visits = 0;
+		const bool actual = HasSkirmishTargetWithHint(&world, first, hint, 0u,
+			[&](Target *p) {
+				++visits;
+				const unsigned f = p->flags;
+				const bool owned = p->owner == owner;
+				return owned && IsSkirmishAIOffensiveTargetObjectEligible(true,
+					owned, f & 1, f & 2, f & 4, f & 8, f & 16,
+					f & 32, f & 64, f & 128, f & 256, f & 512, 0);
+			});
+		assert(actual == expected);
+		assert(actual || hint == 0);
+	};
+
+	Target &last = targets[511];
+	last.owner = 1;
+	check(1); assert(visits == 512 && hint == 512);
+	check(1); assert(visits == 1);
+	last.owner = 2;
+	check(1); assert(!hint);
+	check(2); assert(hint == 512);
+	// Lookup can still succeed while the target is detached or a new
+	// entity with that ID is being built but has not yet been registered.
+	targets[510].next = nullptr;
+	last.prev = nullptr;
+	check(2); assert(!hint);
+	targets[510].next = &last;
+	last.prev = &targets[510];
+	check(2); assert(hint == 512);
+	Target replacement = {512, 2, 0, nullptr, nullptr};
+	world.byID[512] = &replacement;
+	last.flags = 1;
+	check(2); assert(!hint);
+	targets[510].next = &replacement;
+	last.prev = nullptr;
+	replacement.prev = &targets[510];
+	check(2); assert(hint == 512);
+	world.byID[512] = nullptr;
+	check(2); assert(visits == 512);
+	world.byID[512] = &targets[0];
+	check(2); assert(visits == 512);
+	world.byID[512] = &replacement;
+	for (unsigned flags = 0; flags < 1024; ++flags) {
+		hint = 512;
+		replacement.flags = flags;
+		check(2);
+	}
+	targets[12].owner = 2;
+	check(2); assert(hint == 13);
+	first = nullptr;
+	check(2); assert(!hint && !visits);
+	first = &last;
+	last.flags = 0;
+	world.byID[512] = first;
+	check(2); assert(hint == 512);
+	check(2); assert(visits == 1);
+}
+
 void TestEnemyScoringAndHysteresis()
 {
 	rts::AIEnemyPlanningSnapshot snapshot;
@@ -1873,6 +1967,7 @@ int main(int argc, char **argv)
 	}
 	rts_test::PrintTestCapacityLane(localCapacity);
 	TestCounterRngGoldenVector();
+	TestLiveOffensiveTargetHints();
 	TestEnemyScoringAndHysteresis();
 	TestProductionScoringTieAndRetry();
 	TestReleasedProductionModeParity();

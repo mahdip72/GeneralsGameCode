@@ -30,6 +30,22 @@
 
 #include "WW3D2/light.h"
 #include "Lib/BaseType.h"
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && \
+	(defined(_CPPRTTI) || defined(__cpp_rtti))
+#define RTS_ZH_SCENE_REUSE
+#include "Lib/NativePerformance.h"
+#include "Lib/SceneDynamicLights.h"
+
+struct W3DSceneLightTracking
+{
+	static bool tracking()
+	{
+		if (!rts::performance::UseNativeDefaults()) return false;
+		static const bool requested = rts::performance::IsOne(rts::performance::Option("RTS_SCENE_REUSE"));
+		return requested;
+	}
+};
+#endif
 class HeightMapRenderObjClass;
 
 /*************************************************************************
@@ -39,6 +55,11 @@ class W3DDynamicLight : public LightClass
 {
 friend class BaseHeightMapRenderObjClass;
 friend class HeightMapRenderObjClass;
+#if defined(RTS_ZH_SCENE_REUSE)
+public:
+	using EnabledState = rts::SceneLightSwitch<Bool, W3DSceneLightTracking>;
+	static_assert(sizeof(EnabledState) == sizeof(Bool));
+#endif
 protected:
 	/// Values used by HeightMapRenderObjClass to update the height map.
 	Bool		m_priorEnable;
@@ -48,7 +69,11 @@ protected:
 	Int			m_prevMinX, m_prevMinY, m_prevMaxX, m_prevMaxY;
 	Int			m_minX, m_minY, m_maxX, m_maxY;
 
+#if defined(RTS_ZH_SCENE_REUSE)
+	EnabledState m_enabled;
+#else
 	Bool		m_enabled;
+#endif
 
 	Bool		m_decayRange;
 	Bool		m_decayColor;

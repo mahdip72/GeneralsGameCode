@@ -53,6 +53,9 @@ public:
 		, m_handleToInteractOn(AHSV_Error)
 		, m_requiresCheckForSample(false)
 		, m_paused(false)
+#if defined(_WIN64)
+		, m_cadenceDelayHold(false)
+#endif
 	{}
 
 	RequestType m_request;
@@ -60,4 +63,8 @@ public:
 	AudioHandle m_handleToInteractOn;
 	Bool m_requiresCheckForSample;
 	Bool m_paused;
+#if defined(_WIN64)
+	// XAudio2: a delay consumed on a logic step cannot start on a repeat display.
+	Bool m_cadenceDelayHold;
+#endif
 };

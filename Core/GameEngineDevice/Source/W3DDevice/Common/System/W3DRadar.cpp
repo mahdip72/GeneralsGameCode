@@ -30,6 +30,7 @@
 
 // INCLUDES ///////////////////////////////////////////////////////////////////////////////////////
 #include "Common/AudioEventRTS.h"
+#include "Lib/NativePerformance.h"
 #include "Common/Debug.h"
 #include "Common/GlobalData.h"
 #include "Common/GameThreadOwnership.h"
@@ -51,6 +52,7 @@
 #include "GameClient/TerrainVisual.h"
 #include "GameClient/Water.h"
 #include "W3DDevice/Common/RadarOverlayPrepare.h"
+#include "Lib/RadarShroudUpdate.h"
 #include "W3DDevice/Common/W3DRadar.h"
 #include "W3DDevice/Common/RadarTerrainPrepare.h"
 #include "W3DDevice/GameClient/HeightMap.h"
@@ -62,6 +64,11 @@
 
 #include <limits.h>
 #include <string.h>
+#if defined(_WIN64)
+#include <cstdio>
+#include <cstdlib>
+#include <windows.h>
+#endif
 
 
 
@@ -71,6 +78,107 @@ enum
 	OVERLAY_REFRESH_RATE = 6,  ///< over updates once this many frames
 	MIN_PARALLEL_OBJECT_COMMANDS = 512
 };
+
+#if defined(_WIN64)
+namespace
+{
+bool useRadarSurface()
+{
+	static const bool enabled = [] {
+		const char *flag = rts::performance::Option("RTS_RADAR_SURFACE");
+		return flag && flag[0] == '1' && !flag[1];
+	}();
+	return enabled;
+}
+
+bool useRadarOwnerRows()
+{
+#if RTS_ZEROHOUR && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	static const bool enabled = rts::performance::UseNativeDefaults() &&
+		rts::performance::IsOne(std::getenv("RTS_RADAR_ROWS"));
+	return enabled;
+#else
+	return false;
+#endif
+}
+
+// Producer-only intervals can be joined to the existing pipeline QPC events.
+// Defer all file I/O until radar teardown. Record the original path too.
+struct RadarSample
+{
+	long long begin, writeBegin, writeEnd, end;
+	unsigned logic, client, commands, duringDraw;
+	const char *path;
+	const char *rowDispatch;
+	unsigned commandCapacity;
+};
+
+// Map loading alone can issue tens of thousands of individual cell unlocks.
+// Keep the capture bounded and make any truncation visible in the export.
+RadarSample radarSamples[65536];
+unsigned radarSampleCount;
+unsigned radarSamplesDropped;
+
+long long radarQpc()
+{
+	LARGE_INTEGER ticks;
+	return QueryPerformanceCounter(&ticks) ? ticks.QuadPart : 0;
+}
+
+struct RadarTiming
+{
+	RadarSample *sample = nullptr;
+	explicit RadarTiming(Bool duringDraw, bool directCell = false)
+	{
+		static const bool enabled = [] {
+			const char *dir = std::getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+			return dir && *dir;
+		}();
+		if (!enabled || (directCell && !rts::performance::UseNativeDefaults()))
+			return;
+		if (radarSampleCount >= sizeof(radarSamples) / sizeof(radarSamples[0]))
+		{
+			++radarSamplesDropped;
+			return;
+		}
+		sample = &radarSamples[radarSampleCount++];
+		*sample = {radarQpc(), 0, 0, 0, 0, 0, 0, duringDraw ? 1u : 0u, "legacy", "none", 0};
+		if (TheGameLogic) sample->logic = TheGameLogic->getFrame();
+		if (TheGameClient) sample->client = TheGameClient->getFrame();
+	}
+	~RadarTiming() { if (sample) sample->end = radarQpc(); }
+};
+
+void writeRadarSamples()
+{
+	if (!radarSampleCount) return;
+	const char *dir = std::getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+	if (!dir || !*dir) return;
+	char path[1024];
+	const int length = std::snprintf(path, sizeof(path), "%s\\producer-radar-%lu-%lld.csv",
+		dir, GetCurrentProcessId(), radarSamples[0].begin);
+	if (length > 0 && static_cast<size_t>(length) < sizeof(path))
+	{
+		if (FILE *file = std::fopen(path, "wx"))
+		{
+			std::fprintf(file, "logic,client,path,commands,begin_qpc,write_begin_qpc,write_end_qpc,end_qpc,during_draw,row_dispatch,command_capacity\n");
+			for (unsigned i = 0; i < radarSampleCount; ++i)
+			{
+				const RadarSample &s = radarSamples[i];
+				std::fprintf(file, "%u,%u,%s,%u,%lld,%lld,%lld,%lld,%u,%s,%u\n",
+					s.logic, s.client, s.path, s.commands, s.begin, s.writeBegin, s.writeEnd, s.end,
+					s.duringDraw, s.rowDispatch, s.commandCapacity);
+			}
+			if (radarSamplesDropped)
+				std::fprintf(file, "0,0,overflow,%u,0,0,0,0,0,none,0\n", radarSamplesDropped);
+			std::fclose(file);
+		}
+	}
+	radarSampleCount = 0;
+	radarSamplesDropped = 0;
+}
+}
+#endif
 
 //-------------------------------------------------------------------------------------------------
 /** Is the point legal, that is, inside the resolution of the radar cells */
@@ -148,6 +256,9 @@ void W3DRadar::initializeTextureFormats()
 //-------------------------------------------------------------------------------------------------
 void W3DRadar::deleteResources()
 {
+#if defined(_WIN64)
+	rts::RadarShroudUpdate::flush(this);
+#endif
 	/* A batched shroud owns no lock across its worker/command phase.  Finish
 	 * any caller-owned batch before releasing the texture it targets. */
 	if( m_shroudBatchActive || m_shroudSurface != nullptr )
@@ -1008,13 +1119,99 @@ static Bool replayRadarShroudOverlayCommands( TextureClass *texture,
 
 //-------------------------------------------------------------------------------------------------
 //-------------------------------------------------------------------------------------------------
-void W3DRadar::updateObjectTexture(TextureClass *texture)
+#if defined(_WIN64)
+Bool W3DRadar::prepareObjectOverlay(SurfaceClass *surface, RadarObjectOverlayBatch &batch,
+	const char **rowDispatch)
+{
+	SurfaceClass::SurfaceDescription desc;
+	surface->Get_Description(desc);
+	unsigned format, objects, locals;
+	const unsigned char *pixels = nullptr;
+	size_t pitch, bytes;
+	if (desc.Width != RADAR_CELL_WIDTH || desc.Height != RADAR_CELL_HEIGHT ||
+		!mapRadarOverlayFormat(desc.Format, &format) ||
+		Get_Bytes_Per_Pixel(desc.Format) != RadarOverlayBytesPerPixel(format) ||
+		!m_overlayTexture->Get_Native_Subresource_Data(0, 0, &pixels, &pitch, &bytes) ||
+		pitch != desc.Width * RadarOverlayBytesPerPixel(format) || bytes != pitch * desc.Height ||
+		!countRadarObjectOverlayList(m_objectList, &objects) ||
+		!countRadarObjectOverlayList(m_localObjectList, &locals) ||
+		locals > UINT_MAX - objects ||
+		!batch.initialize(desc.Width, desc.Height, format, objects + locals))
+		return FALSE;
+
+	// The zeroed tight image replaces Clear. Always resolve visibility,
+	// color, stealth and the observed player in the original list order.
+	const bool parallel = objects + locals >= MIN_PARALLEL_OBJECT_COMMANDS;
+	if ((parallel || m_objectList) && !captureObjectOverlayList(m_objectList,
+			rts::getObservedOrLocalPlayer(), batch, desc.Format))
+		return FALSE;
+	if ((parallel || m_localObjectList) && !captureObjectOverlayList(m_localObjectList,
+			rts::getObservedOrLocalPlayer(), batch, desc.Format))
+		return FALSE;
+	return PackPreparedRadarObjectRows(batch, parallel, useRadarOwnerRows(), rowDispatch);
+}
+#endif
+
+void W3DRadar::updateObjectTexture(TextureClass *texture, Bool duringDraw)
 {
 	ASSERT_GAME_THREAD("W3DRadar::updateObjectTexture radar preparation");
 
-	// reset the overlay texture
+#if defined(_WIN64)
+	RadarTiming timing(duringDraw);
+#else
+	(void)duringDraw;
+#endif
 	SurfaceClass *surface = texture->Get_Surface_Level();
+#if defined(_WIN64)
+	if (!surface)
+	{
+		if (timing.sample) timing.sample->path = "unavailable";
+		return;
+	}
+	// Explicit observer refreshes outside draw retain their original upload
+	// and completion boundaries. Keep the producer draw boundary even when
+	// an identical overlay needs no texture write or owner-thread drain.
+	if (duringDraw && useRadarSurface() && texture == m_overlayTexture &&
+		m_textureWidth == RADAR_CELL_WIDTH && m_textureHeight == RADAR_CELL_HEIGHT)
+	{
+		if (rts::render::FlushGameSortedTriangles() != rts::render::RENDER_RESULT_OK)
+		{
+			if (timing.sample) timing.sample->path = "barrier_failed";
+			REF_PTR_RELEASE(surface);
+			return;
+		}
+		if (timing.sample) timing.sample->path = "fallback";
+		RadarObjectOverlayBatch image;
+		if (prepareObjectOverlay(surface, image, timing.sample ? &timing.sample->rowDispatch : nullptr))
+		{
+			if (timing.sample)
+			{
+				timing.sample->commands = image.commandCount();
+				timing.sample->commandCapacity = image.commandCapacity();
+				timing.sample->writeBegin = radarQpc();
+			}
+			const RadarOverlayPublication result = PublishRadarOverlayImage(*texture, *surface, image);
+			if (result != RADAR_OVERLAY_FALLBACK)
+			{
+				if (timing.sample)
+				{
+					timing.sample->writeEnd = radarQpc();
+					timing.sample->path = result == RADAR_OVERLAY_PUBLISHED ? "publish" :
+						result == RADAR_OVERLAY_UNCHANGED ? "equal" : "failed";
+				}
+				REF_PTR_RELEASE(surface);
+				if (result == RADAR_OVERLAY_PUBLISHED) notifyRadarTextureChanged(texture);
+				return;
+			}
+		}
+	}
+	if (timing.sample) timing.sample->writeBegin = radarQpc();
+#endif
+	// Legacy path. Record the clear separately from subsequent list uploads.
 	surface->Clear();
+#if defined(_WIN64)
+	if (timing.sample) timing.sample->writeEnd = radarQpc();
+#endif
 	REF_PTR_RELEASE(surface);
 	notifyRadarTextureChanged( texture );
 
@@ -1400,6 +1597,9 @@ W3DRadar::W3DRadar()
 //-------------------------------------------------------------------------------------------------
 W3DRadar::~W3DRadar()
 {
+#if defined(_WIN64)
+	writeRadarSamples();
+#endif
 
 	// delete resources used for the W3D radar
 	deleteResources();
@@ -1509,6 +1709,9 @@ void W3DRadar::init()
 //-------------------------------------------------------------------------------------------------
 void W3DRadar::reset()
 {
+#if defined(_WIN64)
+	rts::RadarShroudUpdate::flush(this);
+#endif
 	if( m_shroudBatchActive || m_shroudSurface != nullptr )
 		endSetShroudLevel();
 	/* Reset clears the target texture below, so no deferred image may survive. */
@@ -2139,6 +2342,9 @@ void W3DRadar::buildTerrainTexture( TerrainLogic *terrain )
 //-------------------------------------------------------------------------------------------------
 void W3DRadar::clearShroud()
 {
+#if defined(_WIN64)
+	rts::RadarShroudUpdate::flush(this);
+#endif
 #if ENABLE_CONFIGURABLE_SHROUD
 	if (!TheGlobalData->m_shroudOn)
 		return;
@@ -2152,12 +2358,18 @@ void W3DRadar::clearShroud()
 		m_shroudBatchFolded = FALSE;
 	}
 
-	SurfaceClass *surface = m_shroudTexture->Get_Surface_Level();
+	SurfaceClass *surface = m_shroudTexture ? m_shroudTexture->Get_Surface_Level() : nullptr;
+	if( !surface )
+		return;
 
-	// fill to clear, shroud will make black.  Don't want to make something black that logic can't clear
-
+	// A pending native refresh can leave the texture temporarily unreadable.
 	int pitch;
 	void *pBits = surface->Lock(&pitch);
+	if( !pBits )
+	{
+		REF_PTR_RELEASE(surface);
+		return;
+	}
 	const unsigned int bytesPerPixel = surface->Get_Bytes_Per_Pixel();
 	const Color color = GameMakeColor( 0, 0, 0, 0 );
 
@@ -2296,7 +2508,30 @@ void W3DRadar::setShroudLevel(Int shroudX, Int shroudY, CellShroudStatus setting
 
 	if (m_shroudSurface == nullptr)
 	{
-		// This is expensive.
+#if defined(_WIN64)
+		rts::RadarShroudUpdate *walk = rts::RadarShroudUpdate::active(this);
+		if (walk && (m_shroudBatchActive || m_shroudBatchPendingCommit ||
+			!m_shroudTexture || (walk->holding() && !walk->owns(m_shroudTexture)) ||
+			radarMinX < 0 || radarMinY < 0 ||
+			radarMaxX >= RADAR_CELL_WIDTH || radarMaxY >= RADAR_CELL_HEIGHT ||
+			radarMaxX < radarMinX || radarMaxY < radarMinY))
+		{
+			rts::RadarShroudUpdate::flush(this);
+			walk = nullptr;
+		}
+		if (walk && walk->owns(m_shroudTexture))
+		{
+			const unsigned color = ARGB_Color_To_WW3D_Color(
+				static_cast<WW3DFormat>(walk->pixelFormat()), GameMakeColor(0, 0, 0, alpha));
+			walk->write(radarMinX, radarMinY, radarMaxX, radarMaxY, color);
+			return;
+		}
+		if (walk && !m_shroudTexture->Has_Stable_Native_CPU_Content())
+		{
+			rts::RadarShroudUpdate::flush(this);
+			walk = nullptr;
+		}
+#endif
 		if( m_shroudTexture == nullptr )
 			return;
 		SurfaceClass* surface = m_shroudTexture->Get_Surface_Level();
@@ -2316,6 +2551,34 @@ void W3DRadar::setShroudLevel(Int shroudX, Int shroudY, CellShroudStatus setting
 		const Color argbColor = GameMakeColor( 0, 0, 0, alpha );
 		const unsigned int pixelColor = ARGB_Color_To_WW3D_Color(surfaceDesc.Format, argbColor);
 
+#if defined(_WIN64)
+		if (walk && surfaceDesc.Width == RADAR_CELL_WIDTH &&
+			surfaceDesc.Height == RADAR_CELL_HEIGHT &&
+			(surfaceDesc.Format == WW3D_FORMAT_A8R8G8B8 || surfaceDesc.Format == WW3D_FORMAT_A4R4G4B4) &&
+			pitch >= int(RADAR_CELL_WIDTH * bytesPerPixel) &&
+			walk->adopt(surface, m_shroudTexture, pBits, pitch, surfaceDesc.Format, bytesPerPixel,
+				[](SurfaceClass *held, TextureClass *target, unsigned commands,
+					rts::RadarShroudUpdate::Origin origin) {
+					RadarTiming timing(FALSE);
+					if (timing.sample)
+					{
+						using Origin = rts::RadarShroudUpdate::Origin;
+						timing.sample->path = origin == Origin::Map ? "map" :
+							origin == Origin::Reveal ? "reveal" : "expired";
+						timing.sample->commands = commands;
+						timing.sample->writeBegin = radarQpc();
+					}
+					// Use the same native unlock and CPU refresh handling as a single cell.
+					held->Unlock();
+					if (timing.sample) timing.sample->writeEnd = radarQpc();
+					notifyRadarTextureChanged(target);
+					REF_PTR_RELEASE(held);
+				}))
+		{
+			walk->write(radarMinX, radarMinY, radarMaxX, radarMaxY, pixelColor);
+			return; // The walk now owns this locked surface reference.
+		}
+#endif
 		for( Int y = radarMinY; y <= radarMaxY; ++y )
 		{
 			for( Int x = radarMinX; x <= radarMaxX; ++x )
@@ -2324,7 +2587,21 @@ void W3DRadar::setShroudLevel(Int shroudX, Int shroudY, CellShroudStatus setting
 			}
 		}
 
+#if defined(_WIN64)
+		// Match the walk's timing boundary. Count unlock attempts, including
+		// fallbacks, separately from successful backend refresh commands.
+		RadarTiming timing(FALSE, true);
+		if (timing.sample)
+		{
+			timing.sample->path = "cell";
+			timing.sample->commands = 1;
+			timing.sample->writeBegin = radarQpc();
+		}
+#endif
 		surface->Unlock();
+#if defined(_WIN64)
+		if (timing.sample) timing.sample->writeEnd = radarQpc();
+#endif
 		REF_PTR_RELEASE(surface);
 		notifyRadarTextureChanged( m_shroudTexture );
 	}
@@ -2349,6 +2626,9 @@ void W3DRadar::setShroudLevel(Int shroudX, Int shroudY, CellShroudStatus setting
 
 void W3DRadar::beginSetShroudLevel()
 {
+#if defined(_WIN64)
+	rts::RadarShroudUpdate::flush(this);
+#endif
 	ASSERT_GAME_THREAD("W3DRadar::beginSetShroudLevel radar preparation");
 	DEBUG_ASSERTCRASH( m_shroudSurface == nullptr && !m_shroudBatchActive,
 		("W3DRadar::beginSetShroudLevel: a shroud batch is already active") );
@@ -2517,6 +2797,9 @@ void W3DRadar::endSetShroudLevel()
 //-------------------------------------------------------------------------------------------------
 void W3DRadar::draw( Int pixelX, Int pixelY, Int width, Int height )
 {
+#if defined(_WIN64)
+	rts::RadarShroudUpdate::flush(this);
+#endif
 	// if the local player does not have a radar then we can't draw anything
 	if( !rts::localPlayerHasRadar() )
 		return;
@@ -2562,7 +2845,7 @@ void W3DRadar::draw( Int pixelX, Int pixelY, Int width, Int height )
 	// refresh the overlay texture once every so many frames
 	if( TheGameClient->getFrame() % OVERLAY_REFRESH_RATE == 0 )
 	{
-		updateObjectTexture(m_overlayTexture);
+		updateObjectTexture(m_overlayTexture, TRUE);
 	}
 
 	// draw the overlay image

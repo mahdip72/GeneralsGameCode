@@ -1,4 +1,5 @@
 #include "Lib/ModelAssetBytes.h"
+#include "Lib/SkirmishStructureModels.h"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -14,6 +15,66 @@ std::atomic<unsigned> wrongReadOwner(0), wrongDestructionOwner(0), sourcesDestro
 void check(bool condition, const char *message)
 {
 	if (!condition) { ++failures; std::printf("FAIL: %s\n", message); }
+}
+
+void testSkirmishStructureSources()
+{
+	using Candidate = rts::SkirmishStructureCandidate;
+	using Source = Candidate::Source;
+	Candidate product;
+	product.structure = true;
+	product.buildable = true;
+	check(!product.eligible(Source::BuilderCommand), "unrelated construction products stay cold");
+	product.power = true;
+	check(product.eligible(Source::BuildList) && !product.eligible(Source::BuilderCommand),
+		"power plants still require a plan");
+	product.cashGenerator = true;
+	check(!product.eligible(Source::BuildList) && !product.eligible(Source::BuilderCommand),
+		"power and income flags alone do not identify a supply center");
+	product.supplyDock = true;
+	check(!product.eligible(Source::BuildList) && product.eligible(Source::BuilderCommand),
+		"a builder can offer a supply dock without a supply-center flag or plan");
+	product.supplyDock = false;
+	product.supplyCenter = true;
+	check(product.eligible(Source::BuilderCommand) && product.eligible(Source::BuildList),
+		"a flagged supply center qualifies from either source");
+	for (Source source : {Source::BuildList, Source::BuilderCommand})
+	{
+		Candidate rejected = product;
+		rejected.hasVariations = true;
+		check(!rejected.eligible(source), "never choose a build variation");
+		rejected = product;
+		rejected.buildable = false;
+		check(!rejected.eligible(source), "disabled structures stay cold");
+		rejected = product;
+		rejected.structure = false;
+		check(!rejected.eligible(source), "only structures qualify");
+	}
+}
+
+void testSkirmishStructureModels()
+{
+	rts::SkirmishStructureModels models;
+	check(!models.add(nullptr, true, true) && !models.add("", true, true) &&
+		!models.add("None", true, false), "empty model conditions never request files");
+	check(!models.add("mesh.part", true, true) && !models.add("../custom", true, true) &&
+		!models.add("dir\\model", true, true) && !models.add("D:model", true, true),
+		"custom and qualified names stay on demand");
+	check(!models.add("other", false, false) && models.add("default", true, false) &&
+		models.add("snow", false, true) && models.add("both", true, true),
+		"normal and active weather are eligible");
+	check(!models.add("DEFAULT", false, true) && !models.add("Snow", true, false) &&
+		models.size() == 3 && !std::strcmp(models[0], "default") &&
+		!std::strcmp(models[1], "snow") && !std::strcmp(models[2], "both"),
+		"shared models retain first spelling and declaration order");
+	char stems[rts::SkirmishStructureModels::Capacity][32];
+	for (std::size_t i = models.size(); i < rts::SkirmishStructureModels::Capacity; ++i)
+	{
+		std::snprintf(stems[i], sizeof(stems[i]), "structure_%u", static_cast<unsigned>(i));
+		check(models.add(stems[i], true, false), "admit each remaining unique model");
+	}
+	check(!models.add("overflow", true, true) && models.size() == rts::SkirmishStructureModels::Capacity &&
+		!std::strcmp(models[0], "default"), "capacity keeps earlier requests intact");
 }
 
 void put32(std::vector<unsigned char> &bytes, size_t offset, unsigned value)
@@ -249,6 +310,8 @@ void testSharedTexturePressure()
 int main()
 {
 	owner = std::this_thread::get_id();
+	testSkirmishStructureSources();
+	testSkirmishStructureModels();
 	testCopiesAndEnvelopes(1, false);
 	testCopiesAndEnvelopes(4, false);
 	testCopiesAndEnvelopes(1, true);

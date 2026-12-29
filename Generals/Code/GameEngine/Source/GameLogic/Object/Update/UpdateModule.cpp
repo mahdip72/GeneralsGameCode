@@ -136,6 +136,11 @@ void UpdateModule::xfer( Xfer *xfer )
 #endif
 
 	// next call frame and phase
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+	// Loading writes the packed wake key directly, outside scheduler setters.
+	if (xfer->getXferMode() == XFER_LOAD && TheGameLogic)
+		TheGameLogic->friend_invalidateSleepyPriorities();
+#endif
 	xfer->xferUnsignedInt( &m_nextCallFrameAndPhase );
 
 	if (xfer->getXferMode() == XFER_LOAD)

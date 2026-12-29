@@ -1,9 +1,16 @@
 #include "Lib/HeightMapDynamicLightKernel.h"
+#include "Lib/NativePerformance.h"
 
 #include <limits.h>
 #include <math.h>
 #include <stddef.h>
 #include <string.h>
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(HEIGHTMAP_DYNAMIC_LIGHT_PARITY_BASELINE)
+#define RTS_TILE_VALIDATION
+#include <emmintrin.h>
+#include <stdlib.h>
+#endif
 
 namespace
 {
@@ -222,6 +229,55 @@ static bool validateLayoutAndLights(const HeightMapDynamicLightSnapshot &snapsho
 	return true;
 }
 
+#if defined(RTS_TILE_VALIDATION)
+static bool useTileValidation()
+{
+	static const bool enabled = []() {
+		const char *value = rts::performance::Option("RTS_TILE_INPUTS");
+		return value && value[0] == '1' && !value[1];
+	}();
+	return enabled;
+}
+
+// Prove only the common byte-identical geometry case. A differing bit (even
+// +/- zero), bad mask or unordered value goes through the scalar checks.
+// Layout and overlap validation always precede these bounded row loads.
+static bool validPackedRow(const unsigned char *input, const unsigned char *output, unsigned width)
+{
+	static_assert(sizeof(HeightMapDynamicLightVertex) == 32 &&
+		offsetof(HeightMapDynamicLightVertex, diffuse) == 12 &&
+		offsetof(HeightMapDynamicLightVertex, applyLighting) == 16 &&
+		offsetof(HeightMapDynamicLightVertex, normalX) == 20, "Packed terrain light layout");
+	const int magnitude = 0x7fffffff, maximum = 0x4cbebc20; // finiteReal
+	const __m128i xyz = _mm_set_epi32(0, magnitude, magnitude, magnitude);
+	const __m128i normal = _mm_set_epi32(magnitude, magnitude, magnitude, 255);
+	const __m128i limit = _mm_set1_epi32(maximum);
+	const __m128i normalLimit = _mm_set_epi32(maximum, maximum, maximum, 1);
+	const __m128i alphaAndPosition = _mm_set_epi32(-16777216, -1, -1, -1);
+	const __m128i maskAndNormal = _mm_set_epi32(-1, -1, -1, 255);
+	__m128i invalid = _mm_setzero_si128();
+	for (unsigned i = 0; i < width * HEIGHTMAP_DYNAMIC_LIGHT_VERTEX_COUNT; ++i)
+	{
+		__m128i a, b;
+		memcpy(&a, input, 16);
+		memcpy(&b, input + 16, 16);
+		input += 32;
+		invalid = _mm_or_si128(invalid, _mm_cmpgt_epi32(_mm_and_si128(a, xyz), limit));
+		invalid = _mm_or_si128(invalid, _mm_cmpgt_epi32(_mm_and_si128(b, normal), normalLimit));
+		if (output)
+		{
+			__m128i c, d;
+			memcpy(&c, output, 16);
+			memcpy(&d, output + 16, 16);
+			output += 32;
+			invalid = _mm_or_si128(invalid, _mm_and_si128(_mm_xor_si128(a, c), alphaAndPosition));
+			invalid = _mm_or_si128(invalid, _mm_and_si128(_mm_xor_si128(b, d), maskAndNormal));
+		}
+	}
+	return _mm_movemask_epi8(_mm_cmpeq_epi8(invalid, _mm_setzero_si128())) == 0xffff;
+}
+#endif
+
 // Workers must validate the entire requested stripe before the first write.
 static bool validateInput(const HeightMapDynamicLightSnapshot &snapshot,
 	const HeightMapDynamicLightVertex *output, unsigned yBegin,
@@ -231,10 +287,16 @@ static bool validateInput(const HeightMapDynamicLightSnapshot &snapshot,
 	unsigned column;
 	if (!validateLayoutAndLights(snapshot, output, yBegin, yEnd))
 		return false;
+#if defined(RTS_TILE_VALIDATION)
+	const bool packed = useTileValidation();
+#endif
 	for (row = yBegin; row < yEnd; ++row)
 	{
 		const unsigned char *inputRow = reinterpret_cast<const unsigned char *>(
 			snapshot.vertices) + row * snapshot.inputStrideBytes;
+#if defined(RTS_TILE_VALIDATION)
+		if (packed && validPackedRow(inputRow, 0, snapshot.width)) continue;
+#endif
 		for (column = 0; column < snapshot.width *
 			HEIGHTMAP_DYNAMIC_LIGHT_VERTEX_COUNT; ++column)
 		{
@@ -475,12 +537,18 @@ static bool validatePreparedHeightMapDynamicLightStructure(
 	// Check the input and its staged counterpart together in one pass.
 	if (!validateLayoutAndLights(snapshot, output, 0, snapshot.height))
 		return false;
+#if defined(RTS_TILE_VALIDATION)
+	const bool packed = useTileValidation();
+#endif
 	for (row = 0; row < snapshot.height; ++row)
 	{
 		const unsigned char *inputRow = reinterpret_cast<const unsigned char *>(
 			snapshot.vertices) + row * snapshot.inputStrideBytes;
 		const unsigned char *outputRow = reinterpret_cast<const unsigned char *>(
 			output) + row * snapshot.outputStrideBytes;
+#if defined(RTS_TILE_VALIDATION)
+		if (packed && validPackedRow(inputRow, outputRow, snapshot.width)) continue;
+#endif
 		for (column = 0; column < snapshot.width *
 			HEIGHTMAP_DYNAMIC_LIGHT_VERTEX_COUNT; ++column)
 		{

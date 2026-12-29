@@ -319,6 +319,7 @@ public:
 	}
 
 private:
+	friend class Scope;
 	friend class SampledScope;
 	// A frame requires a successful session on either stream. Once one starts,
 	// always consult the live TLS binding and owner, even after it ends.
@@ -562,22 +563,52 @@ private:
 class Scope
 {
 public:
-	explicit Scope(Phase phase) : m_capture(SelectedCapture()), m_phase(phase),
-		m_start(m_capture.isActive() ? Capture::clock() : 0) {}
-	Scope(Capture& capture, Phase phase) : m_capture(capture), m_phase(phase),
-		m_start(m_capture.isActive() ? Capture::clock() : 0) {}
+#if defined(_MSC_VER)
+	__forceinline
+#endif
+	explicit Scope(Phase phase) : m_start(0)
+	{
+		// The hot path of an ordinary game has no timing session. Do not
+		// construct a capture, select TLS or query the owner in that case.
+		if (Capture::sessionEverStarted().load(std::memory_order_acquire))
+			beginSelected(phase);
+	}
+	Scope(Capture& capture, Phase phase) : m_capture(&capture), m_phase(phase),
+		m_start(capture.isActive() ? Capture::clock() : 0) {}
 	~Scope() { finish(); }
 	void finish()
 	{
-		if (!m_start)
-			return;
-		const __int64 start = m_start;
-		m_start = 0;
-		if (m_capture.isActive())
-			m_capture.add(m_phase, Capture::clock() - start);
+		if (m_start)
+			finishActive();
 	}
 private:
-	Capture& m_capture;
+#if defined(_MSC_VER)
+	__declspec(noinline)
+#endif
+	void beginSelected(Phase phase)
+	{
+		Capture *capture = BoundCaptureSlot();
+		if (!capture)
+			capture = Capture::instanceSlot().load(std::memory_order_acquire);
+		if (capture && capture->isActive())
+		{
+			// Only a nonzero start allows the destructor to use these fields.
+			m_capture = capture;
+			m_phase = phase;
+			m_start = Capture::clock();
+		}
+	}
+#if defined(_MSC_VER)
+	__declspec(noinline)
+#endif
+	void finishActive()
+	{
+		const __int64 start = m_start;
+		m_start = 0;
+		if (m_capture->isActive())
+			m_capture->add(m_phase, Capture::clock() - start);
+	}
+	Capture *m_capture;
 	Phase m_phase;
 	__int64 m_start;
 	Scope(const Scope&);

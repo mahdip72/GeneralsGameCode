@@ -243,6 +243,10 @@ public:
 	bool start(const JobSystemConfig &config);
 	// Lazy startup is disabled after shutdown; only explicit start can restart.
 	bool ensureStarted();
+#if defined(_WIN64)
+	// Same lazy-start rules, with opt-in frame scheduling at interactive startup only.
+	bool ensureInteractiveZeroHourStarted();
+#endif
 	void shutdown();
 	// One execution thread per role and one role per thread. Registration never
 	// starts compute workers; optional affinity failure is reported in metrics.
@@ -299,6 +303,13 @@ public:
 	// execute queued work; callers must cancel and use normal wait after timeout.
 	bool waitWithoutOwnerHelp(const JobGroup &group,
 		unsigned timeoutMilliseconds);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	// For one closed batch. Once all of its handles have succeeded, the last
+	// worker may still be retiring the group. Wait passively for that bookkeeping
+	// only. A false result still requires cancellation and a full drain.
+	bool waitForBatchWithoutOwnerHelp(const JobGroup &group, unsigned timeoutMilliseconds,
+		const JobHandle *handles, unsigned count, unsigned retirementMilliseconds);
+#endif
 	bool cancel(const JobGroup &group);
 	unsigned pumpOwnerCompletions(unsigned maximumCount);
 	unsigned pendingOwnerCompletionCount() const;
@@ -308,9 +319,12 @@ private:
 	~JobSystem();
 	JobSystem(const JobSystem &);
 	JobSystem &operator=(const JobSystem &);
-	bool startInternal(const JobSystemConfig &config, bool allowRestart);
 #if defined(_WIN64)
+	bool startInternal(const JobSystemConfig &config, bool allowRestart,
+		bool interactiveZeroHour = false);
 	bool registerCurrentThreadInternal(JobOwnerRole role, bool frameOwner);
+#else
+	bool startInternal(const JobSystemConfig &config, bool allowRestart);
 #endif
 
 	struct State;

@@ -49,6 +49,16 @@
 class ChunkLoadClass;
 class ChunkSaveClass;
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && \
+	(defined(_CPPRTTI) || defined(__cpp_rtti)) && !defined(RTS_DEBUG) && !defined(WWDEBUG)
+#define RTS_HAS_TREAD_MATERIAL 1
+class VertexMaterialClass;
+namespace rts { namespace render {
+// Always consumes the publication. The return value reports recipe use only.
+bool SetGameTreadMaterial(const VertexMaterialClass *material, LegacyVertexMaterialState &base);
+} }
+#endif
+
 /**
 ** VertexMaterialClass
 ** This is simply the typical W3D thin-wrapper around the surrender vertex material.
@@ -176,6 +186,10 @@ public:
 	*/
 	void					Set_UV_Source(int stage,int array_index);
 	int					Get_UV_Source(int stage);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	// Read only during the immediate billboard state check on GAME.
+	const auto &Particle_UV_Sources() const { return UVSource; }
+#endif
 
 	/*
 	** Mapper control.
@@ -228,6 +242,10 @@ public:
 	void Make_Unique();
 
 private:
+#ifdef RTS_HAS_TREAD_MATERIAL
+	friend bool rts::render::SetGameTreadMaterial(const VertexMaterialClass *,
+		rts::render::LegacyVertexMaterialState &);
+#endif
 	// Keep material data in the renderer-neutral contract.  The compatibility
 	// wrapper owns conversion to the legacy backend descriptor at submission.
 	rts::render::LegacyMaterialState Material;

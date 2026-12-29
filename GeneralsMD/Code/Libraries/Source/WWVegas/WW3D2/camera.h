@@ -53,6 +53,9 @@
 #include "WWMath/vector2.h"
 #include "WWMath/matrix4.h"
 #include "WWMath/colmath.h"
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#include "WW3D2/NativeW3DMeshVisibility.h"
+#endif
 
 class RenderInfoClass;
 
@@ -212,6 +215,22 @@ public:
 	// functions for definitions on which points/planes are associated with
 	// each index.  Better yet, just use the Frustum object.
 	const FrustumClass &			Get_Frustum() const;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	// Only the no-op branch of Update_Frustum can be shared by a
+	// callback-free mesh walk. Reacquire after any ordinary submission.
+	const FrustumClass *Peek_Valid_Frustum() const { return FrustumValid ? &Frustum : nullptr; }
+
+	// Only after Get_Frustum() or a successful Peek_Valid_Frustum().
+	// Never refresh a dirty camera here:
+	// Update_Frustum may validate a hierarchy, invalidating mesh proofs.
+	// Consume immediately and reacquire for the next leaf.
+	const rts::render::mesh_bounds::MeshFrustum *Peek_Mesh_Frustum() const
+	{
+		if (!FrustumValid) return nullptr;
+		if (!MeshPlanesReady) Prepare_Mesh_Frustum();
+		return &MeshPlanes;
+	}
+#endif
 	const PlaneClass *			Get_Frustum_Planes() const;
 	const Vector3 *				Get_Frustum_Corners() const;
 	const FrustumClass &			Get_View_Space_Frustum() const;
@@ -253,6 +272,12 @@ protected:
 	mutable OBBoxClass			NearClipBBox;					// obbox which bounds the near clip plane
 	mutable Matrix4x4				ProjectionTransform;
 	mutable Matrix3D				CameraInvTransform;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+private:
+	void Prepare_Mesh_Frustum() const;
+	mutable rts::render::mesh_bounds::MeshFrustum MeshPlanes;
+	mutable bool MeshPlanesReady = false;
+#endif
 };
 
 

@@ -418,6 +418,9 @@ Object::Object( const ThingTemplate *tt, const ObjectStatusMaskType &objectStatu
 
 	//Modules have now been completely created!
 	m_modulesReady = true;
+#if defined(_WIN64) && !defined(INTENSE_DEBUG)
+	m_behaviorIndex.bind(m_behaviors);
+#endif
 
 	TheRadar->addObject( this );
 
@@ -606,6 +609,10 @@ Object::~Object()
 	m_ai = nullptr;
 	m_physics = nullptr;
 
+#if defined(_WIN64) && !defined(INTENSE_DEBUG)
+	// Destructors can query the partially dismantled behavior array.
+	m_behaviorIndex.unbind();
+#endif
 	// delete any modules present
 	for (BehaviorModule** b = m_behaviors; *b; ++b)
 	{
@@ -2269,6 +2276,18 @@ void Object::updateTriggerAreaFlags()
 //-------------------------------------------------------------------------------------------------
 void Object::onCollide( Object *other, const Coord3D *loc, const Coord3D *normal )
 {
+#if defined(_WIN64) && !defined(INTENSE_DEBUG)
+	if (CollideModuleInterface *const *list = m_behaviorIndex.collisions())
+	{
+		for (; *list; ++list)
+		{
+			if (getStatusBits().test(OBJECT_STATUS_NO_COLLISIONS))
+				break;
+			(*list)->onCollide(other, loc, normal);
+		}
+		return;
+	}
+#endif
 	for (BehaviorModule** m = m_behaviors; *m; ++m)
 	{
 		CollideModuleInterface* collide = (*m)->getCollide();
@@ -2731,6 +2750,10 @@ void Object::calcNaturalRallyPoint(Coord2D *pt)
 //-------------------------------------------------------------------------------------------------
 Module* Object::findModule(NameKeyType key) const
 {
+#if defined(_WIN64) && !defined(INTENSE_DEBUG)
+	if (m_behaviorIndex.bound())
+		return m_behaviorIndex.find(m_behaviors, key);
+#endif
 	Module* m = nullptr;
 
 	for (BehaviorModule** b = m_behaviors; *b; ++b)

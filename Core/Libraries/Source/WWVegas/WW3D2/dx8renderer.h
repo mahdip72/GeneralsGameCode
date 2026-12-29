@@ -7,6 +7,7 @@
 #include "WW3D2/shader.h"
 #include "WW3D2/meshmatdesc.h"
 #include "dx8list.h"
+#include "NativeMeshTaskPage.h"
 
 class IndexBufferClass;
 class VertexBufferClass;
@@ -20,6 +21,11 @@ class TextureClass;
 class VertexMaterialClass;
 class CameraClass;
 class Vertex_Split_Table;
+#ifdef RTS_HAS_MESH_TASK_PAGE
+namespace rts::render { class RigidWalk; }
+struct PendingSkinSubmission;
+struct DeferredSkinBatch;
+#endif
 
 class DX8TextureCategoryClass : public MultiListObjectClass
 {
@@ -30,6 +36,26 @@ class DX8TextureCategoryClass : public MultiListObjectClass
 	DX8PolygonRendererList PolygonRendererList;
 	DX8FVFCategoryContainer *container;
 	PolyRenderTaskClass *render_task_head;
+	unsigned int renderListEpoch = 0;
+	bool renderingList = false;
+	bool clearingList = false;
+	bool listCleared = false;
+#ifdef RTS_HAS_MESH_TASK_PAGE
+	rts::render::MeshTaskPage<DX8PolygonRendererClass, MeshClass> taskPage;
+	PolyRenderTaskClass *nextSkinTasks = nullptr;
+	unsigned long long skinRegistration = 1;
+	friend struct DeferredSkinBatch;
+	friend class rts::render::RigidWalk;
+	friend class DX8SkinFVFCategoryContainer;
+#endif
+#ifdef _WIN64
+	PolyRenderTaskClass *idleRigidTasks = nullptr;
+	unsigned int idleRigidCount = 0;
+	static unsigned int Rigid_Task_Limit();
+	unsigned int idleRigidLimit = Rigid_Task_Limit();
+	void Retire_Rigid_Task(PolyRenderTaskClass *task);
+	void Clear_Idle_Tasks();
+#endif
 	static bool m_gForceMultiply;
 
 public:
@@ -40,7 +66,13 @@ public:
 
 	void Add_Render_Task(DX8PolygonRendererClass *renderer, MeshClass *mesh);
 	void Render();
-	bool Anything_To_Render() { return render_task_head != nullptr; }
+	bool Anything_To_Render()
+	{
+#ifdef RTS_HAS_MESH_TASK_PAGE
+		if (taskPage.Any()) return true;
+#endif
+		return render_task_head != nullptr;
+	}
 	void Clear_Render_List();
 
 	TextureClass *Peek_Texture(int stage) { return textures[stage]; }
@@ -83,6 +115,11 @@ protected:
 	bool sorting;
 	bool AnythingToRender;
 	bool AnyDelayedPassesToRender;
+#ifdef RTS_HAS_MESH_TASK_PAGE
+	friend class DX8TextureCategoryClass;
+	friend class rts::render::RigidWalk;
+	PendingSkinSubmission *pendingSkins = nullptr;
+#endif
 
 	bool Generate_Texture_Categories(Vertex_Split_Table &split_table,
 		unsigned vertex_offset);
@@ -125,7 +162,7 @@ public:
 
 	unsigned Get_FVF() const { return FVF; }
 	void Add_Visible_Texture_Category(
-		DX8TextureCategoryClass *category, int pass)
+		DX8TextureCategoryClass *category, int pass, bool stream = false)
 	{
 		WWASSERT(pass >= 0 && pass < MAX_PASSES);
 		WWASSERT(category != nullptr);
@@ -133,7 +170,15 @@ public:
 		TextureCategoryList &visibleCategories = visible_texture_category_list[pass];
 		// Repeated tasks for the most recently queued category need no list insertion.
 		if (visibleCategories.Peek_Head() != category)
-			visibleCategories.Add(category);
+		{
+			// Interleaved polygon renderers often revisit a visible category
+			// behind the head. Internal_Add prepends a live membership node to
+			// the object. Only a current link to this exact list proves the
+			// insertion redundant. Removal or another link takes the usual path.
+			if (!stream || !category->Get_List_Node() ||
+				category->Get_List_Node()->List != &visibleCategories)
+				visibleCategories.Add(category);
+		}
 		AnythingToRender = true;
 	}
 
@@ -145,6 +190,7 @@ public:
 
 class DX8RigidFVFCategoryContainer : public DX8FVFCategoryContainer
 {
+	bool renderingCategories = false;
 public:
 	DX8RigidFVFCategoryContainer(unsigned FVF, bool sorting);
 	virtual ~DX8RigidFVFCategoryContainer() override;
@@ -183,6 +229,15 @@ public:
 private:
 	void Reset();
 	void clearVisibleSkinList();
+#ifdef RTS_HAS_MESH_TASK_PAGE
+	friend struct DeferredSkinBatch;
+	DeferredSkinBatch *deferredSkins = nullptr;
+	bool Registered_Skin(MeshModelClass *model, const void *polygon, const void *category) const;
+	static const unsigned short *Skin_Links(MeshModelClass *model);
+	void Release_Skins_Until(MeshClass *remaining);
+	void Finish_Skin_Submission();
+	void Cancel_Skin_Submission();
+#endif
 	unsigned int VisibleVertexCount;
 	MeshClass *VisibleSkinHead;
 	MeshClass *VisibleSkinTail;

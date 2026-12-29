@@ -41,6 +41,7 @@ class HeightMapTerrainBatch;
 class RadarTerrainPrepareService;
 struct HeightMapTerrainCellInput;
 struct HeightMapTerrainVertex;
+struct HeightMapDynamicLightBounds;
 
 
 // Adjust the triangles to make cliff sides most attractive.  jba.
@@ -100,6 +101,8 @@ protected:
 #if defined(_WIN64)
 	struct StaticTileInputs;
 	StaticTileInputs *m_staticTileInputs;
+	struct DynamicTileInputs;
+	DynamicTileInputs *m_dynamicTileInputs;
 #endif
 	HeightMapDynamicLightBatch m_dynamicLightBatch; ///< Reused owner-side dynamic-light staging storage.
 	Int m_originX; ///<  Origin point in the grid.  Slides around.
@@ -124,7 +127,10 @@ protected:
 	Int updateVBForLight(DX8VertexBufferClass *pVB, VERTEX_FORMAT *data, Int x0, Int y0, Int x1, Int y1, Int originX, Int originY, W3DDynamicLight *pLights[], Int numLights);
 	Int updateVBForLightOptimized(DX8VertexBufferClass	*pVB, VERTEX_FORMAT *data, Int x0, Int y0, Int x1, Int y1, Int originX, Int originY, W3DDynamicLight *pLights[], Int numLights);
 	Int updateVBForLightWithPreparation(DX8VertexBufferClass *pVB, VERTEX_FORMAT *data, Int x0, Int y0, Int x1, Int y1, Int originX, Int originY, W3DDynamicLight *pLights[], Int numLights, RadarTerrainPrepareService *service);
-	Bool captureDynamicLightBatch(HeightMapDynamicLightBatch &batch, VERTEX_FORMAT *data, Int x0, Int y0, Int x1, Int y1, Int originX, Int originY, W3DDynamicLight *pLights[], Int numLights);
+	struct DynamicSources;
+	static HeightMapDynamicLightBounds dynamicLightBounds(const W3DDynamicLight &light);
+	Bool captureDynamicLightSources(DynamicSources &sources, W3DDynamicLight *pLights[], Int numLights);
+	Bool captureDynamicLightBatch(HeightMapDynamicLightBatch &batch, VERTEX_FORMAT *data, Int x0, Int y0, Int x1, Int y1, Int originX, Int originY, const DynamicSources &sources);
 	///update vertex buffer vertices inside given rectangle
 	Int updateVB(DX8VertexBufferClass	*pVB, VERTEX_FORMAT *data, Int x0, Int y0, Int x1, Int y1, Int originX, Int originY, WorldHeightMap *pMap, RefRenderObjListIterator *pLightsIterator);
 	Int updateVBSerial(DX8VertexBufferClass	*pVB, VERTEX_FORMAT *data, Int x0, Int y0, Int x1, Int y1, Int originX, Int originY, WorldHeightMap *pMap, RefRenderObjListIterator *pLightsIterator);

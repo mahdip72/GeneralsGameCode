@@ -38,6 +38,7 @@
 #include "GameClient/Drawable.h"
 #include "GameClient/GameClient.h"
 #include "GameLogic/GameLogic.h"
+#include "Lib/SkirmishCadence.h"
 #include "W3DDevice/GameClient/W3DDisplay.h"
 #include "W3DDevice/GameClient/Module/W3DRopeDraw.h"
 #include "WW3D2/line3d.h"
@@ -86,8 +87,13 @@ void W3DRopeDraw::buildSegments()
 		Real axis = GameClientRandomValueReal(0, 2*PI);
 		info.wobbleAxisX = Cos(axis);
 		info.wobbleAxisY = Sin(axis);
+		// A very short segment can round back to its start at high altitude.
+		// Reset needs a nonzero construction length before placing the line.
+		Real endZ = pos.z + eachLen;
+		if (endZ == pos.z && rts::skirmish_cadence::VisualStepsActive())
+			endZ = pos.z + 1.0f;
 		info.line = NEW Line3DClass( Vector3(pos.x,pos.y,pos.z),
-																	 Vector3(pos.x,pos.y,pos.z+eachLen),
+																	 Vector3(pos.x,pos.y,endZ),
 																	 m_width * 0.5f,  // width
 																	 m_color.red,  // red
 																	 m_color.green,  // green
@@ -95,7 +101,7 @@ void W3DRopeDraw::buildSegments()
 																	 1.0f );  // transparency
 
 		info.softLine = NEW Line3DClass( Vector3(pos.x,pos.y,pos.z),
-																	 Vector3(pos.x,pos.y,pos.z+eachLen),
+																	 Vector3(pos.x,pos.y,endZ),
 																	 m_width,  // width
 																	 m_color.red,  // red
 																	 m_color.green,  // green
@@ -137,6 +143,28 @@ void W3DRopeDraw::tossSegments()
 
 //-------------------------------------------------------------------------------------------------
 //-------------------------------------------------------------------------------------------------
+template<class Segments>
+static void positionRopeSegments(Segments &segments, const Drawable *draw, Real length, Real zOffset,
+	Real phase, Real amplitude)
+{
+	if (segments.empty())
+		return;
+
+	Real deflection = Sin(phase) * amplitude;
+	const Coord3D* pos = draw->getPosition();
+	Vector3 start(pos->x, pos->y, pos->z + zOffset);
+	Real eachLen = length / segments.size();
+	for (auto it = segments.begin(); it != segments.end(); ++it)
+	{
+		Vector3 end(pos->x + deflection*it->wobbleAxisX, pos->y + deflection*it->wobbleAxisY, start.Z - eachLen);
+		if (it->line)
+			(it->line)->Reset(start, end);
+		if (it->softLine)
+			(it->softLine)->Reset(start, end);
+		start = end;
+	}
+}
+
 void W3DRopeDraw::initRopeParms(Real length, Real width, const RGBColor& color, Real wobbleLen, Real wobbleAmp, Real wobbleRate)
 {
 	m_maxLen = max(1.0f, length);
@@ -150,13 +178,19 @@ void W3DRopeDraw::initRopeParms(Real length, Real width, const RGBColor& color, 
 
 	tossSegments();
 	buildSegments();
+	// The first render may be a repeat. Replace the construction geometry now.
+	if (rts::skirmish_cadence::VisualStepsActive())
+		positionRopeSegments(m_segments, getDrawable(), m_curLen, m_curZOffset, m_curWobblePhase, m_wobbleAmp);
 }
 
 //-------------------------------------------------------------------------------------------------
 //-------------------------------------------------------------------------------------------------
 void W3DRopeDraw::setRopeCurLen(Real length)
 {
+	const bool reposition = rts::skirmish_cadence::VisualStepsActive() && m_curLen != length;
 	m_curLen = length;
+	if (reposition)
+		positionRopeSegments(m_segments, getDrawable(), m_curLen, m_curZOffset, m_curWobblePhase, m_wobbleAmp);
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -179,27 +213,17 @@ W3DRopeDraw::~W3DRopeDraw()
 //-------------------------------------------------------------------------------------------------
 void W3DRopeDraw::doDrawModule(const Matrix3D* transformMtx)
 {
+	const bool advance = rts::skirmish_cadence::AdvanceVisualStep();
 	if (m_segments.empty())
 	{
 		buildSegments();
 	}
+	else if (!advance)
+		return; // The existing lines hold the pose from before the last step.
 
-	if (!m_segments.empty())
-	{
-		Real deflection = Sin(m_curWobblePhase) * m_wobbleAmp;
-		const Coord3D* pos = getDrawable()->getPosition();
-		Vector3 start(pos->x, pos->y, pos->z + m_curZOffset);
-		Real eachLen = m_curLen / m_segments.size();
-		for (std::vector<SegInfo>::iterator it = m_segments.begin(); it != m_segments.end(); ++it)
-		{
-			Vector3 end(pos->x + deflection*it->wobbleAxisX, pos->y + deflection*it->wobbleAxisY, start.Z - eachLen);
-			if (it->line)
-				(it->line)->Reset(start, end);
-			if (it->softLine)
-				(it->softLine)->Reset(start, end);
-			start = end;
-		}
-	}
+	positionRopeSegments(m_segments, getDrawable(), m_curLen, m_curZOffset, m_curWobblePhase, m_wobbleAmp);
+	if (!advance)
+		return;
 
 	m_curWobblePhase += m_wobbleRate;
 	if (m_curWobblePhase > 2*PI)

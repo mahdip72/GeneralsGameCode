@@ -6,6 +6,7 @@
 #include "Common/GameAudio.h"
 #include "XAudio2AudioDevice/XAudio2AudioService.h"
 
+#include <cstddef>
 #include <memory>
 #include <vector>
 
@@ -23,7 +24,8 @@ public:
 	};
 
 	XAudio2AudioManager();
-	XAudio2AudioManager(XAudio2AudioService *service, AudioAssetSource *assetSource);
+	XAudio2AudioManager(XAudio2AudioService *service, AudioAssetSource *assetSource,
+		bool zeroHour = false);
 	~XAudio2AudioManager() override;
 
 	XAudio2AudioManager(const XAudio2AudioManager &) = delete;
@@ -46,6 +48,9 @@ public:
 	void pauseAmbient(Bool shouldPause) override;
 	void killAudioEventImmediately(AudioHandle audioEvent) override;
 
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+	void primeMusicTrack(const AsciiString &fileName) override;
+#endif
 	AsciiString nextMusicTrack() override;
 	AsciiString prevMusicTrack() override;
 	Bool isMusicPlaying() const override;
@@ -111,6 +116,8 @@ public:
 	void setChannelLimitsForTest(UnsignedInt samples2D, UnsignedInt samples3D, UnsignedInt streams);
 	void setAudioSettingsForTest(AudioSettings *settings);
 	void setActiveMusicTrackForTest(const AsciiString &track);
+	bool setPlayingDelayForTest(AudioHandle handle, Real delay);
+	bool usesAudioAdmissionForTest() const { return m_audioAdmission; }
 	UnsignedInt getForcedAudioReservationCountForTest() const;
 	void setOwnedServiceForTest(std::unique_ptr<XAudio2AudioService> service);
 #endif
@@ -138,6 +145,7 @@ private:
 		Bool forced = FALSE;
 		Bool speechVolumeOverride = FALSE;
 		Bool waitingForGeneratedDelay = FALSE;
+		Bool waitingForPhaseDelayTick = FALSE;
 		Bool voiceOpen = FALSE;
 		Bool needsVoiceService = FALSE;
 		Bool deferPhaseStart = FALSE;
@@ -155,6 +163,9 @@ private:
 	DynamicAudioEventRTS *copyEvent(const AudioEventRTS *eventToCopy);
 	void enqueuePlay(DynamicAudioEventRTS *event, Bool forced);
 	void processPlayRequest(AudioRequest *request);
+#if defined(_WIN64)
+	template<std::size_t Capacity> class EffectRetirements;
+#endif
 	void processStopRequest(AudioHandle handle);
 	void processPauseRequest(AudioHandle handle);
 	void startNextPhase(PlayingAudio &playing);
@@ -170,7 +181,7 @@ private:
 	Bool queuePhaseLowWater(PlayingAudio &playing);
 	Bool affectMatches(const PlayingAudio &playing, AudioAffect which) const;
 	Bool requestAffectMatches(const AudioRequest *request, AudioAffect which) const;
-	Bool canReplace(const PlayingAudio &victim, const AudioEventRTS &incoming) const;
+	const AudioEventInfo *replaceableInfo(const PlayingAudio &victim, const AudioEventInfo &incoming) const;
 	Bool isChannelFull(Channel channel) const;
 	Bool isChannelFullForEvent(Channel channel, AudioHandle excludeHandle) const;
 	UnsignedInt channelCount(Channel channel) const;
@@ -179,14 +190,15 @@ private:
 	UnsignedInt pendingEventCount(const AsciiString &eventName,
 		AudioHandle excludeHandle = AHSV_NoSound) const;
 	Bool eventAffectEnabled(const AudioEventRTS &event) const;
+	Bool admitsSample(AudioEventRTS &event, const AudioEventInfo &verified) const;
 	Bool isAudibleAtAdmission(const AudioEventRTS &event) const;
 	void stopExistingSpeechForUninterruptible(AudioHandle exceptHandle);
 	PlayingAudio *findPlaying(AudioHandle handle);
 	const PlayingAudio *findPlaying(AudioHandle handle) const;
 	PlayingAudio *findLowestPriority(Channel channel, const AudioEventRTS &incoming);
-	Real effectiveVolume(const PlayingAudio &playing) const;
-	Bool isBelow3DVolumeThreshold(const PlayingAudio &playing) const;
-	Real outputVolume(const PlayingAudio &playing) const;
+	Real effectiveVolume(const PlayingAudio &playing, const Coord3D *resolved = nullptr) const;
+	Bool isBelow3DVolumeThreshold(const PlayingAudio &playing, const Coord3D *resolved = nullptr) const;
+	Real outputVolume(const PlayingAudio &playing, const Coord3D *resolved = nullptr) const;
 	void recordMusicCompletion(PlayingAudio &playing);
 	void updatePlayingVolumes();
 	void updateDisallowSpeechGuard();
@@ -214,5 +226,7 @@ private:
 	Bool m_open;
 	Bool m_admissionOpen;
 	Bool m_ambientPaused;
+	const bool m_zeroHour;
+	bool m_audioAdmission = false;
 	XAudio2SpatializationPose m_listenerPose;
 };

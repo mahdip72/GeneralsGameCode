@@ -1,8 +1,10 @@
 #include "Renderer/NativeW3DOwnerQueue.h"
+#include "Lib/NativePerformance.h"
 #include <Utility/interlocked_adapter.h>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <cstdlib>
 #else
 #include <pthread.h>
 #endif
@@ -15,12 +17,6 @@ namespace render
 {
 namespace
 {
-#ifdef _WIN64
-using OwnerQueryState = unsigned long long;
-constexpr OwnerQueryState OwnerQueryAccepting = 1ULL << 32;
-constexpr OwnerQueryState OwnerQueryBound = 1ULL << 33;
-#endif
-
 #ifdef _WIN32
 typedef unsigned long QueueThreadId;
 
@@ -584,14 +580,33 @@ RenderResult NativeW3DOwnerQueue::Drain(unsigned int maxCommands,
 	return result;
 }
 
+#ifdef _WIN64
+bool NativeW3DOwnerQueue::ReadInlineReadySetting()
+{
+	return rts::performance::IsOne(rts::performance::Option("RTS_READY_INLINE"));
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#endif
+bool NativeW3DOwnerQueue::ResolveOwner(OwnerQueryState &cached,
+	OwnerQueryState current, bool accepting) const
+{
+	OwnerQueryState key = cached;
+	if (key == UnknownThread)
+	{
+		key = OwnerQueryBound | OwnerQueryAccepting | CurrentQueueThreadId();
+		if (InlineReadyEnabled()) cached = key;
+		// Preserve the original observation after first-use option setup,
+		// including in the uncached configuration.
+		current = m_ownerQueryState.load(std::memory_order_acquire);
+	}
+	// Close retires admission, but the owner can still drain the queue.
+	return (accepting ? current : current | OwnerQueryAccepting) == key;
+}
+#else
 bool NativeW3DOwnerQueue::IsOwnerThread() const
 {
-#ifdef _WIN64
-	const QueueThreadId currentThread = CurrentQueueThreadId();
-	const OwnerQueryState state =
-		m_ownerQueryState.load(std::memory_order_acquire);
-	return (state & ~OwnerQueryAccepting) == (OwnerQueryBound | currentThread);
-#else
 	if (m_impl == 0 || !m_impl->lock.IsInitialized())
 	{
 		return false;
@@ -599,17 +614,10 @@ bool NativeW3DOwnerQueue::IsOwnerThread() const
 	const QueueThreadId currentThread = CurrentQueueThreadId();
 	ScopedQueueLock lock(m_impl->lock);
 	return m_impl->ownerBound && SameQueueThread(m_impl->owner, currentThread);
-#endif
 }
 
 bool NativeW3DOwnerQueue::IsOwnerAccepting() const
 {
-#ifdef _WIN64
-	const QueueThreadId currentThread = CurrentQueueThreadId();
-	const OwnerQueryState state =
-		m_ownerQueryState.load(std::memory_order_acquire);
-	return state == (OwnerQueryBound | OwnerQueryAccepting | currentThread);
-#else
 	if (m_impl == 0 || !m_impl->lock.IsInitialized())
 	{
 		return false;
@@ -618,8 +626,8 @@ bool NativeW3DOwnerQueue::IsOwnerAccepting() const
 	ScopedQueueLock lock(m_impl->lock);
 	return m_impl->ownerBound && SameQueueThread(m_impl->owner, currentThread) &&
 		m_impl->accepting;
-#endif
 }
+#endif
 
 bool NativeW3DOwnerQueue::IsBound() const
 {

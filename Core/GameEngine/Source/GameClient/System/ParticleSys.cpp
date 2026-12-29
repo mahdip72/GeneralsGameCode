@@ -28,6 +28,8 @@
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
+#include "Lib/NativePerformance.h"
+#include "Lib/ParticleOwnerTick.h"
 
 #define DEFINE_PARTICLE_SYSTEM_NAMES
 
@@ -49,6 +51,15 @@
 #include "GameLogic/GameLogic.h"
 #include "GameLogic/Object.h"
 #include "GameLogic/TerrainLogic.h"
+#if defined(_WIN64)
+#include <cstdlib>
+#endif
+#if RTS_ZEROHOUR && defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#define RTS_NATIVE_PARTICLE_UPDATE_HINTS
+#include "Common/GameThreadOwnership.h"
+#include <cstdio>
+#include <process.h>
+#endif
 
 
 //------------------------------------------------------------------------------ Performance Timers
@@ -60,6 +71,86 @@
 
 // the singleton
 ParticleSystemManager *TheParticleSystemManager = nullptr;
+
+#ifdef RTS_NATIVE_PARTICLE_UPDATE_HINTS
+#if defined(_MSC_VER)
+#define RTS_PARTICLE_TICK_INLINE __forceinline
+#else
+#define RTS_PARTICLE_TICK_INLINE inline __attribute__((always_inline))
+#endif
+namespace {
+bool ownerParticleTick()
+{
+	static const bool enabled = rts::performance::IsOne(std::getenv("RTS_PARTICLE_TICK"));
+	return enabled && rts::performance::UseNativeDefaults() && GameThreadOwnership::IsCurrentThread();
+}
+
+// Count at publication, never inside the particle loop. Reservation and
+// live counts can differ after deaths or a nested update.
+void traceParticleTick(unsigned reserved, unsigned live, const ParticleRenderPage &page,
+	const ParticleRenderPage::Span &span)
+{
+	static const bool trace = [] {
+		const char *dir = std::getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+		return dir && *dir;
+	}();
+	if (!trace) return;
+	struct Report {
+		unsigned long long systems = 0, initial = 0, survivors = 0, published = 0;
+		~Report()
+		{
+			const char *dir = std::getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+			if (!dir || !*dir) return;
+			char path[1024];
+			const int n = _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\particle-tick-%d.csv", dir, _getpid());
+			if (n <= 0 || static_cast<size_t>(n) >= sizeof(path)) return;
+			if (FILE *out = std::fopen(path, "wx")) {
+				std::fprintf(out, "systems,initial_particles,live_particles,published_particles\n%llu,%llu,%llu,%llu\n",
+					systems, initial, survivors, published);
+				std::fclose(out);
+			}
+		}
+	};
+	static thread_local Report report;
+	++report.systems;
+	report.initial += reserved;
+	report.survivors += live;
+	if (page.read(span, live)) report.published += live;
+}
+
+bool particleUpdateHints()
+{
+	if (!rts::performance::UseNativeDefaults()) return false;
+	static const bool enabled = rts::performance::IsOne(rts::performance::Option("RTS_PARTICLE_VISIT"));
+	return enabled;
+}
+
+// Most systems have only a few particles. The first target of both
+// keyframe tracks is index 1. Hint the embedded storage, never the value
+// or an unchecked target index. Updates still select the live keys.
+void warmParticleTracks(const Particle &particle)
+{
+	_mm_prefetch(reinterpret_cast<const char *>(&particle.m_alphaKey[1].frame), _MM_HINT_T0);
+	_mm_prefetch(reinterpret_cast<const char *>(&particle.m_colorKey[1].frame), _MM_HINT_T0);
+	_mm_prefetch(reinterpret_cast<const char *>(&particle.m_colorScale), _MM_HINT_T0);
+}
+
+inline void prepareParticleTick(Particle &particle, Real gravity, bool warmTracks)
+{
+	if (const Particle *next = particle.m_systemNext) {
+		next->prefetchForVisit();
+		if (warmTracks) warmParticleTracks(*next);
+	}
+	if (gravity != 0.0f) {
+		Coord3D force;
+		force.x = 0.0f;
+		force.y = 0.0f;
+		force.z = gravity;
+		particle.applyForce(&force);
+	}
+}
+}
+#endif
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -225,16 +316,7 @@ static Real angleBetween(const Coord2D *vecA, const Coord2D *vecB);
 // ------------------------------------------------------------------------------------------------
 void Particle::computeAlphaRate()
 {
-	if (m_alphaKey[ m_alphaTargetKey ].frame == 0)
-	{
-		m_alphaRate = 0.0f;
-		return;
-	}
-
-	Real delta = m_alphaKey[ m_alphaTargetKey ].value - m_alphaKey[ m_alphaTargetKey-1 ].value;
-	UnsignedInt time = m_alphaKey[ m_alphaTargetKey ].frame - m_alphaKey[ m_alphaTargetKey-1 ].frame;
-
-	m_alphaRate = delta/time;
+	rts::particles::AlphaRate(m_alphaKey, m_alphaTargetKey, m_alphaRate);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -242,23 +324,7 @@ void Particle::computeAlphaRate()
 // ------------------------------------------------------------------------------------------------
 void Particle::computeColorRate()
 {
-	if (m_colorKey[ m_colorTargetKey ].frame == 0)
-	{
-		m_colorRate.red = 0.0f;
-		m_colorRate.green = 0.0f;
-		m_colorRate.blue = 0.0f;
-		return;
-	}
-
-	UnsignedInt time = m_colorKey[ m_colorTargetKey ].frame - m_colorKey[ m_colorTargetKey-1 ].frame;
-	Real delta = m_colorKey[ m_colorTargetKey ].color.red - m_colorKey[ m_colorTargetKey-1 ].color.red;
-	m_colorRate.red = delta/time;
-
-	delta = m_colorKey[ m_colorTargetKey ].color.green - m_colorKey[ m_colorTargetKey-1 ].color.green;
-	m_colorRate.green = delta/time;
-
-	delta = m_colorKey[ m_colorTargetKey ].color.blue - m_colorKey[ m_colorTargetKey-1 ].color.blue;
-	m_colorRate.blue = delta/time;
+	rts::particles::ColorRate(m_colorKey, m_colorTargetKey, m_colorRate);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -371,7 +437,34 @@ void Particle::applyForce( const Coord3D *force )
 // ------------------------------------------------------------------------------------------------
 /** Update the behavior of an individual particle */
 // ------------------------------------------------------------------------------------------------
+#if defined(_WIN64)
+// Only the enclosing system walk may update a particle without
+// cancelling capture. Standalone updates can target an earlier survivor.
 Bool Particle::update()
+{
+	ParticleRenderPage::CaptureState::Scope mutation(m_system->m_capture, m_system->m_renderSpan);
+	return updateForOwner();
+}
+
+void Particle::expireAfterTick()
+{
+	m_ownerExpiry = true;
+	deleteInstance(this);
+}
+
+#ifdef RTS_NATIVE_PARTICLE_UPDATE_HINTS
+Bool Particle::updateForOwner()
+{
+	return advanceTick();
+}
+
+RTS_PARTICLE_TICK_INLINE Bool Particle::advanceTick()
+#else
+Bool Particle::updateForOwner()
+#endif
+#else
+Bool Particle::update()
+#endif
 {
 	// integrate acceleration into velocity
 	m_vel.x += m_accel.x;
@@ -393,7 +486,11 @@ Bool Particle::update()
 
 	// see if we should even do anything
 	if( windMotion != ParticleSystemInfo::WIND_MOTION_NOT_USED )
+#if defined(_WIN64)
+		applyWindMotion();
+#else
 		doWindMotion();
+#endif
 
 	// update orientation
 #if PARTICLE_USE_XY_ROTATION
@@ -428,9 +525,13 @@ Bool Particle::update()
 	{
 		m_alpha += m_alphaRate;
 
-		if (m_alphaTargetKey < MAX_KEYFRAMES && m_alphaKey[ m_alphaTargetKey ].frame)
+		if (rts::particles::HasTarget(m_alphaKey, m_alphaTargetKey))
 		{
-			if (TheGameClient->getFrame() - m_createTimestamp >= m_alphaKey[ m_alphaTargetKey ].frame)
+			// A nested update during the virtual frame read can exhaust a track.
+			const UnsignedInt now = TheGameClient->getFrame();
+			if (!rts::particles::HasTarget(m_alphaKey, m_alphaTargetKey))
+				m_alphaRate = 0.0f;
+			else if (now - m_createTimestamp >= m_alphaKey[ m_alphaTargetKey ].frame)
 			{
 				m_alpha = m_alphaKey[ m_alphaTargetKey ].value;
 				m_alphaTargetKey++;
@@ -450,13 +551,20 @@ Bool Particle::update()
 	//
 	// Update color
 	//
+#if defined(RTS_NATIVE_PARTICLE_UPDATE_HINTS) && !defined(DEBUG_CRASHING)
+	const bool colorTarget = rts::particles::AdvanceColorTrack(m_colorKey, m_colorTargetKey,
+		m_color, m_colorRate, m_createTimestamp, [] { return TheGameClient->getFrame(); });
+#else
 	m_color.red += m_colorRate.red;
 	m_color.green += m_colorRate.green;
 	m_color.blue += m_colorRate.blue;
 
-	if (m_colorTargetKey < MAX_KEYFRAMES && m_colorKey[ m_colorTargetKey ].frame)
+	if (rts::particles::HasTarget(m_colorKey, m_colorTargetKey))
 	{
-		if (TheGameClient->getFrame() - m_createTimestamp >= m_colorKey[ m_colorTargetKey ].frame)
+		const UnsignedInt now = TheGameClient->getFrame();
+		if (!rts::particles::HasTarget(m_colorKey, m_colorTargetKey))
+			computeColorRate();
+		else if (now - m_createTimestamp >= m_colorKey[ m_colorTargetKey ].frame)
 		{
 			// can't set, because of colorscale
 			// m_color = m_colorKey[ m_colorTargetKey ].color;
@@ -470,6 +578,7 @@ Bool Particle::update()
 		m_colorRate.green = 0.0f;
 		m_colorRate.blue = 0.0f;
 	}
+#endif
 
 	/// @todo Rethink this - at least its name
 	m_color.red += m_colorScale;
@@ -504,7 +613,13 @@ Bool Particle::update()
 	DEBUG_ASSERTCRASH( m_lifetimeLeft, ( "A particle has an infinite lifetime..." ));
 
 	// if we've gone totally invisible, destroy ourselves
+#if defined(RTS_NATIVE_PARTICLE_UPDATE_HINTS) && !defined(DEBUG_CRASHING)
+	// The live shader is resolved after the last frame callback. A debug
+	// crash handler may also reenter, so that build keeps the fresh read.
+	if (invisibleAfterTick(colorTarget))
+#else
 	if (isInvisible())
+#endif
 		return false;
 	return true;
 }
@@ -513,8 +628,15 @@ Bool Particle::update()
 /** Do wind motion as specified by the particle system template, if present */
 // ------------------------------------------------------------------------------------------------
 void Particle::doWindMotion()
+#if defined(_WIN64)
 {
+	ParticleRenderPage::CaptureState::Scope mutation(m_system->m_capture, m_system->m_renderSpan);
+	applyWindMotion();
+}
 
+void Particle::applyWindMotion()
+#endif
+{
 	// get the angle of the wind
 	Real windAngle = m_system->getWindAngle();
 
@@ -602,20 +724,25 @@ ParticlePriorityType Particle::getPriority()
 // ------------------------------------------------------------------------------------------------
 /** Return true if this particle is invisible */
 // ------------------------------------------------------------------------------------------------
+#ifdef RTS_NATIVE_PARTICLE_UPDATE_HINTS
 Bool Particle::isInvisible()
+{
+	return invisibleAfterTick(rts::particles::HasTarget(m_colorKey, m_colorTargetKey));
+}
+
+RTS_PARTICLE_TICK_INLINE Bool Particle::invisibleAfterTick(bool colorTarget)
+#else
+Bool Particle::isInvisible()
+#endif
 {
 	switch (m_system->getShaderType())
 	{
 		case ParticleSystemInfo::ADDITIVE:
-			// if color is black, this particle is invisible
-
-			// check that we're not in the process of going to another color
-			if (m_colorKey[ m_colorTargetKey ].frame == 0)
-			{
-				if (m_color.red < 0.01f && m_color.green < 0.01f && m_color.blue < 0.01f)
-					return true;
-			}
-			return false;
+#ifdef RTS_NATIVE_PARTICLE_UPDATE_HINTS
+			return rts::particles::InvisibleColor(colorTarget, m_color, false);
+#else
+			return rts::particles::InvisibleColor(m_colorKey, m_colorTargetKey, m_color, false);
+#endif
 
 		case ParticleSystemInfo::ALPHA:
 			// if alpha is zero, this particle is invisible
@@ -628,15 +755,11 @@ Bool Particle::isInvisible()
 			return false;
 
 		case ParticleSystemInfo::MULTIPLY:
-			// if color is white, this particle is invisible
-
-			// check that we're not in the process of going to another color
-			if (m_colorKey[ m_colorTargetKey ].frame == 0)
-			{
-				if (m_color.red > 0.99f && m_color.green > 0.99f && m_color.blue > 0.99f)
-					return true;
-			}
-			return false;
+#ifdef RTS_NATIVE_PARTICLE_UPDATE_HINTS
+			return rts::particles::InvisibleColor(colorTarget, m_color, true);
+#else
+			return rts::particles::InvisibleColor(m_colorKey, m_colorTargetKey, m_color, true);
+#endif
 	}
 
 	// should never get here - if we do, data is incorrect
@@ -658,6 +781,9 @@ void Particle::crc( Xfer *xfer )
 // ------------------------------------------------------------------------------------------------
 void Particle::xfer( Xfer *xfer )
 {
+#if defined(_WIN64)
+	ParticleRenderPage::CaptureState::Scope mutation(m_system->m_capture, m_system->m_renderSpan);
+#endif
 
 	// version
 	XferVersion currentVersion = 1;
@@ -1915,6 +2041,13 @@ Bool ParticleSystem::update( Int localPlayerIndex  )
 		return true;
 	}
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	// Overlap the first particle with attachment and emission work. A
+	// burst can evict particles, so the walk reloads its head afterwards.
+	if (m_systemParticlesHead)
+		m_systemParticlesHead->prefetchForVisit();
+#endif
+
 	// update the wind motion
 	if (m_windMotion != ParticleSystemInfo::WIND_MOTION_NOT_USED )
 		updateWindMotion();
@@ -2096,30 +2229,105 @@ Bool ParticleSystem::update( Int localPlayerIndex  )
 	//
 	// Update all particles in the system
 	//
-	Particle *p = m_systemParticlesHead;
-	Particle *oldParticle;
-	while (p)
+#if defined(_WIN64)
+	// Work from the post-burst list. Larger systems retain their existing
+	// parallel preparation path. Do not acquire textures, cull, convert
+	// angles or perform any additional simulation work while capturing.
+	ParticleRenderPage &page = TheParticleSystemManager->m_renderPage;
+	const unsigned reserved = m_particleCount;
+	const bool eligible = reserved < 256 && !isUsingDrawables() && !isUsingSmudge();
+#ifdef RTS_NATIVE_PARTICLE_UPDATE_HINTS
+	const bool warmTracks = particleUpdateHints();
+	if (eligible && ownerParticleTick())
 	{
-
-		// apply 'gravity' force
-		if (m_gravity != 0.0f)
-		{
-			Coord3D force;
-			force.x = 0.0f;
-			force.y = 0.0f;
-			force.z = m_gravity;
-			p->applyForce( &force );
-		}
-
-		if (p->update() == false)
-		{
-			oldParticle = p;
-			p = p->m_systemNext;
-			deleteInstance(oldParticle);
-		} else {
-			p = p->m_systemNext;
-		}
+		// Reserve only after the burst and use the live links. The writer
+		// checks its epoch again after every survivor, including updates
+		// that enter client code. Failure never suppresses simulation.
+		struct Advance {
+			const Real &gravity; // Reload the emitter's value after any callback.
+			bool warm;
+			RTS_PARTICLE_TICK_INLINE Bool operator()(Particle &particle) const
+			{
+				prepareParticleTick(particle, gravity, warm);
+				return particle.advanceTick();
+			}
+		};
+		ParticleRenderPage::CaptureState::Scope capture(m_capture, m_renderSpan);
+		ParticleRenderPage::SurvivorWriter writer(page, reserved);
+		rts::particles::TickSurvivors(m_systemParticlesHead, writer, Advance{m_gravity, warmTracks},
+			[](Particle *dead) { dead->expireAfterTick(); });
+		if (capture.canPublish()) writer.publish(m_renderSpan, m_particleCount);
+		traceParticleTick(reserved, m_particleCount, page, m_renderSpan);
 	}
+	else
+#endif
+#endif
+	{
+#if defined(_WIN64)
+		ParticleRenderPage::CaptureState::Scope capture(m_capture, m_renderSpan);
+		ParticleRenderPage::Span pending;
+		if (eligible)
+			page.reserve(reserved, pending);
+		unsigned captured = 0;
+#endif
+		Particle *p = m_systemParticlesHead;
+		while (p)
+		{
+#ifdef RTS_NATIVE_PARTICLE_UPDATE_HINTS
+			prepareParticleTick(*p, m_gravity, warmTracks);
+#else
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+			if (const Particle *next = p->m_systemNext) next->prefetchForVisit();
+#endif
+
+			// apply 'gravity' force
+			if (m_gravity != 0.0f)
+			{
+				Coord3D force;
+				force.x = 0.0f;
+				force.y = 0.0f;
+				force.z = m_gravity;
+				p->applyForce( &force );
+			}
+#endif
+
+#ifdef RTS_NATIVE_PARTICLE_UPDATE_HINTS
+			// Keep the same inlined tick beside the ordinary render-page
+			// copy even when the optional survivor writer is disabled.
+			if (!p->advanceTick())
+#elif defined(_WIN64)
+			if (p->updateForOwner() == false)
+#else
+			if (p->update() == false)
+#endif
+			{
+				Particle *oldParticle = p;
+				p = p->m_systemNext;
+#if defined(_WIN64)
+				oldParticle->expireAfterTick();
+#else
+				deleteInstance(oldParticle);
+#endif
+			} else {
+#if defined(_WIN64)
+				if (ParticleRenderInput *slot = page.write(pending, captured))
+				{
+					++captured;
+					ParticleRenderPage::copyInput(*slot, *p);
+				}
+#endif
+				p = p->m_systemNext;
+			}
+		}
+#if defined(_WIN64)
+		if (capture.canPublish()) page.publish(m_renderSpan, pending, captured, m_particleCount);
+#endif
+	}
+#if defined(_WIN64)
+	if (page.wantsStreaks() && isUsingStreak()) page.indexStreak(m_renderSpan);
+	if (page.wantsPoints() && m_particleType == ParticleSystemInfo::PARTICLE && shouldBillboard())
+		page.indexPoint(m_renderSpan);
+#endif
 
 	//
 	// If we have been "destroyed", wait for all of our particles to die off,
@@ -2287,6 +2495,9 @@ void ParticleSystem::updateWindMotion()
 // ------------------------------------------------------------------------------------------------
 void ParticleSystem::addParticle( Particle *particleToAdd )
 {
+#if defined(_WIN64)
+	m_capture.invalidate(m_renderSpan);
+#endif
 	if (particleToAdd->m_inSystemList)
 		return;
 
@@ -2322,6 +2533,11 @@ void ParticleSystem::removeParticle( Particle *particleToRemove )
 {
 	if (!particleToRemove->m_inSystemList)
 		return;
+#if defined(_WIN64)
+	// Only the just-updated, uncaptured particle can expire without
+	// cancelling this walk. A callback removing any other member cannot.
+	m_capture.removed(m_renderSpan, particleToRemove->m_ownerExpiry);
+#endif
 
 	// remove links from prev & next objs
 	if (particleToRemove->m_systemNext)
@@ -2907,8 +3123,15 @@ ParticleSystem *ParticleSystemTemplate::createSlaveSystem( Bool createSlaves ) c
 // ------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------
 ParticleSystemManager::ParticleSystemManager()
+#if defined(_WIN64)
+	: m_visits(m_allParticleSystemList)
+#endif
 {
-
+#if defined(_WIN64)
+	const char *visit = rts::performance::Option("RTS_PARTICLE_VISIT");
+	if (visit && visit[0] == '1' && !visit[1])
+		m_visits.initialize(16384);
+#endif
 	m_uniqueSystemID = INVALID_PARTICLE_SYSTEM_ID;
 
 	m_onScreenParticleCount = 0;
@@ -2972,6 +3195,9 @@ void ParticleSystemManager::init()
 // ------------------------------------------------------------------------------------------------
 void ParticleSystemManager::reset()
 {
+#if defined(_WIN64)
+	m_renderPage.beginTick();
+#endif
 	while (!m_allParticleSystemList.empty())
 	{
 		DEBUG_ASSERTCRASH(m_allParticleSystemList.front() != nullptr, ("ParticleSystemManager::reset: ParticleSystem is null"));
@@ -3016,14 +3242,47 @@ void ParticleSystemManager::update()
 
 	// update the last logic frame.
 	m_lastLogicFrameUpdate = TheGameLogic->getFrame();
+#if defined(_WIN64)
+	m_renderPage.beginTick();
+#endif
 
 	//USE_PERF_TIMER(ParticleSystemManager)
+#ifdef RTS_NATIVE_PARTICLE_UPDATE_HINTS
+	const bool warmTracks = particleUpdateHints();
+#endif
+#if defined(_WIN64)
+	for (VisitCursor it(*this); ParticleSystem *sys = it.current(); )
+	{
+#if defined(_M_X64) || defined(__x86_64__)
+		if (ParticleSystem *hint = it.hint(2)) {
+			hint->prefetchForVisit(true);
+#ifdef RTS_NATIVE_PARTICLE_UPDATE_HINTS
+			if (warmTracks) _mm_prefetch(reinterpret_cast<const char *>(hint->getDriftVelocity()), _MM_HINT_T0);
+#endif
+		}
+#ifdef RTS_NATIVE_PARTICLE_UPDATE_HINTS
+		// The preceding hint covered this emitter's head pointer. Resolve
+		// it now, before advance/update can remove any emitter or particle.
+		// The post-burst walk never uses this address.
+		if (warmTracks) {
+			if (ParticleSystem *next = it.hint(1)) {
+				if (const Particle *head = next->getFirstParticle()) {
+					head->prefetchForVisit();
+					warmParticleTracks(*head);
+				}
+			}
+		}
+#endif
+#endif
+		it.advance(); // Capture the live successor before update can erase this system.
+#else
 	ParticleSystemListIt it = m_allParticleSystemList.begin();
 	while( it != m_allParticleSystemList.end() )
 	{
 		// TheSuperHackers @info Must increment the list iterator before potential element erasure from the list.
 		ParticleSystem* sys = *it++;
 		DEBUG_ASSERTCRASH(sys != nullptr, ("ParticleSystemManager::update: ParticleSystem is null"));
+#endif
 
 		if (sys->update(m_localPlayerIndex) == false)
 		{
@@ -3041,11 +3300,16 @@ void ParticleSystemManager::update()
 		TheSmudgeManager->reset();
 		SmudgeSet *set = TheSmudgeManager->addSmudgeSet(); //global smudge set through which all smudges are rendered.
 
+#if defined(_WIN64)
+		for (VisitCursor it(*this); ParticleSystem *sys = it.current(); it.advance())
+		{
+#else
 		for (ParticleSystemManager::ParticleSystemListIt it = m_allParticleSystemList.begin(); it != m_allParticleSystemList.end(); ++it)
 		{
 			ParticleSystem *sys = (*it);
 			if (!sys)
 				continue;
+#endif
 
 			// only look at particle/point style systems
 			if (sys->isUsingDrawables())
@@ -3288,6 +3552,7 @@ void ParticleSystemManager::friend_addParticleSystem( ParticleSystem *particleSy
 	DEBUG_ASSERTCRASH(particleSystemToAdd != nullptr, ("ParticleSystemManager::friend_addParticleSystem: ParticleSystem is null"));
 #if defined(_WIN64)
 	const ParticleSystemListIt node = m_allParticleSystemList.insert(m_allParticleSystemList.end(), particleSystemToAdd);
+	m_visits.appended(node);
 	m_systemMap[particleSystemToAdd->getSystemID()] = node;
 #else
 	m_allParticleSystemList.push_back(particleSystemToAdd);
@@ -3310,6 +3575,7 @@ void ParticleSystemManager::friend_removeParticleSystem( ParticleSystem *particl
 	{
 		const ParticleSystemListIt node = entry->second;
 		m_systemMap.erase(entry);
+		m_visits.removing(node);
 		m_allParticleSystemList.erase(node);
 		--m_particleSystemCount;
 		return;
@@ -3318,6 +3584,9 @@ void ParticleSystemManager::friend_removeParticleSystem( ParticleSystem *particl
 	ParticleSystemListIt it = std::find(m_allParticleSystemList.begin(), m_allParticleSystemList.end(), particleSystemToRemove);
 	if (it != m_allParticleSystemList.end()) {
 		m_systemMap.erase((*it)->getSystemID());
+#if defined(_WIN64)
+		m_visits.removing(it);
+#endif
 		m_allParticleSystemList.erase(it);
 		--m_particleSystemCount;
 	} else {

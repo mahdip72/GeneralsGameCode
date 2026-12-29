@@ -2,6 +2,9 @@
 #define RTS_RENDERER_NATIVEW3DRENDERSTATE_H
 
 #include "Renderer/NativeW3DOwnerQueue.h"
+#ifdef _WIN64
+#include "Renderer/ThreadedRenderDevice.h"
+#endif
 
 namespace rts
 {
@@ -65,6 +68,24 @@ private:
 	{
 		return m_cleanup.IsOwnerAccepting() && m_device != 0 && m_context != 0;
 	}
+#ifdef _WIN64
+	// Only after IsOperational(), within one callback-free lookup. Bind
+	// supplies this exact acquire source only for the final threaded device
+	// and its own producer context. Never retain it across a virtual call.
+	const std::atomic<bool> *ThreadedOperationalFlag() const
+	{
+		return m_ownerView.operational;
+	}
+#endif
+	bool IsBackendReady() const
+	{
+		if (!IsOperational()) return false;
+#ifdef _WIN64
+		if (m_ownerView.operational)
+			return m_ownerView.operational->load(std::memory_order_acquire);
+#endif
+		return m_device->isOperational();
+	}
 	unsigned int Generation() const { return IsOwnerThread() ? m_generation : 0; }
 	unsigned int BackendEpoch() const { return IsOwnerThread() ? m_backendEpoch : 0; }
 	unsigned int BufferEpoch() const { return IsOwnerThread() ? m_bufferEpoch : 0; }
@@ -77,6 +98,9 @@ private:
 	NativeW3DOwnerQueue m_cleanup;
 	IRenderDevice *m_device;
 	IRenderContext *m_context;
+#ifdef _WIN64
+	ThreadedRenderOwnerView m_ownerView;
+#endif
 	unsigned int m_generation;
 	unsigned int m_backendEpoch;
 	unsigned int m_bufferEpoch;

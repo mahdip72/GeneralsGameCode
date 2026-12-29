@@ -52,6 +52,36 @@ class TextureClass;
 class FVFInfoClass;
 class Matrix4x4;
 
+#if defined(_WIN64)
+namespace rts { namespace render { class IGameRenderClientNativeOwner; }
+namespace point { struct AheadPage; struct Batch; struct EffectHold; struct HeldBatch; } }
+
+// Owner-local value proof for one doParticles traversal. Never retain an
+// owner, texture, material or buffer. Only an actual shader Apply can seed it.
+struct ParticlePublicationLane
+{
+	rts::render::LegacyBillboardPipeline shader;
+	unsigned long long frame = 0;
+	unsigned streaks = 0, materialHits = 0, streakShaderHits = 0, pointShaderHits = 0;
+	bool quadPack = false;
+	unsigned long long *packedStreaks = nullptr;
+	struct StreamCounters
+	{
+		unsigned long long arrays = 0, spheres = 0, transforms = 0, points = 0, samplerHints = 0;
+	};
+	bool quadStream = false;
+	StreamCounters *streamStats = nullptr;
+
+	bool CanHintSampler(rts::render::IGameRenderClientNativeOwner *owner) const;
+
+	bool ReuseMaterial(rts::render::IGameRenderClientNativeOwner *owner,
+		VertexMaterialClass *material) const;
+	bool ReuseShader(rts::render::IGameRenderClientNativeOwner *owner, unsigned bits,
+		const rts::render::LegacyMaterialState &material) const;
+	void PublishShader(rts::render::IGameRenderClientNativeOwner *owner, unsigned bits);
+};
+#endif
+
 /*
 ** PointGroupClass -- a custom object for rendering
 ** groups of points (such as particle systems).
@@ -123,18 +153,88 @@ public:
 	int						Get_Polygon_Count();
 
 #if defined(_WIN64)
+	// Configure one whole particle batch. Keep texture ownership identical
+	// to Set_Texture and preserve the previous shader for unknown presets.
+	void Set_Particle_Quads(TextureClass *texture, const ShaderClass *shader, bool billboard);
+
 	// Local to one particle-manager traversal. The group owns the bound
 	// texture. This value never owns resources or changes submission order.
+	struct BillboardStreamCounters
+	{
+		unsigned long long eligible = 0, reserved = 0, submitted = 0, quads = 0, typed = 0;
+		unsigned long long shaderChanges = 0, shaderReturns = 0;
+		unsigned long long pinnedShaderAttempts = 0;
+		unsigned long long compactBindings = 0, compactDraws = 0, compactPoints = 0;
+		unsigned long long runBatchProbes = 0, runBatches = 0, runBatchPoints = 0;
+		unsigned long long directEmitters = 0, directAppends = 0, directBinds = 0;
+		bool profileFusion = false;
+		unsigned long long stateCalls = 0, stateSamples = 0, stateTicks = 0, clockTicks = 0;
+	};
+	struct PointStreamCounters
+	{
+		unsigned long long probes = 0, hits = 0, groups = 0, points = 0;
+		unsigned long long microSpans = 0, microGroups = 0, microPoints = 0;
+	};
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	static unsigned long long Particle_Table_Generation();
+	static bool Capture_Particle_Tables(rts::point::AheadPage &page);
+#endif
 	struct SortedBillboardRun
 	{
-		rts::render::LegacyPipelineState pipeline;
+		rts::point::Batch *ahead = nullptr;
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+		rts::point::HeldBatch *held = nullptr;
+#endif
+		rts::render::LegacyBillboardPipeline pipeline;
 		bool ready = false;
+		bool afterStreak = false;
+		bool stream = false;
+		bool emitterBatch = false;
+		bool directBillboards = false;
+		bool pointStream = false;
+		bool pointShader = false;
+		bool microQuads = false;
+		bool compactEmitters = false;
+		bool billboardRun = false;
+		bool directDispatch = false;
+		PointStreamCounters *pointCounters = nullptr;
+		bool quadPack = false;
+		unsigned long long *rawViews = nullptr;
+		BillboardStreamCounters *billboardCounters = nullptr;
+		unsigned int resumeAttempts = 0;
+		unsigned int streamAccepted = 0;
+		ParticlePublicationLane *lane = nullptr;
 	};
+	// The incoming texture owns one lookup reference. A successful dispatch
+	// consumes it, including when the draw itself fails. A miss changes nothing.
+	struct ParticleEmitter
+	{
+		TextureClass *texture;
+		const ShaderClass *shader;
+		ShareBufferClass<Vector3> *locations;
+		ShareBufferClass<Vector4> *colors;
+		ShareBufferClass<float> *sizes;
+		ShareBufferClass<unsigned char> *orientations;
+		int count;
+	};
+	bool Try_Render_Particle_Emitter(RenderInfoClass &rinfo, SortedBillboardRun &run,
+		const ParticleEmitter &emitter);
+	void Render_Particle_Batch(RenderInfoClass &rinfo, SortedBillboardRun &run,
+		ShareBufferClass<Vector3> *locations, ShareBufferClass<Vector4> *colors,
+		ShareBufferClass<float> *sizes, ShareBufferClass<unsigned char> *orientations, int count);
 	void Render(RenderInfoClass &rinfo, SortedBillboardRun *run = nullptr);
 #else
 	void						Render(RenderInfoClass &rinfo);
 #endif
 	void						RenderVolumeParticle(RenderInfoClass &rinfo, unsigned int depth);
+
+#if defined(_WIN64)
+private:
+	// All input specializations keep the same camera, material, dynamic
+	// buffer, readiness, failure and restoration boundaries.
+	template<bool particleBatch, bool compact = false>
+	void Render_Internal(RenderInfoClass &rinfo, SortedBillboardRun *run);
+#endif
 
 protected:
 	// Native ordinary billboards can write the final stream without intermediate
@@ -142,7 +242,8 @@ protected:
 	bool Can_Pack_Billboard_Quads(unsigned fvf, unsigned stride) const;
 	bool Pack_Billboard_Quad_Chunk(unsigned char *vertices,
 		const FVFInfoClass &fvfinfo, const Matrix4x4 &view,
-		int first_vertex, int vertex_count) const;
+		int first_vertex, int vertex_count, bool particleBatch = false,
+		const float *streamView = nullptr) const;
 	void Pack_Vertex_Chunk(unsigned char *vertices,
 		const FVFInfoClass &fvfinfo, Vector4 *diffuse,
 		int first_vertex, int vertex_count) const;

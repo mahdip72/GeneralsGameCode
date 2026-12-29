@@ -47,6 +47,10 @@
 class DistLODClass;
 class HModelClass;
 class HLodDefClass;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#include "Lib/LocalMotion.h"
+namespace rts { namespace animation { class PosePage; struct RawAnimationStream; } }
+#endif
 class HModelDefClass;
 class ProxyArrayClass;
 
@@ -109,6 +113,9 @@ public:
 	// Render Object Interface - Rendering
 	/////////////////////////////////////////////////////////////////////////////
 	virtual void					Render(RenderInfoClass & rinfo) override;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	void Seed_Pose_Page(rts::animation::PosePage &, const rts::animation::RawAnimationStream &) const;
+#endif
 	virtual void					Special_Render(SpecialRenderInfoClass & rinfo) override;
 
 	/////////////////////////////////////////////////////////////////////////////
@@ -127,6 +134,70 @@ public:
 
 	virtual int						Get_Num_Sub_Objects_On_Bone(int boneindex) const override;
 	virtual RenderObjClass *	Get_Sub_Object_On_Bone(int index,int boneindex) const override;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	// An equal nonzero token proves the complete LOD-0 list, child world
+	// matrices and both hidden bits are unchanged. Never advances animation.
+	unsigned long long Shadow_Caster_Generation() const;
+#if !defined(_M_ARM64EC) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	// Called only after the normal animation, sound and leaf publication.
+	// Never force an evaluation in either direction for a visual offset.
+	struct MotionObserver
+	{
+		inline static thread_local MotionObserver *current = nullptr;
+		virtual void evaluated(HLodClass &root, RenderInfoClass &info) = 0;
+	};
+	struct MotionPose
+	{
+		struct Saved
+		{
+			Matrix3D world;
+			SphereClass sphere;
+			AABoxClass box;
+			bool identity, bounds;
+		};
+		struct Leaf
+		{
+			RenderObjClass *mesh;
+			Saved state;
+			bool visible;
+		};
+		static constexpr unsigned Capacity = 32;
+		Leaf leaves[Capacity];
+		Saved root;
+		Vector3 delta;
+		unsigned count, visible, moved;
+		bool refreshed;
+	};
+	rts::local_motion::Reject Check_Motion_Pose(bool &animated, bool &sorted) const;
+	bool Motion_Leaves_Inside(const CameraClass &camera, const Vector3 &delta) const;
+	void Place_Motion_Pose(MotionPose &pose, const Vector3 &delta);
+	bool Restore_Motion_Pose(const MotionPose &pose, unsigned &visible);
+#endif
+
+	// Exact HLodClass only. Read the current LOD-0 binding on each call.
+	// Borrowed, like Peek_Lod_Model: do not keep the array across callbacks.
+	RenderObjClass *Peek_Shadow_Model(int model) const
+	{
+		if (model < 0) return nullptr;
+		if (LodCount <= 0) return HLodClass::Peek_Lod_Model(0, model);
+		return Lod && model < Lod[0].Count() ? Lod[0][model].Model : nullptr;
+	}
+
+	// Called only for a concrete HLod on the client thread. Every visit
+	// returns the same caller-owned reference as Get_Sub_Object_On_Bone.
+	RenderObjClass *Acquire_Client_Muzzle(int bone)
+	{
+		return FirstChild.AcquireClient(bone, LodCount, Lod, AdditionalModels);
+	}
+	void Prefetch_Client_Bones(int angle, int pitch) const
+	{
+		FirstChild.Prefetch();
+		if (HTree) {
+			HTree->Prefetch_Client_Control(angle);
+			HTree->Prefetch_Client_Control(pitch);
+		}
+	}
+#endif
 	virtual int						Get_Sub_Object_Bone_Index(RenderObjClass * subobj) const override;
 	virtual int						Get_Sub_Object_Bone_Index(int LodIndex, int ModelIndex)	const override;
 	virtual int						Add_Sub_Object_To_Bone(RenderObjClass * subobj,int bone_index) override;
@@ -258,6 +329,43 @@ protected:
 
 	// Current LOD Bias (affects recalculation of the Value array)
 	float								LODBias;
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	rts::animation::ClientBoneVisits<RenderObjClass> FirstChild;
+	rts::animation::PoseVisits<RenderObjClass *> PoseChildren;
+#if !defined(_M_ARM64EC)
+	rts::render::RigidLayout RigidChildren;
+#endif
+#endif
+	bool Add_Model_Node(ModelArrayClass &models, const ModelNodeClass &node)
+	{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		CasterEpoch.Invalidate(rts::animation::ShadowCasterEpoch::Binding);
+		const bool added = FirstChild.Add(models, node);
+		PoseChildren.Invalidate();
+		return added;
+#else
+		return models.Add(node);
+#endif
+	}
+	void Remove_Model_Node(ModelArrayClass &models, int index)
+	{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		CasterEpoch.Invalidate(rts::animation::ShadowCasterEpoch::Binding);
+		FirstChild.Remove(models, index);
+		PoseChildren.Invalidate();
+#else
+		models.Delete(index);
+#endif
+	}
+	void Invalidate_Bone_Lookup()
+	{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		CasterEpoch.Invalidate(rts::animation::ShadowCasterEpoch::Binding);
+		FirstChild.Invalidate();
+		PoseChildren.Invalidate();
+#endif
+	}
 };
 
 

@@ -29,6 +29,9 @@
 #pragma once
 
 #include "Lib/BaseType.h"
+#if defined(_WIN64)
+#include "GameLogic/NativeBehaviorIndex.h"
+#endif
 
 #include "Common/Geometry.h"
 #include "Common/Snapshot.h"
@@ -158,6 +161,10 @@ class Object : public Thing, public Snapshot
 {
 
 	MEMORY_POOL_GLUE_WITH_USERLOOKUP_CREATE(Object, "ObjectPool" )
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	friend struct NativeClientHints;
+#endif
 
 public:
 
@@ -593,6 +600,9 @@ public:
 	ObjectShroudStatus getShroudedStatus(Int playerIndex) const;
 
 	DisabledMaskType getDisabledFlags() const { return m_disabledMask; }
+#if defined(_WIN64) && defined(_M_X64)
+	void friend_prefetchUpdateFields(bool finalPhase) const;
+#endif
 	Bool isDisabled() const { return m_disabledMask.any(); }
 	Bool clearDisabled( DisabledType type );
 
@@ -827,6 +837,9 @@ private:
 	Bool													m_singleUseCommandUsed;
 	Bool													m_isReceivingDifficultyBonus;
 
+#if defined(_WIN64)
+	rts::NativeBehaviorIndex<CollideModuleInterface> m_behaviorIndex;
+#endif
 };
 
 // deleteInstance is not meant to be used with Object in order to require the use of TheGameLogic->destroyObject()

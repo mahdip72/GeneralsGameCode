@@ -44,6 +44,9 @@
 #include "WWDebug/wwdebug.h"
 #include "WWLib/cpudetect.h"
 #include <memory.h>
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+#include <emmintrin.h>
+#endif
 
 #define SHUFFLE(x, y, z, w)	(((x)&3)<< 6|((y)&3)<<4|((z)&3)<< 2|((w)&3))
 #define	BROADCAST(XMM, INDEX)	__asm	shufps	XMM,XMM,(((INDEX)&3)<< 6|((INDEX)&3)<<4|((INDEX)&3)<< 2|((INDEX)&3))
@@ -310,6 +313,52 @@ void VectorProcessorClass::Transform (Vector3* dst,const Vector3 *src, const Mat
 	{
 		mtx.mulVector3Array(src, dst, count);
 	}
+}
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+namespace
+{
+// Each lane computes one row of Matrix3D::mulVector3Array in its original
+// operation order. Even normals retain the final +0.0f for signed zero.
+WWINLINE void Transform_Skin_Stream(Vector3 *dst, const Vector3 *src, int count,
+	__m128 x, __m128 y, __m128 z, __m128 translation)
+{
+	for (int i = 0; i < count; ++i) {
+		const __m128 xy = _mm_add_ps(_mm_mul_ps(x, _mm_set1_ps(src[i].X)),
+			_mm_mul_ps(y, _mm_set1_ps(src[i].Y)));
+		const __m128 xyz = _mm_add_ps(xy, _mm_mul_ps(z, _mm_set1_ps(src[i].Z)));
+		const __m128 result = _mm_add_ps(xyz, translation);
+		// Packed XYZ arrays can start on any float boundary. Never access
+		// a fourth component, even at the final vertex of a one-element run.
+		_mm_storel_epi64(reinterpret_cast<__m128i *>(&dst[i]), _mm_castps_si128(result));
+		_mm_store_ss(&dst[i].Z, _mm_movehl_ps(result, result));
+	}
+}
+}
+#endif
+
+void VectorProcessorClass::Transform_Skin(Vector3 *dst_vert, Vector3 *dst_norm,
+	const Vector3 *src_vert, const Vector3 *src_norm, const Matrix3D &matrix, int count)
+{
+	if (count <= 0) return;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	static_assert(sizeof(Vector3) == 3 * sizeof(float) && sizeof(Vector4) == 4 * sizeof(float),
+		"Skin transforms require packed XYZ and XYZW vectors");
+	// Transpose once per bone run for both streams. Duplicate row Z so the
+	// unused lane cannot introduce an additional floating-point exception.
+	__m128 x = _mm_loadu_ps(&matrix[0].X);
+	__m128 y = _mm_loadu_ps(&matrix[1].X);
+	__m128 z = _mm_loadu_ps(&matrix[2].X);
+	__m128 translation = z;
+	_MM_TRANSPOSE4_PS(x, y, z, translation);
+	Transform_Skin_Stream(dst_vert, src_vert, count, x, y, z, translation);
+	Transform_Skin_Stream(dst_norm, src_norm, count, x, y, z, _mm_setzero_ps());
+#else
+	Matrix3D tm = matrix;
+	Transform(dst_vert, src_vert, tm, count);
+	tm.Set_Translation(Vector3(0.0f, 0.0f, 0.0f));
+	Transform(dst_norm, src_norm, tm, count);
+#endif
 }
 
 void VectorProcessorClass::Transform(Vector4* dst,const Vector3 *src, const Matrix4x4& matrix, const int count)

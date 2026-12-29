@@ -237,6 +237,31 @@ void TestEverySharedField()
 		bytesA[i] = 0x19; bytesB[i] = 0x93;
 	}
 	Check(rigid_instancing_detail::Equal(a, b), "pipeline padding has no effect");
+
+	// Exercise padding through the complete shared-state predicate, not
+	// just the individual fields. The final disabled slot still matters.
+	changed = original;
+	unsigned char *originalStage = reinterpret_cast<unsigned char *>(&original.pipeline.textureStages[7]);
+	unsigned char *stage = reinterpret_cast<unsigned char *>(&changed.pipeline.textureStages[7]);
+	for (size_t i = offsetof(LegacyTextureStageState, projectedCoordinates) + sizeof(bool);
+		i < offsetof(LegacyTextureStageState, textureTransformCount); ++i) {
+		originalStage[i] = 0x19; stage[i] = 0x93;
+	}
+	unsigned char *originalLight = reinterpret_cast<unsigned char *>(&original.constants.lights[3]);
+	unsigned char *light = reinterpret_cast<unsigned char *>(&changed.constants.lights[3]);
+	for (size_t i = offsetof(LegacyLightState, enabled) + sizeof(bool);
+		i < offsetof(LegacyLightState, type); ++i) {
+		originalLight[i] = 0x19; light[i] = 0x93;
+	}
+	Check(RigidInstancingSharedStateEqual(original, changed),
+		"stage and disabled-light padding do not split a batch");
+	changed.constants.lights[3].phi = -0.0f;
+	Check(!RigidInstancingSharedStateEqual(original, changed),
+		"signed zero at the end of a padded disabled slot still splits");
+	changed.constants.lights[3].phi = original.constants.lights[3].phi;
+	changed.pipeline.textureStages[7].sampler.borderColor.w = 1.0f;
+	Check(!RigidInstancingSharedStateEqual(original, changed),
+		"stage mismatch after different padding still splits");
 }
 void TestEveryPacketField()
 {
@@ -273,6 +298,87 @@ void TestEveryPacketField()
 	CHANGE_PACKET(indexed, !original.indexed);
 #undef CHANGE_PACKET
 }
+void TestFiniteMatrixLanes()
+{
+	// World and normal uploads contain 16 and 12 floats respectively.
+	// Put an infinity at each edge to catch reads outside the active span.
+	const unsigned int bits[] = { 0, 0x80000000U, 1, 0x807fffffU, 0x00800000U,
+		0x7f7fffffU, 0xff7fffffU, 0x7f800000U, 0xff800000U, 0x7fc01234U };
+	const unsigned int infinity = 0x7f800000U;
+	for (unsigned int count = 12; count <= 16; count += 4)
+	{
+		float buffer[18] = {};
+		float *matrix = buffer + 1;
+		std::memcpy(buffer, &infinity, sizeof(float));
+		std::memcpy(matrix + count, &infinity, sizeof(float));
+		for (unsigned int lane = 0; lane < count; ++lane)
+		{
+			for (unsigned int i = 0; i < sizeof(bits) / sizeof(bits[0]); ++i)
+			{
+				std::memcpy(matrix + lane, &bits[i], sizeof(float));
+				const unsigned int magnitude = bits[i] & 0x7fffffffU;
+				const bool expected = magnitude < infinity;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+				const bool fast = !magnitude || (magnitude >= 0x00800000U && expected);
+				Check(rigid_instancing_detail::NormalOrZeroMatrix(matrix, count) == fast,
+					"ordinary path respects row bounds and defers every exceptional lane");
+#endif
+				const bool actual = count == 12 ? rigid_instancing_detail::FiniteMatrix<12>(matrix) :
+					rigid_instancing_detail::FiniteMatrix<16>(matrix);
+				Check(actual == expected, "matrix checks every finite and exceptional lane");
+			}
+			matrix[lane] = 0;
+		}
+	}
+}
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+void TestBoundedWorldValidator()
+{
+	using rigid_instancing_detail::BoundedNonsingularWorld;
+	RenderMatrix4 world;
+	float normal[12];
+	world.values[12] = -FLT_MAX;
+	Check(BoundedNonsingularWorld(world.values), "translation is not part of the determinant bound");
+	world.values[0] = -4.0f;
+	Check(BoundedNonsingularWorld(world.values), "negative scale at the exact bound is admitted");
+	world.values[0] = 4.001f;
+	Check(!BoundedNonsingularWorld(world.values) && RigidInstancingWorldValid(world),
+		"large but valid scale takes the full validator");
+	world.values[0] = 0.00001f;
+	Check(!BoundedNonsingularWorld(world.values) && RigidInstancingWorldValid(world),
+		"small valid determinant falls through without false rejection");
+	world.values[0] = 0.000001f;
+	Check(!RigidInstancingWorldValid(world), "ordinary singularity threshold is preserved");
+
+	const unsigned int saved = _mm_getcsr();
+	const unsigned int modes[] = { _MM_ROUND_NEAREST, _MM_ROUND_TOWARD_ZERO, _MM_ROUND_DOWN, _MM_ROUND_UP };
+	for (unsigned int mode = 0; mode < 4; ++mode)
+	{
+		_MM_SET_ROUNDING_MODE(modes[mode]);
+		unsigned int seed = 17001;
+		for (unsigned int example = 0; example < 4096; ++example)
+		{
+			for (unsigned int i = 0; i < 12; ++i)
+			{
+				seed = seed * 1664525U + 1013904223U;
+				world.values[i] = (static_cast<int>(seed >> 8) - 8388608) / 2097152.0f;
+			}
+			// Include cancellation and nearly dependent rows.
+			if (example % 3 == 0)
+			{
+				for (unsigned int i = 0; i < 3; ++i) world.values[i] = world.values[4 + i];
+				if (example % 2) world.values[0] += 0.000001f;
+			}
+			const bool full = RigidInstancingWorldValid(world, normal);
+			Check(RigidInstancingWorldValid(world) == full,
+				"validation-only result matches full normal upload across rounding modes");
+		}
+	}
+	_mm_setcsr(saved);
+}
+#endif
+
 void TestValidatedNormalOutput()
 {
 	RenderMatrix4 worlds[4];
@@ -470,6 +576,10 @@ void TestEligibilityAndEpoch()
 }
 int main()
 {
-	TestEverySharedField(); TestEveryPacketField(); TestValidatedNormalOutput(); TestExactNoDiffuseDeclaration(); TestEligibilityAndEpoch();
+	TestEverySharedField(); TestEveryPacketField(); TestFiniteMatrixLanes();
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	TestBoundedWorldValidator();
+#endif
+	TestValidatedNormalOutput(); TestExactNoDiffuseDeclaration(); TestEligibilityAndEpoch();
 	return failures == 0 ? 0 : 1;
 }

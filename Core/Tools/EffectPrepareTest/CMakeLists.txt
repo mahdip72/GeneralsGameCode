@@ -16,6 +16,9 @@ set_target_properties(effect_prepare_tests PROPERTIES
     CXX_STANDARD_REQUIRED YES
     CXX_EXTENSIONS NO
 )
+if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    target_compile_features(effect_prepare_tests PRIVATE cxx_std_20)
+endif()
 if(MINGW)
     target_link_options(effect_prepare_tests PRIVATE -mconsole)
 endif()

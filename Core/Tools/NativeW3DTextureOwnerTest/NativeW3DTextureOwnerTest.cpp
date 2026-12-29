@@ -1,5 +1,6 @@
 #include "Utility/CppMacros.h"
 #include "nativew3dtextureowner.h"
+#include "nativew3d2.h"
 #include "Renderer/NativeW3DRenderer.h"
 #include "Renderer/NativeW3DRenderState.h"
 #include "Renderer/RenderGameClientNative.h"
@@ -7,7 +8,9 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -20,6 +23,12 @@ namespace render
 class NativeW3DRecoveryTestAccess
 {
 public:
+#ifdef _WIN64
+	static unsigned long long ParticleAppends(const NativeW3D2 &owner)
+	{
+		return owner.m_nativeSortingRenderer.ParticleAppends();
+	}
+#endif
 	static RenderResult AttachOwnedBackend(NativeW3DRenderer *renderer,
 		IRenderDevice *device)
 	{
@@ -689,6 +698,10 @@ int TestNeutralTextureOwnership()
 			&regeneratedLease) == RENDER_RESULT_OK &&
 		staleGpuHandle.resource == gpuHandle.resource,
 		"regenerated output is sampleable only with its new exact lease");
+#if defined(_WIN64)
+	result |= Check(!owner.HasStableCpuContent(),
+		"GPU-rendered content cannot satisfy an identical CPU image test");
+#endif
 
 	const unsigned int failureRetryCreates = device.CreateCount();
 	const unsigned int failureRetryDestroys = device.DestroyCount();
@@ -699,6 +712,10 @@ int TestNeutralTextureOwnership()
 		device.CreateCount() == failureRetryCreates &&
 		device.DestroyCount() == failureRetryDestroys,
 		"a mutation fault leaves the typed resource live while invalidating content");
+#if defined(_WIN64)
+	result |= Check(!owner.HasStableCpuContent(),
+		"a live handle with invalidated pixels must still be refreshed");
+#endif
 	NativeW3DTextureHandle authorityRejected = gpuHandle;
 	const RenderResult authorityResult =
 		owner.AcquireForSampling(&authorityRejected);
@@ -713,6 +730,10 @@ int TestNeutralTextureOwnership()
 		device.CreateCount() == failureRetryCreates &&
 		device.DestroyCount() == failureRetryDestroys,
 		"a complete in-place retry restores CPU sampling without replacing the resource");
+#if defined(_WIN64)
+	result |= Check(owner.HasStableCpuContent(),
+		"a completed owner retry reestablishes stable CPU authority");
+#endif
 
 	const unsigned int resetDestroys = device.DestroyCount();
 	const unsigned int generationBeforeReset = owner.PublicationGeneration();
@@ -1518,7 +1539,31 @@ int TestDeferredTextureRetentionCpu()
 {
 	using namespace rts::render;
 	int result = 0;
-	FakeRenderDevice device;
+	class CountingDevice : public FakeRenderDevice
+	{
+	public:
+		bool isOperational() const override
+		{
+			if (onProbe)
+			{
+				std::function<void()> callback;
+				callback.swap(onProbe);
+				callback();
+			}
+			return ++probes != failProbe && FakeRenderDevice::isOperational();
+		}
+		mutable std::function<void()> onProbe;
+		mutable std::atomic<unsigned int> probes{0};
+		unsigned int failProbe = 0;
+		std::function<void()> onDestroy;
+		bool destroyResource(GpuHandle handle) override
+		{
+			std::function<void()> callback;
+			callback.swap(onDestroy);
+			if (callback) callback();
+			return FakeRenderDevice::destroyResource(handle);
+		}
+	} device;
 	NativeW3DResourceHost host(32);
 	NativeW3DResources resources(64);
 	result |= Check(host.Attach(&device, device.immediateContext()) == RENDER_RESULT_OK &&
@@ -1537,6 +1582,26 @@ int TestDeferredTextureRetentionCpu()
 	NativeW3DTextureHandle original;
 	result |= Check(owner.AcquireForSampling(&original) == RENDER_RESULT_OK,
 		"published owner exposes its checked sampling identity");
+	for (unsigned int probe = 1; probe <= 2; ++probe)
+	{
+		NativeW3DTextureHandle requested = original;
+		device.failProbe = device.probes.load() + probe;
+		const RenderResult expectedResult = probe == 1 ?
+			RENDER_RESULT_INVALID_ARGUMENT : RENDER_RESULT_FAILED;
+		result |= Check(owner.AcquireForSampling(&requested) == expectedResult &&
+			!requested.isValid(), "sampling preserves both backend failure boundaries");
+		device.failProbe = 0;
+	}
+	NativeW3DGpuContentLease staleLease;
+	staleLease.resource = original.resource;
+	staleLease.attachmentGeneration = original.attachmentGeneration;
+	staleLease.authorityEpoch = staleLease.backendEpoch = 1;
+	NativeW3DTextureHandle retry = original;
+	result |= Check(owner.AcquireForSampling(&retry, &staleLease) == RENDER_RESULT_FAILED &&
+		!retry.isValid() && !staleLease.isValid() &&
+		owner.AcquireForSampling(&retry, &staleLease) == RENDER_RESULT_OK &&
+		retry.resource == original.resource && !staleLease.isValid(),
+		"CPU sampling rejects a stale GPU lease and reacquires the exact original texture");
 	const unsigned int before = device.DestroyCount();
 	NativeW3DTextureRetention retained;
 	result |= Check(resources.RetainTexture(original.resource, &retained) == RENDER_RESULT_OK,
@@ -1695,9 +1760,555 @@ int TestDeferredTextureRetentionCpu()
 		resources.IsValid(queuedHandle), "activated prefix erasure retains the independently owned tail ticket");
 	sorter.Clear();
 	result |= Check(!resources.IsValid(queuedHandle), "Clear releases the final tail retention once");
+
+	// Differential against one independently admitted node per span. Compare
+	// source bytes, tie order, binding changes and partial acknowledgements.
+	class SpriteSink : public NativeSortedGeometrySink
+	{
+	public:
+		std::vector<unsigned char> trace;
+		size_t totalVertexBytes = 0, totalIndexBytes = 0;
+		float lastViewportX = -1;
+		bool fail = true;
+		void append(const void *data, size_t bytes)
+		{
+			const unsigned char *first = static_cast<const unsigned char *>(data);
+			trace.insert(trace.end(), first, first + bytes);
+		}
+		RenderResult SubmitNativeSortedPassBatch(const NativeSortedPass &pass,
+			const NativeSortedDraw *draws, unsigned int count, const void *vb,
+			size_t vbBytes, const void *ib, size_t ibBytes, unsigned int *accepted) override
+		{
+			append(&pass.identity, sizeof(pass.identity));
+			lastViewportX = pass.viewport.x;
+			append(&pass.viewport.x, sizeof(pass.viewport.x));
+			return SubmitNativeSortedBatch(draws, count, vb, vbBytes, ib, ibBytes, accepted);
+		}
+		RenderResult SubmitNativeSortedBatch(const NativeSortedDraw *draws, unsigned int count,
+			const void *vb, size_t vbBytes, const void *ib, size_t ibBytes,
+			unsigned int *accepted) override
+		{
+			totalVertexBytes += vbBytes;
+			totalIndexBytes += ibBytes;
+			append(&count, sizeof(count));
+			append(vb, vbBytes);
+			append(ib, ibBytes);
+			for (unsigned int i = 0; i < count; ++i)
+			{
+				const NativeDrawPacket &p = draws[i].packet;
+				append(&draws[i].state.pipeline.shaderBits, sizeof(unsigned int));
+				append(&draws[i].state.constants.world.values, sizeof(draws[i].state.constants.world.values));
+				append(p.textures, sizeof(p.textures));
+				append(&p.texturePresenceMask, sizeof(p.texturePresenceMask));
+				append(p.vertexLayout.elements, sizeof(p.vertexLayout.elements));
+				append(&p.vertexOffset, sizeof(p.vertexOffset));
+				append(&p.vertexCount, sizeof(p.vertexCount));
+				append(&p.startIndex, sizeof(p.startIndex));
+				append(&p.indexCount, sizeof(p.indexCount));
+			}
+			*accepted = fail ? 1U : count;
+			return fail ? RENDER_RESULT_FAILED : RENDER_RESULT_OK;
+		}
+	} expected, actual;
+
+	NativeW3DTextureOwner owners[2];
+	NativeW3DTextureHandle handles[2];
+	for (int i = 0; i < 2; ++i)
+	{
+		NativeW3DTextureCandidate next;
+		result |= Check(owners[i].CreateCandidate(descriptor, data, 2, &next) == RENDER_RESULT_OK &&
+			owners[i].PublishCandidate(&next, 0) == RENDER_RESULT_OK &&
+			owners[i].AcquireForSampling(&handles[i]) == RENDER_RESULT_OK,
+			"sprite binding has an independently owned texture");
+	}
+	NativeSortingRenderer reference;
+	NativeSortedPass back;
+	back.captured = true;
+	back.identity = 11;
+	back.viewport = RenderViewport(0, 0, 4, 4, 0, 1);
+	{
+		NativeSortingRenderer probeQueue;
+		SpriteSink probeSink;
+		probeSink.fail = false;
+		packet.textures[0] = handles[0].resource;
+		GameBoundingSphere sphere(1, 2, 3, 4);
+		const auto queueSphere = [&](const unsigned short *input)
+		{
+			return probeQueue.QueueBackBufferSprites(resources, back.identity, back.target,
+				back.viewport, state, packet, vertices, sizeof(vertices), input,
+				sizeof(indices), &sphere);
+		};
+		sphere.radius = -1;
+		result |= Check(queueSphere(indices) == RENDER_RESULT_INVALID_ARGUMENT && probeQueue.Empty(),
+			"first sprite validates the supplied sorting sphere");
+		sphere.radius = 1;
+		result |= Check(queueSphere(indices) == RENDER_RESULT_OK, "first sphere retains the texture");
+		sphere.radius = -1;
+		result |= Check(queueSphere(indices) == RENDER_RESULT_INVALID_ARGUMENT,
+			"shared texture never bypasses sorting sphere validation");
+		sphere.radius = 1;
+		const unsigned short bad[] = {0, 1, 3};
+		result |= Check(queueSphere(bad) == RENDER_RESULT_OK &&
+			probeQueue.Flush(probeSink) == RENDER_RESULT_INVALID_ARGUMENT && probeSink.trace.empty(),
+			"shared indexed page validates the last R16 index before publishing");
+		probeQueue.Clear();
+		result |= Check(queueSphere(indices) == RENDER_RESULT_OK, "probe guard has an initial binding");
+		bool replaced = false;
+		device.onProbe = [&]()
+		{
+			probeQueue.Clear();
+			back.viewport.x = 2;
+			NativeSortedPass replacement;
+			replacement.captured = true;
+			replacement.identity = 88;
+			replacement.viewport = back.viewport;
+			replaced = probeQueue.Queue(state, packet, vertices, sizeof(vertices),
+				indices, sizeof(indices), nullptr, &replacement) == RENDER_RESULT_OK;
+		};
+		result |= Check(queueSphere(indices) == RENDER_RESULT_OK && replaced &&
+			probeQueue.Flush(probeSink, true) == RENDER_RESULT_OK && !probeQueue.Empty() &&
+			probeSink.lastViewportX == 2 &&
+			probeQueue.Flush(probeSink, true) == RENDER_RESULT_OK && probeQueue.Empty() &&
+			probeSink.lastViewportX == 0,
+			"replacement during a live probe preserves each pass's entry viewport");
+		device.onProbe = {};
+		back.viewport.x = 0;
+	}
+	{
+		// One 512-quad range per page. Switch to a noncanonical R16
+		// triangle on every second draw, then exceed the page budget.
+		// Both kinds must survive late fallback and a partial sink failure.
+		NativeSortingRenderer mixed, separate;
+		SpriteSink observed, oracle;
+		NativeDrawPacket large = packet;
+		large.vertexStride = large.vertexLayout.stride = 44;
+		large.vertexCount = 512 * 4;
+		std::vector<float> payload(large.vertexCount * 11, 0.0f);
+		std::vector<unsigned short> quads;
+		const unsigned short pattern[] = {0, 1, 2, 2, 3, 0};
+		for (unsigned short j = 0; j < large.vertexCount; j += 4)
+			for (unsigned short offset : pattern)
+				quads.push_back(static_cast<unsigned short>(j + offset));
+		const GameBoundingSphere sphere(0, 0, 4, 1);
+		const size_t vertexBytes = payload.size() * sizeof(float);
+		for (unsigned int i = 0; i < 35; ++i)
+		{
+			const GameBoundingSphere *bounds = i % 2 ? &sphere : nullptr;
+			large.indexCount = bounds ? 3U : static_cast<unsigned int>(quads.size());
+			state.pipeline.shaderBits = i;
+			payload.front() = static_cast<float>(i);
+			payload.back() = static_cast<float>(i + 1);
+			const size_t indexBytes = large.indexCount * sizeof(unsigned short);
+			result |= Check(mixed.QueueBackBufferSprites(resources, back.identity,
+				back.target, back.viewport, state, large, payload.data(), vertexBytes,
+				quads.data(), indexBytes, bounds) == RENDER_RESULT_OK &&
+				separate.Queue(state, large, payload.data(), vertexBytes, quads.data(),
+					indexBytes, bounds, &back) == RENDER_RESULT_OK, "mixed page source admitted");
+		}
+		result |= Check(mixed.Flush(observed) == RENDER_RESULT_FAILED &&
+			separate.Flush(oracle) == RENDER_RESULT_FAILED && observed.trace == oracle.trace,
+			"cross-page binding reuse preserves accepted prefix, vertices and indices");
+		observed.fail = oracle.fail = false;
+		result |= Check(mixed.Flush(observed) == RENDER_RESULT_OK && mixed.Empty() &&
+			separate.Flush(oracle) == RENDER_RESULT_OK && separate.Empty() &&
+			observed.trace == oracle.trace, "mixed indexed and quad retries preserve all source ranges");
+	}
+	const auto appendSprite = [&](unsigned int i)
+	{
+		// Alternate odd/even list lengths, with a narrowing source range and
+		// one-byte-unaligned indices. Stack inputs expire before each flush.
+		Vertex source[4] = {};
+		source[0].color = i;
+		source[1].z = static_cast<float>((i % 5) / 2);
+		source[3].color = ~i;
+		NativeDrawPacket current = packet;
+		current.minimumVertexIndex = i % 17 == 0 ? 2U : 0U;
+		current.vertexCount = i % 3 == 0 ? 4U : 3U;
+		current.indexCount = current.vertexCount == 4U ? 6U : 3U;
+		current.vertexLayout.elements[15].semanticIndex = i % 19 == 0 ? i : 0U;
+		unsigned short raw[] = {0, 1, 2, 2, 3, 0};
+		for (auto &value : raw)
+			value = static_cast<unsigned short>(value + current.minimumVertexIndex);
+		unsigned char selected[sizeof(raw) + 1];
+		std::memcpy(selected + 1, raw, sizeof(raw));
+		const size_t bytes = current.indexCount * sizeof(unsigned short);
+		const GameBoundingSphere sphere(0, 0, static_cast<float>(i % 7) - 3, i % 5 ? 1.0f : 0.0f);
+		const GameBoundingSphere *bounds = i % 4 ? &sphere : nullptr;
+		packet.textures[0] = handles[i % 2].resource;
+		current.textures[0] = packet.textures[0];
+		state.pipeline.shaderBits = 7 + (i % 3);
+		state.constants.world.values[14] = static_cast<float>(i % 3);
+		result |= Check(reference.Queue(state, current, source, sizeof(source),
+			selected + 1, bytes, bounds, &back) == RENDER_RESULT_OK,
+			"independent reference captures each original source");
+		const unsigned int beforeProbes = device.probes;
+		result |= Check(sorter.QueueBackBufferSprites(resources, back.identity, back.target,
+			back.viewport, state, current, source, sizeof(source), selected + 1,
+			bytes, bounds) == RENDER_RESULT_OK, "ordered sprite source accepted");
+		return device.probes.load() - beforeProbes;
+	};
+	const unsigned int firstProbes = appendSprite(0);
+	appendSprite(1);
+	result |= Check(appendSprite(2) < firstProbes,
+		"A/B/A shares validated pins despite alternating shader bits");
+	packet.textures[1] = handles[1].resource; // bound even while absent in the presence mask
+	result |= Check(appendSprite(4) >= firstProbes,
+		"a change on a disabled but bound stage requires a new retention");
+	for (unsigned int i = 5; i < 129; ++i)
+		appendSprite(i);
+	packet.textures[1] = GpuHandle(handles[1].resource.index(), handles[1].resource.generation() + 1);
+	result |= Check(sorter.QueueBackBufferSprites(resources, back.identity, back.target,
+		back.viewport, state, packet, vertices, sizeof(vertices), indices, sizeof(indices)) ==
+		RENDER_RESULT_INVALID_ARGUMENT, "stale secondary binding fails without adding a source");
+	packet.textures[1] = handles[1].resource;
+	result |= Check(reference.Flush(expected) == RENDER_RESULT_FAILED &&
+		sorter.Flush(actual) == RENDER_RESULT_FAILED && expected.trace == actual.trace,
+		"equal depth geometry, bindings and order match through a partial failure");
+	result |= Check(appendSprite(130) >= firstProbes, "a sealed retry prefix cannot lend pins");
+	appendSprite(132);
+	back.viewport.x = 1;
+	result |= Check(appendSprite(134) >= firstProbes, "a viewport transition needs its own pins");
+	++back.identity;
+	result |= Check(appendSprite(136) >= firstProbes, "a new pass needs its own pins");
+	appendSprite(138);
+	result |= Check(owners[0].Reset() == RENDER_RESULT_OK && owners[1].Reset() == RENDER_RESULT_OK,
+		"only admitted sprite intervals retain the sampled textures");
+	expected.fail = actual.fail = false;
+	for (int interval = 0; interval < 4; ++interval)
+	{
+		result |= Check(resources.IsValid(handles[0]) && resources.IsValid(handles[1]) &&
+			reference.Flush(expected, true) == RENDER_RESULT_OK &&
+			sorter.Flush(actual, true) == RENDER_RESULT_OK && expected.trace == actual.trace,
+			"retry and independent tails preserve source order and texture lifetime");
+	}
+	result |= Check(sorter.Empty() && reference.Empty() &&
+		!resources.IsValid(handles[0]) && !resources.IsValid(handles[1]),
+		"last sprite interval releases all bindings");
+	// Final pin retirement calls destroyResource synchronously. Reenter from
+	// that backend boundary, after all sink callbacks have finished.
+	enum Retirement { ClearAll, FlushAll, FlushMiddle, ReplaceMiddle, Shutdown };
+	for (const Retirement mode : { ClearAll, FlushAll, FlushMiddle, ReplaceMiddle, Shutdown })
+	{
+		const bool middle = mode == FlushMiddle || mode == ReplaceMiddle;
+		NativeW3DTextureOwner finalOwner;
+		NativeW3DTextureCandidate next;
+		NativeW3DTextureHandle handle;
+		result |= Check(finalOwner.CreateCandidate(descriptor, data, 2, &next) == RENDER_RESULT_OK &&
+			finalOwner.PublishCandidate(&next, 0) == RENDER_RESULT_OK &&
+			finalOwner.AcquireForSampling(&handle) == RENDER_RESULT_OK,
+			"final-pin callback fixture publishes a texture");
+		auto instance = std::make_unique<NativeSortingRenderer>();
+		NativeSortingRenderer &queue = *instance;
+		NativeDrawPacket plain = packet;
+		plain.texturePresenceMask = 0;
+		plain.textures[0] = plain.textures[1] = GpuHandle();
+		LegacyLogicalState plainState;
+		const auto appendPlain = [&](unsigned int id, bool waiting = false)
+		{
+			NativeSortedPass pass;
+			pass.captured = true;
+			pass.identity = id;
+			pass.viewport = back.viewport;
+			plainState.pipeline.shaderBits = id;
+			return queue.Queue(plainState, plain, vertices, sizeof(vertices), indices,
+				sizeof(indices), nullptr, &pass, waiting);
+		};
+		if (middle)
+			result |= Check(appendPlain(90, true) == RENDER_RESULT_OK, "waiting prefix admitted");
+		packet.textures[0] = handle.resource;
+		packet.textures[1] = GpuHandle();
+		for (unsigned int i = 0; i < 2; ++i)
+		{
+			state.pipeline.shaderBits = 10 + i;
+			result |= Check(queue.QueueBackBufferSprites(resources, 42, back.target,
+				back.viewport, state, packet, vertices, sizeof(vertices), indices,
+				sizeof(indices)) == RENDER_RESULT_OK, "two sources share the final pin");
+		}
+		if (middle)
+			result |= Check(appendPlain(91) == RENDER_RESULT_OK, "ready tail admitted");
+		result |= Check(finalOwner.Reset() == RENDER_RESULT_OK && resources.IsValid(handle),
+			"the queued cohort alone owns the texture");
+		const unsigned int prior = device.DestroyCount();
+		bool called = false;
+		device.onDestroy = [&]()
+		{
+			called = true;
+			result |= Check(queue.Empty() == !middle, "only surviving work is visible during retirement");
+			if (mode == Shutdown)
+			{
+				result |= Check(appendPlain(99) == RENDER_RESULT_INVALID_ARGUMENT,
+					"a dying sorter refuses admission during backend cleanup");
+				return;
+			}
+			if (mode == ReplaceMiddle)
+				queue.Clear();
+			// Force reallocation and reuse of the old cohort's indices.
+			for (unsigned int i = 0; i < 32; ++i)
+				result |= Check(appendPlain(100 + i) == RENDER_RESULT_OK, "cleanup callback admits new work");
+		};
+		class OrderSink : public NativeSortedGeometrySink
+		{
+		public:
+			std::vector<unsigned int> seen;
+			RenderResult SubmitNativeSortedBatch(const NativeSortedDraw *draws, unsigned int count,
+				const void *, size_t, const void *, size_t, unsigned int *accepted) override
+			{
+				for (unsigned int i = 0; i < count; ++i) seen.push_back(draws[i].state.pipeline.shaderBits);
+				*accepted = count;
+				return RENDER_RESULT_OK;
+			}
+		} order;
+		if (mode == ClearAll)
+			queue.Clear();
+		else if (mode == Shutdown)
+			instance.reset();
+		else
+			result |= Check(queue.Flush(order, mode != ReplaceMiddle) == RENDER_RESULT_OK,
+				"retirement completes without submitting a replacement queue");
+		device.onDestroy = {};
+		result |= Check(called && device.DestroyCount() == prior + 1 && !resources.IsValid(handle),
+			"the final pin destroys the exact allocation once");
+		if (mode == Shutdown) continue;
+		result |= Check(!queue.Empty() && order.seen.size() == (mode == ClearAll ? 0U : 2U),
+			"callback admissions survive the initiating operation");
+		queue.ActivateMatchingPass(back.target, 90);
+		result |= Check(queue.Flush(order) == RENDER_RESULT_OK && queue.Empty(), "the remaining queue drains");
+		std::vector<unsigned int> expectedOrder;
+		if (mode != ClearAll) expectedOrder = { 10, 11 };
+		if (mode == FlushMiddle) expectedOrder.insert(expectedOrder.end(), { 90, 91 });
+		for (unsigned int i = 0; i < 32; ++i) expectedOrder.push_back(100 + i);
+		result |= Check(order.seen == expectedOrder, "no acknowledged or discarded draw replays after reentry");
+	}
 	result |= Check(UnbindNativeW3DTextureResources(&resources) == RENDER_RESULT_OK &&
 		resources.Shutdown() == RENDER_RESULT_OK && host.Detach() == RENDER_RESULT_OK,
 		"retention fixture releases all actual tokens before shutdown");
+	// Exercise the real CPU command bindings. Arm a backend callback only
+	// after draw validation, then inspect the packed bytes at the sink.
+	class CpuOwner : public NativeW3D2
+	{
+	public:
+		std::function<void()> arm;
+		unsigned int callbacks = 0;
+		SpriteSink *trace = nullptr;
+		std::vector<unsigned char> vb;
+		std::vector<unsigned short> ib;
+		RenderResult QueueGameSortedTriangles(const LegacyLogicalState &logical,
+			const NativeDrawPacket &source, const void *vertices, size_t vertexBytes,
+			const void *indices, size_t indexBytes, const GameBoundingSphere *bounds) override
+		{
+			++callbacks;
+			std::function<void()> callback;
+			callback.swap(arm);
+			if (callback) callback();
+			return NativeW3D2::QueueGameSortedTriangles(logical, source, vertices, vertexBytes,
+				indices, indexBytes, bounds);
+		}
+		RenderResult SubmitNativeSortedPassRuns(const NativeSortedPass &pass, const NativeSortedBatch &batch,
+			const void *vertices, size_t vertexBytes, const void *indices, size_t indexBytes,
+			unsigned int *accepted) override
+		{
+			if (trace)
+				return trace->SubmitNativeSortedPassRuns(pass, batch, vertices, vertexBytes,
+					indices, indexBytes, accepted);
+			const auto *v = static_cast<const unsigned char *>(vertices);
+			const auto *i = static_cast<const unsigned short *>(indices);
+			vb.assign(v, v + vertexBytes);
+			ib.assign(i, i + indexBytes / sizeof(unsigned short));
+			*accepted = batch.drawCount;
+			return RENDER_RESULT_OK;
+		}
+	} cpu;
+	if (cpu.AttachBackend(&device, device.immediateContext()) != RENDER_RESULT_OK)
+		return result | Check(false, "CPU binding fixture attaches the native owner");
+	NativeW3DTextureHandle texture;
+	result |= Check(cpu.Resources().CreateTexture(descriptor, data, 2, &texture) == RENDER_RESULT_OK &&
+		cpu.SetGameViewport(RenderViewport(0, 0, 4, 4, 0, 1)) == RENDER_RESULT_OK &&
+		cpu.Renderer().BeginFrame() == RENDER_RESULT_OK, "CPU binding fixture opens a frame");
+	ResetTrackedLegacyState();
+	SeedTrackedLegacyPipelineState();
+	const float initialVertices[] = {1, 0, 0, 2, 0, 0, 3, 0, 0};
+	const float nextVertices[18] = {4, 0, 0, 5, 0, 0, 6, 0, 0};
+	const unsigned short reversed[] = {2, 1, 0, 2, 0, 1};
+	const auto bindCpu = [&](const float *v, const unsigned short *i, unsigned int count)
+	{
+		GameRenderCommand bind = {};
+		bind.type = GAME_RENDER_COMMAND_SET_VERTEX_BUFFER;
+		bind.value0 = GAME_VERTEX_XYZ;
+		bind.value1 = 3 * sizeof(float);
+		bind.value3 = count;
+		bind.input = v;
+		bind.inputBytes = count * bind.value1;
+		if (cpu.ExecuteGameRenderCommand(bind) != RENDER_RESULT_OK) return false;
+		bind = {};
+		bind.type = GAME_RENDER_COMMAND_SET_INDEX_BUFFER;
+		bind.value0 = RENDER_FORMAT_R16_UINT;
+		bind.value2 = count;
+		bind.input = i;
+		bind.inputBytes = count * sizeof(unsigned short);
+		return cpu.ExecuteGameRenderCommand(bind) == RENDER_RESULT_OK;
+	};
+	for (bool shared : {false, true})
+	{
+		GameRenderCommand draw = {};
+		draw.type = GAME_RENDER_COMMAND_SET_TEXTURE;
+		if (shared)
+			draw.resource0 = {texture.resource.index(), texture.resource.generation()};
+		result |= Check(cpu.ExecuteGameRenderCommand(draw) == RENDER_RESULT_OK &&
+			bindCpu(initialVertices, indices, 3), "CPU binding fixture captures an initial pair");
+		const GameBoundingSphere sphere(0, 0, 0, 1);
+		draw = {};
+		draw.type = GAME_RENDER_COMMAND_DRAW_SORTED_TRIANGLES;
+		draw.value1 = 1;
+		draw.value3 = 3;
+		draw.boundingSphere = &sphere;
+		if (shared)
+			result |= Check(cpu.ExecuteGameRenderCommand(draw) == RENDER_RESULT_OK, "prime sprite pins");
+		bool rebound = false;
+		const auto replace = [&]() { rebound = bindCpu(nextVertices, reversed, shared ? 6U : 3U); };
+		cpu.arm = [&]()
+		{
+			// Ordinary path rebinds in the owner check. For a shared pass
+			// defer until the following live retained-texture probe.
+			if (shared) device.onProbe = [&]() { device.onProbe = replace; };
+			else device.onProbe = replace;
+		};
+		result |= Check(cpu.ExecuteGameRenderCommand(draw) == RENDER_RESULT_OK && rebound &&
+			cpu.FlushGameSortedTriangles() == RENDER_RESULT_OK &&
+			cpu.vb.size() == sizeof(initialVertices) * (shared ? 2U : 1U) &&
+			!std::memcmp(cpu.vb.data(), initialVertices, sizeof(initialVertices)) &&
+			(!shared || !std::memcmp(cpu.vb.data() + sizeof(initialVertices), initialVertices, sizeof(initialVertices))) &&
+			cpu.ib == (shared ? std::vector<unsigned short>{0, 1, 2, 3, 4, 5} :
+				std::vector<unsigned short>{0, 1, 2}),
+			"reentrant same-size or growing binds preserve the admitted CPU draw");
+		device.onProbe = {};
+		result |= Check(cpu.ExecuteGameRenderCommand(draw) == RENDER_RESULT_OK &&
+			cpu.FlushGameSortedTriangles() == RENDER_RESULT_OK &&
+			cpu.vb.size() == sizeof(initialVertices) && !std::memcmp(cpu.vb.data(), nextVertices, sizeof(initialVertices)) &&
+			cpu.ib == std::vector<unsigned short>{2, 1, 0}, "the next CPU draw sees both replacements");
+	}
+#ifdef _WIN64
+	// The identity transforms let the ordinary UP command serve as an
+	// independent oracle for the snapshot command, including virtual calls.
+	result |= Check(cpu.SetGameWorldMatrix(RenderMatrix4()) == RENDER_RESULT_OK &&
+		cpu.SetGameViewMatrix(RenderMatrix4()) == RENDER_RESULT_OK, "seed identity particle camera");
+	struct ParticleVertex
+	{
+		float x, y, z;
+		unsigned int tail[8];
+	};
+	static_assert(sizeof(ParticleVertex) == 44);
+	const auto emit = [&](bool snapshot, unsigned int tag, unsigned int quads,
+		bool mutate = false)
+	{
+		std::vector<ParticleVertex> points(quads * 4);
+		std::vector<unsigned short> corners(quads * 6);
+		for (unsigned int q = 0; q < quads; ++q)
+		{
+			const unsigned short first = static_cast<unsigned short>(q * 4);
+			for (unsigned int k = 0; k < 4; ++k)
+				points[first + k] = {float(tag), float(first + k), float((tag + q) % 11), {tag, q, k}};
+			auto *out = corners.data() + q * 6;
+			out[0] = out[5] = first;
+			out[1] = first + 1;
+			out[2] = out[3] = first + 2;
+			out[4] = first + 3;
+		}
+		bool changed = false;
+		if (mutate)
+		{
+			cpu.arm = [&]() {
+				device.onProbe = [&]() {
+					std::swap(corners[0], corners[1]);
+					changed = true;
+				};
+			};
+		}
+		const GameSortedIndexedTrianglesUPData up = {points.data(), points.size() * sizeof(ParticleVertex),
+			corners.data(), corners.size() * sizeof(unsigned short), RenderMatrix4()};
+		const auto submitted = cpu.DrawGameSortedIndexedUP(2 * quads, 4 * quads, sizeof(ParticleVertex),
+			GAME_VERTEX_XYZNDUV2, up, snapshot);
+		cpu.arm = {};
+		device.onProbe = {};
+		return submitted == RENDER_RESULT_OK && changed == mutate;
+	};
+	enum ParticleCase { Growth, Reentry, ModifiedIndices };
+	for (ParticleCase scenario : {Growth, Reentry, ModifiedIndices})
+	{
+		SpriteSink observed, referenceTrace;
+		observed.fail = referenceTrace.fail = false;
+		unsigned int expectedProbes = 0;
+		for (bool snapshot : {true, false})
+		{
+			const auto before = NativeW3DRecoveryTestAccess::ParticleAppends(cpu);
+			const auto probes = device.probes.load();
+			cpu.callbacks = 0;
+			cpu.trace = snapshot ? &observed : &referenceTrace;
+			// A cold texture is often bound by an unleased source first.
+			bool ok = emit(snapshot && scenario != Growth, 0, 1);
+			unsigned int total = 1;
+			if (scenario == Growth)
+			{
+				// Exercise queue reallocations, page boundaries and the largest
+				// canonical prefix. UP input storage dies before every flush.
+				for (unsigned int i = 1; i <= 170; ++i)
+				{
+					if (i == 20 || i == 90)
+					{
+						// Even an unused stage must change the retained binding.
+						GameRenderCommand extra = {};
+						extra.type = GAME_RENDER_COMMAND_SET_TEXTURE;
+						extra.value0 = 1;
+						if (i == 20)
+							extra.resource0 = {texture.resource.index(), texture.resource.generation()};
+						ok &= cpu.ExecuteGameRenderCommand(extra) == RENDER_RESULT_OK;
+					}
+					const unsigned int count = i == 100 ? 512 : 1 + i % 7;
+					total += count;
+					ok &= emit(snapshot, i, count);
+				}
+			}
+			else if (scenario == Reentry)
+			{
+				bool nested = false;
+				cpu.arm = [&]() {
+					device.onProbe = [&]() {
+						device.onProbe = [&]() { nested = emit(snapshot, 3, 2); };
+					};
+				};
+				ok &= emit(snapshot, 2, 1) && nested;
+				total += 3;
+			}
+			else
+			{
+				ok &= emit(snapshot, 4, 1, true);
+				++total;
+			}
+			const auto appended = NativeW3DRecoveryTestAccess::ParticleAppends(cpu) - before;
+			result |= Check(snapshot && scenario == Growth ? appended > 100 : appended == 0,
+				"warm particle admission requires live exclusive state, queue revision and canonical indices");
+			const auto flushed = cpu.FlushGameSortedTriangles();
+			result |= Check(ok && flushed == RENDER_RESULT_OK &&
+				cpu.trace->totalVertexBytes == total * 4 * sizeof(ParticleVertex) &&
+				cpu.trace->totalIndexBytes == total * 6 * sizeof(unsigned short) &&
+				cpu.callbacks == (scenario == Growth ? 171U : scenario == Reentry ? 3U : 2U),
+				"particle admission keeps every source, virtual callback and triangle");
+			cpu.trace = nullptr;
+			if (snapshot)
+				expectedProbes = device.probes.load() - probes;
+			else
+				result |= Check(observed.trace == referenceTrace.trace &&
+					expectedProbes == device.probes.load() - probes,
+					"ordinary UP and leased particles preserve order, packed bytes, bindings and backend probes");
+		}
+	}
+#endif
+	GameRenderCommand unbind = {};
+	unbind.type = GAME_RENDER_COMMAND_SET_TEXTURE;
+	result |= Check(cpu.ExecuteGameRenderCommand(unbind) == RENDER_RESULT_OK &&
+		cpu.Renderer().EndFrame(false) == RENDER_RESULT_OK &&
+		cpu.Renderer().FinalizeEndedFrame(false) == RENDER_RESULT_OK &&
+		cpu.Resources().Destroy(texture.resource) && cpu.Shutdown() == RENDER_RESULT_OK,
+		"CPU binding fixture releases the borrowed backend");
 	return result;
 }
 
@@ -1833,6 +2444,14 @@ int TestRigidFailureDestructorRetirement()
 
 int main(int argc, char **argv)
 {
+#ifdef _WIN64
+	// Exercise both ordinary pages and the contiguous arena across the two
+	// existing test invocations, before the first sorted command is admitted.
+	if (_putenv_s("RTS_PARTICLE_ADMISSION", "1") != 0 ||
+		(argc == 2 && std::strcmp(argv[1], "--deferred-texture-retention-cpu") == 0 &&
+			!std::getenv("RTS_SORTED_PACK") && _putenv_s("RTS_SORTED_PACK", "1") != 0))
+		return 1;
+#endif
 	if (argc == 2 && std::strcmp(argv[1], "--rigid-failure-retirement-cpu") == 0)
 		return TestRigidFailureDestructorRetirement();
 	if (argc == 2 && std::strcmp(argv[1], "--deferred-texture-retention-cpu") == 0)

@@ -12,6 +12,12 @@
 
 #include "Common/GameEngine.h"
 #include "Common/FramePacer.h"
+#include "Lib/SkirmishCadence.h"
+#include "Lib/CameraProbe.h"
+#include "Lib/LocalMotionProbe.h"
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+#include "Renderer/OffscreenBenchmark.h"
+#endif
 #include "Common/GlobalData.h"
 #include "Common/BuildAssistant.h"
 #include "Common/GameState.h"
@@ -62,6 +68,7 @@
 #endif
 #if defined(_WIN64)
 #include "Renderer/BenchmarkFrameIntegrity.h"
+#include "Lib/BenchmarkAudio.h"
 #include "Common/FileSystem.h"
 #include "Common/Stage5MapResolution.h"
 #include "Common/PerformanceReceiptRuntime.h"
@@ -6045,8 +6052,23 @@ Bool StageRenderedBattleDiagnostic()
 	{
 		// Existing engine clock separates logic updates from rendering. This
 		// fixture removes only render waiting, retaining normal 30-tick logic.
-		TheFramePacer->setLogicTimeScaleFps(LOGICFRAMES_PER_SECOND);
-		TheFramePacer->enableLogicTimeScale(TRUE);
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+		if (rts::rendered_battle::ProcessTestOptions().cadenceFixture == 3)
+		{
+			const auto &session = rts::skirmish_cadence::Current();
+			if (!session.clockFixture || !session.started || session.renderOverride ||
+				session.requested != LOGICFRAMES_PER_SECOND)
+			{
+				s_renderedBattle.setupFailure = "benchmark_local_clock_not_started";
+				return FALSE;
+			}
+		}
+		else
+#endif
+		{
+			TheFramePacer->setLogicTimeScaleFps(LOGICFRAMES_PER_SECOND);
+			TheFramePacer->enableLogicTimeScale(TRUE);
+		}
 		LARGE_INTEGER qpc;
 		if (!QueryPerformanceFrequency(&s_renderedBattle.qpcFrequency) ||
 			s_renderedBattle.qpcFrequency.QuadPart <= 0 || !QueryPerformanceCounter(&qpc))
@@ -6084,6 +6106,10 @@ Bool StageRenderedBattleDiagnostic()
 	s_renderedBattle.staged = TRUE;
 #if defined(_WIN64)
 	if (benchmark) rts::render::BenchmarkFrames().expectDisplay = true;
+#if RTS_ZEROHOUR && defined(RTS_HAS_LOCAL_MOTION)
+	if (benchmark && rts::rendered_battle::ProcessTestOptions().localMotionTrace)
+		rts::local_motion::Trace().begin(rts::render::BenchmarkFrames().submitted, rts::local_motion::Enabled());
+#endif
 #endif
 	if (benchmark && rts::rendered_battle::ProcessTestOptions().visualSamples)
 		rts::rendered_battle::ProcessVisualSampleState().battleStaged = true;
@@ -6100,6 +6126,86 @@ Bool StageRenderedBattleDiagnostic()
 	fflush(stdout);
 	return TRUE;
 }
+
+#if RTS_ZEROHOUR && defined(RTS_HAS_LOCAL_MOTION)
+static bool FinishLocalMotionProbe()
+{
+	auto &probe = rts::local_motion::Trace();
+	probe.active = false;
+	char path[MAX_PATH], dir[MAX_PATH];
+	const DWORD length = GetEnvironmentVariableA("RTS_PRODUCER_CPU_PHASE_DIR", dir, sizeof(dir));
+	if (!length || length >= sizeof(dir) || !rts::rendered_battle::IsNonReparseDirectoryTree(dir) ||
+		_snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\local-motion-%lu.csv", dir, GetCurrentProcessId()) < 0)
+		return false;
+	FILE *file = fopen(path, "wx");
+	if (!file) return false;
+	bool ok = fprintf(file, "submitted,qpc,logic_frame,step,phase,enabled,visible_local_vehicle_roots,tracked,"
+		"committed,independent,rigid,interior,admitted,placed,restored,object,drawable,logic_x,logic_y,logic_z,"
+		"root_x,root_y,root_z,display_x,display_y,display_z,root_px,root_py,display_px,display_py,"
+		"paired_repeat,repeat_dx_px,repeat_dy_px,animated,sorted,visible_placed,visible_restored,visible_moved") > 0;
+	for (const char *reason : rts::local_motion::ReasonNames)
+		if (fprintf(file, ",reject_%s", reason) < 0) ok = false;
+	if (fputc('\n', file) == EOF) ok = false;
+	for (const auto &row : probe.rows)
+	{
+		const auto &s = row.sample;
+		if (fprintf(file, "%llu,%lld,%u,%d,%.9g,%d,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,"
+			"%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%d,%.9g,%.9g,%u,%u,%u,%u,%u",
+			row.ordinal, row.qpc, row.frame, int(row.step), row.phase, int(probe.apply), row.visible,
+			row.tracked, row.matched, row.independent, row.rigid, row.interior, row.admitted, row.placed,
+			row.restored, s.object, s.drawable, s.authority.x, s.authority.y, s.authority.z,
+			s.original.x, s.original.y, s.original.z, s.displayed.x, s.displayed.y, s.displayed.z,
+			s.originalX, s.originalY, s.screenX, s.screenY, int(row.paired), row.dx, row.dy,
+			row.animated, row.sorted, row.visiblePlaced, row.visibleRestored, row.visibleMoved) < 0)
+		{
+			ok = false;
+			break;
+		}
+		for (unsigned count : row.rejected)
+			if (fprintf(file, ",%u", count) < 0) ok = false;
+		if (fputc('\n', file) == EOF) ok = false;
+	}
+	ok = fclose(file) == 0 && ok && probe.complete(rts::render::BenchmarkFrames().submitted);
+	// A complete trace with no eligible units is useful diagnostic evidence.
+	// Distinguish that from positive evidence of new between-tick movement.
+	RecordRenderedBattleDiagnostic("RENDERED_BATTLE_LOCAL_MOTION comparison_eligible=0 enabled=%d complete=%d "
+		"displays=%u steps=%u repeats=%u paired_repeats=%u repeat_moves=%u\n", int(probe.apply),
+		int(ok), unsigned(probe.rows.size()), probe.steps, probe.repeats, probe.paired, probe.moving);
+	return ok;
+}
+#endif
+
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+static bool FinishCameraProbe()
+{
+	auto &probe = rts::camera_probe::Current();
+	probe.active = false;
+	// Export after the measurement clock stops. The validated process-local
+	// report path reserves eight suffix characters. Never replace a trace.
+	char path[MAX_PATH];
+	if (_snprintf_s(path, sizeof(path), _TRUNCATE, "%s.cam.csv", s_renderedBattle.reportPath) < 0)
+		return false;
+	FILE *file = fopen(path, "wx");
+	if (!file) return false;
+	bool ok = fprintf(file, "submitted,qpc,logic_frame,step,turn,yaw_rad,delta_rad,forward_x,forward_y,forward_z\n") > 0;
+	for (const auto &s : probe.samples)
+		if (fprintf(file, "%llu,%lld,%u,%d,%u,%.9g,%.9g,%.9g,%.9g,%.9g\n",
+			s.ordinal, s.qpc, s.frame, int(s.step), s.turn, s.yaw, s.delta, s.x, s.y, s.z) < 0)
+		{
+			ok = false;
+			break;
+		}
+	ok = fclose(file) == 0 && ok;
+	const bool valid = ok && probe.valid(RENDERED_BATTLE_BENCHMARK_MEASURE_FRAMES,
+		rts::render::BenchmarkFrames().submitted);
+	RecordRenderedBattleDiagnostic("RENDERED_BATTLE_CAMERA_PROBE comparison_eligible=0 ease=%d valid=%d "
+		"rate=30 turns=%u completed=%u displays=%u steps=%u turn_displays=%u turn_repeats=%u "
+		"repeat_moves=%u max_delta_rad=%.9g trace_suffix=.cam.csv\n",
+		int(probe.ease), int(valid), probe.turns, probe.completed, unsigned(probe.samples.size()), probe.steps,
+		probe.turnDisplays, probe.repeats, probe.repeatMoves, probe.maxDelta);
+	return valid;
+}
+#endif
 
 void UpdateRenderedBattleDiagnostic()
 {
@@ -6118,6 +6224,32 @@ void UpdateRenderedBattleDiagnostic()
 	{
 		FailSkirmishAITest("rendered_mode_or_pacing_changed"); RequestSkirmishAITestStop(); return;
 	}
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+	// Staging arms expectDisplay for the next client visit. From then on the
+	// requested single-player fixture must stay active through the last frame.
+	const int cadenceFixture = rts::rendered_battle::ProcessTestOptions().cadenceFixture;
+	const bool cameraProbe = rts::rendered_battle::ProcessTestOptions().cameraProbe;
+	if (cameraProbe && (!benchmark || cadenceFixture != 3 || !rts::render::IsOffscreenBenchmarkRequested() ||
+		!rts::render::BenchmarkFrames().active || TheGlobalData->m_saveCameraInReplay))
+	{
+		FailSkirmishAITest("camera_probe_requires_offscreen_clock_and_camera_recording_off");
+		RequestSkirmishAITestStop();
+		return;
+	}
+	if (benchmark && cadenceFixture && s_renderedBattle.staged)
+	{
+		const auto &session = rts::skirmish_cadence::Current();
+		const bool clock = session.clockFixture && session.started && !session.renderOverride &&
+			session.requested == LOGICFRAMES_PER_SECOND && TheFramePacer->isFramesPerSecondLimitEnabled() &&
+			TheFramePacer->getFramesPerSecondLimit() == session.requested;
+		if (!session.active || !(cadenceFixture == 3 ? clock : session.fixture) ||
+			TheFramePacer->getActualLogicTimeScaleFps() != LOGICFRAMES_PER_SECOND ||
+			TheFramePacer->getActualFramesPerSecondLimit() != RenderFpsPreset::UncappedFpsValue)
+		{
+			FailSkirmishAITest("benchmark_skirmish_cadence_changed"); RequestSkirmishAITestStop(); return;
+		}
+	}
+#endif
 	if (!s_renderedBattle.staged && !StageRenderedBattleDiagnostic())
 	{
 		RecordRenderedBattleDiagnostic("RENDERED_BATTLE_DIAGNOSTIC_SETUP_FAIL created=%d\n", s_renderedBattle.created);
@@ -6166,9 +6298,30 @@ void UpdateRenderedBattleDiagnostic()
 		}
 	}
 	else { s_runner.lastObservedFrame = frame; s_runner.stalledStartMilliseconds = tick; }
-	TheTacticalView->setAngleToDefault(); TheTacticalView->setPitchToDefault();
-	TheTacticalView->setZoomToDefault();
-	TheTacticalView->lookAt(&s_renderedBattle.center);
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+	if (cameraProbe && (measurementBeginning || s_renderedBattle.measurementStarted))
+	{
+		auto &probe = rts::camera_probe::Current();
+		if (measurementBeginning)
+			probe.begin(rts::render::BenchmarkFrames().submitted, TheTacticalView->getAngle(),
+				rts::render::IsOffscreenBenchmarkFlagSet(L"RTS_CAMERA_EASE"));
+		const float turns = probe.command(frames - RENDERED_BATTLE_BENCHMARK_WARMUP_FRAMES,
+			RENDERED_BATTLE_BENCHMARK_MEASURE_FRAMES, TheTacticalView->isCameraMovementFinished());
+		if (turns != 0)
+		{
+			rts::camera_ease::CommandScope command;
+			TheTacticalView->rotateCamera(turns, 500, 100, 400);
+			if (TheTacticalView->isCameraMovementFinished() || rts::camera_ease::Current().rotating != probe.ease)
+				probe.failed = true;
+		}
+	}
+	else
+#endif
+	{
+		TheTacticalView->setAngleToDefault(); TheTacticalView->setPitchToDefault();
+		TheTacticalView->setZoomToDefault();
+		TheTacticalView->lookAt(&s_renderedBattle.center);
+	}
 	// Sparse bounded summaries; no full roster walk on ordinary diagnostic frames.
 	if (frame < s_renderedBattle.nextSummaryFrame &&
 		frames < static_cast<UnsignedInt>(RenderedBattleMaxFrames()) &&
@@ -6186,11 +6339,21 @@ void UpdateRenderedBattleDiagnostic()
 	}
 	if (measurementBeginning)
 	{
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+		if (cadenceFixture)
+			RecordRenderedBattleDiagnostic("RENDERED_BATTLE_SKIRMISH_%s rate=%d raw_limit=%d mode=%d "
+				"active=1 render_pacing=uncapped comparison_eligible=0\n",
+				cadenceFixture == 3 ? "LOCAL_CLOCK" : "VISUAL_STEP",
+				TheFramePacer->getActualLogicTimeScaleFps(), TheFramePacer->getFramesPerSecondLimit(), cadenceFixture);
+#endif
 		LARGE_INTEGER qpc;
 		if (!QueryPerformanceCounter(&qpc))
 		{
 			FailSkirmishAITest("benchmark_clock_unavailable"); RequestSkirmishAITestStop(); return;
 		}
+#if defined(_WIN64)
+		rts::benchmark_audio::Mix().measure(true);
+#endif
 		s_renderedBattle.measurementStarted = TRUE;
 		s_renderedBattle.measurementStartAlive = alive[0] + alive[1];
 		if (rts::rendered_battle::IsExplicitBenchmarkProfile(
@@ -6228,8 +6391,10 @@ void UpdateRenderedBattleDiagnostic()
 		}
 		RecordRenderedBattleDiagnostic("RENDERED_BATTLE_DIAGNOSTIC_SAMPLE frame=%u tick=%u elapsed_ms=%u "
 			"alive0=%d alive1=%d health0=%.3f health1=%.3f position_sum0=%.3f position_sum1=%.3f "
-			"attacking=%d camera=combat\n", frame, tick, elapsed, alive[0], alive[1],
-			health[0], health[1], positionSum[0], positionSum[1], attacking);
+			"attacking=%d camera=%s\n", frame, tick, elapsed, alive[0], alive[1],
+			health[0], health[1], positionSum[0], positionSum[1], attacking,
+			rts::rendered_battle::ProcessTestOptions().cameraProbe && s_renderedBattle.measurementStarted ?
+				"rotation_probe" : "combat");
 		fflush(stdout); s_renderedBattle.nextSummaryFrame = frame + 150;
 	}
 	if (frames >= static_cast<UnsignedInt>(RenderedBattleMaxFrames()) ||
@@ -6241,6 +6406,7 @@ void UpdateRenderedBattleDiagnostic()
 		if (benchmark)
 		{
 #if defined(_WIN64)
+			rts::benchmark_audio::Mix().measure(false);
 			rts::render::BenchmarkFrames().expectDisplay = false;
 #endif
 			LARGE_INTEGER qpc;
@@ -6291,6 +6457,14 @@ void UpdateRenderedBattleDiagnostic()
 			else if (!complete) FailSkirmishAITest("benchmark_measurement_incomplete");
 			else if (!s_renderedBattle.measuredAttackSamples)
 				FailSkirmishAITest("benchmark_measured_combat_not_observed");
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+			if (cameraProbe && !FinishCameraProbe())
+				FailSkirmishAITest("camera_probe_incomplete");
+#ifdef RTS_HAS_LOCAL_MOTION
+			if (rts::rendered_battle::ProcessTestOptions().localMotionTrace && !FinishLocalMotionProbe())
+				FailSkirmishAITest("local_motion_probe_incomplete");
+#endif
+#endif
 		}
 		RecordRenderedBattleDiagnostic("RENDERED_BATTLE_DIAGNOSTIC_STOP reason=%s frame=%u tick=%u alive0=%d alive1=%d\n",
 			s_renderedBattle.completionReason, frame, tick, alive[0], alive[1]);
@@ -6334,6 +6508,11 @@ Bool ShouldBypassFramePacingForSkirmishAITest(Bool runnerArmed)
 {
 	if (!runnerArmed)
 		return FALSE;
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+	if (s_runner.armed && IsRenderedBattleBenchmark() &&
+		rts::skirmish_cadence::Current().clockFixture)
+		return FALSE;
+#endif
 	if (s_runner.armed && IsRenderedBattleBenchmark())
 		return TRUE;
 	// Automated headless gates run without pacing. The practical controller
@@ -6812,6 +6991,15 @@ Bool StartSkirmishAITestRunner()
 	message->appendIntegerArgument(GAME_SKIRMISH);
 	message->appendIntegerArgument(DIFFICULTY_NORMAL);
 	message->appendIntegerArgument(0);
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+	if (IsRenderedBattleBenchmark() && rts::rendered_battle::ProcessTestOptions().cadenceFixture == 3)
+	{
+		// Exercise the same fourth argument as a local skirmish. Keep
+		// the fixture's required clock, seed and measured interval intact.
+		rts::skirmish_cadence::Current().clockFixture = true;
+		message->appendIntegerArgument(LOGICFRAMES_PER_SECOND);
+	}
+#endif
 
 	s_runner.started = TRUE;
 	const char *reportedMapName = plan.mapName;

@@ -4,6 +4,11 @@
 #include <limits.h>
 #include <math.h>
 #include <stddef.h>
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#define RTS_TERRAIN_SSE2_CHECKS
+#include <emmintrin.h>
+#include <string.h>
+#endif
 
 struct HeightMapTerrainVector3
 {
@@ -219,6 +224,63 @@ static bool heightMapTerrainWithinReal(Real value, Real magnitude)
 	return heightMapTerrainFiniteReal(value) &&
 		value <= magnitude && value >= -magnitude;
 }
+
+#if defined(RTS_TERRAIN_SSE2_CHECKS)
+// IEEE binary32 magnitudes have the same order as positive integers.
+// Accept only signed zeros and bounded normal values here. Leave subnormal
+// and exceptional inputs to the original scalar checks in their original
+// order, including FP exception behavior. memcpy permits unaligned rows.
+static inline __m128i heightMapTerrainCheckReals(const void *source, Real limit)
+{
+	__m128i words;
+	memcpy(&words, source, sizeof(words));
+	const __m128i magnitude = _mm_and_si128(words, _mm_set1_epi32(INT_MAX));
+	const __m128i subnormal = _mm_andnot_si128(
+		_mm_cmpeq_epi32(magnitude, _mm_setzero_si128()),
+		_mm_cmpgt_epi32(_mm_set1_epi32(0x00800000), magnitude));
+	return _mm_or_si128(subnormal,
+		_mm_cmpgt_epi32(magnitude, _mm_castps_si128(_mm_set1_ps(limit))));
+}
+
+static inline __m128i heightMapTerrainCheckDeltas(const Int *source)
+{
+	__m128i values;
+	memcpy(&values, source, sizeof(values));
+	return _mm_or_si128(_mm_cmpgt_epi32(values, _mm_set1_epi32(255)),
+		_mm_cmpgt_epi32(_mm_set1_epi32(-255), values));
+}
+
+static inline bool heightMapTerrainOrdinaryCell(const HeightMapTerrainCellInput &cell)
+{
+	const __m128i position = _mm_or_si128(
+		heightMapTerrainCheckReals(cell.x, kHeightMapTerrainMaxSpatialMagnitude),
+		heightMapTerrainCheckReals(cell.y, kHeightMapTerrainMaxSpatialMagnitude));
+	const __m128i uv1 = _mm_or_si128(
+		heightMapTerrainCheckReals(cell.u1, kHeightMapTerrainMaxUvMagnitude),
+		heightMapTerrainCheckReals(cell.v1, kHeightMapTerrainMaxUvMagnitude));
+	const __m128i uv2 = _mm_or_si128(
+		heightMapTerrainCheckReals(cell.u2, kHeightMapTerrainMaxUvMagnitude),
+		heightMapTerrainCheckReals(cell.v2, kHeightMapTerrainMaxUvMagnitude));
+	const __m128i deltas = _mm_or_si128(
+		heightMapTerrainCheckDeltas(cell.leftRightHeightDelta),
+		heightMapTerrainCheckDeltas(cell.backForwardHeightDelta));
+	const __m128i bad = _mm_or_si128(_mm_or_si128(position, deltas), _mm_or_si128(uv1, uv2));
+	return _mm_movemask_epi8(bad) == 0;
+}
+
+static inline bool heightMapTerrainOrdinaryVertex(const HeightMapTerrainVertex &vertex)
+{
+	if (sizeof(vertex) != 32 || offsetof(HeightMapTerrainVertex, diffuse) != 12 ||
+		offsetof(HeightMapTerrainVertex, u1) != 16)
+		return false;
+	// The fourth position word is a packed diffuse color, never a Real.
+	const __m128i xyz = _mm_and_si128(heightMapTerrainCheckReals(&vertex, FLT_MAX),
+		_mm_set_epi32(0, -1, -1, -1));
+	const unsigned char *bytes = reinterpret_cast<const unsigned char *>(&vertex);
+	const __m128i uv = heightMapTerrainCheckReals(bytes + 16, FLT_MAX);
+	return _mm_movemask_epi8(_mm_or_si128(xyz, uv)) == 0;
+}
+#endif
 
 static bool heightMapTerrainWithinRgb(const HeightMapTerrainRgb &rgb,
 	Real magnitude)
@@ -508,6 +570,9 @@ static bool heightMapTerrainValidate(
 		{
 			const HeightMapTerrainCellInput &cell =
 				reinterpret_cast<const HeightMapTerrainCellInput *>(cellRow)[column];
+#if defined(RTS_TERRAIN_SSE2_CHECKS)
+			if (heightMapTerrainOrdinaryCell(cell)) continue;
+#endif
 			unsigned corner;
 			for (corner = 0; corner < HEIGHTMAP_TERRAIN_VERTEX_COUNT; ++corner)
 			{
@@ -897,6 +962,9 @@ bool ValidatePreparedHeightMapTerrainOutput(
 			HEIGHTMAP_TERRAIN_VERTEX_COUNT; ++column)
 		{
 			const HeightMapTerrainVertex &vertex = outputRow[column];
+#if defined(RTS_TERRAIN_SSE2_CHECKS)
+			if (heightMapTerrainOrdinaryVertex(vertex)) continue;
+#endif
 			if (!heightMapTerrainFiniteReal(vertex.x) ||
 				!heightMapTerrainFiniteReal(vertex.y) ||
 				!heightMapTerrainFiniteReal(vertex.z) ||

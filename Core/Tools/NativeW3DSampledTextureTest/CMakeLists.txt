@@ -34,3 +34,12 @@ add_test(NAME core_native_w3d_sampled_texture_tests
     COMMAND core_native_w3d_sampled_texture_tests
 )
 set_tests_properties(core_native_w3d_sampled_texture_tests PROPERTIES TIMEOUT 30)
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    foreach(mode IN ITEMS 0 1 10)
+        add_test(NAME core_native_w3d_sampled_texture_rows_${mode}
+            COMMAND core_native_w3d_sampled_texture_tests)
+        set_tests_properties(core_native_w3d_sampled_texture_rows_${mode} PROPERTIES
+            ENVIRONMENT "RTS_ZH_OPTIMIZATIONS=1;RTS_DXT_ROWS=${mode}" TIMEOUT 30)
+    endforeach()
+endif()

@@ -498,42 +498,58 @@ bool RadarTerrainPrepareService::runAttempt(RadarPrepareRowWork *work,
 	{
 		rangeCapacity = rowCount;
 	}
-	RadarTerrainRowRange *ranges = 0;
-	RadarPrepareRowTask **tasks = 0;
-	rts::JobSubmission *submissions = 0;
-	rts::JobHandle *handles = 0;
-	unsigned char *results = 0;
+	/* The usual light update needs two ranges. Keep the bookkeeping on the
+	 * owner stack, while leaving larger batches unrestricted. The submitted
+	 * jobs themselves remain heap-owned by the job system. */
+	enum { INLINE_RANGE_CAPACITY = 2 };
+	RadarTerrainRowRange inlineRanges[INLINE_RANGE_CAPACITY];
+	RadarPrepareRowTask *inlineTasks[INLINE_RANGE_CAPACITY];
+	rts::JobSubmission inlineSubmissions[INLINE_RANGE_CAPACITY];
+	rts::JobHandle inlineHandles[INLINE_RANGE_CAPACITY];
+	unsigned char inlineResults[INLINE_RANGE_CAPACITY];
+	const bool useHeap = rangeCapacity > INLINE_RANGE_CAPACITY;
+	RadarTerrainRowRange *ranges = useHeap ? 0 : inlineRanges;
+	RadarPrepareRowTask **tasks = useHeap ? 0 : inlineTasks;
+	rts::JobSubmission *submissions = useHeap ? 0 : inlineSubmissions;
+	rts::JobHandle *handles = useHeap ? 0 : inlineHandles;
+	unsigned char *results = useHeap ? 0 : inlineResults;
 	RadarTerrainTaskBatch taskBatch;
 	taskBatch.work = work;
 	taskBatch.results = 0;
 	taskBatch.resultCount = 0;
-	try
+	if (useHeap)
 	{
-		ranges = new RadarTerrainRowRange[rangeCapacity];
-		tasks = new RadarPrepareRowTask *[rangeCapacity];
-		submissions = new rts::JobSubmission[rangeCapacity];
-		handles = new rts::JobHandle[rangeCapacity];
-		results = new unsigned char[rangeCapacity];
-	}
-	catch (...)
-	{
-		delete [] results;
-		delete [] handles;
-		delete [] submissions;
-		delete [] tasks;
-		delete [] ranges;
-		return false;
+		try
+		{
+			ranges = new RadarTerrainRowRange[rangeCapacity];
+			tasks = new RadarPrepareRowTask *[rangeCapacity];
+			submissions = new rts::JobSubmission[rangeCapacity];
+			handles = new rts::JobHandle[rangeCapacity];
+			results = new unsigned char[rangeCapacity];
+		}
+		catch (...)
+		{
+			delete [] results;
+			delete [] handles;
+			delete [] submissions;
+			delete [] tasks;
+			delete [] ranges;
+			return false;
+		}
 	}
 
 	const unsigned rangeCount = BuildRadarTerrainRowRanges(rowBegin, rowEnd,
 		desiredRangeCount, ranges, rangeCapacity);
 	if (rangeCount == 0)
 	{
-		delete [] results;
-		delete [] handles;
-		delete [] submissions;
-		delete [] tasks;
-		delete [] ranges;
+		if (useHeap)
+		{
+			delete [] results;
+			delete [] handles;
+			delete [] submissions;
+			delete [] tasks;
+			delete [] ranges;
+		}
 		return false;
 	}
 	taskBatch.results = results;
@@ -555,11 +571,14 @@ bool RadarTerrainPrepareService::runAttempt(RadarPrepareRowWork *work,
 			{
 				delete tasks[cleanupIndex];
 			}
-			delete [] results;
-			delete [] handles;
-			delete [] submissions;
-			delete [] tasks;
-			delete [] ranges;
+			if (useHeap)
+			{
+				delete [] results;
+				delete [] handles;
+				delete [] submissions;
+				delete [] tasks;
+				delete [] ranges;
+			}
 			return false;
 		}
 		submissions[index].job = tasks[index];
@@ -587,11 +606,14 @@ bool RadarTerrainPrepareService::runAttempt(RadarPrepareRowWork *work,
 		}
 	}
 
-	delete [] results;
-	delete [] handles;
-	delete [] submissions;
-	delete [] tasks;
-	delete [] ranges;
+	if (useHeap)
+	{
+		delete [] results;
+		delete [] handles;
+		delete [] submissions;
+		delete [] tasks;
+		delete [] ranges;
+	}
 	if (completed && ranParallel != 0)
 	{
 		*ranParallel = rangeCount > 1;

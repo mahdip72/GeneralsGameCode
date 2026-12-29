@@ -29,6 +29,7 @@
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
 
 #include "Common/FramePacer.h"
+#include "Lib/SkirmishCadence.h"
 #include "Common/GameType.h"
 #include "Common/GameEngine.h"
 #include "Common/MessageStream.h"
@@ -539,7 +540,8 @@ GameMessageDisposition LookAtTranslator::translateGameMessage(const GameMessage 
 
 			//if (TheGlobalData->m_saveCameraInReplay /*&& TheRecorder->getMode() != RECORDERMODETYPE_PLAYBACK *//**/&& (TheGameLogic->isInSinglePlayerGame() || TheGameLogic->isInSkirmishGame())/**/)
 			//if (TheGlobalData->m_saveCameraInReplay && (TheGameLogic->isInMultiplayerGame() || TheGameLogic->isInSinglePlayerGame() || TheGameLogic->isInSkirmishGame()))
-			if (TheGlobalData->m_saveCameraInReplay && (TheGameLogic->isInSinglePlayerGame() || TheGameLogic->isInSkirmishGame()))
+			if (rts::skirmish_cadence::AdvanceVisualStep() && TheGlobalData->m_saveCameraInReplay &&
+				(TheGameLogic->isInSinglePlayerGame() || TheGameLogic->isInSkirmishGame()))
 			{
 				ViewLocation currentView;
 				TheTacticalView->getLocation(&currentView);

@@ -1,0 +1,409 @@
+/*
+** Command & Conquer Generals Zero Hour(tm)
+** SPDX-License-Identifier: GPL-3.0-or-later
+*/
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "UpdateStream.h"
+#include "SleepyTrace.h"
+#define RTS_HAS_SLEEPY_TRACE
+#include "GameLogic/SleepyHeapPriorities.h"
+#include <cstdlib>
+#include <new>
+#include <vector>
+
+#define USE_PERF_TIMER(...)
+#define DEBUG_ASSERTCRASH(...)
+using Bool = bool;
+using UnsignedInt = unsigned;
+using UpdateSleepTime = unsigned;
+using SleepyUpdatePhase = unsigned;
+enum : unsigned {
+	PHASE_PHYSICS = 1, PHASE_NORMAL = 2, PHASE_FINAL = 3,
+	UPDATE_SLEEP_NONE = 1, UPDATE_SLEEP_FOREVER = 0x3fffffff,
+	HORDE_ISLAND_MAX_OBJECTS = 8192
+};
+namespace rts { enum { OBJECT_COMPUTATION_MODULE_HORDE = 5 }; }
+static zh_update::Stream *active;
+static std::vector<unsigned> events;
+static unsigned reads, hints, failAllocation;
+static void check(bool ok, const char *why)
+{
+	if (!ok) {
+		fprintf(stderr, "update stream mismatch: %s\n", why);
+		std::exit(1);
+	}
+}
+struct DisabledMaskType {
+	unsigned bits = 0;
+	bool any() const { return bits != 0; }
+	bool anyIntersectionWith(DisabledMaskType other) const { return (bits & other.bits) != 0; }
+	bool testForAll(DisabledMaskType other) const { return (bits & other.bits) == other.bits; }
+};
+struct Object {
+	unsigned id = 0;
+	DisabledMaskType disabled;
+	unsigned getID() const { return id; }
+	DisabledMaskType getDisabledFlags() const { return disabled; }
+	void friend_prefetchUpdateFields(bool finalPhase) const { hints = id + (finalPhase ? 100 : 0); }
+};
+struct ModuleData { unsigned m_minDist = 17; } data;
+struct Snapshot { ModuleData *moduleData = &data; };
+struct HordeUpdate;
+using UpdateModulePtr = HordeUpdate *;
+struct HordeUpdate {
+	virtual ~HordeUpdate() = default;
+	Object object;
+	unsigned priority = (10u << 2) | PHASE_NORMAL;
+	unsigned mode = 0, index = 0;
+	bool horde = true, due = true, accept = true;
+	std::vector<UpdateModulePtr> *heap = nullptr;
+	rts::SleepyHeapPriorities *keys = nullptr;
+	Object *friend_getObject() { return &object; }
+	const Object *friend_getObject() const { return &object; }
+	unsigned friend_getPriority() const { ++reads; return priority; }
+	unsigned friend_getNextCallPhase() const { return priority & 3; }
+	unsigned friend_getIndexInLogic() const { return index; }
+	void friend_setIndexInLogic(int value) { index = static_cast<unsigned>(value); }
+	bool isObjectComputationScanDue(unsigned) const { events.push_back(10); return due; }
+	bool captureObjectComputationOwnerSnapshot(unsigned, unsigned ordinal, Snapshot &) const
+	{ events.push_back(20 + ordinal); return accept; }
+	unsigned objectComputationSleepTime() const { return 1; }
+	DisabledMaskType getDisabledTypesToProcess() const { events.push_back(30); return {2}; }
+	unsigned update()
+	{
+		events.push_back(40);
+		// A hint never owns a module. Remove the predicted next wake.
+		if (mode == 6) {
+			(*heap)[1]->friend_setIndexInLogic(-1);
+			(*heap)[1] = heap->back();
+			(*heap)[1]->friend_setIndexInLogic(1);
+			keys->set(1, (*heap)[1]->priority);
+			heap->pop_back();
+			return 8;
+		}
+		heap->resize(1);
+		if (mode == 4) throw 42;
+		return mode == 5 ? 0 : 8;
+	}
+};
+bool updateEnabled(UpdateModulePtr u) { events.push_back(1); return !u->object.disabled.any(); }
+bool identifyHordeUpdate(UpdateModulePtr u, HordeUpdate **horde, unsigned *ordinal)
+{
+	events.push_back(2);
+	*horde = u;
+	*ordinal = u->object.id;
+	return u->horde;
+}
+struct HordeModuleCapture {
+	struct { unsigned objectID, moduleOrdinal, moduleType, wakePriority, queryRadius; } record;
+	Snapshot snapshot;
+	HordeUpdate *owner;
+	unsigned ownerOrder;
+};
+struct HordeHeapNode {
+	UpdateModulePtr update;
+	unsigned priority;
+	static void *operator new[](size_t size, const std::nothrow_t &) noexcept
+	{
+		events.push_back(3);
+		return failAllocation ? nullptr : std::malloc(size);
+	}
+	static void operator delete[](void *p) noexcept { events.push_back(4); std::free(p); }
+	static void operator delete[](void *p, const std::nothrow_t &) noexcept { std::free(p); }
+};
+
+@heap@
+#define captureContiguousHordePrefix referencePrefix
+@prefix@
+#undef captureContiguousHordePrefix
+#define RTS_ZH_HORDE_STREAM
+@prefix@
+
+static std::vector<unsigned> capture(bool reference, unsigned size, unsigned mode)
+{
+	std::vector<HordeUpdate> modules(size);
+	std::vector<UpdateModulePtr> heap;
+	for (unsigned i = 0; i < size; ++i) {
+		modules[i].object.id = i;
+		heap.push_back(&modules[i]);
+	}
+	if (size) {
+		if (mode == 1) modules[0].horde = false;
+		if (mode == 2) modules[0].due = false;
+		if (mode == 3) modules[0].object.disabled.bits = 1;
+		if (mode == 4) modules[0].accept = false;
+		if (mode == 5) modules[0].priority = 100;
+		if (mode == 6) modules[0].priority = PHASE_PHYSICS;
+		if (mode == 7) heap[0] = nullptr;
+		if (mode == 8) modules[size / 2].horde = false;
+	}
+	events.clear();
+	reads = 0;
+	failAllocation = mode == 9;
+	HordeModuleCapture results[16] = {};
+	unsigned count = 0;
+	bool success = (reference ? referencePrefix : captureContiguousHordePrefix)(
+		heap, 10, results, mode == 10 ? 0 : 16, &count);
+	events.push_back(success);
+	events.push_back(count);
+	for (unsigned i = 0; i < count; ++i) {
+		const auto &c = results[i];
+		events.insert(events.end(), {c.record.objectID, c.record.moduleOrdinal, c.record.moduleType,
+			c.record.wakePriority, c.record.queryRadius, c.owner->object.id, c.ownerOrder});
+	}
+	return events;
+}
+
+struct GameLogic;
+#define RTS_HAS_OWNER_PHYSICS
+struct PreparedPhysicsIntegrationBatch {
+	bool ready;
+	bool directActive = false;
+	unsigned directCompleted = 0;
+};
+struct PreparedHordeState {
+	bool ready;
+	unsigned next = 0, moduleCount = 1, matchEpoch = 1;
+};
+struct PreparedHordeObjectComputationIsland { PreparedHordeState *m_state; };
+unsigned s_hordeObjectComputationMatchEpoch = 1;
+
+// Compile the actual guard of each consumer. Log only after acceptance.
+@physics_guard@
+	events.push_back(50);
+	if (update->mode == 3) update->priority = PHASE_NORMAL;
+	if (update->mode != 1) return false;
+	sleepLen = 11;
+	return true;
+}
+@horde_guard@
+	events.push_back(60);
+	if (update->mode != 2 && update->mode != 3) return false;
+	sleepLen = 12;
+	return true;
+}
+
+static zh_update::UntracedSleepy untraced;
+struct GameLogic {
+	rts::SleepyHeapPriorities m_sleepyPriorities;
+	std::vector<UpdateModulePtr> m_sleepyUpdates;
+	UpdateModulePtr m_curUpdateModule = nullptr;
+	PreparedPhysicsIntegrationBatch physicsBatch;
+	PreparedHordeState state;
+	PreparedHordeObjectComputationIsland hordeObjectBatch{&state};
+	static constexpr unsigned now = 10;
+#define RETAIL_COMPATIBLE_CRC 1
+	template<class Trace = zh_update::UntracedSleepy>
+	unsigned retail(UpdateModulePtr u, zh_update::Stream *updateStream, Trace &trace = untraced)
+	{
+		@dispatch@
+		return sleepLen;
+	}
+#undef RETAIL_COMPATIBLE_CRC
+#define RETAIL_COMPATIBLE_CRC 0
+	template<class Trace = zh_update::UntracedSleepy>
+	unsigned exclusive(UpdateModulePtr u, zh_update::Stream *updateStream, Trace &trace = untraced)
+	{
+		@dispatch@
+		return sleepLen;
+	}
+};
+
+struct TestClock {
+	static inline __int64 tick;
+	static __int64 read() { const auto sample = tick; tick += 6; return sample; }
+};
+
+static void testSleepyTrace(zh_update::Stream *stream)
+{
+	using Trace = zh_update::SleepyTrace<TestClock>;
+	Trace trace = {};
+	check(!trace.active(nullptr) && !trace.checked, "no trace without a bound producer");
+	trace.threshold = 5;
+	TestClock::tick = 0;
+	trace.beginFrame(482, 483);
+	GameLogic game;
+	game.physicsBatch.ready = game.state.ready = true;
+	struct ConcreteUpdate : HordeUpdate {};
+	{
+		ConcreteUpdate item;
+		item.priority = PHASE_PHYSICS;
+		item.object.id = 71;
+		item.mode = 3; // The physics consumer changes phase and the horde consumer accepts.
+		UpdateModulePtr root = &item;
+		trace.due(*root);
+		check(game.retail(root, stream, trace) == 12 && item.priority == PHASE_NORMAL,
+			"traced consumer order");
+	}
+	// Closing the previous interval must not read the dead module.
+	HordeUpdate disabled;
+	disabled.object.id = 72;
+	disabled.object.disabled.bits = 1;
+	trace.due(disabled);
+	check(game.exclusive(&disabled, stream, trace) == UPDATE_SLEEP_NONE, "traced disabled update");
+	trace.endLoop();
+	trace.endFrame();
+	check(trace.total == 6 && !trace.invalidIntervals && trace.rows[0].segment == Trace::Setup &&
+		!trace.rows[0].type && trace.rows[1].segment == Trace::BeforeDispatch &&
+		trace.rows[2].segment == Trace::Dispatch && trace.rows[3].segment == Trace::AfterDispatch &&
+		trace.rows[4].segment == Trace::Disabled && trace.rows[4].object == 72 &&
+		trace.rows[5].segment == Trace::Tail && !trace.rows[5].type, "sleepy interval attribution");
+	for (unsigned i = 1; i <= 3; ++i) {
+		const auto &row = trace.rows[i];
+		check(row.type && *row.type == typeid(ConcreteUpdate) && row.phase == PHASE_PHYSICS &&
+			row.object == 71 && row.frame == 482 && row.logicFrame == 483 &&
+			row.begin == i * 6 && row.end == i * 6 + 6, "pre-dispatch identity and timestamps");
+	}
+	TestClock::tick = 100;
+	trace.beginFrame(1, 2);
+	TestClock::tick = 105;
+	trace.endLoop();
+	TestClock::tick = 104;
+	trace.endFrame();
+	TestClock::tick = -1;
+	trace.beginFrame(2, 3);
+	trace.endLoop();
+	check(trace.total == 6 && trace.invalidIntervals == 2, "strict cutoff, reversed and failed clock");
+
+	HordeUpdate scalar;
+	scalar.priority = PHASE_FINAL;
+	scalar.heap = &game.m_sleepyUpdates;
+	trace.beginFrame(3, 4);
+	trace.due(scalar);
+	check(game.exclusive(&scalar, stream, trace) == 8 && trace.total == 9 &&
+		trace.rows[8].segment == Trace::Dispatch && trace.rows[8].phase == PHASE_FINAL,
+		"traced scalar fallback");
+
+	trace.total = 0;
+	for (unsigned i = 0; i <= Trace::Capacity; ++i) {
+		trace.beginFrame(i, i);
+		trace.endLoop();
+	}
+	check(trace.total == Trace::Capacity + 1 && trace.rows[0].frame == Trace::Capacity &&
+		trace.rows[1].frame == 1, "sleepy trace ring wrap");
+}
+
+// A callback removes the hinted left child, making the right child the
+// next wake. The popped tail is still covered by the old mirror length.
+static void testWakeAfterRemoval(zh_update::Stream *stream)
+{
+	GameLogic game;
+	game.physicsBatch.ready = game.state.ready = false;
+	std::vector<HordeUpdate> pool(512);
+	auto &heap = game.m_sleepyUpdates;
+	auto &keys = game.m_sleepyPriorities;
+	for (unsigned i = 0; i < pool.size(); ++i) {
+		pool[i].object.id = pool[i].index = i;
+		if (i == 2) pool[i].priority = (game.now << 2) | PHASE_FINAL;
+		if (i > 2) pool[i].priority = 16u << 2;
+		heap.push_back(&pool[i]);
+	}
+	auto &root = pool[0];
+	root.mode = 6;
+	root.heap = &heap;
+	root.keys = &keys;
+	keys.extend(heap);
+	hints = 0;
+	const unsigned sleep = game.retail(&root, stream);
+	check(sleep == 8 && hints == (stream ? 1u : 0u) && !game.m_curUpdateModule &&
+		heap.size() == 511 && pool[1].index == ~0u, "hint removal during wake");
+	root.priority = ((game.now + sleep) << 2) | PHASE_NORMAL;
+	reads = 0;
+	check(keys.siftWakeRoot(heap) == 383 && heap[0] == &pool[2] && heap[1] == &pool[511] &&
+		heap[383] == &root && reads == 1, "wake used a stale hint or key");
+	for (unsigned i = 0; i < heap.size(); ++i) {
+		const auto key = heap[i]->priority;
+		check(heap[i]->index == i && keys.mayBeDue(i, key >> 2, key & 3) &&
+			!keys.mayBeDue(i, (key >> 2) - 1, key & 3), "wake index or priority");
+	}
+}
+
+static std::vector<unsigned> dispatch(unsigned phase, unsigned mode, unsigned disabled,
+	unsigned flags, bool retail, zh_update::Stream *stream, bool direct = false)
+{
+	GameLogic game;
+	HordeUpdate root, left, right;
+	root.priority = phase;
+	root.mode = mode;
+	root.index = (flags >> 1) & 1;
+	root.object.disabled.bits = disabled;
+	root.heap = &game.m_sleepyUpdates;
+	left.object.id = 1;
+	right.object.id = 2;
+	left.priority = PHASE_FINAL;
+	right.priority = (flags & 4) ? PHASE_NORMAL : PHASE_FINAL;
+	game.m_sleepyUpdates = {&root, &left, &right};
+	game.m_sleepyPriorities.extend(game.m_sleepyUpdates);
+	game.physicsBatch.ready = game.state.ready = (flags & 1) != 0;
+	game.physicsBatch.directActive = direct;
+	if (direct) game.physicsBatch.ready = false;
+	events.clear();
+	hints = 0;
+	try {
+		events.push_back(retail ? game.retail(&root, stream) : game.exclusive(&root, stream));
+	} catch (int value) {
+		events.push_back(value);
+	}
+	const bool enabled = disabled == 0 || (retail ? (disabled & 2) != 0 : disabled == 2);
+	const bool counted = direct && stream && stream->counts && phase == PHASE_PHYSICS && enabled && mode != 4;
+	check(game.physicsBatch.directCompleted == (counted ? 1u : 0u), "completed direct physics callbacks");
+	check(hints == (!stream ? 0u : (flags & 4) ? 2u : 101u), "hint child or phase");
+	events.push_back(game.m_curUpdateModule == &root);
+	events.push_back(static_cast<unsigned>(game.m_sleepyUpdates.size()));
+	events.push_back(root.priority);
+	return events;
+}
+
+int main()
+{
+	zh_update::Stream noCounts;
+	testSleepyTrace(nullptr);
+	testSleepyTrace(&noCounts);
+	HordeUpdate future;
+	future.priority = 11u << 2;
+	rts::SleepyHeapPriorities keys;
+	std::vector<UpdateModulePtr> partial{&future, &future};
+	keys.extend(partial);
+	check(!keys.dueChildHint(3, 11), "unmirrored child");
+	partial.push_back(&future);
+	keys.extend(partial);
+	check(!keys.dueChildHint(3, 10) && !keys.dueChildHint(2, 11), "future or removed child");
+	keys.invalidate();
+	check(!keys.dueChildHint(3, 11), "invalidated mirror");
+
+	zh_update::Counts counts = {};
+	zh_update::Stream stream{&counts};
+	testWakeAfterRemoval(nullptr);
+	testWakeAfterRemoval(&stream);
+	for (unsigned size : {0u, 1u, 2u, 15u, 32u, 8192u, 32768u, 32769u})
+	for (unsigned mode = 0; mode <= 10; ++mode) {
+		const auto expected = capture(true, size, mode);
+		const auto originalReads = reads;
+		active = nullptr;
+		check(capture(false, size, mode) == expected && reads == originalReads, "disabled prefix");
+		active = &stream;
+		check(capture(false, size, mode) == expected, "candidate order, counts or allocations");
+		if (mode == 1 && size == 32768)
+			check(reads == 1 && originalReads == size, "ineligible root must avoid all tail reads");
+	}
+	active = nullptr;
+	for (unsigned phase = 0; phase < 4; ++phase)
+	for (unsigned mode = 0; mode < 6; ++mode)
+	for (unsigned flags = 0; flags < 8; ++flags)
+	for (unsigned disabled = 0; disabled < 4; ++disabled)
+	for (bool retail : {true, false}) {
+		check(dispatch(phase, mode, disabled, flags, retail, &stream) ==
+			dispatch(phase, mode, disabled, flags, retail, nullptr), "update/exception trace");
+		// Only physics preparation is suppressed. Normal horde admission,
+		// exceptions, disabled masks, sleep values and heap mutations stay live.
+		const unsigned reference = phase == PHASE_PHYSICS ? flags & ~1u : flags;
+		const auto expected = dispatch(phase, mode, disabled, reference, retail, nullptr);
+		check(dispatch(phase, mode, disabled, flags, retail, &stream, true) == expected &&
+			dispatch(phase, mode, disabled, flags, retail, nullptr, true) == expected, "direct physics trace");
+	}
+	check(counts.hordeChecks && counts.hordePrioritiesSkipped && counts.prefetchedOwners &&
+		counts.physicsDispatches && counts.normalDispatches && counts.directDispatches, "missing activation");
+	return 0;
+}

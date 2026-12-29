@@ -24,6 +24,14 @@ public:
 	virtual UnsignedInt sampleRate() const = 0;
 	virtual Real durationMS() const = 0;
 	virtual Bool readPcm(AudioPcmChunk &chunk, UnsignedInt maxFrames) = 0;
+#if defined(_WIN64)
+	// Native playback accepts immutable blocks. Ordinary readers always
+	// retain their independent, writable chunk.data contract.
+	virtual Bool readForPlayback(AudioPcmChunk &chunk, UnsignedInt maxFrames)
+	{
+		return readPcm(chunk, maxFrames);
+	}
+#endif
 	// TRUE only after clean decoder EOF and all buffered PCM has been consumed.
 	virtual Bool isEnded() const = 0;
 };
@@ -305,6 +313,19 @@ public:
 	virtual Bool readFile(const AsciiString &fileName, std::vector<std::uint8_t> &bytes,
 		std::string &identity) const = 0;
 	virtual Bool matchesIdentity(const AsciiString &, const void *) const { return FALSE; }
+
+	// Sequential playback can take the provider's complete char[] instead
+	// of copying it. Return exactly one buffer, owned through decoder close.
+	struct OwnedBytes
+	{
+		std::unique_ptr<char[]> data;
+		std::size_t size = 0;
+	};
+	virtual Bool readStreamFile(const AsciiString &name, std::vector<std::uint8_t> &bytes,
+		std::string &identity, OwnedBytes &) const
+	{
+		return readFile(name, bytes, identity);
+	}
 };
 
 // The production-neutral adapter resolves an asset to the current game
@@ -329,10 +350,20 @@ public:
 		std::unique_ptr<AudioPcmStream> &stream) const override;
 	Bool openPcmSampleStream(const AsciiString &fileName,
 		std::unique_ptr<AudioPcmStream> &stream) const override;
+	// At initial Win64 cache allocation, RTS_AUDIO_ROOT_GUARD=1 selects
+	// local missing-root notifications plus ordinary path validation.
+	// Otherwise RTS_AUDIO_ASSET_FAST=1 selects per-file metadata checks.
+	// With the guard active, RTS_AUDIO_SUBMIT=1 reuses a verified missing-root
+	// prefix on subsequent archive misses while its watches remain live.
 	void setSamplePcmCacheBudget(std::size_t bytes) noexcept;
 	// Virtual files are immutable within the owner's source generation. Clear
 	// this cache at reset/close and before publishing a changed virtual source.
 	void invalidateSamplePcmCache() noexcept;
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+	// Owner-only, one-shot sequential streams. Always reopen the live file
+	// at playback and compare all encoded bytes before taking a decoder.
+	bool primeVirtualStream(const AsciiString &fileName) noexcept;
+#endif
 	Bool supportsPcmRangeDecode() const override { return TRUE; }
 	const void *getFileIdentity(const AsciiString &fileName) const override;
 	Bool matchesFileIdentity(const AsciiString &fileName,
@@ -358,15 +389,20 @@ public:
 
 private:
 	struct SamplePcmCache;
+	struct SamplePathProbe;
 	struct VirtualIdentity
 	{
 		AsciiString fileName;
 		std::string identity;
 	};
 
-	std::string resolvePath(const AsciiString &fileName) const;
+	std::string resolvePath(const AsciiString &fileName, SamplePathProbe *probe = nullptr) const;
+	Bool openStream(const AsciiString &fileName, std::unique_ptr<AudioPcmStream> &stream,
+		bool sample) const;
+	Bool openVirtualStream(const AsciiString &fileName, std::unique_ptr<AudioPcmStream> &stream,
+		bool sample) const;
 	Bool readVirtualFile(const AsciiString &fileName, std::vector<std::uint8_t> &bytes,
-		std::string &identity) const;
+		std::string &identity, AudioVirtualFileSource::OwnedBytes *owned = nullptr) const;
 	const void *findVirtualIdentity(const AsciiString &fileName) const;
 	const void *rememberVirtualIdentity(const AsciiString &fileName,
 		const std::string &identity) const;
@@ -377,6 +413,15 @@ private:
 	mutable std::list<std::string> m_identityPaths;
 	mutable std::list<VirtualIdentity> m_virtualIdentities;
 	std::unique_ptr<SamplePcmCache> m_samplePcmCache;
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+	struct PrimedStream
+	{
+		std::string name, identity;
+		unsigned controls;
+		std::unique_ptr<AudioPcmStream> decoder;
+	};
+	mutable std::vector<PrimedStream> m_primed;
+#endif
 };
 
 #if defined(RTS_NATIVE_AUDIO_ASSET_SOURCE_TEST_HOOK)
@@ -384,5 +429,20 @@ namespace NativeAudioAssetSourceTestHook
 {
 void failFFmpegReadFrameAfter(UnsignedInt successfulReads);
 void clearFFmpegReadFrameFailure();
+#if defined(_WIN64)
+bool supportsPcmProbeLimit();
+unsigned limitedPcmProbes();
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+bool supportsFastWave();
+unsigned fastWaveOpens();
+#endif
+unsigned fastArchiveHits();
+unsigned fastLooseHits();
+unsigned rootGuardHits();
+unsigned rootGuardLookups();
+unsigned rootGuardHandles();
+unsigned verifiedArchivePrefixes();
+unsigned reusedArchivePrefixes();
+#endif
 }
 #endif
