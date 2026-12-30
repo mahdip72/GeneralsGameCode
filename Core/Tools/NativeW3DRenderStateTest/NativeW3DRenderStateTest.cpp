@@ -24,26 +24,48 @@ class SentinelBackend final : public IRenderDevice, public IRenderContext
 public:
 	RenderBackend backend() const override { UnexpectedCall(); }
 	bool isOperational() const override { UnexpectedCall(); }
+	bool supportsRigidRanges() const override { UnexpectedCall(); }
+	bool supportsLitRigidRanges() const override { UnexpectedCall(); }
+	bool supportsRigidInstancing() const override { UnexpectedCall(); }
+	bool supportsShadowBatch() const override { UnexpectedCall(); }
+	bool supportsImmutableShadowBatch() const override { UnexpectedCall(); }
 	RenderResult initialize(const RenderDeviceParameters &) override { UnexpectedCall(); }
 	void shutdown() override { UnexpectedCall(); }
 	IRenderContext *immediateContext() override { UnexpectedCall(); }
+	void PublishPendingDraws() override { UnexpectedCall(); }
 	ThreadedRenderDevice *threadedDevice() override { UnexpectedCall(); }
 	const ThreadedRenderDevice *threadedDevice() const override { UnexpectedCall(); }
 	RenderResult createBuffer(const BufferDescriptor &, const void *, size_t,
 		GpuHandle *) override { UnexpectedCall(); }
 	RenderResult createTexture(const TextureDescriptor &, const TextureSubresourceData *,
 		unsigned int, GpuHandle *) override { UnexpectedCall(); }
+	RenderResult updateBufferResource(GpuHandle, const void *, size_t, size_t,
+		RenderBufferUpdateMode) override { UnexpectedCall(); }
 	RenderResult refreshTexture(GpuHandle, const TextureDescriptor &,
 		const TextureSubresourceData *, unsigned int) override { UnexpectedCall(); }
 	RenderResult copyActiveColorTargetToTexture(GpuHandle) override { UnexpectedCall(); }
 	bool destroyResource(GpuHandle) override { UnexpectedCall(); }
 	RenderResult recoverDevice() override { UnexpectedCall(); }
 	RenderResult resize(unsigned int, unsigned int) override { UnexpectedCall(); }
+	RenderResult resizeWithRecovery(unsigned int, unsigned int, bool *) override { UnexpectedCall(); }
 	RenderResult present() override { UnexpectedCall(); }
+	RenderResult setSwapInterval(unsigned int) override { UnexpectedCall(); }
+	RenderResult getSwapInterval(unsigned int *) const override { UnexpectedCall(); }
+	RenderResult setGamma(float, float, float, bool, bool) override { UnexpectedCall(); }
+	RenderResult getGamma(float *, float *, float *, bool *, bool *) const override
+		{ UnexpectedCall(); }
 	RenderResult getBackBufferInfo(RenderBackBufferInfo *) const override { UnexpectedCall(); }
+	RenderResult getTextureFilterCapabilities(RenderTextureFilterCapabilities *) const override
+		{ UnexpectedCall(); }
 	RenderResult captureBackBuffer(void *, size_t, size_t, RenderFormat *) override
 		{ UnexpectedCall(); }
 	RenderResult getDebugValidationErrorCount(unsigned int *) const override { UnexpectedCall(); }
+	RenderResult configureResourceFaultInjection(RenderResourceFaultPoint, unsigned int,
+		RenderResult) override { UnexpectedCall(); }
+	RenderResult getDebugResourceStatistics(RenderResourceStatistics *) const override
+		{ UnexpectedCall(); }
+	RenderResult getDebugTextureBinding(GpuHandle, unsigned int, bool *) const override
+		{ UnexpectedCall(); }
 	RenderResult reportDebugLiveObjects() override { UnexpectedCall(); }
 
 	RenderResult beginFrame() override { UnexpectedCall(); }
@@ -59,12 +81,24 @@ public:
 		{ UnexpectedCall(); }
 	RenderResult setLegacyStateForLayout(const LegacyLogicalState &, const LegacyVertexLayout &,
 		unsigned int) override { UnexpectedCall(); }
+	RenderResult setLegacyStateForInstancedDraw(const LegacyLogicalState &, const LegacyVertexLayout &,
+		unsigned int) override { UnexpectedCall(); }
 	RenderResult setVertexBuffer(GpuHandle, unsigned int, unsigned int) override { UnexpectedCall(); }
 	RenderResult setIndexBuffer(GpuHandle, RenderFormat, unsigned int) override { UnexpectedCall(); }
 	RenderResult setTexture(unsigned int, GpuHandle) override { UnexpectedCall(); }
 	RenderResult setPrimitiveTopology(RenderPrimitiveTopology) override { UnexpectedCall(); }
 	RenderResult draw(unsigned int, unsigned int) override { UnexpectedCall(); }
 	RenderResult drawIndexed(unsigned int, unsigned int, int) override { UnexpectedCall(); }
+	RenderResult drawIndexedInstanced(unsigned int, unsigned int, int, const RenderMatrix4 *,
+		unsigned int) override { UnexpectedCall(); }
+	RenderResult drawRigidRanges(const RenderMatrix4 *, const RenderRigidRange *,
+		unsigned int) override { UnexpectedCall(); }
+	RenderResult drawLitRigidRanges(const RenderMatrix4 *, const RenderRigidRange *, unsigned int,
+		const RenderRigidLightRun *, unsigned int) override { UnexpectedCall(); }
+	RenderResult drawShadowBatch(const RenderShadowVolume *, unsigned int) override
+		{ UnexpectedCall(); }
+	RenderResult drawImmutableShadowBatch(const ImmutableShadowDraw *, unsigned int) override
+		{ UnexpectedCall(); }
 	RenderResult endFrame() override { UnexpectedCall(); }
 };
 }
