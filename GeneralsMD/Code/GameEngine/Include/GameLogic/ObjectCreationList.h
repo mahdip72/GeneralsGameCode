@@ -132,6 +132,11 @@ public:
 
 	void addObjectCreationNugget(ObjectCreationNugget* nugget);
 
+#if defined(_WIN64)
+	// Borrow parsed CreateDebris names for immediate use during map preload.
+	unsigned getDebrisModelNames(const char **names, unsigned capacity) const;
+#endif
+
 	// Kris: August 23, 2003
 	// All OCLs return the first object that is created (or null if not applicable).
 	static Object* create( const ObjectCreationList* ocl, const Object* primaryObj, const Coord3D *primary, const Coord3D *secondary, Bool createOwner, UnsignedInt lifetimeFrames = 0 )

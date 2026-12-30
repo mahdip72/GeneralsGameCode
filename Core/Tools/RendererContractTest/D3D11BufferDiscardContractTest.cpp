@@ -26,11 +26,11 @@ int Check(bool condition, const char *message)
 struct RecordingContext
 {
 	RecordingContext() : failMap(false), nullMap(false), mapCalls(0), unmapCalls(0), gpu(64, 0xcc) {}
-	HRESULT Map(ID3D11Resource *, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE *mapped)
+	HRESULT Map(ID3D11Resource *, UINT, D3D11_MAP mode, UINT, D3D11_MAPPED_SUBRESOURCE *mapped)
 	{
 		++mapCalls;
 		if (failMap) return E_FAIL;
-		std::fill(gpu.begin(), gpu.end(), 0xcc);
+		if (mode != D3D11_MAP_WRITE_NO_OVERWRITE) std::fill(gpu.begin(), gpu.end(), 0xcc);
 		mapped->pData = nullMap ? 0 : &gpu[0];
 		return S_OK;
 	}
@@ -101,6 +101,62 @@ int EquivalentBytes(unsigned int binding, size_t prefix)
 		"rejected offset leaves image/version unchanged without Map");
 	return result;
 }
+int DiscardHistory(unsigned int binding)
+{
+	Fixture fixture(binding);
+	std::vector<unsigned char> expected(64, 0xa7);
+	struct Update { RenderBufferUpdateMode mode; unsigned int offset, size; };
+	const Update sequence[] = {
+		{ RENDER_BUFFER_UPDATE_DISCARD, 0, 31 },
+		{ RENDER_BUFFER_UPDATE_NO_OVERWRITE, 56, 8 },
+		{ RENDER_BUFFER_UPDATE_PRESERVE, 32, 8 },
+		{ RENDER_BUFFER_UPDATE_DISCARD, 0, 4 },
+		{ RENDER_BUFFER_UPDATE_DISCARD, 0, 17 },
+		{ RENDER_BUFFER_UPDATE_DISCARD, 0, 17 },
+		{ RENDER_BUFFER_UPDATE_PRESERVE, 0, 8 },
+		{ RENDER_BUFFER_UPDATE_PRESERVE, 13, 48 },
+		{ RENDER_BUFFER_UPDATE_PRESERVE, 61, 3 },
+		{ RENDER_BUFFER_UPDATE_DISCARD, 0, 1 },
+		{ RENDER_BUFFER_UPDATE_NO_OVERWRITE, 42, 9 },
+		{ RENDER_BUFFER_UPDATE_PRESERVE, 8, 5 },
+		{ RENDER_BUFFER_UPDATE_DISCARD, 0, 8 },
+		{ RENDER_BUFFER_UPDATE_PRESERVE, 2, 2 }
+	};
+	unsigned char data[64];
+	int result = 0;
+	unsigned int step = 0;
+	for (const Update &write : sequence)
+	{
+		memset(data, ++step, sizeof(data));
+		if (step == 12)
+		{
+			// GPU initialized ranges are revoked, but the byte mirror and its
+			// previously dirty tail must survive both kinds of failed DISCARD.
+			fixture.context.failMap = true;
+			result |= Check(fixture.updateBufferResource(fixture.handle, data, 1, 0,
+				RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_FAILED &&
+				fixture.slot().bufferImage == expected, "failed DISCARD retains previous tail");
+			fixture.context.failMap = false;
+			fixture.context.nullMap = true;
+			result |= Check(fixture.updateBufferResource(fixture.handle, data, 1, 0,
+				RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_FAILED &&
+				fixture.slot().initializedBufferRanges.empty() && fixture.slot().bufferImage == expected,
+				"null DISCARD revokes GPU access independently of the byte mirror");
+			fixture.context.nullMap = false;
+		}
+		if (write.mode == RENDER_BUFFER_UPDATE_DISCARD)
+			std::fill(expected.begin(), expected.end(), 0);
+		memcpy(expected.data() + write.offset, data, write.size);
+		result |= Check(fixture.updateBufferResource(fixture.handle, data, write.size, write.offset,
+			write.mode) == RENDER_RESULT_OK && fixture.slot().bufferImage == expected,
+			"mixed updates match full-clear reference for every CPU byte");
+		if (write.mode == RENDER_BUFFER_UPDATE_PRESERVE)
+			result |= Check(fixture.context.gpu == expected,
+				"partial PRESERVE streams the entire expected image in order");
+	}
+	return result;
+}
+
 int FailedMapLeavesMirror()
 {
 	Fixture fixture(RENDER_BUFFER_INDEX);
@@ -124,7 +180,8 @@ int FailedMapLeavesMirror()
 int main()
 {
 	SetEnvironmentVariableA("RTS_FRAME_TIMING_DIR", NULL);
-	int result = FailedMapLeavesMirror();
+	int result = FailedMapLeavesMirror() | DiscardHistory(RENDER_BUFFER_VERTEX) |
+		DiscardHistory(RENDER_BUFFER_INDEX);
 	const size_t prefixes[] = { 1, 31, 64 };
 	for (unsigned int binding = 0; binding < 2; ++binding)
 		for (unsigned int prefix = 0; prefix < sizeof(prefixes) / sizeof(prefixes[0]); ++prefix)

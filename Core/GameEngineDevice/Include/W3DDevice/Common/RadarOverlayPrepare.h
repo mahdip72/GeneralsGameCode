@@ -12,6 +12,7 @@
 
 #include "Lib/RadarOverlayKernel.h"
 #include "W3DDevice/Common/RadarTerrainPrepare.h"
+#include <string.h>
 
 /*
  * Owner-side storage for one complete object-overlay preparation batch.
@@ -56,6 +57,43 @@ private:
 	unsigned char *m_output;
 	bool m_initialized;
 };
+
+enum RadarOverlayPublication
+{
+	RADAR_OVERLAY_FALLBACK,
+	RADAR_OVERLAY_UNCHANGED,
+	RADAR_OVERLAY_PUBLISHED,
+	RADAR_OVERLAY_FAILED
+};
+
+// The owner has checked the format and dimensions of this exact texture
+// surface. Lock rebases its CPU bytes against the current native stamp.
+// Never retry a failed commit as a new clear: the texture retains the
+// complete replacement for its own failure/recovery protocol.
+template<class Texture, class Surface>
+RadarOverlayPublication PublishRadarOverlayImage(Texture &texture, Surface &surface,
+	const RadarObjectOverlayBatch &batch)
+{
+	if (!batch.isAllocated()) return RADAR_OVERLAY_FALLBACK;
+	const RadarObjectOverlaySnapshot &image = batch.snapshot();
+	int pitch = 0;
+	void *pixels = surface.Lock(&pitch);
+	if (!pixels) return RADAR_OVERLAY_FAILED;
+	if (pitch <= 0 || static_cast<unsigned>(pitch) != image.rowBytes)
+	{
+		surface.Unlock_Read_Only();
+		return RADAR_OVERLAY_FALLBACK;
+	}
+	// initialize() bounded the tight image to the batch byte budget.
+	const unsigned bytes = image.rowBytes * image.height;
+	if (!memcmp(pixels, image.output, bytes) && texture.Has_Stable_Native_CPU_Content())
+	{
+		surface.Unlock_Read_Only();
+		return RADAR_OVERLAY_UNCHANGED;
+	}
+	memcpy(pixels, image.output, bytes);
+	return surface.Unlock_Native_Surface() ? RADAR_OVERLAY_PUBLISHED : RADAR_OVERLAY_FAILED;
+}
 
 /* Owner-side storage for one complete ordered shroud-overlay batch. */
 class RadarShroudOverlayBatch
@@ -156,6 +194,13 @@ private:
 /* Full-height object and shroud helpers used by the owner integration. */
 bool RunRadarObjectOverlayBatch(RadarObjectOverlayBatch &batch,
 	RadarOverlayPrepareLease &lease);
+
+#if defined(_WIN64)
+// For a freshly captured, zero-initialized object overlay only. The caller
+// decides lease eligibility from list capacity before resolving visibility.
+bool PackPreparedRadarObjectRows(RadarObjectOverlayBatch &batch,
+	bool leaseEligible, bool preferOwner, const char **rowDispatch);
+#endif
 
 bool RunRadarShroudOverlayBatch(RadarShroudOverlayBatch &batch,
 	RadarOverlayPrepareLease &lease);

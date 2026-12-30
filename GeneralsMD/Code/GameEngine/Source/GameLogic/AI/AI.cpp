@@ -50,6 +50,7 @@
 #include "GameLogic/SidesList.h"
 #include "GameLogic/AIPathfind.h"
 #include "GameLogic/Weapon.h"
+#include "Lib/ProducerCpuPhaseDiagnostics.h"
 
 #if defined(_WIN64)
 #include "GameNetwork/MultiplayerSimulationRuntimePolicy.h"
@@ -879,8 +880,11 @@ Bool RunSkirmishProductionPlanningBatch()
 void AI::update()
 {
 	// Do pathfinding.
+	rts::producer_cpu::Scope pathfinding(rts::producer_cpu::AiPathfinding);
 	m_pathfinder->processPathfindQueue();
+	pathfinding.finish();
 
+	rts::producer_cpu::Scope planning(rts::producer_cpu::AiPlanning);
 #if defined(_WIN64)
 	// A failed capture/validation simply leaves the existing per-player serial
 	// acquisition path in charge during PlayerList::UPDATE.
@@ -896,7 +900,9 @@ void AI::update()
 #endif
 
 	// run player updates
+	planning.finish();
 	{
+		rts::producer_cpu::Scope players(rts::producer_cpu::AiPlayers);
 		ThePlayerList->UPDATE();
 	}
 #if defined(_WIN64)

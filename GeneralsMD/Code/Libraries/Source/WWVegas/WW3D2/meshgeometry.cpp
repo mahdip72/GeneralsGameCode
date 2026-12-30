@@ -2188,23 +2188,12 @@ void MeshGeometryClass::get_deformed_vertices(Vector3 *dst_vert, Vector3 *dst_no
 #endif
 
 	for (vi = 0; vi < vertex_count;) {
-		const Matrix3D & tm = htree->Get_Transform(bonelink[vi]);
-
-		// Make a copy so we can set the translation to zero
-		Matrix3D mytm=tm;
-
-		int idx=bonelink[vi];
-		int cnt;
-		for (cnt = vi; cnt < vertex_count; cnt++) {
-			if (idx!=bonelink[cnt]) {
-				break;
-			}
-		}
-
-		VectorProcessorClass::Transform(dst_vert+vi,src_vert+vi,mytm,cnt-vi);
-		mytm.Set_Translation(Vector3(0.0f,0.0f,0.0f));
-		VectorProcessorClass::Transform(dst_norm+vi,src_norm+vi,mytm,cnt-vi);
-		vi=cnt;
+		const int bone = bonelink[vi];
+		int end = vi + 1;
+		while (end < vertex_count && bonelink[end] == bone) ++end;
+		VectorProcessorClass::Transform_Skin(dst_vert + vi, dst_norm + vi,
+			src_vert + vi, src_norm + vi, htree->Get_Transform(bone), end - vi);
+		vi = end;
 	}
 }
 

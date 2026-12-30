@@ -4,6 +4,9 @@
 ** SPDX-License-Identifier: GPL-3.0-or-later
 */
 #include "PreRTS.h"
+#if defined(_WIN64)
+#include "Lib/NativePerformanceWin.h"
+#endif
 
 #include "GameLogic/ImmutableSpatialQueryRuntime.h"
 
@@ -42,6 +45,15 @@ void CommitLiveImmutableSpatialObjectSequence(Object *const *objects,
 
 namespace
 {
+bool useSimulationVisit()
+{
+#if defined(_M_X64)
+	return rts::performance::Enabled("RTS_SIM_VISIT");
+#else
+	return false;
+#endif
+}
+
 enum LiveImmutableSpatialCollectionState
 {
 	LIVE_SPATIAL_COLLECTION_IDLE = 0,
@@ -238,20 +250,30 @@ public:
 		clearCollection();
 	}
 
-	void invalidateTopology()
-	{
-		finishPerformanceBatch(fallbackPerformanceDisposition());
-		advance(m_generation.topology);
-		m_ready = FALSE;
-		clearCollection();
-	}
+	void invalidateTopology() { invalidateSpatialInput(m_generation.topology); }
+	void invalidateFacts() { invalidateSpatialInput(m_generation.facts); }
 
-	void invalidateFacts()
+	void invalidateSpatialInput(rts::ImmutableSpatialUInt32 &generation)
 	{
+		// Movement can invalidate many times between queries. Only a full
+		// invalidation arms this shortcut. Capture, collection creation and
+		// fallback publication all clear it before producing any new state.
+		// A rejected queue request can move directly from idle to failed.
+		if (m_repeatInvalidation && m_collectionState == LIVE_SPATIAL_COLLECTION_IDLE &&
+			!m_ready && !m_performanceBatchActive)
+		{
+			advance(generation);
+			advance(m_batchEpoch);
+			// The previous clear restored every completion and metric to defaults.
+			// Keep the exact epoch, including the skip over zero on wrap.
+			m_performanceCompletion.batchEpoch = m_batchEpoch;
+			return;
+		}
 		finishPerformanceBatch(fallbackPerformanceDisposition());
-		advance(m_generation.facts);
+		advance(generation);
 		m_ready = FALSE;
 		clearCollection();
+		m_repeatInvalidation = m_visitEnabled;
 	}
 
 	Bool capture(PartitionManager *manager, UnsignedInt frame)
@@ -781,6 +803,8 @@ public:
 			LIVE_IMMUTABLE_SPATIAL_COLLECTION_POLICY_FALLBACK :
 			LIVE_IMMUTABLE_SPATIAL_COLLECTION_FAILED;
 	}
+
+	UnsignedInt collectionEpoch() const { return m_batchEpoch; }
 
 	void publishNoCaptureState(
 		LiveImmutableSpatialCollectionPreflightResult result,
@@ -1420,6 +1444,7 @@ private:
 			m_referenceBatch.valid() || m_referenceAttempt.valid())
 			finishPerformanceBatch(fallbackPerformanceDisposition());
 		advance(m_batchEpoch);
+		m_repeatInvalidation = false;
 		m_collectionState = LIVE_SPATIAL_COLLECTION_IDLE;
 		m_queryCount = 0;
 		m_resultCapacity = 0;
@@ -1776,6 +1801,8 @@ private:
 	Bool m_consumerMetricsClaimed[2];
 	Bool m_ready;
 	Bool m_consumerDisabled[2];
+	const bool m_visitEnabled = useSimulationVisit();
+	bool m_repeatInvalidation = false;
 	rts::performance::KernelPerformanceLedger *m_performanceLedger;
 	rts::performance::KernelPerformanceBatch m_performanceBatch;
 	rts::performance::KernelPerformanceInterval m_performanceCaptureInterval;
@@ -1796,6 +1823,11 @@ ImmutableSpatialQueryRuntime &liveSpatialRuntime()
 	static ImmutableSpatialQueryRuntime runtime;
 	return runtime;
 }
+}
+
+UnsignedInt GetLiveImmutableSpatialCollectionEpoch()
+{
+	return liveSpatialRuntime().collectionEpoch();
 }
 
 Bool CaptureLiveImmutableSpatialArena(PartitionManager *manager,

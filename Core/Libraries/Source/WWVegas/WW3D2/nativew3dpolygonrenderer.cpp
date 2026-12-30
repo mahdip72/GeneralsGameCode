@@ -23,7 +23,12 @@ DX8PolygonRendererClass::DX8PolygonRendererClass(
 {
 	WWASSERT(index_count_ != 0);
 	WWASSERT(mmc_ != nullptr);
-	mmc_->PolygonRendererList.Add_Tail(this);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	if (rts::render::MeshTemplatesEnabled())
+		mmc_->PolygonTemplate.Register(mmc_->PolygonRendererList, this);
+	else
+#endif
+		mmc_->PolygonRendererList.Add_Tail(this);
 }
 
 DX8PolygonRendererClass::DX8PolygonRendererClass(
@@ -40,11 +45,20 @@ DX8PolygonRendererClass::DX8PolygonRendererClass(
 	pass(src.pass)
 {
 	WWASSERT(mmc_ != nullptr);
-	mmc_->PolygonRendererList.Add_Tail(this);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	if (rts::render::MeshTemplatesEnabled())
+		mmc_->PolygonTemplate.Register(mmc_->PolygonRendererList, this);
+	else
+#endif
+		mmc_->PolygonRendererList.Add_Tail(this);
 }
 
 DX8PolygonRendererClass::~DX8PolygonRendererClass()
 {
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	// MultiListObjectClass also unlinks renderers destroyed individually.
+	mmc->PolygonTemplate.Invalidate();
+#endif
 	if (texture_category != nullptr)
 		texture_category->Remove_Polygon_Renderer(this);
 }
@@ -52,15 +66,43 @@ DX8PolygonRendererClass::~DX8PolygonRendererClass()
 void DX8PolygonRendererClass::Set_Vertex_Index_Range(
 	unsigned min_vertex_index_, unsigned vertex_index_range_)
 {
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	rangeRevision.Reset();
+#endif
 	min_vertex_index = min_vertex_index_;
 	vertex_index_range = vertex_index_range_;
 }
+
+#ifdef _WIN64
+void DX8PolygonRendererClass::Render_Rigid(rts::render::GameRigidMeshScope &scope,
+	int base_vertex_offset, const void *category)
+{
+	WWASSERT(!strip && base_vertex_offset >= 0);
+	scope.Draw(this, category, static_cast<unsigned int>(base_vertex_offset),
+		static_cast<unsigned short>(index_offset),
+		static_cast<unsigned short>(index_count / 3),
+		static_cast<unsigned short>(min_vertex_index),
+		static_cast<unsigned short>(vertex_index_range));
+}
+#endif
 
 void DX8PolygonRendererClass::Render(int base_vertex_offset)
 {
 	if (base_vertex_offset < 0)
 		return;
 
+#ifdef _WIN64
+	if (!strip)
+	{
+		rts::render::DrawGameMeshTriangles(
+			static_cast<unsigned int>(base_vertex_offset),
+			static_cast<unsigned short>(index_offset),
+			static_cast<unsigned short>(index_count / 3),
+			static_cast<unsigned short>(min_vertex_index),
+			static_cast<unsigned short>(vertex_index_range));
+		return;
+	}
+#endif
 	rts::render::SetGameIndexBufferOffset(
 		static_cast<unsigned int>(base_vertex_offset));
 	if (strip)

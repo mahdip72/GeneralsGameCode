@@ -38,6 +38,11 @@
 
 #include "always.h"
 #include "wwstring.h"
+#if defined(_WIN64)
+#include <cstring>
+#include <type_traits>
+inline unsigned int HashTemplateFilenameHash(const char *name, unsigned int len);
+#endif
 
 // Class for providing hash values
 
@@ -83,6 +88,15 @@ public:
 	void Remove(const KeyType& s);
 	void Remove(const KeyType& s, const ValueType& d);
 	ValueType Get(const KeyType& s) const;
+#if defined(_WIN64)
+	// Borrow the spelling for this lookup only. Always walk the live bucket
+	// in the same order as Get, including duplicate names and replacements.
+	ValueType Get_String(const char *name, unsigned int length) const
+	{
+		static_assert(std::is_same<KeyType, StringClass>::value, "String key required");
+		return Hash ? Get_At_Bucket(name, HashTemplateFilenameHash(name, length) & (Size-1)) : ValueType(0);
+	}
+#endif
 	bool Get(const KeyType& s, ValueType& d) const;
 	bool Exists(const KeyType& s) const;
 	bool Exists(const KeyType& s, const ValueType& d) const;
@@ -93,6 +107,15 @@ public:
 	Entry* Get_Table() { return Table; }
 
 private:
+#if defined(_WIN64)
+	template<class LookupKey> ValueType Get_At_Bucket(const LookupKey &s, unsigned int bucket) const
+	{
+		for (int h = Hash[bucket]; h != NIL; h = Table[h].Next)
+			if (Table[h].Key == s)
+				return Table[h].Value;
+		return ValueType(0);
+	}
+#endif
 	HashTemplateClass (const HashTemplateClass&);	// not allowed
 	HashTemplateClass& operator= (const HashTemplateClass&);	// not allowed
 	static unsigned int Get_Hash_Val(const KeyType& s, const unsigned int hash_array_size);
@@ -270,6 +293,9 @@ template <class KeyType, class ValueType> inline void HashTemplateClass<KeyType,
 
 template <class KeyType, class ValueType> inline ValueType HashTemplateClass<KeyType,ValueType>::Get (const KeyType& s) const
 {
+#if defined(_WIN64)
+	return Hash ? Get_At_Bucket(s, Get_Hash_Val(s, Size)) : ValueType(0);
+#else
 	if (Hash) {
 		int  h = Hash[Get_Hash_Val(s,Size)];
 		while (h!=NIL)
@@ -280,6 +306,7 @@ template <class KeyType, class ValueType> inline ValueType HashTemplateClass<Key
 		}
 	}
 	return ValueType(0);
+#endif
 }
 
 template <class KeyType, class ValueType> inline bool HashTemplateClass<KeyType,ValueType>::Get(const KeyType& s, ValueType& d) const
@@ -406,8 +433,17 @@ template <class KeyType, class ValueType> inline HashTemplateClass<KeyType,Value
 
 template <> inline unsigned int HashTemplateKeyClass<StringClass>::Get_Hash_Value(const StringClass& s)
 {
+#if defined(_WIN64)
+	return HashTemplateFilenameHash(s.str(), s.Get_Length());
+}
+
+inline unsigned int HashTemplateFilenameHash(const char *name, unsigned int len)
+{
+	const unsigned char *buffer = reinterpret_cast<const unsigned char *>(name);
+#else
 	unsigned int len=s.Get_Length();
 	unsigned const char* buffer=(unsigned const char*)s.str();
+#endif
 	if (len<8) {
 		unsigned int hval=0;
 		for (unsigned int a=0;a<len;++a) {
@@ -415,7 +451,12 @@ template <> inline unsigned int HashTemplateKeyClass<StringClass>::Get_Hash_Valu
 		}
 		return hval;
 	}
+#if defined(_WIN64)
+	unsigned int hval;
+	std::memcpy(&hval, buffer + len - 8, sizeof(hval));
+#else
 	unsigned int hval = *((const unsigned int*)(buffer+len-8));
+#endif
 	hval = hval + (hval>>5) + (hval>>10) + (hval >> 20);
 	return hval;
 }

@@ -1,6 +1,10 @@
 #include "Lib/JobSystem.h"
 #include "Lib/JobFloatingPointState.h"
 #include "Lib/PipelineExecutionPolicy.h"
+#include "Lib/ParticleRenderPage.h"
+#include "Lib/ParticleOwnerTick.h"
+#include "Lib/ParticleEffectStream.h"
+#include "Lib/ParticleSystemVisits.h"
 #include "Lib/HeightMapTerrainKernel.h"
 #include "Lib/RadarOverlayKernel.h"
 #include "../TestSupport/LocalCapacityTestLane.h"
@@ -71,6 +75,674 @@ static ParticleRenderOutput referenceParticle(const ParticleRenderInput &particl
 	/* This is the original owner's direct byte conversion. */
 	result.angle = static_cast<UnsignedByte>(particle.angle*255.0f/(2.0f*PI));
 	return result;
+}
+
+struct VisitSystem
+{
+	unsigned id; // Two distinct systems may have the same restored ID.
+	unsigned m_visitSlot;
+};
+
+struct VisitFixture
+{
+	typedef std::list<VisitSystem *> List;
+	typedef ParticleSystemVisits<VisitSystem> Order;
+	typedef Order::Cursor Cursor;
+
+	List list;
+	Order order;
+	explicit VisitFixture(unsigned capacity) : order(list) { order.initialize(capacity); }
+
+	void add(VisitSystem *system)
+	{
+		order.appended(list.insert(list.end(), system));
+	}
+	void erase(VisitSystem *system)
+	{
+		for (List::iterator i = list.begin(); i != list.end(); ++i)
+			if (*i == system)
+			{
+				order.removing(i);
+				list.erase(i);
+				return;
+			}
+	}
+	void reset()
+	{
+		while (!list.empty()) erase(list.front());
+	}
+	int matches()
+	{
+		Cursor cursor(order);
+		for (List::iterator i = list.begin(); i != list.end(); )
+		{
+			CHECK(cursor.current() == *i);
+			++i;
+			CHECK(cursor.next() == (i == list.end() ? 0 : *i));
+			cursor.advance();
+		}
+		CHECK(!cursor.current() && !cursor.next() && !cursor.hint(1) && !cursor.hint(3));
+		return 0;
+	}
+};
+
+static int particleVisitOrder(unsigned capacity)
+{
+	VisitFixture f(capacity);
+	VisitSystem a = {1,0}, b = {1,0}, c = {2,0}, d = {3,0};
+	CHECK(f.matches() == 0);
+	f.add(&a); f.add(&b); f.add(&c);
+	CHECK(f.matches() == 0);
+	{
+		VisitFixture::Cursor update(f.order);
+		CHECK(update.current() == &a);
+		// Prove the fast implementation is actually in use when provisioned.
+		CHECK(update.hint(1) == (capacity == 1 ? 0 : &b));
+		CHECK(update.hint(2) == (capacity >= 3 ? &c : capacity ? 0 : &b));
+		update.advance();
+		f.erase(&a);
+		f.add(&d);
+		CHECK(f.matches() == 0); // Nested walk cannot compact an active prefix.
+		CHECK(update.current() == &b && update.next() == &c);
+		CHECK(update.hint(1) == (capacity == 2 ? 0 : &c));
+		f.erase(&c); f.add(&c); // Same pooled address now belongs at the end.
+		CHECK(update.next() == &d);
+		// A dense hole drops the update hint. A list cursor follows the new link.
+		CHECK(update.hint(1) == (capacity >= 2 ? 0 : &d));
+		update.advance();
+		f.erase(&b);
+		CHECK(update.current() == &d);
+		update.advance();
+		f.erase(&d);
+		CHECK(update.current() == &c);
+		update.advance();
+		f.add(&a);
+		CHECK(!update.current() && !update.hint(1)); // Tail callback did not extend this update.
+	}
+	CHECK(f.matches() == 0);
+	{
+		VisitFixture::Cursor render(f.order);
+		CHECK(render.current() == &c && render.next() == &a);
+		CHECK(render.stillCurrent());
+		f.erase(&a);
+		CHECK(render.stillCurrent());
+		CHECK(!render.next());
+		f.add(&b);
+		CHECK(render.next() == &b); // Matching-texture lookahead is live.
+		render.advance();
+		CHECK(render.current() == &b);
+		f.add(&d);
+		render.advance();
+		CHECK(render.current() == &d); // Tail callback extends this render.
+		{
+			VisitFixture::Cursor nested(f.order);
+			CHECK(nested.current() == &c);
+			nested.advance();
+			f.reset();
+			CHECK(!nested.stillCurrent() && !render.stillCurrent());
+			f.add(&a); f.add(&b);
+			CHECK(!nested.stillCurrent() && !render.stillCurrent());
+			CHECK(f.matches() == 0);
+			CHECK(nested.current() == &a);
+		}
+		render.advance();
+		CHECK(render.current() == &a && render.next() == &b);
+	}
+	CHECK(f.matches() == 0);
+	f.reset();
+	CHECK(f.matches() == 0);
+	// A pending draw can remove its caller, then append a different
+	// system with the same address and ID. Testing liveness must not
+	// consume either the deletion or the replacement registration.
+	f.add(&a);
+	{
+		VisitFixture::Cursor draw(f.order);
+		CHECK(draw.current() == &a && draw.stillCurrent());
+		f.erase(&a);
+		f.add(&a);
+		CHECK(!draw.stillCurrent() && !draw.stillCurrent());
+		draw.advance();
+		CHECK(draw.current() == &a && draw.stillCurrent());
+		draw.advance();
+		CHECK(!draw.current() && !draw.stillCurrent());
+	}
+	f.reset();
+	// Repeatedly cross the prefix/suffix boundary and reuse freed addresses.
+	VisitSystem systems[23] = {};
+	bool live[23] = {};
+	for (unsigned i = 0; i < 300; ++i)
+	{
+		const unsigned slot = (17*i+3)%23;
+		if (live[slot]) f.erase(&systems[slot]);
+		else f.add(&systems[slot]);
+		live[slot] = !live[slot];
+		CHECK(f.matches() == 0);
+	}
+	f.reset();
+	return f.matches();
+}
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+struct TestPoint
+{
+	Real x, y, z;
+	void Set(Real a, Real b, Real c) { x = a; y = b; z = c; }
+};
+struct TestColor
+{
+	Real r, g, b, a;
+	void Set(Real red, Real green, Real blue, Real alpha) { r = red; g = green; b = blue; a = alpha; }
+};
+
+struct StreamOutput
+{
+	TestPoint positions[257];
+	Real sizes[257];
+	TestColor colors[257];
+	unsigned char angles[257];
+	unsigned ids[257];
+};
+
+static int particleEffectStream()
+{
+	ParticleRenderBatch source;
+	CHECK(source.initialize(256));
+	fillParticles(source);
+	// Try each emitter size at an unaligned output offset with active tail
+	// sentinels. The first four inputs include the exact edge and its neighbor.
+	ParticleRenderInput *p = source.input();
+	const unsigned nanBits = 0x7fc00000;
+	memcpy(&p[6].x, &nanBits, sizeof(nanBits));
+	const unsigned saved = _mm_getcsr();
+	const unsigned modes[] = {_MM_ROUND_NEAREST, _MM_ROUND_UP, _MM_ROUND_DOWN, _MM_ROUND_TOWARD_ZERO};
+	for (unsigned pass = 0; pass < 4; ++pass)
+	{
+		ParticleRenderBounds box = bounds();
+		if (pass == 1) box.extentX = box.extentY = box.extentZ = 2000.0f;
+		if (pass == 2) box.centerZ = 1000.0f;
+		if (pass == 3)
+		{
+			box.extentX = box.extentY = box.extentZ = 2000.0f;
+			p[10].z = -3000.0f; // mixed visibility after two complete groups
+		}
+		const ParticleEffectStream stream(box);
+		for (unsigned mode = 0; mode < 4; ++mode)
+		{
+			_mm_setcsr(((saved | _MM_MASK_MASK) & ~_MM_ROUND_MASK) | modes[mode]);
+			for (unsigned n = 1; n <= 255; ++n)
+			{
+				const bool streak = ((mode + n) & 1) != 0;
+				StreamOutput ref, actual;
+				memset(&ref, 0x5a, sizeof(ref));
+				memset(&actual, 0x5a, sizeof(actual));
+				const int expected = CompactParticleSpan(p, n, box, n, ref.positions + 1, ref.sizes + 1,
+					ref.colors + 1, ref.angles + 1, streak ? ref.ids + 1 : 0);
+				const int visible = stream.compact(p, n, n, actual.positions + 1, actual.sizes + 1,
+					actual.colors + 1, actual.angles + 1, streak ? actual.ids + 1 : 0);
+				if (visible != expected || memcmp(&actual, &ref, sizeof(ref)) != 0)
+				{
+					_mm_setcsr(saved);
+					fprintf(stderr, "effect stream mismatch pass %u mode %u count %u\n", pass, mode, n);
+					return 1;
+				}
+			}
+		}
+	}
+	const ParticleEffectStream stream(bounds());
+	StreamOutput ref, dst;
+	memset(&ref, 0x67, sizeof(ref));
+	memset(&dst, 0x67, sizeof(dst));
+	_mm_setcsr(saved & ~(_MM_EXCEPT_MASK | _MM_MASK_INVALID));
+	const int guarded = stream.compact(p, 4, 4, dst.positions, dst.sizes, dst.colors, dst.angles, 0);
+	_mm_setcsr(saved);
+	CHECK(guarded == -1);
+	CHECK(stream.compact(p, 4, 3, dst.positions, dst.sizes, dst.colors, dst.angles, 0) == -1);
+	CHECK(stream.compact(p, 256, 512, dst.positions, dst.sizes, dst.colors, dst.angles, 0) == -1);
+	CHECK(stream.compact(0, 4, 4, dst.positions, dst.sizes, dst.colors, dst.angles, 0) == -1);
+	CHECK(!memcmp(&dst, &ref, sizeof(ref)));
+	return 0;
+}
+
+static int particleCompaction()
+{
+	ParticleRenderPage page;
+	ParticleRenderPage::Span pending, live;
+	page.initialize(256);
+	ParticleRenderBatch source;
+	CHECK(source.initialize(256));
+	fillParticles(source);
+	CHECK(page.reserve(256, pending));
+	ParticleRenderInput *points = page.write(pending, 0);
+	CHECK(points);
+	memcpy(points, source.input(), 256*sizeof(*points));
+	page.publish(live, pending, 255, 255);
+	TestPoint positions[256];
+	TestColor colors[256];
+	Real sizes[256];
+	unsigned char angles[256];
+	unsigned personalities[256];
+	ParticleRenderBounds box = bounds();
+	const ParticleRenderInput *values = page.read(live, 255);
+	CHECK(values);
+	for (unsigned pass = 0; pass < 4; ++pass)
+	{
+		if (pass == 1) box.centerX += 1.0f; // the next float above the inclusive edge
+		if (pass == 2) box.centerZ = 1000.0f;
+		if (pass == 3) box.extentX = box.extentY = box.extentZ = 2000.0f;
+		for (unsigned n = 1; n <= 255; ++n)
+		{
+			const bool streak = (n & 1) != 0;
+			memset(personalities, 0xff, sizeof(personalities));
+			memset(angles, 0x55, sizeof(angles));
+			const int visible = CompactParticleSpan(values, n, box, n, positions, sizes,
+				colors, angles, streak ? personalities : 0);
+			CHECK(visible >= 0 && visible <= static_cast<int>(n));
+			int expected = 0;
+			for (unsigned i = 0; i < n; ++i)
+			{
+				const ParticleRenderInput &p = values[i];
+				const ParticleRenderOutput ref = referenceParticle(p, box);
+				if (!ref.visible) continue;
+				CHECK(expected < visible);
+				CHECK(!memcmp(&positions[expected], &p.x, 3*sizeof(Real)));
+				CHECK(!memcmp(&sizes[expected], &p.size, sizeof(Real)));
+				CHECK(!memcmp(&colors[expected], &p.red, 4*sizeof(Real)));
+				CHECK(angles[expected] == ref.angle);
+				CHECK(personalities[expected] == (streak ? p.personality : ~0U));
+				++expected;
+			}
+			CHECK(visible == expected && angles[visible] == 0x55);
+		}
+	}
+	angles[0] = 42;
+	const unsigned saved = _mm_getcsr();
+	_mm_setcsr((saved & ~_MM_EXCEPT_MASK) & ~_MM_MASK_INVALID);
+	const int guarded = CompactParticleSpan(values, 255, box, 255, positions, sizes, colors, angles, 0);
+	_mm_setcsr(saved);
+	CHECK(guarded == -1);
+	CHECK(CompactParticleSpan(values, 255, box, 254, positions, sizes, colors, angles, 0) == -1);
+	CHECK(CompactParticleSpan(values, 256, box, 512, positions, sizes, colors, angles, 0) == -1);
+	live.invalidate(); // same count, but a callback edited the emitter
+	CHECK(CompactParticleSpan(page.read(live, 255), 255, box, 255, positions, sizes,
+		colors, angles, 0) == -1);
+	CHECK(angles[0] == 42 && !memcmp(points, source.input(), 256*sizeof(*points)));
+	return 0;
+}
+#endif
+
+static int particleKeyTargets()
+{
+	using namespace rts::particles;
+	struct Color { Real red, green, blue; };
+	struct AlphaKey { Real value; unsigned frame; } alpha[8];
+	struct ColorKey { Color color; unsigned frame; } colors[8];
+	const Color black = {0, 0, 0}, white = {1, 1, 1};
+	for (unsigned i = 0; i < 8; ++i) {
+		Real x = static_cast<Real>(i) / 8.0f;
+		alpha[i] = {x, i * 2};
+		colors[i] = {{x, 1.0f - x, 2.0f * x}, i * 2};
+	}
+	Real a;
+	Color c;
+	int target = 1;
+	for (; target < 8; ++target) {
+		CHECK(HasTarget(alpha, target) && HasTarget(colors, target));
+		AlphaRate(alpha, target, a);
+		ColorRate(colors, target, c);
+		CHECK(a == 0.0625f && c.red == a && c.green == -a && c.blue == 0.125f);
+		CHECK(!InvisibleColor(colors, target, black, false));
+		CHECK(!InvisibleColor(colors, target, white, true));
+	}
+	// The last key advances the target to eight with no zero-frame sentinel.
+	// A zero frame or an invalid snapshot index also ends interpolation.
+	alpha[6].frame = colors[6].frame = 0;
+	const int exhausted[] = {target, 6, -1, 0, INT_MIN, INT_MAX};
+	for (int index : exhausted) {
+		CHECK(!HasTarget(alpha, index) && !HasTarget(colors, index));
+		a = 1;
+		c = white;
+		AlphaRate(alpha, index, a);
+		ColorRate(colors, index, c);
+		CHECK(!a && !c.red && !c.green && !c.blue);
+		CHECK(InvisibleColor(colors, index, black, false));
+		CHECK(InvisibleColor(colors, index, white, true));
+		Color edge = {0, 0.01f, 0};
+		CHECK(!InvisibleColor(colors, index, edge, false));
+		edge = {1, 1, 0.99f};
+		CHECK(!InvisibleColor(colors, index, edge, true));
+	}
+	return 0;
+}
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+static int particleColorTrack()
+{
+	using namespace rts::particles;
+	struct Color { Real red, green, blue; };
+	struct Key { Color color; unsigned frame; };
+	const Color black = {0, 0, 0}, white = {1, 1, 1};
+	Key keys[] = { {black, 0}, {white, 4}, {black, 8}, {white, 12} };
+	Color color = black, rate = {0.25f, -0.25f, 0.5f};
+	int target = 1;
+	unsigned created = UINT_MAX - 2, now = 0, calls = 0;
+	const auto frame = [&] { ++calls; return now; };
+	// Three elapsed frames after wrap, then exactly four. Do not snap
+	// the accumulated color to the key or clamp channels before the read.
+	CHECK(AdvanceColorTrack(keys, target, color, rate, created, frame));
+	CHECK(target == 1 && calls == 1 && color.red == 0.25f && color.green == -0.25f);
+	++now;
+	CHECK(AdvanceColorTrack(keys, target, color, rate, created, frame));
+	CHECK(target == 2 && calls == 2 && color.green == -0.5f && rate.red == -0.25f);
+
+	// A synchronous reload keeps the same index but replaces the time
+	// origin and the pending frame. A stale read of either would advance.
+	now = 20;
+	CHECK(AdvanceColorTrack(keys, target, color, rate, created, [&] {
+		++calls;
+		created = 10;
+		keys[2].frame = 11;
+		return now;
+	}));
+	CHECK(target == 2 && calls == 3);
+	keys[2].frame = 8;
+
+	// A virtual frame read can recursively step the same particle. When
+	// the inner update reaches the final key, the outer update must see it.
+	now = 22;
+	bool inner = false;
+	const bool active = AdvanceColorTrack(keys, target, color, rate, created, [&] {
+		++calls;
+		inner = AdvanceColorTrack(keys, target, color, rate, created, frame);
+		return now;
+	});
+	CHECK(inner && !active && target == 4 && calls == 5);
+	CHECK(!rate.red && !rate.green && !rate.blue);
+	CHECK(InvisibleColor(active, black, false) && InvisibleColor(active, white, true));
+	CHECK(!AdvanceColorTrack(keys, target, color, rate, created, frame) && calls == 5);
+
+	for (int exhausted : {0, -1, 4, INT_MAX})
+	{
+		target = 1;
+		rate = white;
+		color = black;
+		bool observed = false;
+		const bool pending = AdvanceColorTrack(keys, target, color, rate, created, [&] {
+			observed = color.red == 1 && color.green == 1 && color.blue == 1;
+			target = exhausted;
+			color = black;
+			return now;
+		});
+		CHECK(observed && !pending && target == exhausted && !rate.red && !rate.green && !rate.blue);
+		CHECK(InvisibleColor(pending, color, false));
+	}
+	target = 1;
+	CHECK(!AdvanceColorTrack(keys, target, color, rate, created, [&] {
+		++calls;
+		keys[1].frame = 0;
+		return now;
+	}));
+	CHECK(target == 1 && calls == 6);
+	rate = white;
+	CHECK(!AdvanceColorTrack(keys, target, color, rate, created, frame));
+	CHECK(target == 1 && calls == 6 && !rate.red && !rate.green && !rate.blue);
+	CHECK(color.red == 1 && color.green == 1 && color.blue == 1);
+	return 0;
+}
+#endif
+
+#if defined(_WIN64)
+static int particlePublication()
+{
+	typedef ParticleRenderPage::CaptureState State;
+	ParticleRenderPage page;
+	page.initialize(12);
+	State state, other;
+	ParticleRenderPage::Span live, pending, independent;
+	{
+		State::Scope walk(state, live);
+		CHECK(page.reserve(2, pending));
+		ParticleRenderInput *first = page.write(pending, 0);
+		CHECK(first);
+		first->personality = 1;
+		// The second update changes a value on the already copied first.
+		state.invalidate(live);
+		CHECK(page.write(pending, 1));
+		if (walk.canPublish()) page.publish(live, pending, 2, 2);
+		CHECK(!walk.canPublish() && !page.read(live, 2));
+	}
+	{
+		State::Scope walk(state, live);
+		CHECK(page.reserve(2, pending));
+		CHECK(page.write(pending, 0));
+		state.removed(live, true); // Current particle expired before capture.
+		CHECK(walk.canPublish());
+		page.publish(live, pending, 1, 1);
+		CHECK(page.read(live, 1));
+	}
+	{
+		State::Scope walk(state, live);
+		CHECK(!page.read(live, 1));
+		{
+			State::Scope separate(other, independent);
+			CHECK(separate.canPublish() && walk.canPublish());
+			other.removed(independent, false); // A callback removed a member.
+			CHECK(!separate.canPublish() && walk.canPublish());
+		}
+		{
+			State::Scope nested(state, live);
+			CHECK(!nested.canPublish() && !walk.canPublish());
+		}
+		CHECK(!walk.canPublish()); // The nested return cannot clear cancellation.
+	}
+	{
+		State::Scope next(state, live);
+		CHECK(next.canPublish()); // A new walk in this same epoch can succeed.
+	}
+	return 0;
+}
+#endif
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+static int particleOwnerTick()
+{
+	struct Node {
+		ParticleRenderInput data;
+		Node *m_systemNext;
+		const ParticleRenderInput *getPosition() const { return &data; }
+		const ParticleRenderInput *getColor() const { return &data; }
+		Real getSize() const { return data.size; }
+		Real getAlpha() const { return data.alpha; }
+		Real getAngle() const { return data.angle; }
+		unsigned getPersonality() const { return data.personality; }
+	};
+	typedef ParticleRenderPage::SurvivorWriter Writer;
+	ParticleRenderPage page;
+	ParticleRenderPage::Span live, nested;
+	ParticleRenderBatch source;
+	const unsigned limit = 255;
+	CHECK(source.initialize(limit));
+	fillParticles(source);
+	Node d{source.input()[3], nullptr}, c{source.input()[2], &d};
+	Node b{source.input()[1], &c}, a{source.input()[0], &b};
+	page.initialize(5);
+	Writer outer(page, 4);
+	unsigned events = 0;
+	rts::particles::TickSurvivors(&a, outer, [&](Node &particle) {
+		if (&particle == &a) {
+			events = events * 10 + 1;
+			// A nested walk gets its own range. This callback also changes
+			// the live successor and the value to be captured.
+			Writer inner(page, 1);
+			inner.append(b);
+			inner.publish(nested, 1);
+			a.m_systemNext = &c;
+			a.data.size = -0.0f;
+			a.data.green = -0.5f;
+			return true;
+		}
+		events = events * 10 + (&particle == &c ? 3 : &particle == &d ? 4 : 2);
+		return &particle != &c;
+	}, [&](Node *dead) {
+		events = events * 10 + (dead == &c ? 9 : 8);
+		dead->m_systemNext = nullptr;
+		d.data.personality = ~0u;
+	});
+	CHECK(events == 1394);
+	outer.publish(live, 2);
+	const ParticleRenderInput *captured = page.read(live, 2);
+	CHECK(captured && !memcmp(captured, &a.data, sizeof(a.data)));
+	CHECK(!memcmp(captured + 1, &d.data, sizeof(d.data)));
+	CHECK(page.read(nested, 1) == captured + 4);
+	CHECK(!memcmp(captured + 4, &b.data, sizeof(b.data)));
+
+	// A failed reservation still visits and destroys particles in order.
+	Writer full(page, 1);
+	events = 0;
+	rts::particles::TickSurvivors(&a, full, [&](Node &particle) {
+		events = events * 10 + (&particle == &a ? 1 : 3);
+		return &particle == &a;
+	}, [&](Node *) { events = events * 10 + 9; });
+	CHECK(events == 139);
+	full.publish(live, 1);
+	CHECK(!page.read(live, 1) && page.read(nested, 1) == captured + 4);
+
+	// Reset inside the second update. A stale writer must not overwrite
+	// the new page, including at exactly the same offset and length.
+	page.beginTick();
+	Writer stale(page, 2);
+	rts::particles::TickSurvivors(&a, stale, [&](Node &particle) {
+		if (&particle == &c) {
+			page.beginTick();
+			Writer replacement(page, 2);
+			replacement.append(b);
+			replacement.append(d);
+			replacement.publish(nested, 2);
+		}
+		return true;
+	}, [](Node *) {});
+	stale.publish(live, 2);
+	captured = page.read(nested, 2);
+	CHECK(captured && !page.read(live, 2));
+	CHECK(!memcmp(captured, &b.data, sizeof(b.data)));
+	CHECK(!memcmp(captured + 1, &d.data, sizeof(d.data)));
+	Writer shortRange(page, 1);
+	shortRange.append(a);
+	shortRange.append(b);
+	shortRange.publish(live, 2);
+	CHECK(!page.read(live, 2));
+	Writer empty(page, 0);
+	empty.publish(nested, 0);
+	CHECK(!page.read(nested, 0));
+
+	// A setter reached from the second particle invalidates the first
+	// particle's copy without changing the count, topology or page epoch.
+	ParticleRenderPage::CaptureState state;
+	{
+		ParticleRenderPage::CaptureState::Scope walk(state, live);
+		Writer interrupted(page, 2);
+		rts::particles::TickSurvivors(&a, interrupted, [&](Node &particle) {
+			if (&particle == &c) {
+				state.invalidate(live);
+				a.data.green = 1.0f;
+				++a.data.personality;
+			}
+			return true;
+		}, [](Node *) {});
+		if (walk.canPublish()) interrupted.publish(live, 2);
+		CHECK(!walk.canPublish() && !page.read(live, 2));
+	}
+
+	// Compare with the ordinary reservation/write/publication sequence
+	// at the largest eligible emitter, including all or no particles dying.
+	ParticleRenderPage ordinary, fused;
+	ordinary.initialize(limit);
+	fused.initialize(limit);
+	Node row[limit];
+	for (unsigned mode = 0; mode != 3; ++mode) {
+		ordinary.beginTick();
+		fused.beginTick();
+		ParticleRenderPage::Span pending, expected;
+		CHECK(ordinary.reserve(limit, pending));
+		Writer writer(fused, limit);
+		unsigned kept = 0;
+		for (unsigned i = 0; i < limit; ++i) {
+			row[i].data = source.input()[i];
+			row[i].m_systemNext = i + 1 < limit ? row + i + 1 : nullptr;
+			if (mode == 2 || (mode == 1 && i % 3 == 0)) continue;
+			ParticleRenderInput *slot = ordinary.write(pending, kept++);
+			CHECK(slot);
+			*slot = row[i].data;
+		}
+		unsigned visited = 0, deaths = 0;
+		rts::particles::TickSurvivors(row, writer, [&](Node &) {
+			const unsigned index = visited++;
+			return mode == 0 || (mode == 1 && index % 3 != 0);
+		}, [&](Node *dead) {
+			dead->m_systemNext = nullptr;
+			++deaths;
+		});
+		CHECK(visited == limit && deaths == limit - kept);
+		ordinary.publish(expected, pending, kept, kept);
+		writer.publish(live, kept);
+		const ParticleRenderInput *reference = ordinary.read(expected, kept);
+		captured = fused.read(live, kept);
+		if (kept)
+			CHECK(captured && reference && !memcmp(captured, reference, kept * sizeof(*captured)));
+		else
+			CHECK(!captured && !reference);
+	}
+	return 0;
+}
+#endif
+
+static int particleTickCapture()
+{
+	ParticleRenderPage page, other;
+	ParticleRenderPage::Span pending, first, second;
+	CHECK(!page.reserve(1, pending) && !page.read(first, 1));
+	page.initialize(5);
+	CHECK(!page.reserve(0, pending) && !page.reserve(6, pending));
+	ParticleRenderBatch source;
+	CHECK(source.initialize(3));
+	fillParticles(source);
+	CHECK(page.reserve(3, pending));
+	ParticleRenderInput *values = page.write(pending, 0);
+	CHECK(values != 0 && page.write(pending, 1) == values+1 && !page.write(pending, 3));
+	// One death between two survivors leaves the remaining list in order.
+	values[0] = source.input()[1];
+	values[1] = source.input()[2];
+	page.publish(first, pending, 2, 2);
+	CHECK(page.read(first, 2) == values && !page.read(first, 1) && !other.read(first, 2));
+	CHECK(memcmp(values, source.input()+1, 2*sizeof(*values)) == 0);
+	// A second camera uses the same values with live culling and angles.
+	ParticleRenderBounds camera = bounds();
+	CHECK(!referenceParticle(page.read(first, 2)[0], camera).visible);
+	camera.centerX += 1.0f;
+	CHECK(referenceParticle(page.read(first, 2)[0], camera).visible);
+	CHECK(memcmp(values, source.input()+1, 2*sizeof(*values)) == 0);
+
+	CHECK(page.reserve(2, pending));
+	ParticleRenderInput *tail = page.write(pending, 0);
+	CHECK(tail == values+3);
+	tail[0] = source.input()[0];
+	page.publish(second, pending, 1, 2);
+	CHECK(!page.read(second, 2));
+	page.publish(second, pending, 3, 3);
+	CHECK(!page.read(second, 3));
+	page.publish(second, pending, 1, 1);
+	CHECK(page.read(second, 1) == tail);
+	CHECK(!page.reserve(1, pending) && page.read(first, 2) == values);
+	// An edit or a remove/add replacement invalidates even at equal count.
+	first.invalidate();
+	CHECK(!page.read(first, 2) && page.read(second, 1) == tail);
+	page.beginTick();
+	CHECK(!page.read(second, 1));
+	CHECK(page.reserve(5, pending) && page.write(pending, 0) == values);
+	page.beginTick();
+	CHECK(!page.write(pending, 0));
+	page.publish(first, pending, 2, 2);
+	CHECK(!page.read(first, 2)); // stale publication after reset
+	return 0;
 }
 
 static int particleParity(RadarTerrainPrepareService &service, unsigned count)
@@ -419,6 +1091,20 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	rts_test::PrintTestCapacityLane(localCapacity);
+	CHECK(particleKeyTargets() == 0);
+#if defined(_WIN64)
+	CHECK(particlePublication() == 0);
+#endif
+	CHECK(particleTickCapture() == 0);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	CHECK(particleColorTrack() == 0);
+	CHECK(particleOwnerTick() == 0);
+	CHECK(particleCompaction() == 0);
+	CHECK(particleEffectStream() == 0);
+#endif
+	const unsigned visitCapacities[] = {0,1,2,3,8,32};
+	for (unsigned i = 0; i < sizeof(visitCapacities)/sizeof(visitCapacities[0]); ++i)
+		CHECK(particleVisitOrder(visitCapacities[i]) == 0);
 	if (serialPipelines)
 		return serialPolicy();
 	const unsigned workers[] = {1,2,4,8,16,0};

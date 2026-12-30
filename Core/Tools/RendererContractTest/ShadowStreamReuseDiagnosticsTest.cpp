@@ -92,6 +92,7 @@ int main(int argc, char **argv)
 	if (argc!=3 || !SelectMode(argv[2],&unclosed,&truncated,&empty) ||
 		!SetEnvironmentVariableA("RTS_SHADOW_STREAM_REUSE_DIAGNOSTICS_DIR",argv[1])) return 1;
 	rts::render::ShadowStreamReuseDiagnostics &capture=rts::render::ShadowStreamReuseDiagnostics::instance();
+	if (!capture.enabled()) return 8;
 	if (!empty && truncated)
 	{
 		for (unsigned int i=0; i<1024; ++i)
@@ -109,6 +110,7 @@ int main(int argc, char **argv)
 		}
 		if (capture.begin(2024,16384,49152,true)!=0) return 6;
 		if (capture.begin(2025,16384,49152,true)!=0) return 7;
+		if (!capture.enabled()) return 9;
 	}
 	else if (!empty)
 	{

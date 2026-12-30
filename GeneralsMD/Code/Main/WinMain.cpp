@@ -41,6 +41,7 @@
 
 // USER INCLUDES //////////////////////////////////////////////////////////////
 #include "WinMain.h"
+#include "Lib/NativePerformance.h"
 #include "../../../Generals/Code/Main/WindowDpi.h"
 #include "GameClient/GameWindow.h"
 #include "Lib/BaseType.h"
@@ -70,6 +71,7 @@
 #include "Renderer/RendererDevice.h"
 #include "Renderer/OffscreenBenchmark.h"
 #include "Renderer/BenchmarkFrameIntegrity.h"
+#include "Lib/BenchmarkAudio.h"
 #include "Lib/RenderedBattleBenchmarkOptions.h"
 #include "Lib/AnimatedMenuBenchmarkOptions.h"
 #include "resource.h"
@@ -557,15 +559,20 @@ LRESULT CALLBACK WndProc( HWND hWnd, UINT message,
 			case WM_ACTIVATE:
 			{
 				Int active = LOWORD( wParam );
+#if defined(_WIN64)
+				const bool focusAudio = !rts::benchmark_audio::Mix().enabled;
+#else
+				const bool focusAudio = true;
+#endif
 
 				if( active == WA_INACTIVE )
 				{
-					if (TheAudio)
+					if (focusAudio && TheAudio)
 						TheAudio->muteAudio(AudioManager::MuteAudioReason_WindowFocus);
 				}
 				else
 				{
-					if (TheAudio)
+					if (focusAudio && TheAudio)
 						TheAudio->unmuteAudio(AudioManager::MuteAudioReason_WindowFocus);
 
 					// Cursor can only be captured after one of the activation events.
@@ -929,6 +936,9 @@ static LONG WINAPI UnHandledExceptionFilter( struct _EXCEPTION_POINTERS* e_info 
 Int APIENTRY WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance,
                       LPSTR lpCmdLine, Int nCmdShow )
 {
+#if defined(_WIN64) && defined(_M_X64) && defined(RTS_RELEASE)
+	rts::performance::SelectZeroHourDefaults();
+#endif
 	Int exitcode = 1;
 
 	if (!rts::render::IsValidOffscreenBenchmarkSelection())
@@ -962,6 +972,7 @@ Int APIENTRY WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance,
 			fflush(stderr);
 			return 2;
 		}
+		rts::benchmark_audio::Mix().enabled = rts::render::IsOffscreenBenchmarkFlagSet(L"GGC_BENCHMARK_OFFSCREEN_MIX");
 	}
 #endif
 
@@ -1151,6 +1162,11 @@ Int APIENTRY WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance,
 	TheMemoryPoolCriticalSection = nullptr;
 
 #if defined(_WIN64)
+	if (rts::benchmark_audio::Mix().enabled && !rts::benchmark_audio::Mix().publish())
+	{
+		fprintf(stderr, "GGC_OFFSCREEN_BENCHMARK_FAIL reason=audio_mix\n");
+		if (exitcode == 0) exitcode = 2;
+	}
 	if (rts::render::BenchmarkFrames().active &&
 		!rts::render::BenchmarkFrames().publish(rts::render::IsOffscreenBenchmarkRequested()))
 	{

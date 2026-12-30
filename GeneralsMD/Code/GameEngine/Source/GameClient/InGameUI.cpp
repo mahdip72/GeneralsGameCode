@@ -33,6 +33,8 @@
 
 #include "Common/ActionManager.h"
 #include "Common/FramePacer.h"
+#include "Lib/SkirmishCadence.h"
+#include "Lib/WarningCadence.h"
 #include "Common/GameAudio.h"
 #include "Common/GameType.h"
 #include "Common/GameUtility.h"
@@ -2025,7 +2027,9 @@ void InGameUI::update()
 	const int messageTimeout = m_messageDelayMS / LOGICFRAMES_PER_SECOND / 1000;
 	UnsignedByte r, g, b, a;
 	Int amount;
-	for( i = MAX_UI_MESSAGES - 1; i >= 0; i-- )
+	// Only the tick-based message fade waits for a new local logic step.
+	const Bool advanceMessageFade = rts::warning_cadence::ShouldAdvance();
+	for( i = MAX_UI_MESSAGES - 1; i >= 0 && advanceMessageFade; i-- )
 	{
 
 		if( currLogicFrame - m_uiMessages[ i ].timestamp > messageTimeout )
@@ -6370,7 +6374,8 @@ void InGameUI::drawRenderFps(Int &x, Int &y)
 	UnsignedInt renderFpsLimit = 0u;
 	if (TheGlobalData->m_useFpsLimit)
 	{
-		renderFpsLimit = (UnsignedInt)TheFramePacer->getFramesPerSecondLimit();
+		renderFpsLimit = (UnsignedInt)rts::skirmish_cadence::DisplayLimit(
+			TheFramePacer->getFramesPerSecondLimit(), RenderFpsPreset::UncappedFpsValue);
 		if (renderFpsLimit == RenderFpsPreset::UncappedFpsValue)
 		{
 			renderFpsLimit = 0u;

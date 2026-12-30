@@ -113,7 +113,7 @@ static WaterPolygonSnapshot makeSnapshot(unsigned cellsX, unsigned cellsY,
 	snapshot.flatColumnScale = 1.0f / static_cast<Real>(cellsX);
 	snapshot.flatSinScale = static_cast<Real>(WATER_POLYGON_FAST_SIN_TABLE_SIZE) /
 		(2.0f * 3.141592654f);
-	snapshot.flatSinTable = s_fastSinTable;
+	snapshot.flatSinTable = wavy ? 0 : s_fastSinTable;
 	return snapshot;
 }
 
@@ -360,6 +360,27 @@ static int checkCase(const WaterPolygonSnapshot &snapshot, bool runJobs)
 	return 0;
 }
 
+static void checkIndexReuse()
+{
+	unsigned short cached[WATER_POLYGON_MAX_INDICES] = {0};
+	unsigned short fresh[WATER_POLYGON_MAX_INDICES] = {0};
+	const WaterPolygonSnapshot full = makeSnapshot(32, 50, false);
+	CHECK(PrepareWaterPolygonIndices(full, cached, 0, full.rectangleCount));
+
+	// Same stride, different wave state and geometry, down to the parallel cutoff.
+	WaterPolygonSnapshot shorter = makeSnapshot(32, 16, true);
+	shorter.origin.x += 100.0f;
+	shorter.uVector.y += 1.0f;
+	CHECK(PrepareWaterPolygonIndices(shorter, fresh, 0, shorter.rectangleCount));
+	const size_t bytes = shorter.rectangleCount * 6 * sizeof(unsigned short);
+	CHECK(memcmp(cached, fresh, bytes) == 0);
+
+	// The same number of cells with a different stride must be regenerated.
+	const WaterPolygonSnapshot transposed = makeSnapshot(16, 32, true);
+	CHECK(PrepareWaterPolygonIndices(transposed, fresh, 0, transposed.rectangleCount));
+	CHECK(memcmp(cached, fresh, bytes) != 0);
+}
+
 static int invalidAndRangeChecks()
 {
 	WaterPolygonSnapshot snapshot = makeSnapshot(50, 50, false);
@@ -489,6 +510,7 @@ int main(int argc, char **argv)
 	const WaterPolygonSnapshot flat = makeSnapshot(50, 50, false);
 	const WaterPolygonSnapshot wavy = makeSnapshot(50, 50, true);
 	CHECK(invalidAndRangeChecks() == 0);
+	checkIndexReuse();
 	for (unsigned workerIndex = 0;
 		workerIndex < sizeof(workers)/sizeof(workers[0]); ++workerIndex)
 	{

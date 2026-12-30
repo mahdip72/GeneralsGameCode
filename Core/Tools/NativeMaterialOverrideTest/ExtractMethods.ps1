@@ -70,7 +70,16 @@ $facade=Read-Source $titlePath
 $helpers=(Extract-Method $facade '^bool IsOperationalOwner\(' $titlePath)+
     (Extract-Method $facade '^RenderResult SubmitCommand\(' $titlePath)
 $material=Extract-Method $facade '^void SetGameMaterial\(' $titlePath
-Put-Generated 'material-facade.inc' ("namespace rts { namespace render {`n"+$helpers+$material+"} }`n")
+if($Title -eq 'GeneralsMD'){
+    $material=(Extract-Method $facade '^static void ReadVertexMaterial\(' $titlePath)+
+        (Extract-Method $facade '^void PublishVertexMaterial\(' $titlePath)+$material+
+        "#ifdef RTS_HAS_TREAD_MATERIAL`n"+(Extract-Method $facade '^bool SetGameTreadMaterial\(' $titlePath)+"#endif`n"
+}
+$lighting=(Extract-Method $facade '^static GameDirectionalLights &TitleDirectionalLights\(' $titlePath)+
+    (Extract-Method $facade '^template<class LightInput>' $titlePath)+
+    (Extract-Method $facade '^void SetGameLightEnvironment\(LightEnvironmentClass' $titlePath)+
+    (Extract-Method $facade '^void SetGameLightEnvironment\(const MeshLightEnvironment' $titlePath)
+Put-Generated 'material-facade.inc' ("namespace rts { namespace render {`n"+$helpers+$material+"#ifdef _WIN64`n"+$lighting+"#endif`n"+"} }`n")
 $mapperPath="$Title/Code/Libraries/Source/WWVegas/WW3D2/mapper.cpp"
 $mapper=Read-Source $mapperPath
 $matrixType=if($Title -eq 'Generals'){'Matrix3D'}else{'Matrix4x4'}
@@ -95,7 +104,7 @@ $helpers=(Extract-Method $owner '^bool IsFiniteGameFloat\(' $ownerPath)+
     (Extract-Method $owner '^bool IsFiniteGameColor\(' $ownerPath)+
     (Extract-Method $owner '^bool IsValidGameMaterialSource\(' $ownerPath)
 # Scope labels to the actual balanced command method; helper switches reuse them.
-$commandMethod=Extract-Method $owner '^rts::render::RenderResult NativeW3D2::ExecuteGameRenderCommand\(' $ownerPath -SkipReceipt
+$commandMethod=Extract-Method $owner '^rts::render::RenderResult NativeW3D2::ExecuteAdmittedGameCommand\(' $ownerPath -SkipReceipt
 $commandStart=$owner.IndexOf($commandMethod,[System.StringComparison]::Ordinal)
 if($commandStart -lt 0){throw 'Command method does not match its source bytes'}
 $begins=[regex]::Matches($commandMethod,'^\tcase GAME_RENDER_COMMAND_SET_MATERIAL:$',[System.Text.RegularExpressions.RegexOptions]::Multiline)
@@ -104,7 +113,17 @@ if($begins.Count -ne 1 -or $ends.Count -ne 1 -or $ends[0].Index -le $begins[0].I
 $begin=$commandStart+$begins[0].Index;$end=$commandStart+$ends[0].Index
 $body=$owner.Substring($begin,$end-$begin)
 Add-Receipt $owner $begin $body 'SET_MATERIAL case through next SET_LIGHT label' $ownerPath
-Put-Generated 'owner-material.inc' ($helpers+"namespace rts { namespace render {`nRenderResult IGameRenderClientNativeOwner::ExecuteGameRenderCommand(const GameRenderCommand &command)`n{`n if (refuseCommand) { RecordGameFailure(RENDER_RESULT_FAILED); return RENDER_RESULT_FAILED; }`n ++commands; switch(command.type) {`n"+$body+"default: return RENDER_RESULT_INVALID_ARGUMENT; }`n}`n} }`n")
-if($receipts.Count -ne 24){throw "Unexpected extraction coverage: $($receipts.Count) fragments"}
+Put-Generated 'owner-material.inc' ($helpers+"namespace rts { namespace render {`nRenderResult IGameRenderClientNativeOwner::ExecuteGameRenderCommand(const GameRenderCommand &command)`n{`n if (materialPoll) materialPoll(*static_cast<const LegacyVertexMaterialState *>(command.input));`n if (refuseCommand) { RecordGameFailure(RENDER_RESULT_FAILED); return RENDER_RESULT_FAILED; }`n ++commands; switch(command.type) {`n"+$body+"default: return RENDER_RESULT_INVALID_ARGUMENT; }`n}`n} }`n")
+$expected=28
+if($Title -eq 'GeneralsMD'){
+    $stream=(Extract-Method $owner '^GameMapperStream::~GameMapperStream\(' $ownerPath)+
+        (Extract-Method $owner '^bool GameMapperStream::TreadStreamEnabled\(' $ownerPath)+
+        (Extract-Method $owner '^bool GameMapperStream::TryPublish\(' $ownerPath)+
+        (Extract-Method $owner '^unsigned int GameMapperStream::TryApply\(' $ownerPath)+
+        (Extract-Method $owner '^unsigned int GameMapperStream::ApplyMapper\(' $ownerPath)
+    Put-Generated 'mapper-stream.inc' $stream
+    $expected+=8
+}
+if($receipts.Count -ne $expected){throw "Unexpected extraction coverage: $($receipts.Count) fragments"}
 Put-Generated 'extraction-receipt.json' ($receipts|ConvertTo-Json -Depth 5)
 Write-Output "Extracted $($receipts.Count) actual source fragments for $Title"

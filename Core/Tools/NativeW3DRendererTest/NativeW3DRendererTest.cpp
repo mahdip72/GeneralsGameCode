@@ -18,6 +18,18 @@ namespace rts { namespace render {
 class NativeW3DRecoveryTestAccess
 {
 public:
+	static RenderResult SortedDraw(NativeW3DRenderer &renderer, NativeW3DResources &resources,
+		const LegacyLogicalState &state, const NativeDrawPacket &packet,
+		const NativeW3DSortedUpload *upload, NativeW3DTextureBindingCache &textures,
+		NativeW3DSortedBatchBindingCache &bindings)
+	{
+		return renderer.SubmitInternal(resources, state, packet, true, &textures,
+			&bindings, nullptr, upload);
+	}
+	static RenderResult InvalidateBuffers(NativeW3DRenderState &state)
+	{
+		return state.AdvanceBufferEpoch();
+	}
 	static RenderResult Attach(NativeW3DRenderer &renderer,
 		NativeW3DRenderState *state, IRenderDevice *device)
 	{
@@ -66,12 +78,19 @@ public:
 	unsigned int commands, ordinary, instanced;
 	rts::render::RenderResult drawResult, stateResult;
 	rts::render::RenderMatrix4 copied[rts::render::RENDER_RIGID_INSTANCE_MAX];
+	RenderRigidRange copiedRanges[RENDER_RIGID_INSTANCE_MAX] = {};
+	unsigned int rangeDraws = 0;
+	unsigned int litRangeDraws = 0;
+	std::vector<RenderRigidLightRun> copiedLights;
 	unsigned int copiedCount;
-	enum Route { OrdinaryLayout, InstancedLayout, Vertex, Texture, Topology, Index, Indexed, Instanced };
+	enum Route { OrdinaryLayout, InstancedLayout, Vertex, Texture, Topology, Index, Indexed, Instanced, Ranges, LitRanges };
 	std::vector<Route> route;
 	LegacyLogicalState routedState;
 	LegacyVertexLayout routedLayout;
 	unsigned int routedMask;
+	GpuHandle boundVertex, boundIndex;
+	unsigned int boundVertexOffset = 0, boundIndexOffset = 0;
+	int drawnBase = 0;
 	RenderResult recordLayout(Route kind, const LegacyLogicalState &state,
 		const LegacyVertexLayout &layout, unsigned int mask)
 	{
@@ -91,17 +110,55 @@ RenderResult setLegacyStateForLayout(const LegacyLogicalState &state, const Lega
 { return recordLayout(OrdinaryLayout, state, layout, mask); }
 RenderResult setLegacyStateForInstancedDraw(const LegacyLogicalState &state, const LegacyVertexLayout &layout, unsigned int mask)
 { return recordLayout(InstancedLayout, state, layout, mask); }
-RenderResult setVertexBuffer(GpuHandle, unsigned int, unsigned int) { ++commands; route.push_back(Vertex); return RENDER_RESULT_OK; }
-RenderResult setIndexBuffer(GpuHandle, RenderFormat, unsigned int) { ++commands; route.push_back(Index); return RENDER_RESULT_OK; }
+RenderResult setVertexBuffer(GpuHandle buffer, unsigned int, unsigned int offset)
+{
+	boundVertex = buffer; boundVertexOffset = offset;
+	++commands; route.push_back(Vertex); return RENDER_RESULT_OK;
+}
+RenderResult setIndexBuffer(GpuHandle buffer, RenderFormat, unsigned int offset)
+{
+	boundIndex = buffer; boundIndexOffset = offset;
+	++commands; route.push_back(Index); return RENDER_RESULT_OK;
+}
 RenderResult setTexture(unsigned int, GpuHandle) { ++commands; route.push_back(Texture); return RENDER_RESULT_OK; }
 RenderResult setPrimitiveTopology(RenderPrimitiveTopology) { ++commands; route.push_back(Topology); return RENDER_RESULT_OK; }
 RenderResult draw(unsigned int, unsigned int) { ++ordinary; return RENDER_RESULT_OK; }
-RenderResult drawIndexed(unsigned int, unsigned int, int) { ++ordinary; route.push_back(Indexed); return RENDER_RESULT_OK; }
+RenderResult drawIndexed(unsigned int, unsigned int, int base)
+{
+	drawnBase = base; ++ordinary; route.push_back(Indexed); return RENDER_RESULT_OK;
+}
 RenderResult drawIndexedInstanced(unsigned int, unsigned int, int, const RenderMatrix4 *worlds, unsigned int count)
 {
 	++commands; ++instanced; route.push_back(Instanced); copiedCount = count;
 	for (unsigned int i = 0; i < count; ++i) copied[i] = worlds[i];
 	return drawResult;
+}
+RenderResult recordRanges(Route kind, const RenderMatrix4 *worlds, const RenderRigidRange *ranges,
+	unsigned int count)
+{
+	++commands; route.push_back(kind); copiedCount = count;
+	for (unsigned int i = 0; i < count; ++i)
+	{
+		copied[i] = worlds[i];
+		copiedRanges[i] = ranges[i];
+	}
+	return drawResult;
+}
+RenderResult drawRigidRanges(const RenderMatrix4 *worlds, const RenderRigidRange *ranges,
+	unsigned int count) override
+{
+	++rangeDraws;
+	return recordRanges(Ranges, worlds, ranges, count);
+}
+RenderResult drawLitRigidRanges(const RenderMatrix4 *worlds, const RenderRigidRange *ranges,
+	unsigned int count, const RenderRigidLightRun *runs, unsigned int runCount) override
+{
+	++litRangeDraws;
+	if (!worlds || !ranges || !runs || runCount >= RENDER_RIGID_INSTANCE_MAX ||
+		count > RENDER_RIGID_INSTANCE_MAX)
+		return RENDER_RESULT_FAILED;
+	copiedLights.assign(runs, runs + runCount);
+	return recordRanges(LitRanges, worlds, ranges, count);
 }
 RenderResult endFrame() { return RENDER_RESULT_OK; }
 };
@@ -110,11 +167,16 @@ class InstancingTraceDevice : public IRenderDevice
 public:
 	InstancingTraceDevice() : capability(true), handles(16) {}
 	bool capability;
+	bool rangeCapability = true;
+	bool litCapability = true;
+	bool operational = true;
 	GpuHandleAllocator handles;
 	InstancingTraceContext context;
 	RenderBackend backend() const { return RENDER_BACKEND_D3D11; }
-	bool isOperational() const { return true; }
+	bool isOperational() const { return operational; }
 	bool supportsRigidInstancing() const { return capability; }
+	bool supportsRigidRanges() const override { return rangeCapability; }
+	bool supportsLitRigidRanges() const override { return litCapability; }
 	RenderResult initialize(const RenderDeviceParameters &) { return RENDER_RESULT_OK; }
 	void shutdown() {}
 	IRenderContext *immediateContext() { return &context; }
@@ -171,7 +233,8 @@ DWORD WINAPI ProbeForeignDraws(void *parameter)
 	ForeignDrawProbe &probe = *static_cast<ForeignDrawProbe *>(parameter);
 	RenderBackBufferInfo info;
 	RenderTextureFilterCapabilities filters;
-	probe.rejected = !probe.renderer->SupportsRigidInstancing() &&
+	probe.rejected = !probe.renderer->SupportsRigidInstancing() && !probe.renderer->SupportsRigidRanges() &&
+		!probe.renderer->SupportsLitRigidRanges() &&
 		probe.renderer->GetBackBufferInfo(&info) == RENDER_RESULT_INVALID_ARGUMENT &&
 		probe.renderer->GetTextureFilterCapabilities(&filters) == RENDER_RESULT_INVALID_ARGUMENT &&
 		probe.renderer->SetViewportExternal(RenderViewport(0, 0, 8, 8, 0, 1)) ==
@@ -183,6 +246,255 @@ DWORD WINAPI ProbeForeignDraws(void *parameter)
 	return 0;
 }
 #endif
+
+int TestLitRigidRangeAdmission(NativeW3DRenderer &renderer, InstancingTraceDevice &device,
+	NativeW3DResources &resources, NativeDrawPacket packet, RenderMatrix4 *worlds,
+	RenderRigidRange *ranges, std::vector<InstancingTraceContext::Route> expected)
+{
+	using rigid_instancing_detail::Equal;
+	const unsigned int count = RENDER_RIGID_INSTANCE_MAX;
+	LegacyLogicalState state;
+	state.pipeline.lightingEnable = true;
+	state.texturePresenceMask = packet.texturePresenceMask;
+	state.constants.world = worlds[0];
+	state.constants.lights[0].enabled = true;
+	state.constants.globalAmbient = RenderFloat4(0.25f, 0.5f, 0.75f, 1);
+	RenderRigidLightRun changes[count - 1];
+	for (unsigned int i = 0; i < count - 1; ++i)
+	{
+		changes[i].first = i + 1;
+		const float intensity = static_cast<float>(i) / 32.0f;
+		changes[i].globalAmbient = RenderFloat4(intensity, -0.0f, 0.5f, 1);
+		for (unsigned int j = 0; j < LEGACY_LIGHT_COUNT; ++j)
+		{
+			LegacyLightState &light = changes[i].lights[j];
+			light.enabled = (i + j) % 2 != 0;
+			light.type = j == 1 ? RENDER_LIGHT_POINT : RENDER_LIGHT_DIRECTIONAL;
+			light.range = 100 + static_cast<float>(i);
+			light.diffuse = RenderFloat4(intensity, static_cast<float>(j) / 4.0f, 0, 1);
+			light.direction.x = -0.0f;
+			light.phi = static_cast<float>(i + j) / 64.0f;
+		}
+	}
+	auto submit = [&](unsigned int runCount = 2) {
+		return renderer.SubmitLitRigidRanges(resources, state, packet, worlds, ranges,
+			count, changes, runCount);
+	};
+	auto &trace = device.context;
+	const unsigned int before = trace.commands, ordinary = trace.ordinary,
+		instanced = trace.instanced, originalRanges = trace.rangeDraws;
+	int result = Check(submit() == RENDER_RESULT_INVALID_ARGUMENT &&
+		renderer.BeginFrame() == RENDER_RESULT_OK, "lit ranges require a facade frame");
+	device.litCapability = false;
+	result |= Check(!device.IRenderDevice::supportsLitRigidRanges() &&
+		trace.IRenderContext::drawLitRigidRanges(worlds, ranges, count, changes, 2) == RENDER_RESULT_UNSUPPORTED &&
+		renderer.SupportsRigidRanges() && !renderer.SupportsLitRigidRanges() &&
+		submit() == RENDER_RESULT_UNSUPPORTED, "ordinary ranges cannot authorize light changes");
+	device.litCapability = true;
+	device.operational = false;
+	result |= Check(!renderer.SupportsLitRigidRanges(), "a lost device cannot offer lit ranges");
+	device.operational = true;
+	result |= Check(renderer.SubmitLitRigidRanges(resources, state, packet, nullptr, ranges,
+			count, changes, 2) == RENDER_RESULT_INVALID_ARGUMENT &&
+		renderer.SubmitLitRigidRanges(resources, state, packet, worlds, nullptr,
+			count, changes, 2) == RENDER_RESULT_INVALID_ARGUMENT &&
+		renderer.SubmitLitRigidRanges(resources, state, packet, worlds, ranges,
+			count, nullptr, 2) == RENDER_RESULT_INVALID_ARGUMENT &&
+		submit(0) == RENDER_RESULT_INVALID_ARGUMENT && submit(count) == RENDER_RESULT_INVALID_ARGUMENT,
+		"lit ranges require nonempty bounded runs and both geometry arrays");
+	changes[0].first = 0;
+	result |= Check(submit() == RENDER_RESULT_INVALID_ARGUMENT, "range zero uses the shared light state");
+	changes[0].first = 2;
+	result |= Check(submit() == RENDER_RESULT_INVALID_ARGUMENT, "reject duplicate light changes");
+	changes[1].first = 1;
+	result |= Check(submit() == RENDER_RESULT_INVALID_ARGUMENT, "reject decreasing light changes");
+	changes[0].first = 1;
+	changes[1].first = count;
+	result |= Check(submit() == RENDER_RESULT_INVALID_ARGUMENT, "reject a change past the final range");
+	changes[1].first = count - 1;
+	++ranges[count - 1].startIndex;
+	result |= Check(submit() == RENDER_RESULT_INVALID_ARGUMENT, "validate initialized bytes through the last lit range");
+	--ranges[count - 1].startIndex;
+	worlds[count - 1].values[0] = 0;
+	result |= Check(submit() == RENDER_RESULT_INVALID_ARGUMENT, "a singular last lit world rejects the batch");
+	worlds[count - 1].values[0] = 1;
+	const GpuHandle texture = packet.textures[0];
+	packet.textures[0] = GpuHandle(texture.index(), texture.generation() + 1);
+	result |= Check(submit() == RENDER_RESULT_INVALID_ARGUMENT, "lit ranges require a live texture generation");
+	packet.textures[0] = texture;
+	state.pipeline.alphaTestEnable = true;
+	result |= Check(submit() == RENDER_RESULT_UNSUPPORTED && trace.commands == before,
+		"ineligible pipeline and malformed lit ranges leave the context untouched");
+	state.pipeline.alphaTestEnable = false;
+	expected.back() = InstancingTraceContext::LitRanges;
+	trace.route.clear();
+	result |= Check(renderer.SupportsLitRigidRanges() && submit() == RENDER_RESULT_OK &&
+		trace.route == expected && trace.litRangeDraws == 1 && trace.copiedCount == count &&
+		trace.copiedLights.size() == 2 && trace.copiedLights[0].first == 1 &&
+		trace.copiedLights[1].first == count - 1 && trace.routedMask == 1 &&
+		Equal(trace.routedState.constants.globalAmbient, state.constants.globalAmbient) &&
+		Equal(trace.routedState.constants.lights[0], state.constants.lights[0]),
+		"sparse lighting uses one ordered draw and preserves the first range's state");
+	changes[1].first = 2;
+	result |= Check(submit(count - 1) == RENDER_RESULT_OK && trace.copiedLights.size() == count - 1,
+		"accept a lighting change at every later range");
+	for (unsigned int i = 0; i < trace.copiedLights.size() && i < count - 1; ++i)
+	{
+		const auto &run = trace.copiedLights[i];
+		result |= Check(run.first == i + 1 && Equal(run.globalAmbient, changes[i].globalAmbient) &&
+			Equal(trace.copied[i + 1], worlds[i + 1]) &&
+			trace.copiedRanges[i + 1].baseVertex == ranges[i + 1].baseVertex,
+			"light runs stay aligned with their original worlds and signed ranges");
+		for (unsigned int j = 0; j < LEGACY_LIGHT_COUNT; ++j)
+			result |= Check(Equal(run.lights[j], changes[i].lights[j]), "preserve every enabled and disabled slot");
+	}
+	trace.drawResult = RENDER_RESULT_UNSUPPORTED;
+	result |= Check(submit() == RENDER_RESULT_FAILED && trace.litRangeDraws == 3,
+		"lit draw rejection after setup is terminal");
+	trace.drawResult = RENDER_RESULT_DEVICE_REMOVED;
+	result |= Check(submit() == RENDER_RESULT_DEVICE_REMOVED && trace.litRangeDraws == 4,
+		"lit draw preserves device removal");
+	trace.route.clear();
+	trace.stateResult = RENDER_RESULT_UNSUPPORTED;
+	result |= Check(submit() == RENDER_RESULT_FAILED && trace.route.size() == 1 &&
+		trace.litRangeDraws == 4 && trace.rangeDraws == originalRanges && trace.ordinary == ordinary &&
+		trace.instanced == instanced, "lit setup and draw failures never authorize replay");
+	trace.stateResult = trace.drawResult = RENDER_RESULT_OK;
+	result |= Check(renderer.EndFrame(false) == RENDER_RESULT_OK, "finish lit range admission frame");
+	return result;
+}
+
+int TestRigidRangeAdmission(NativeW3DRenderer &renderer, InstancingTraceDevice &device,
+	NativeW3DResources &resources, NativeDrawPacket packet)
+{
+	int result = 0;
+	BufferDescriptor vb, ib;
+	vb.byteCount = 9 * 36; vb.stride = 36; vb.binding = RENDER_BUFFER_VERTEX;
+	vb.usage = RENDER_USAGE_DYNAMIC;
+	ib.byteCount = 9 * 2; ib.stride = 2; ib.binding = RENDER_BUFFER_INDEX;
+	ib.usage = RENDER_USAGE_DYNAMIC;
+	// Leave the final two entries uninitialized and skip one entry in each
+	// binding. Ignoring either offset would accept an out-of-prefix tail.
+	unsigned char vertices[7 * 36] = {};
+	unsigned short indices[] = {99, 3, 4, 5, 0, 1, 2};
+	result |= Check(resources.CreateBuffer(vb, nullptr, 0, &packet.vertexBuffer) == RENDER_RESULT_OK &&
+		resources.CreateBuffer(ib, nullptr, 0, &packet.indexBuffer) == RENDER_RESULT_OK &&
+		resources.UpdateBuffer(packet.vertexBuffer, vertices, sizeof(vertices), 0) == RENDER_RESULT_OK &&
+		resources.UpdateBuffer(packet.indexBuffer, indices, sizeof(indices), 0) == RENDER_RESULT_OK,
+		"rigid ranges use initialized prefixes of shared buffers");
+	packet.vertexOffset = 36; packet.indexOffset = 2;
+	packet.startVertex = 101; packet.minimumVertexIndex = 3; packet.baseVertex = -3;
+	const RenderRigidRange first = {3, 101, 3, 3, 0, -3}, second = {3, 102, 0, 3, 3, 3};
+	RenderRigidRange ranges[RENDER_RIGID_INSTANCE_MAX];
+	RenderMatrix4 worlds[RENDER_RIGID_INSTANCE_MAX];
+	LegacyLogicalState state;
+	for (unsigned int i = 0; i < RENDER_RIGID_INSTANCE_MAX; ++i)
+	{
+		ranges[i] = (i & 1) ? second : first;
+		worlds[i].values[12] = static_cast<float>(i + 1);
+	}
+	state.constants.world = worlds[0];
+	auto &trace = device.context;
+	const unsigned int before = trace.commands, ordinary = trace.ordinary, instanced = trace.instanced;
+	auto submit = [&](unsigned int count = 2) {
+		return renderer.SubmitRigidRanges(resources, state, packet, worlds, ranges, count);
+	};
+	result |= Check(submit() == RENDER_RESULT_INVALID_ARGUMENT &&
+		renderer.BeginFrame() == RENDER_RESULT_OK, "rigid ranges require a facade frame");
+	result |= Check(!device.IRenderDevice::supportsRigidRanges() &&
+		trace.IRenderContext::drawRigidRanges(worlds, ranges, 2) == RENDER_RESULT_UNSUPPORTED &&
+		renderer.SubmitRigidRanges(resources, state, packet, worlds, nullptr, 2) == RENDER_RESULT_INVALID_ARGUMENT &&
+		renderer.SubmitRigidRanges(resources, state, packet, nullptr, ranges, 2) == RENDER_RESULT_INVALID_ARGUMENT &&
+		submit(1) == RENDER_RESULT_INVALID_ARGUMENT &&
+		submit(RENDER_RIGID_INSTANCE_MAX + 1) == RENDER_RESULT_INVALID_ARGUMENT,
+		"range defaults, capacity and null arrays reject before admission");
+	device.rangeCapability = false;
+	result |= Check(!renderer.SupportsRigidRanges() && submit() == RENDER_RESULT_UNSUPPORTED,
+		"ordinary instancing capability alone cannot admit different ranges");
+	device.rangeCapability = true;
+	device.capability = false;
+	state.pipeline.blend.blendEnable = true;
+	result |= Check(submit() == RENDER_RESULT_UNSUPPORTED, "blended state cannot use rigid ranges");
+	state.pipeline.blend.blendEnable = false;
+	const NativeDrawPacket valid = packet;
+	packet.indexed = false;
+	result |= Check(submit() == RENDER_RESULT_INVALID_ARGUMENT, "only indexed packets have rigid ranges");
+	packet = valid; packet.indexBuffer = GpuHandle(valid.indexBuffer.index(), valid.indexBuffer.generation() + 1);
+	result |= Check(submit() == RENDER_RESULT_INVALID_ARGUMENT, "reject stale shared index buffer");
+	packet = valid; packet.indexFormat = RENDER_FORMAT_R32_UINT;
+	result |= Check(submit() == RENDER_RESULT_INVALID_ARGUMENT, "reject non-R16 ranges");
+	packet = valid; packet.indexOffset = 1;
+	result |= Check(submit() == RENDER_RESULT_INVALID_ARGUMENT, "reject unaligned index offset");
+	packet = valid; packet.topology = RENDER_PRIMITIVE_TRIANGLE_STRIP;
+	result |= Check(submit() == RENDER_RESULT_INVALID_ARGUMENT, "reject non-list topology");
+	packet = valid; packet.texturePresenceMask = 0;
+	result |= Check(submit() == RENDER_RESULT_INVALID_ARGUMENT, "shared texture proof is mandatory");
+	packet = valid;
+	state.constants.world.values[1] = -0.0f;
+	result |= Check(submit() == RENDER_RESULT_INVALID_ARGUMENT, "first world must match shared state bitwise");
+	state.constants.world = worlds[0];
+	const RenderRigidRange mismatches[] = {
+		{2, 101, 3, 3, 0, -3}, {3, 102, 3, 3, 0, -3}, {3, 101, 4, 3, 0, -3},
+		{3, 101, 3, 6, 0, -3}, {3, 101, 3, 3, 3, -3}, {3, 101, 3, 3, 0, -2}
+	};
+	for (const auto &mismatch : mismatches)
+	{
+		ranges[0] = mismatch;
+		result |= Check(submit() == RENDER_RESULT_INVALID_ARGUMENT, "first descriptor must match the packet");
+	}
+	ranges[0] = first;
+	worlds[1].values[0] = 0;
+	result |= Check(submit() == RENDER_RESULT_INVALID_ARGUMENT, "reject a singular last world");
+	worlds[1].values[0] = 1;
+	const RenderRigidRange invalid[] = {
+		{0, 0, 0, 3, 3, 3}, {3, 0, 0, 0, 3, 3}, {3, 0, 0, 2, 3, 3},
+		{3, 0, 0, 3, 3, 4}, {3, 0, 0, 3, 4, 3}, {3, 0, 0, 3, 3, INT_MIN},
+		{3, 0, UINT_MAX, 3, 3, INT_MAX}, {3, 0, 0, 3, UINT_MAX, 3},
+		{3, 0, 65535, 3, 3, -65535}
+	};
+	for (const auto &tail : invalid)
+	{
+		ranges[RENDER_RIGID_INSTANCE_MAX - 1] = tail;
+		result |= Check(submit(RENDER_RIGID_INSTANCE_MAX) == RENDER_RESULT_INVALID_ARGUMENT &&
+			trace.commands == before, "a bad final range rejects the complete batch before setup");
+	}
+	ranges[RENDER_RIGID_INSTANCE_MAX - 1] = second;
+	trace.route.clear();
+	std::vector<InstancingTraceContext::Route> expected = {
+		InstancingTraceContext::InstancedLayout, InstancingTraceContext::Vertex};
+	expected.insert(expected.end(), LEGACY_TEXTURE_STAGE_COUNT, InstancingTraceContext::Texture);
+	expected.push_back(InstancingTraceContext::Topology);
+	expected.push_back(InstancingTraceContext::Index);
+	expected.push_back(InstancingTraceContext::Ranges);
+	result |= Check(renderer.SupportsRigidRanges() && submit(RENDER_RIGID_INSTANCE_MAX) == RENDER_RESULT_OK &&
+		trace.route == expected && trace.routedMask == 1 && trace.boundVertexOffset == 36 &&
+		trace.boundIndexOffset == 2 && trace.rangeDraws == 1 && trace.copiedCount == RENDER_RIGID_INSTANCE_MAX,
+		"one ordered textured range batch binds the instanced layout and original offsets");
+	for (unsigned int i = 0; i < RENDER_RIGID_INSTANCE_MAX; ++i)
+		result |= Check(trace.copiedRanges[i].baseVertex == ranges[i].baseVertex &&
+			trace.copiedRanges[i].minimumVertexIndex == ranges[i].minimumVertexIndex &&
+			trace.copiedRanges[i].startVertex == ranges[i].startVertex &&
+			trace.copiedRanges[i].vertexCount == ranges[i].vertexCount &&
+			trace.copiedRanges[i].indexCount == ranges[i].indexCount &&
+			trace.copiedRanges[i].startIndex == ranges[i].startIndex &&
+			trace.copied[i].values[12] == worlds[i].values[12], "overlap and reverse range order survive submission");
+	trace.drawResult = RENDER_RESULT_UNSUPPORTED;
+	result |= Check(submit() == RENDER_RESULT_FAILED && trace.rangeDraws == 2,
+		"backend range rejection after setup is terminal");
+	trace.drawResult = RENDER_RESULT_FAILED;
+	result |= Check(submit() == RENDER_RESULT_FAILED && trace.rangeDraws == 3,
+		"backend range failure never retries");
+	trace.stateResult = RENDER_RESULT_UNSUPPORTED;
+	trace.route.clear();
+	result |= Check(submit() == RENDER_RESULT_FAILED && trace.rangeDraws == 3 &&
+		trace.route.size() == 1 && trace.ordinary == ordinary && trace.instanced == instanced,
+		"setup failure is terminal with no ordinary or instanced replay");
+	trace.stateResult = trace.drawResult = RENDER_RESULT_OK;
+	device.capability = true;
+	result |= Check(renderer.EndFrame(false) == RENDER_RESULT_OK, "finish rigid range admission frame");
+	result |= TestLitRigidRangeAdmission(renderer, device, resources, packet, worlds, ranges, expected);
+	return result;
+}
 
 int TestInstancingAdmission()
 {
@@ -307,6 +619,7 @@ int TestInstancingAdmission()
 		device.context.route == expectedRoute && device.context.routedMask == 1 &&
 		renderer.EndFrame(false) == RENDER_RESULT_OK,
 		"ordinary direct draw retains its ordinary layout setter and order");
+	result |= TestRigidRangeAdmission(renderer, device, resources, textured);
 	device.context.drawResult = RENDER_RESULT_UNSUPPORTED;
 	const unsigned int ordinaryBefore = device.context.ordinary;
 	result |= Check(renderer.SubmitInstancedExternal(resources, state, packet, worlds, 2) == RENDER_RESULT_FAILED &&
@@ -321,6 +634,114 @@ int TestInstancingAdmission()
 	result |= Check(resources.Shutdown() == RENDER_RESULT_OK, "fixture releases resources");
 	result |= Check(owner->BeginShutdown() == RENDER_RESULT_OK &&
 		NativeW3DRecoveryTestAccess::Detach(renderer, owner) == RENDER_RESULT_OK, "fixture detaches borrowed state");
+	owner->Release();
+	return result;
+}
+
+int TestSortedUploadAdmission()
+{
+	int result = 0;
+	InstancingTraceDevice device;
+	NativeW3DRenderer renderer;
+	NativeW3DResources resources;
+	NativeW3DRenderState *owner = NativeW3DRenderState::Create(8);
+	if (!owner) return Check(false, "sorted upload creates owner state");
+	result |= Check(owner->BindOwner() == RENDER_RESULT_OK &&
+		NativeW3DRecoveryTestAccess::Attach(renderer, owner, &device) == RENDER_RESULT_OK &&
+		resources.Bind(&renderer) == RENDER_RESULT_OK, "sorted upload binds authority");
+	BufferDescriptor vb, ib;
+	unsigned char vertices[6 * 36] = {};
+	unsigned short indices[] = {0, 1, 2, 2, 0, 1};
+	vb.byteCount = sizeof(vertices); vb.stride = 36;
+	vb.binding = RENDER_BUFFER_VERTEX; vb.usage = RENDER_USAGE_DYNAMIC;
+	ib.byteCount = sizeof(indices); ib.stride = 2;
+	ib.binding = RENDER_BUFFER_INDEX; ib.usage = RENDER_USAGE_DYNAMIC;
+	NativeW3DSortedUpload upload;
+	result |= Check(resources.CreateBuffer(vb, nullptr, 0, &upload.vertex) == RENDER_RESULT_OK &&
+		resources.CreateBuffer(ib, nullptr, 0, &upload.index) == RENDER_RESULT_OK &&
+		resources.UpdateBuffer(upload.vertex, vertices, sizeof(vertices), 0) == RENDER_RESULT_OK &&
+		resources.UpdateBuffer(upload.index, indices, sizeof(indices), 0) == RENDER_RESULT_OK,
+		"sorted fixture publishes the complete upload");
+	LegacyLogicalState state;
+	NativeDrawPacket source = RigidTestPacket();
+	source.vertexOffset = 3 * 36;
+	source.startIndex = 3;
+	source.baseVertex = INT_MIN;
+	source.minimumVertexIndex = source.startVertex = source.indexOffset = UINT_MAX;
+	NativeW3DTextureBindingCache textures[2];
+	NativeW3DSortedBatchBindingCache bindings[2];
+	auto compare = [&](NativeW3DSortedUpload handles, RenderResult expected, const char *message)
+	{
+		// Reconstruct the former local packet, including every offset reset.
+		NativeDrawPacket former = source;
+		former.vertexBuffer = handles.vertex;
+		former.indexBuffer = handles.index;
+		former.indexOffset = former.startVertex = former.minimumVertexIndex = 0;
+		former.baseVertex = 0;
+		device.context.route.clear();
+		const RenderResult previous = NativeW3DRecoveryTestAccess::SortedDraw(
+			renderer, resources, state, former, nullptr, textures[0], bindings[0]);
+		const auto commands = device.context.route;
+		device.context.route.clear();
+		const RenderResult current = NativeW3DRecoveryTestAccess::SortedDraw(
+			renderer, resources, state, source, &handles, textures[1], bindings[1]);
+		result |= Check(previous == expected && current == expected &&
+			commands == device.context.route && (expected == RENDER_RESULT_OK ?
+				device.context.boundVertex == handles.vertex && device.context.boundIndex == handles.index &&
+				device.context.boundIndexOffset == 0 && device.context.boundVertexOffset == source.vertexOffset &&
+				device.context.drawnBase == 0 : commands.empty()), message);
+	};
+	compare(upload, RENDER_RESULT_INVALID_ARGUMENT, "sorted submission requires a frame");
+	result |= Check(renderer.BeginFrame() == RENDER_RESULT_OK, "start sorted upload frame");
+	compare(upload, RENDER_RESULT_OK, "sorted normalization matches copied packet");
+	compare(upload, RENDER_RESULT_OK, "known bindings retain the same ordered draw trace");
+	device.operational = false;
+	compare(upload, RENDER_RESULT_INVALID_ARGUMENT, "known bindings recheck backend readiness");
+	device.operational = true;
+	NativeW3DSortedUpload stale = upload;
+	stale.vertex = GpuHandle(upload.vertex.index(), upload.vertex.generation() + 1);
+	compare(stale, RENDER_RESULT_INVALID_ARGUMENT, "reject stale vertex generation");
+	stale = upload;
+	stale.index = GpuHandle(upload.index.index(), upload.index.generation() + 1);
+	compare(stale, RENDER_RESULT_INVALID_ARGUMENT, "reject stale index generation");
+	source.textures[7] = upload.vertex;
+	compare(upload, RENDER_RESULT_INVALID_ARGUMENT, "reject undeclared texture handle");
+	source.texturePresenceMask = 1U << 7;
+	compare(upload, RENDER_RESULT_INVALID_ARGUMENT, "reject nontexture resource");
+	TextureDescriptor texture;
+	texture.width = texture.height = 1;
+	texture.format = RENDER_FORMAT_R8G8B8A8_UNORM;
+	unsigned int pixel = 0xffffffffU;
+	TextureSubresourceData data;
+	data.data = &pixel;
+	data.rowPitch = data.slicePitch = sizeof(pixel);
+	result |= Check(resources.CreateTexture(texture, &data, 1, &source.textures[7]) == RENDER_RESULT_OK,
+		"publish last-stage texture");
+	compare(upload, RENDER_RESULT_OK, "sorted submission binds live last-stage texture");
+	result |= Check(resources.Destroy(source.textures[7]), "destroy known texture");
+	compare(upload, RENDER_RESULT_INVALID_ARGUMENT, "known texture still requires live authority");
+	source.textures[7] = GpuHandle();
+	source.texturePresenceMask = 0;
+	source.startIndex = UINT_MAX;
+	compare(upload, RENDER_RESULT_INVALID_ARGUMENT, "index arithmetic cannot wrap");
+	source.startIndex = 3;
+	result |= Check(resources.UpdateBuffer(upload.vertex, vertices, 3 * 36, 0,
+		RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_OK, "discard old vertex suffix");
+	compare(upload, RENDER_RESULT_INVALID_ARGUMENT, "discard invalidates known vertex range");
+	source.vertexOffset = 0;
+	compare(upload, RENDER_RESULT_OK, "new vertex prefix is usable");
+	result |= Check(resources.UpdateBuffer(upload.index, indices, 6, 0,
+		RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_OK, "discard old index suffix");
+	compare(upload, RENDER_RESULT_INVALID_ARGUMENT, "discard invalidates known index range");
+	source.startIndex = 0;
+	compare(upload, RENDER_RESULT_OK, "new index prefix is usable");
+	result |= Check(NativeW3DRecoveryTestAccess::InvalidateBuffers(*owner) == RENDER_RESULT_OK,
+		"advance the live buffer epoch");
+	compare(upload, RENDER_RESULT_INVALID_ARGUMENT, "both paths reject stale epochs");
+	result |= Check(renderer.EndFrame(false) == RENDER_RESULT_OK &&
+		resources.Shutdown() == RENDER_RESULT_OK && owner->BeginShutdown() == RENDER_RESULT_OK &&
+		NativeW3DRecoveryTestAccess::Detach(renderer, owner) == RENDER_RESULT_OK,
+		"release sorted upload fixture");
 	owner->Release();
 	return result;
 }
@@ -955,6 +1376,7 @@ int main()
 {
 	int result = 0;
 	result |= TestInstancingAdmission();
+	result |= TestSortedUploadAdmission();
 	result |= TestTexturePublicationContract();
 	result |= TestTexturePublicationOperationalContract();
 	result |= TestTextureBindingCacheCommandTrace();

@@ -164,6 +164,7 @@ int CheckBillboardPackingParity()
 						const size_t bytes = points * 4 * fvf.Get_FVF_Size();
 						std::vector<unsigned char> expected(bytes + 32, 0xa5);
 						std::vector<unsigned char> actual(bytes + 32, 0xa5);
+						std::vector<unsigned char> batch(bytes + 32, 0xa5);
 						for (int first = 0; first < points * 4; first += 2048) {
 							const int remaining = points * 4 - first;
 							const int count = remaining < 2048 ? remaining : 2048;
@@ -171,9 +172,13 @@ int CheckBillboardPackingParity()
 							group.Reference(views[matrix], &expected[offset], fvf, first, count);
 							result |= Check(group.Pack_Billboard_Quad_Chunk(&actual[offset],
 								fvf, views[matrix], first, count), "actual fused billboard chunk accepts eligible data");
+							result |= Check(group.Pack_Billboard_Quad_Chunk(&batch[offset],
+								fvf, views[matrix], first, count, true), "particle batch accepts eligible data");
 						}
 						result |= Check(expected == actual,
 							"fused stream matches production transform, Update_Arrays and generic pack bytes plus guards");
+						result |= Check(expected == batch,
+							"particle batch matches generic bytes and guards, including second-chunk input offsets");
 					}
 				}
 			}

@@ -4,6 +4,8 @@
 #include "Renderer/NativeW3DResources.h"
 #include "Renderer/NativeW3DRenderState.h"
 #include "Renderer/ThreadedRenderDevice.h"
+#include "../../Libraries/Source/Renderer/D3D11Modulation.h"
+#include "../../Libraries/Source/Renderer/D3D11RigidRangeProof.h"
 namespace rts { namespace render {
 // Reuse the existing friend seam, without adding a production injection API.
 class NativeW3DRecoveryTestAccess {
@@ -194,11 +196,12 @@ struct Fixture {
         }
         return result;
     }
-    bool Initialize() {
+    bool Initialize(unsigned int samples=0) {
         RenderDeviceParameters parameters;
         parameters.backend = RENDER_BACKEND_D3D11; parameters.window = window;
         parameters.width = parameters.height = 96; parameters.enableVsync = false;
         parameters.allowSoftwareFallback = false;
+        if (samples) parameters.multisampleCount=samples;
         // Bind the production device to this exact verified hardware adapter.
         // Its explicit-index path uses D3D_DRIVER_TYPE_UNKNOWN and cannot WARP-retry.
         IDXGIFactory1 *factory=0;
@@ -617,6 +620,120 @@ int ViewTransitionCases(Fixture &referenceDevice, Fixture &actualDevice) {
     return result;
 }
 // Replay each prefix so a later draw cannot conceal a missed blend or mask change.
+int ModulationCases(Fixture &f) {
+    f.Select32(false);
+    const unsigned int channels[] = {0,1,63,127,128,192,254,255};
+    unsigned int texels[64];
+    for (unsigned int y=0;y<8;++y) for (unsigned int x=0;x<8;++x)
+        texels[y*8+x]=(channels[(x+y)%8]<<24)|(channels[x]<<16)|
+            (channels[y]<<8)|channels[7-x];
+    TextureDescriptor texture;
+    texture.width=texture.height=8; texture.mipCount=texture.arrayCount=1;
+    texture.dimension=RENDER_TEXTURE_2D; texture.format=RENDER_FORMAT_B8G8R8A8_UNORM;
+    texture.binding=RENDER_TEXTURE_SHADER_RESOURCE; texture.usage=RENDER_USAGE_IMMUTABLE;
+    TextureSubresourceData pixels;
+    pixels.rowPitch=8*4; pixels.slicePitch=sizeof(texels); pixels.data=texels;
+    GpuHandle extremes, spriteBuffer;
+    if (Check(f.CreateTexture(texture,&pixels,1,&extremes)==RENDER_RESULT_OK,
+        "modulation edge-channel texture")) return 1;
+
+    struct Sprite { float position[3]; unsigned int color; float uv[2]; };
+    const Sprite sprites[] = {
+        {{-.75f,-.65f,.35f},0x00ff00ffU,{0,1}},
+        {{0,.75f,.35f},0x80ff7f01U,{.5f,0}},
+        {{.75f,-.65f,.35f},0xff01ff80U,{1,1}}
+    };
+    BufferDescriptor buffer;
+    buffer.byteCount=sizeof(sprites); buffer.stride=sizeof(Sprite);
+    buffer.binding=RENDER_BUFFER_VERTEX; buffer.usage=RENDER_USAGE_IMMUTABLE;
+    if (Check(f.CreateBuffer(buffer,sprites,sizeof(sprites),&spriteBuffer)==RENDER_RESULT_OK,
+        "modulation sprite buffer")) return 1;
+    LegacyVertexLayout sprite=f.layout36;
+    sprite.stride=sizeof(Sprite); sprite.elementCount=3;
+    sprite.elements[1]=f.layout36.elements[2]; sprite.elements[1].byteOffset=12;
+    sprite.elements[2]=f.layout36.elements[3]; sprite.elements[2].byteOffset=16;
+
+    std::vector<unsigned char> reference(96*96*4), actual(reference.size()), first;
+    for (unsigned int scenario=0;scenario<8;++scenario) {
+        if (scenario==7) {
+            if (Check(f.device->recoverDevice()==RENDER_RESULT_OK,"modulation recovery")) return 1;
+            f.context=f.device->immediateContext();
+            if (!f.context) return 1;
+        }
+        LegacyLogicalState state=State(scenario==2 ? 2 : scenario==3 ? 3 : scenario==4 ? 7 : 0);
+        state.texturePresenceMask=1;
+        LegacyTextureStageState &stage=state.pipeline.textureStages[0];
+        if (scenario==1) {
+            state.pipeline.alphaTestEnable=true;
+            state.pipeline.alphaFunction=RENDER_COMPARE_GREATER_EQUAL;
+            state.pipeline.alphaReference=128;
+            stage.sampler.minification=stage.sampler.magnification=RENDER_TEXTURE_FILTER_POINT;
+        }
+        if (scenario==5 || scenario==6) {
+            stage.colorArgument2=stage.alphaArgument2=RENDER_TEXTURE_ARG_CURRENT;
+            state.pipeline.blend.blendEnable=true;
+            state.pipeline.blend.sourceColor=RENDER_BLEND_SOURCE_ALPHA;
+            state.pipeline.blend.destinationColor=scenario==5 ?
+                RENDER_BLEND_INVERSE_SOURCE_ALPHA : RENDER_BLEND_ONE;
+            f.vb=spriteBuffer; f.layout=sprite;
+        } else f.Select32(false);
+        for (unsigned int specialized=0;specialized<2;++specialized) {
+            // MODULATE consumes args 1 and 2 only. Mark the unused arg 0
+            // as complemented to force the general single-stage shader.
+            stage.colorArgument0Complement=!specialized;
+            if (f.Begin(state,1) ||
+                Check(f.context->setTexture(0,extremes)==RENDER_RESULT_OK &&
+                    f.Draw(3,0,0)==RENDER_RESULT_OK &&
+                    detail::D3D11ModulationBound(f.device)==(specialized!=0),
+                    "hardware draw uses the intended shader") || f.Finish()) return 1;
+            std::vector<unsigned char> &image=specialized ? actual : reference;
+            RenderFormat format=RENDER_FORMAT_UNKNOWN;
+            if (Check(f.device->captureBackBuffer(image.data(),image.size(),96*4,&format)==RENDER_RESULT_OK &&
+                format==RENDER_FORMAT_B8G8R8A8_UNORM,"modulation image capture")) return 1;
+        }
+        unsigned int visible=0;
+        for (size_t p=4;p<reference.size();p+=4)
+            if (memcmp(reference.data(),reference.data()+p,4)) ++visible;
+        if (Check(visible>100 && actual==reference,"nonblank modulation all-pixel parity")) {
+            fprintf(stderr,"Modulation mismatch in scenario %u\n",scenario);
+            return 1;
+        }
+        if (!scenario) first=reference;
+        else if (Check((actual==first)==(scenario==7),"modulation varied inputs and recovery parity"))
+            return 1;
+    }
+
+    LegacyLogicalState base=State(0);
+    base.texturePresenceMask=1;
+    if (f.Begin(base,1)) return 1;
+    for (unsigned int test=0;test<12;++test) {
+        LegacyLogicalState other=base;
+        LegacyTextureStageState &s=other.pipeline.textureStages[0];
+        switch (test) {
+        case 0: s.colorArgument1Complement=true; break;
+        case 1: s.alphaArgument2Complement=true; break;
+        case 2: s.colorArgument2AlphaReplicate=true; break;
+        case 3: s.colorOperation=RENDER_TEXTURE_OP_ADD; break;
+        case 4: s.alphaOperation=RENDER_TEXTURE_OP_DISABLE; break;
+        case 5: s.resultArgument=RENDER_TEXTURE_ARG_TEMP; break;
+        case 6: s.textureCoordinateIndex=1; break;
+        case 7: s.textureTransformEnable=true; s.textureTransformCount=2; break;
+        case 8: s.cameraSpaceNormal=true; break;
+        case 9: s.colorArgument2=RENDER_TEXTURE_ARG_TEXTURE_FACTOR; break;
+        case 10: other.pipeline.textureStages[1].colorOperation=RENDER_TEXTURE_OP_ADD; break;
+        case 11: s.projectedCoordinates=true; s.textureTransformCount=3; break;
+        }
+        if (Check(f.SetState(other,f.layout,1)==RENDER_RESULT_OK &&
+            f.Draw(3,0,0)==RENDER_RESULT_OK && !detail::D3D11ModulationBound(f.device) &&
+            f.SetState(base,f.layout,1)==RENDER_RESULT_OK &&
+            f.Draw(3,0,0)==RENDER_RESULT_OK && detail::D3D11ModulationBound(f.device),
+            "unsupported modulation state falls back and restores within one frame")) return 1;
+    }
+    if (f.Finish()) return 1;
+    printf("MODULATION_GPU all_pixel_pairs=8 fallback_transitions=12 recovery=1\n");
+    return 0;
+}
+
 int BlendPrefix(Fixture &f, const unsigned int *masks, unsigned int count,
     bool forceFullBind, std::vector<unsigned char> &pixels) {
     const unsigned int sprite=(1U<<16)|(1U<<10)|(1U<<4)|RENDER_COMPARE_LESS_EQUAL;
@@ -708,8 +825,684 @@ int RouteImages(Fixture &referenceDevice) {
     }
     return result;
 }
+
+// Explicit hardware qualification: core_d3d11_instancing_parity_tests --rigid-ranges
+// Never change the default CTest capability or sample requirements.
+struct RangeMesh {
+    GpuHandle vertex, index;
+    std::vector<unsigned char> bytes;
+    std::vector<unsigned short> elements;
+    unsigned int stride;
+    RenderBufferUpdateMode update;
+
+    int Create(Fixture &f, unsigned int vertexStride, RenderUsage usage, bool oversize=false) {
+        stride=vertexStride;
+        struct Vertex { float xyz[3], normal[3]; unsigned int color; float uv[2]; };
+        static_assert(sizeof(Vertex)==36 && sizeof(unsigned short)==2,"range vertex and R16 source");
+        const Vertex vertices[]={
+            // The first element is padding. The bound offsets are a vertex and an index.
+            {{0,0,0},{0,0,-1},0xffffffffU,{0,0}},
+            {{-.81f,-.57f,.35f},{.3f,.4f,-.85f},0xfff06060U,{0,1}},
+            {{-.69f,.54f,.35f},{-.2f,.6f,-.75f},0xff60f0a0U,{0,0}},
+            {{.42f,.51f,.35f},{.5f,-.2f,-.8f},0xffa080e0U,{1,0}},
+            {{.36f,-.49f,.35f},{-.1f,.5f,-.85f},0xffe0c090U,{1,1}},
+            {{-.62f,-.34f,.35f},{-.4f,-.2f,-.85f},0xff80f0ffU,{1,0}},
+            {{.15f,.63f,.35f},{.1f,-.4f,-.79f},0xffc080d0U,{.4f,1}},
+            {{.89f,-.46f,.35f},{-.2f,.3f,-.7f},0xff50b0e0U,{0,.75f}},
+            // Independent ordinary triangle, outside the mixed-mesh group.
+            {{.75f,.82f,.35f},{0,0,-1},0xfff0c080U,{0,1}},
+            {{.91f,1.21f,.35f},{0,0,-1},0xff80b0e0U,{.5f,0}},
+            {{1.22f,.83f,.35f},{0,0,-1},0xffe0f090U,{1,1}}
+        };
+        for (const Vertex &v : vertices) {
+            const unsigned char *src=reinterpret_cast<const unsigned char *>(&v);
+            bytes.insert(bytes.end(),src,src+(stride==36?28:24));
+            bytes.insert(bytes.end(),src+28,src+36);
+        }
+        elements={2, 0,1,2,0,2,3, 5,6,7, 1,2,3};
+        if (oversize) {
+            // Degenerate padding makes the ordered fallback cheap to rasterize.
+            elements.resize(7);
+            elements.resize(1+196608,0);
+            elements.insert(elements.end(),{5,6,7});
+        }
+        BufferDescriptor desc;
+        desc.usage=usage;
+        update=usage==RENDER_USAGE_DYNAMIC?RENDER_BUFFER_UPDATE_DISCARD:RENDER_BUFFER_UPDATE_PRESERVE;
+        desc.binding=RENDER_BUFFER_VERTEX; desc.stride=stride; desc.byteCount=bytes.size();
+        if (Check(f.CreateBuffer(desc,bytes.data(),bytes.size(),&vertex)==RENDER_RESULT_OK,
+            "range vertex resource")) return 1;
+        desc.binding=RENDER_BUFFER_INDEX; desc.stride=2; desc.byteCount=elements.size()*2;
+        return Check(f.CreateBuffer(desc,elements.data(),desc.byteCount,&index)==RENDER_RESULT_OK,
+            "range R16 resource");
+    }
+    int WriteVertices(Fixture &f) const {
+        return Check(f.device->updateBufferResource(vertex,bytes.data(),bytes.size(),0,
+            update)==RENDER_RESULT_OK,"range vertex replacement");
+    }
+    int WriteIndices(Fixture &f) const {
+        return Check(f.device->updateBufferResource(index,elements.data(),elements.size()*2,0,
+            update)==RENDER_RESULT_OK,"range index replacement");
+    }
+};
+
+struct RangeGroup {
+    RenderMatrix4 worlds[RENDER_RIGID_INSTANCE_MAX];
+    RenderRigidRange draws[RENDER_RIGID_INSTANCE_MAX]={};
+    unsigned int count;
+    explicit RangeGroup(unsigned int n) : count(n) {
+        const RenderRigidRange cases[]={
+            {4,0,0,6,0,0}, {3,0,5,3,6,-1}, {3,0,1,3,9,0}, {3,0,0,3,0,4}
+        };
+        for (unsigned int i=0;i<count;++i) {
+            draws[i]=cases[i%4];
+            RenderMatrix4 &world=worlds[i];
+            world.setIdentity();
+            world.values[0]=.72f-.015f*(i%5); world.values[5]=.68f+.01f*(i%3);
+            world.values[1]=.035f*(i%4); world.values[4]=.07f-.006f*i;
+            world.values[12]=-.09f+.055f*(i%5); world.values[13]=-.06f+.02f*(i%7);
+        }
+    }
+};
+
+enum RangeRoute { OrdinaryRanges, PackedRanges, ReversedRanges, InvalidTail, IncompleteTail, EmptyRanges };
+enum RangeControl { LitRanges, NoRangeTexture, NoRangeLighting, NoRangeColor, NoRangeSentinel,
+    ZeroVertexOffset, ZeroIndexOffset, ZeroOffsets };
+typedef std::vector<unsigned char> RangePixels;
+
+int RangeImage(Fixture &f, const RangeMesh &mesh, const RangeGroup &group,
+    RangeRoute route, RangePixels &pixels, RangeControl control=LitRanges) {
+    LegacyLogicalState state=State(6);
+    state.pipeline.clipPlaneEnableMask=0;
+    state.pipeline.depthStencil.stencilEnable=false;
+    state.pipeline.depthStencil.depthFunction=RENDER_COMPARE_ALWAYS;
+    if (mesh.stride==36 && control!=NoRangeColor)
+        state.pipeline.diffuseMaterialSource=RENDER_MATERIAL_SOURCE_COLOR1;
+    if (control==NoRangeLighting) state.pipeline.lightingEnable=false;
+    const unsigned int mask=control==NoRangeTexture?0U:3U;
+    f.Select32(mesh.stride==32);
+    f.vb=mesh.vertex; f.ib=mesh.index;
+    if (f.Begin(State(0),mask)) return 1;
+    const unsigned int vbOffset=control==ZeroVertexOffset || control==ZeroOffsets ? 0 : mesh.stride;
+    const unsigned int ibOffset=control==ZeroIndexOffset || control==ZeroOffsets ? 0 : 2;
+    int result=Check(f.SetVertex(mesh.vertex,mesh.stride,vbOffset)==RENDER_RESULT_OK &&
+        f.context->setIndexBuffer(mesh.index,RENDER_FORMAT_R16_UINT,ibOffset)==RENDER_RESULT_OK,
+        "range vertex and index binding offsets");
+    state.constants.world=group.worlds[0];
+    if (!result && (route==PackedRanges || route==InvalidTail || route==IncompleteTail)) {
+        result|=Check(f.SetState(state,f.layout,mask,true)==RENDER_RESULT_OK,"stage first rigid world");
+        if (!result && route==PackedRanges) {
+            result|=Check(f.context->drawRigidRanges(group.worlds,group.draws,group.count)==RENDER_RESULT_OK,
+                "ordered mixed geometry submission");
+        } else if (!result && route==IncompleteTail) {
+            result|=Check(f.context->drawRigidRanges(group.worlds,group.draws,group.count)==RENDER_RESULT_INVALID_ARGUMENT,
+                "invalid actual tail reference rejected before the first draw");
+        } else if (!result) {
+            RangeGroup bad=group;
+            bad.draws[group.count-1].startIndex=UINT_MAX;
+            result|=Check(f.context->drawRigidRanges(bad.worlds,bad.draws,bad.count)==RENDER_RESULT_INVALID_ARGUMENT,
+                "invalid last range rejected before any prefix");
+            bad=group;
+            bad.draws[group.count-1].baseVertex=INT_MIN;
+            result|=Check(f.context->drawRigidRanges(bad.worlds,bad.draws,bad.count)==RENDER_RESULT_INVALID_ARGUMENT,
+                "invalid tail vertex address rejected");
+            // Both edits retain the previous cache bucket, handles and offsets.
+            bad=group;
+            bad.draws[group.count-1].vertexCount=UINT_MAX;
+            result|=Check(f.context->drawRigidRanges(bad.worlds,bad.draws,bad.count)==RENDER_RESULT_INVALID_ARGUMENT,
+                "same-bucket tail vertex extent rejected");
+            bad=group;
+            bad.draws[group.count-1].indexCount=UINT_MAX;
+            result|=Check(f.context->drawRigidRanges(bad.worlds,bad.draws,bad.count)==RENDER_RESULT_INVALID_ARGUMENT,
+                "same-bucket tail index extent rejected");
+            bad=group;
+            memset(bad.worlds[group.count-1].values,0,sizeof(bad.worlds[0].values));
+            result|=Check(f.context->drawRigidRanges(bad.worlds,bad.draws,bad.count)==RENDER_RESULT_INVALID_ARGUMENT,
+                "an unchanged range list cannot certify a singular world");
+            bad=group;
+            const unsigned int nan=0x7fc00000U;
+            memcpy(&bad.worlds[group.count-1].values[12],&nan,sizeof(nan));
+            result|=Check(f.context->drawRigidRanges(bad.worlds,bad.draws,bad.count)==RENDER_RESULT_INVALID_ARGUMENT,
+                "nonfinite final world rejected");
+        }
+    } else if (!result && route!=EmptyRanges) {
+        for (unsigned int i=0;i<group.count && !result;++i) {
+            const unsigned int j=route==ReversedRanges?group.count-1-i:i;
+            const RenderRigidRange &d=group.draws[j];
+            state.constants.world=group.worlds[j];
+            result|=Check(f.SetState(state,f.layout,mask)==RENDER_RESULT_OK &&
+                f.Draw(d.indexCount,d.startIndex,d.baseVertex)==RENDER_RESULT_OK,"ordinary mixed geometry");
+        }
+        state.constants.world=group.worlds[0];
+        result|=Check(f.SetState(state,f.layout,mask)==RENDER_RESULT_OK,"ordinary restores first world");
+    }
+    // Do not rebind anything on the packed path. The ordinary draw must see the
+    // original shaders, both offsets, textures, layout and FIRST world.
+    if (!result && (route==OrdinaryRanges || route==ReversedRanges || route==PackedRanges) &&
+        control!=NoRangeSentinel)
+        result|=Check(f.Draw(3,0,7)==RENDER_RESULT_OK,"ordinary draw immediately after ranges");
+    result|=f.Finish();
+    if (result) return result;
+    pixels.resize(96*96*4);
+    return ReadViewPixels(f,pixels);
 }
-int main() {
+int RangeSamples(Fixture &f, unsigned int samples) {
+    RenderBackBufferInfo info;
+    return Check(f.context && f.device->supportsRigidRanges() &&
+        f.device->getBackBufferInfo(&info)==RENDER_RESULT_OK &&
+        info.width==96 && info.height==96 && info.multisampleCount==samples,
+        "hardware rigid ranges and exact requested MSAA are required");
+}
+
+int RangeRewrites(Fixture &f, unsigned int stride, RenderUsage usage, unsigned int samples) {
+    RangeMesh mesh;
+    if (mesh.Create(f,stride,usage)) return 1;
+    const RangeGroup group(2);
+    RangePixels reference, actual, old;
+    // Run the accelerated call first after each write, without an intervening
+    // oracle draw that might invalidate the backend's cached packing.
+    for (unsigned int step=0;step<4;++step) {
+        if (step==1) {
+            const float x=.24f;
+            memcpy(mesh.bytes.data()+7*stride,&x,sizeof(x));
+            if (mesh.WriteVertices(f)) return 1;
+        } else if (step==2) {
+            mesh.elements[9]=5; // Collapse the second primitive, retaining a valid index range.
+            if (mesh.WriteIndices(f)) return 1;
+        } else if (step==3) {
+            if (Check(f.device->recoverDevice()==RENDER_RESULT_OK,"mutable rigid range recovery")) return 1;
+            f.context=f.device->immediateContext();
+            mesh.elements[9]=7;
+            const float x=.65f;
+            memcpy(mesh.bytes.data()+7*stride,&x,sizeof(x));
+            if (RangeSamples(f,samples) || mesh.WriteVertices(f) || mesh.WriteIndices(f)) return 1;
+        }
+        if (RangeImage(f,mesh,group,PackedRanges,actual) ||
+            RangeImage(f,mesh,group,OrdinaryRanges,reference) ||
+            Check(reference!=old,"each buffer replacement changes visible geometry") ||
+            Check(reference==actual,"mutable geometry has no stale packed vertices or indices") ||
+            RangeImage(f,mesh,group,PackedRanges,actual) ||
+            Check(reference==actual,"repeat hit after buffer replacement")) return 1;
+        old=reference;
+    }
+    if (usage==RENDER_USAGE_DYNAMIC) {
+        // The padding and first quad are initialized. A previous positive
+        // result for this same resource and group must no longer be usable.
+        if (RangeImage(f,mesh,group,EmptyRanges,reference) ||
+            Check(f.device->updateBufferResource(mesh.vertex,mesh.bytes.data(),5*stride,0,
+                RENDER_BUFFER_UPDATE_DISCARD)==RENDER_RESULT_OK,"partial dynamic replacement") ||
+            RangeImage(f,mesh,group,IncompleteTail,actual) ||
+            Check(reference==actual,"invalidated dynamic tail cannot leak its valid prefix")) return 1;
+    }
+    if (usage==RENDER_USAGE_DEFAULT) {
+        // A current declaration is insufficient: the actual final reference
+        // can become invalid with no change to the range records.
+        RangePixels empty;
+        if (RangeImage(f,mesh,group,EmptyRanges,empty)) return 1;
+        mesh.elements[9]=65535;
+        if (mesh.WriteIndices(f) || RangeImage(f,mesh,group,IncompleteTail,actual) ||
+            Check(actual==empty,"updated invalid index cannot borrow an old validation")) return 1;
+        mesh.elements[9]=7;
+        if (mesh.WriteIndices(f) || RangeImage(f,mesh,group,PackedRanges,actual) ||
+            Check(actual==old,"restored indices retry with current bytes")) return 1;
+
+        const auto stale=mesh.index;
+        BufferDescriptor desc;
+        desc.binding=RENDER_BUFFER_INDEX; desc.usage=usage; desc.stride=2; desc.byteCount=mesh.elements.size()*2;
+        mesh.elements[9]=65535;
+        if (Check(f.device->destroyResource(stale) &&
+            f.CreateBuffer(desc,mesh.elements.data(),desc.byteCount,&mesh.index)==RENDER_RESULT_OK &&
+            stale.index()==mesh.index.index() && stale.generation()!=mesh.index.generation() &&
+            f.device->updateBufferResource(stale,mesh.elements.data(),desc.byteCount,0,mesh.update)
+                ==RENDER_RESULT_INVALID_ARGUMENT,"recycled buffer rejects the stale handle") ||
+            RangeImage(f,mesh,group,IncompleteTail,actual) ||
+            Check(actual==empty,"new generation requires independent validation")) return 1;
+        mesh.elements[9]=7;
+        if (mesh.WriteIndices(f) || RangeImage(f,mesh,group,PackedRanges,actual) ||
+            Check(actual==old,"repaired replacement buffer renders the original image")) return 1;
+    }
+    return 0;
+}
+
+int RangeCases(Fixture &f, unsigned int stride, unsigned int samples) {
+    RangeMesh mesh;
+    if (mesh.Create(f,stride,RENDER_USAGE_IMMUTABLE)) return 1;
+    const RangeGroup pair(2);
+    RangePixels reference, actual, empty, expectedPair;
+    if (RangeImage(f,mesh,pair,EmptyRanges,empty) ||
+        RangeImage(f,mesh,pair,OrdinaryRanges,expectedPair) ||
+        RangeImage(f,mesh,pair,OrdinaryRanges,actual,NoRangeSentinel) ||
+        Check(actual!=empty && actual!=expectedPair,"range geometry and ordinary restoration sentinel both visible") ||
+        RangeImage(f,mesh,pair,ReversedRanges,actual) ||
+        Check(actual!=expectedPair,"overlapping range order affects the oracle")) return 1;
+    for (RangeControl control : {NoRangeTexture,NoRangeLighting,NoRangeColor}) {
+        if (stride==32 && control==NoRangeColor) continue;
+        if (RangeImage(f,mesh,pair,OrdinaryRanges,actual,control) ||
+            Check(actual!=expectedPair,"texture, lighting and available vertex color affect reference pixels")) return 1;
+    }
+
+    // Change one binding offset at a time with the same immutable handles
+    // and draw descriptors. Every transition must invalidate cached addressing.
+    RangePixels previous=expectedPair;
+    if (RangeImage(f,mesh,pair,PackedRanges,actual) || Check(actual==previous,"seed offset cache")) return 1;
+    for (RangeControl offsets : {ZeroVertexOffset,ZeroOffsets,ZeroIndexOffset,LitRanges}) {
+        if (RangeImage(f,mesh,pair,PackedRanges,actual,offsets) ||
+            RangeImage(f,mesh,pair,OrdinaryRanges,reference,offsets) ||
+            Check(previous!=reference && actual==reference,"binding offset changes affect packed addressing")) return 1;
+        previous=reference;
+    }
+    for (unsigned int count=2;count<=RENDER_RIGID_INSTANCE_MAX;++count) {
+        const RangeGroup group(count);
+        if (RangeImage(f,mesh,group,OrdinaryRanges,reference) ||
+            RangeImage(f,mesh,group,PackedRanges,actual) ||
+            Check(reference==actual,"every pixel of ordered range group") ||
+            RangeImage(f,mesh,group,PackedRanges,actual) ||
+            Check(reference==actual,"repeated immutable geometry hit")) {
+            fprintf(stderr,"FAIL: rigid ranges stride=%u samples=%u count=%u\n",stride,samples,count);
+            return 1;
+        }
+    }
+    const RangeGroup full(RENDER_RIGID_INSTANCE_MAX);
+    RangeGroup moved=full;
+    moved.worlds[0].values[12]+=.08f;
+    moved.worlds[moved.count-1].values[13]-=.3f;
+    RangePixels movedReference;
+    if (RangeImage(f,mesh,moved,PackedRanges,actual) ||
+        RangeImage(f,mesh,moved,OrdinaryRanges,movedReference) ||
+        Check(movedReference!=reference && actual==movedReference,"fresh palette on unchanged range addresses") ||
+        RangeImage(f,mesh,full,InvalidTail,actual) ||
+        Check(actual==empty,"invalid tail leaves every pixel clear") ||
+        Check(f.device->recoverDevice()==RENDER_RESULT_OK,"immutable range recovery")) return 1;
+    f.context=f.device->immediateContext();
+    if (RangeSamples(f,samples) || RangeImage(f,mesh,full,PackedRanges,actual) ||
+        Check(actual==reference,"all pixels match the pre-recovery ordinary oracle")) return 1;
+
+    RangeMesh large;
+    RangeGroup oversized(2);
+    oversized.draws[0].indexCount=196608;
+    oversized.draws[1].startIndex=196608;
+    if (large.Create(f,stride,RENDER_USAGE_IMMUTABLE,true) ||
+        RangeImage(f,large,oversized,OrdinaryRanges,reference) ||
+        Check(reference==expectedPair,"oversized padding has no visible contribution") ||
+        RangeImage(f,large,oversized,PackedRanges,actual) ||
+        Check(actual==reference,"valid un-packable ranges preserve ordered fallback pixels") ||
+        RangeImage(f,large,oversized,InvalidTail,actual) ||
+        Check(actual==empty,"fallback validates the full group before drawing") ||
+        RangeRewrites(f,stride,RENDER_USAGE_DYNAMIC,samples) ||
+        RangeRewrites(f,stride,RENDER_USAGE_DEFAULT,samples)) return 1;
+    printf("RIGID_RANGES_GPU samples=%u stride=%u counts=2..32 ordered_overlap=1 binding_offsets=1 "
+        "immutable_repeat=1 dynamic_discard=1 default_preserve=1 recovery=1 oversized=1 invalid_tail=1 "
+        "full_pixel_parity=1\n",samples,stride);
+    return 0;
+}
+
+int RigidRangeParity() {
+    if (Check(SetEnvironmentVariableA("RTS_RIGID_RANGES","1")!=FALSE,"enable range path before device creation"))
+        return 1;
+    for (unsigned int samples : {1U,8U}) {
+        Fixture f;
+        if (Check(f.Initialize(samples),"rigid ranges hardware initialization") ||
+            RangeSamples(f,samples) || RangeCases(f,36,samples) || RangeCases(f,32,samples)) return 1;
+    }
+    return 0;
+}
+
+// Qualify a different entry point from --rigid-ranges. Range zero lives in
+// ordinary VS constants. The remaining entries describe changes, not draws.
+struct LitPalette {
+    LegacyLogicalState state;
+    RenderRigidLightRun entries[RENDER_RIGID_INSTANCE_MAX]={};
+    unsigned int size;
+    LitPalette(unsigned int stride, unsigned int count) : state(State(6)), size(count) {
+        state.pipeline.clipPlaneEnableMask=0;
+        state.pipeline.depthStencil.stencilEnable=false;
+        state.pipeline.depthStencil.depthFunction=RENDER_COMPARE_ALWAYS;
+        state.pipeline.secondaryGradientEnable=true;
+        state.pipeline.specularMaterialSource=RENDER_MATERIAL_SOURCE_MATERIAL;
+        if (stride==36) state.pipeline.diffuseMaterialSource=RENDER_MATERIAL_SOURCE_COLOR1;
+        state.constants.fog.enabled=false;
+        state.constants.material.specular=RenderFloat4(.65f,.45f,.7f,1);
+        state.constants.material.specularPower=4;
+        // Turn the -Z normals toward +Z in eye space. The directional
+        // and point lights still operate on the unrotated world positions.
+        RenderMatrix4 &view=state.constants.view;
+        view.setIdentity();
+        view.values[0]=view.values[10]=-1;
+        view.values[1]=.045f;
+        view.values[14]=.72f;
+        for (unsigned int i=0;i<count;++i) {
+            RenderRigidLightRun &run=entries[i];
+            run.first=i;
+            run.globalAmbient=RenderFloat4(.08f+.04f*(i%6),.11f,.14f+.03f*(i%5),1);
+            LegacyLightState &light=run.lights[i%LEGACY_LIGHT_COUNT];
+            light.enabled=true;
+            light.type=(i%2)?RENDER_LIGHT_POINT:RENDER_LIGHT_DIRECTIONAL;
+            light.direction=RenderFloat4(.18f,-.24f,.85f,0);
+            light.position=RenderFloat4(-.3f+.2f*(i%4),.17f,-1.1f,1);
+            light.range=4;
+            light.attenuation0=.85f;
+            light.attenuation1=.17f;
+            light.attenuation2=.04f;
+            light.ambient=RenderFloat4(.03f,.12f,.07f,1);
+            light.diffuse=RenderFloat4(.7f,.38f+.03f*(i%7),.48f,1);
+            light.specular=RenderFloat4(.38f,.52f,.29f,1);
+        }
+    }
+    LegacyLogicalState At(const RangeGroup &group, unsigned int slot) const {
+        unsigned int current=0;
+        while (current+1<size && entries[current+1].first<=slot) ++current;
+        LegacyLogicalState value=state;
+        value.constants.world=group.worlds[slot];
+        value.constants.globalAmbient=entries[current].globalAmbient;
+        for (unsigned int i=0;i<LEGACY_LIGHT_COUNT;++i)
+            value.constants.lights[i]=entries[current].lights[i];
+        return value;
+    }
+};
+
+RangeGroup LitGrid(unsigned int count) {
+    RangeGroup group(count);
+    for (unsigned int i=0;i<count;++i) {
+        // Every range has its own visible pixels, including all 32 palette
+        // slots. Preserve the independent sentinel in the first cell.
+        RenderMatrix4 &world=group.worlds[i];
+        world.values[0]=.10f;
+        world.values[5]=.17f;
+        world.values[10]=.16f+.01f*(i%5);
+        world.values[1]=.004f*(i%3);
+        world.values[4]=.006f*(i%5)-.012f;
+        world.values[12]=-.84f+.24f*(i%8);
+        world.values[13]=-.72f+.47f*(i/8);
+        world.values[14]=.22f+.01f*(i%8);
+    }
+    return group;
+}
+
+int RejectLitRanges(Fixture &f, const RangeGroup &group, const LitPalette &lights) {
+    const auto reject=[&](const RangeGroup &g, const RenderRigidLightRun *changes,
+        unsigned int size, const char *message) {
+        return Check(f.context->drawLitRigidRanges(g.worlds,g.draws,g.count,changes,size)
+            ==RENDER_RESULT_INVALID_ARGUMENT,message);
+    };
+    const RenderRigidLightRun *changes=lights.entries+1;
+    const unsigned int size=lights.size-1;
+    int result=reject(group,nullptr,size,"missing light runs");
+    result|=Check(f.context->drawLitRigidRanges(nullptr,group.draws,group.count,changes,size)
+        ==RENDER_RESULT_INVALID_ARGUMENT &&
+        f.context->drawLitRigidRanges(group.worlds,nullptr,group.count,changes,size)
+        ==RENDER_RESULT_INVALID_ARGUMENT,"missing lit geometry");
+    result|=reject(group,changes,0,"empty light changes");
+    result|=reject(group,lights.entries,group.count,"too many light changes");
+    RenderRigidLightRun bad[2]={changes[0],changes[1]};
+    bad[0].first=0;
+    result|=reject(group,bad,2,"light change cannot replace the shared state");
+    bad[0].first=bad[1].first;
+    result|=reject(group,bad,2,"duplicate light boundary");
+    bad[1].first=1;
+    result|=reject(group,bad,2,"unordered light boundary");
+    bad[1].first=group.count;
+    result|=reject(group,bad,2,"light change after the final range");
+    RangeGroup invalid=group;
+    invalid.draws[group.count-1].startIndex=UINT_MAX;
+    result|=reject(invalid,changes,size,"lit last index address");
+    invalid=group;
+    invalid.draws[group.count-1].baseVertex=INT_MIN;
+    result|=reject(invalid,changes,size,"lit last vertex address");
+    invalid=group;
+    invalid.worlds[0].values[12]+=.05f;
+    result|=reject(invalid,changes,size,"lit shared world mismatch");
+    invalid=group;
+    const unsigned int nan=0x7fc00000U;
+    memcpy(&invalid.worlds[group.count-1].values[12],&nan,sizeof(nan));
+    result|=reject(invalid,changes,size,"lit nonfinite final world");
+    LegacyLogicalState unsupported=lights.At(group,0);
+    unsupported.pipeline.alphaTestEnable=true;
+    result|=Check(f.SetState(unsupported,f.layout,3)==RENDER_RESULT_OK &&
+        f.context->drawLitRigidRanges(group.worlds,group.draws,group.count,changes,size)
+        ==RENDER_RESULT_UNSUPPORTED,"alpha-tested lighting requires ordinary geometry");
+    return result;
+}
+
+enum LitRoute { LitOrdinary, LitPacked, LitEmpty, LitRejected, LitMissingTail };
+int LitImage(Fixture &f, const RangeMesh &mesh, const RangeGroup &group,
+    const LitPalette &lights, LitRoute route, RangePixels &pixels, bool sentinel=true,
+    const LitPalette *primeRuns=nullptr) {
+    f.Select32(mesh.stride==32);
+    f.vb=mesh.vertex; f.ib=mesh.index;
+    if (f.Begin(State(0),3)) return 1;
+    int result=Check(f.SetVertex(mesh.vertex,mesh.stride,mesh.stride)==RENDER_RESULT_OK &&
+        f.context->setIndexBuffer(mesh.index,RENDER_FORMAT_R16_UINT,2)==RENDER_RESULT_OK,
+        "lit ranges bound offsets");
+    const LegacyLogicalState first=lights.At(group,0);
+    if (!result && route==LitOrdinary) {
+        for (unsigned int slot=0;slot<group.count && !result;++slot) {
+            const RenderRigidRange &d=group.draws[slot];
+            result|=Check(f.SetState(lights.At(group,slot),f.layout,3)==RENDER_RESULT_OK &&
+                f.Draw(d.indexCount,d.startIndex,d.baseVertex)==RENDER_RESULT_OK,
+                "independent ordinary draw with this slot's world and lights");
+        }
+        result|=Check(f.SetState(first,f.layout,3)==RENDER_RESULT_OK,"ordinary restores first lights and world");
+    } else if (!result && route!=LitEmpty) {
+        result|=Check(f.SetState(first,f.layout,3,true)==RENDER_RESULT_OK,"stage shared lit range state");
+        if (!result && primeRuns) {
+            // Only the run list changes. Clear the pixels without touching the
+            // shared state or bindings between two palette draws in one frame.
+            result|=Check(f.context->drawLitRigidRanges(group.worlds,group.draws,group.count,
+                primeRuns->entries+1,primeRuns->size-1)==RENDER_RESULT_OK &&
+                f.context->clear(RenderFloat4(.03f,.07f,.11f,1),1,0)==RENDER_RESULT_OK,
+                "prime preceding light runs without resetting bindings");
+        }
+        if (!result && route==LitRejected)
+            result|=RejectLitRanges(f,group,lights);
+        else if (!result) {
+            const RenderResult expected=route==LitMissingTail?RENDER_RESULT_INVALID_ARGUMENT:RENDER_RESULT_OK;
+            result|=Check(f.context->drawLitRigidRanges(group.worlds,group.draws,group.count,
+                lights.entries+1,lights.size-1)==expected,"lit range result");
+        }
+    }
+    // No state call on the accelerated path. The ordinary triangle must see
+    // the original layout, offsets, world, global ambient and all light slots.
+    if (!result && sentinel && (route==LitOrdinary || route==LitPacked))
+        result|=Check(f.Draw(3,0,7)==RENDER_RESULT_OK,"ordinary sentinel after lit ranges");
+    result|=f.Finish();
+    if (result) return result;
+    pixels.resize(96*96*4);
+    return ReadViewPixels(f,pixels);
+}
+
+int LitCompare(Fixture &f, const RangeMesh &mesh, const RangeGroup &group,
+    const LitPalette &lights, RangePixels &reference) {
+    RangePixels actual;
+    // Always probe first, before an ordinary draw could conceal stale state.
+    return LitImage(f,mesh,group,lights,LitPacked,actual) ||
+        LitImage(f,mesh,group,lights,LitOrdinary,reference) ||
+        Check(actual==reference,"exact full-image lit range parity");
+}
+
+int LitSamples(Fixture &f, unsigned int samples) {
+    return RangeSamples(f,samples) ||
+        Check(f.device->supportsLitRigidRanges(),"hardware lit rigid ranges required");
+}
+
+int LitUpdates(Fixture &f, unsigned int stride, RenderUsage usage) {
+    RangeMesh mesh;
+    if (mesh.Create(f,stride,usage)) return 1;
+    const RangeGroup pair(2);
+    const LitPalette lights(stride,2);
+    RangePixels original, changed, actual;
+    if (LitCompare(f,mesh,pair,lights,original)) return 1;
+    const float x=.24f;
+    memcpy(mesh.bytes.data()+7*stride,&x,sizeof(x));
+    if (mesh.WriteVertices(f) || LitCompare(f,mesh,pair,lights,changed) ||
+        Check(original!=changed,"lit vertex replacement is visible")) return 1;
+    mesh.elements[9]=5; // Collapse the second triangle only.
+    if (mesh.WriteIndices(f) || LitCompare(f,mesh,pair,lights,actual) ||
+        Check(changed!=actual,"lit index replacement is visible")) return 1;
+    mesh.elements[9]=7;
+    if (mesh.WriteIndices(f) || LitCompare(f,mesh,pair,lights,actual) ||
+        Check(actual==changed,"lit index replacement can be reversed")) return 1;
+
+    if (usage==RENDER_USAGE_DYNAMIC) {
+        // With the bound VB offset, the first triangle (0,2,3) references
+        // absolute vertices 1,3,4. Leave vertex 2 unwritten. Only a contiguous
+        // packing copy would read it. The sentinel and range 1 stay intact.
+        RangeGroup gapped=pair;
+        gapped.draws[0].startIndex=3;
+        gapped.draws[0].indexCount=3;
+        if (LitImage(f,mesh,gapped,lights,LitOrdinary,original) ||
+            Check(f.device->updateBufferResource(mesh.vertex,mesh.bytes.data(),2*stride,0,
+                RENDER_BUFFER_UPDATE_DISCARD)==RENDER_RESULT_OK &&
+                f.device->updateBufferResource(mesh.vertex,mesh.bytes.data()+3*stride,
+                mesh.bytes.size()-3*stride,3*stride,RENDER_BUFFER_UPDATE_NO_OVERWRITE)==RENDER_RESULT_OK,
+                "partial writes leave an unreferenced interior gap") ||
+            LitCompare(f,mesh,gapped,lights,actual) ||
+            Check(original==actual,"gap fallback preserves the original pixels and first lights")) return 1;
+        if (LitImage(f,mesh,pair,lights,LitEmpty,original) ||
+            Check(f.device->updateBufferResource(mesh.vertex,mesh.bytes.data(),5*stride,0,
+                RENDER_BUFFER_UPDATE_DISCARD)==RENDER_RESULT_OK,"discard second range vertices") ||
+            LitImage(f,mesh,pair,lights,LitMissingTail,actual) ||
+            Check(actual==original,"unwritten lit tail cannot draw its valid prefix")) return 1;
+    }
+    return 0;
+}
+
+int LitSlots(Fixture &f, const RangeMesh &mesh, const RangeGroup &full,
+    const LitPalette &lights, const RangePixels &original) {
+    RangePixels expected, actual;
+    for (unsigned int slot=0;slot<full.count;++slot) {
+        LitPalette changed=lights;
+        RenderRigidLightRun &entry=changed.entries[slot];
+        entry.globalAmbient=RenderFloat4(.02f,.92f,.03f,1);
+        for (auto &light : entry.lights) light.enabled=false;
+        // Three accelerated submissions in succession, without an intervening
+        // oracle draw, changing only this light slot on identical geometry.
+        if (LitImage(f,mesh,full,changed,LitOrdinary,expected) ||
+            Check(expected!=original,"the changed palette slot has visible pixels") ||
+            LitImage(f,mesh,full,lights,LitPacked,actual) || Check(actual==original,"lit slot A") ||
+            LitImage(f,mesh,full,changed,LitPacked,actual,true,slot?&lights:nullptr) ||
+            Check(actual==expected,"lit slot B") ||
+            LitImage(f,mesh,full,lights,LitPacked,actual,true,slot?&changed:nullptr) ||
+            Check(actual==original,"lit slot A restored")) {
+            fprintf(stderr,"FAIL: lit A/B/A slot=%u stride=%u\n",slot,mesh.stride);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int LitCases(Fixture &f, unsigned int stride, unsigned int samples) {
+    RangeMesh mesh;
+    if (mesh.Create(f,stride,RENDER_USAGE_IMMUTABLE)) return 1;
+    RangePixels reference, actual, empty;
+    // Unlike the grid, these two meshes overlap. Reverse geometry together
+    // with its lights and omit the sentinel to isolate primitive ordering.
+    const RangeGroup pair(2);
+    const LitPalette pairLights(stride,2);
+    RangeGroup reverse=pair;
+    LitPalette reversedLights=pairLights;
+    for (unsigned int i=0;i<2;++i) {
+        reverse.worlds[i]=pair.worlds[1-i];
+        reverse.draws[i]=pair.draws[1-i];
+        reversedLights.entries[i]=pairLights.entries[1-i];
+        reversedLights.entries[i].first=i;
+    }
+    if (LitImage(f,mesh,pair,pairLights,LitOrdinary,reference,false) ||
+        LitImage(f,mesh,pair,pairLights,LitPacked,actual,false) ||
+        Check(actual==reference,"overlapping lit ranges retain order") ||
+        LitImage(f,mesh,reverse,reversedLights,LitOrdinary,actual,false) ||
+        Check(actual!=reference,"reversing overlapping lit draws changes pixels")) return 1;
+    for (unsigned int count=2;count<=RENDER_RIGID_INSTANCE_MAX;++count) {
+        if (LitCompare(f,mesh,LitGrid(count),LitPalette(stride,count),reference)) {
+            fprintf(stderr,"FAIL: lit rigid ranges samples=%u stride=%u count=%u\n",samples,stride,count);
+            return 1;
+        }
+    }
+    const RangeGroup full=LitGrid(RENDER_RIGID_INSTANCE_MAX);
+    const LitPalette lights(stride,full.count);
+    if (LitImage(f,mesh,full,lights,LitEmpty,empty) ||
+        LitImage(f,mesh,full,lights,LitOrdinary,actual,false) ||
+        Check(actual!=reference && actual!=empty,"lit geometry and independent ordinary sentinel visible") ||
+        LitSlots(f,mesh,full,lights,reference) ||
+        LitImage(f,mesh,full,lights,LitRejected,actual) ||
+        Check(actual==empty,"all malformed light lists and geometry rejected without a prefix")) return 1;
+
+    // Negative controls prove that these lighting terms really reach pixels.
+    enum Control { Ambient, Directional, Point, Specular, Disabled };
+    for (Control mode : {Ambient,Directional,Point,Specular,Disabled}) {
+        LitPalette changed=lights;
+        if (mode==Specular) changed.state.pipeline.secondaryGradientEnable=false;
+        if (mode==Disabled) changed.state.pipeline.lightingEnable=false;
+        for (unsigned int i=0;i<changed.size;++i) {
+            RenderRigidLightRun &entry=changed.entries[i];
+            if (mode==Ambient) entry.globalAmbient=RenderFloat4(0,0,0,1);
+            for (auto &light : entry.lights)
+                if ((mode==Directional && light.type==RENDER_LIGHT_DIRECTIONAL) ||
+                    (mode==Point && light.type==RENDER_LIGHT_POINT)) light.enabled=false;
+        }
+        if (LitCompare(f,mesh,full,changed,actual) ||
+            Check(actual!=reference,"ordinary lighting control changes the visible result")) {
+            fprintf(stderr,"FAIL: lit control=%u stride=%u\n",unsigned(mode),stride);
+            return 1;
+        }
+    }
+
+    // A persists until 7, B until 25, then restore A. Exercise multiple
+    // simultaneously enabled slots as well as disabled slots in the runs.
+    LitPalette sparse=lights;
+    sparse.size=3;
+    sparse.entries[1].first=7;
+    sparse.entries[1].lights[0]=lights.entries[0].lights[0];
+    sparse.entries[1].lights[2]=lights.entries[2].lights[2];
+    sparse.entries[1].lights[3]=lights.entries[3].lights[3];
+    sparse.entries[2]=lights.entries[0];
+    sparse.entries[2].first=25;
+    if (LitCompare(f,mesh,full,sparse,actual) ||
+        Check(actual!=reference,"sparse changes propagate through the following ranges")) return 1;
+
+    RangeGroup moved=full;
+    moved.worlds[0].values[12]+=.05f;
+    moved.worlds[full.count-1].values[13]-=.10f;
+    if (LitCompare(f,mesh,moved,lights,actual) ||
+        Check(actual!=reference,"transforms change pixels independently of cached lit geometry") ||
+        Check(f.device->recoverDevice()==RENDER_RESULT_OK,"recover lit ranges hardware")) return 1;
+    f.context=f.device->immediateContext();
+    if (LitSamples(f,samples) || LitImage(f,mesh,full,lights,LitPacked,actual) ||
+        Check(actual==reference,"recovered lit batch matches pre-recovery ordinary image") ||
+        LitUpdates(f,stride,RENDER_USAGE_DEFAULT) || LitUpdates(f,stride,RENDER_USAGE_DYNAMIC)) return 1;
+
+    printf("LIT_RIGID_RANGES_GPU samples=%u stride=%u counts=2..32 slots_aba=32 sparse=1 "
+        "directional=1 point=1 ambient=1 specular=1 disabled=1 ordered_overlap=1 cached=1 default_preserve=1 "
+        "dynamic_discard=1 gapped=1 transforms=1 recovery=1 invalid_tail=1 sentinel=1 full_pixel_parity=1\n",
+        samples,stride);
+    return 0;
+}
+
+int LitRigidRangeParity() {
+    if (Check(SetEnvironmentVariableA("RTS_RIGID_RANGES","1")!=FALSE &&
+        SetEnvironmentVariableA("RTS_RIGID_LIGHTS","1")!=FALSE,"enable lit ranges before device creation"))
+        return 1;
+    for (unsigned int samples : {1U,8U}) {
+        Fixture f;
+        if (Check(f.Initialize(samples),"lit rigid range hardware initialization") ||
+            LitSamples(f,samples) || LitCases(f,36,samples) || LitCases(f,32,samples)) return 1;
+    }
+    return 0;
+}
+
+}
+int main(int argc, char **argv) {
+    if (argc==2 && strcmp(argv[1],"--reuse-rigid-ranges")==0) {
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+        rts::performance::SelectZeroHourDefaults();
+        return Check(SetEnvironmentVariableA("RTS_RIGID_RANGE_REUSE","1") &&
+            detail::RigidRangeReuseRequested(),"range reuse explicitly requested") ||
+            RigidRangeParity() || LitRigidRangeParity();
+#else
+        return 77;
+#endif
+    }
+    if (argc==2 && strcmp(argv[1],"--lit-rigid-ranges")==0) return LitRigidRangeParity();
+    if (argc==2 && strcmp(argv[1],"--rigid-ranges")==0) return RigidRangeParity();
     Fixture f;
     if (Check(f.Initialize(),"real D3D11 instancing fixture initialization")) return 1;
     int result=Rejections(f);
@@ -806,5 +1599,6 @@ int main() {
             result==0?1U:0U,result==0?1U:0U,result==0?1U:0U);
     }
     if (!result) result|=RouteImages(f);
+    if (!result) result|=ModulationCases(f);
     return result;
 }

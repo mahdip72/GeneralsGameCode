@@ -4,6 +4,11 @@ add_executable(core_native_w3d_texture_owner_tests
 
 target_link_libraries(core_native_w3d_texture_owner_tests PRIVATE
     core_ww3d2_native
+    # The CPU rebind regression drives NativeW3D2's command dispatcher.
+    core_wwstub
+    core_wwdebug
+    core_wwlib
+    winmm
 )
 
 set_target_properties(core_native_w3d_texture_owner_tests PROPERTIES

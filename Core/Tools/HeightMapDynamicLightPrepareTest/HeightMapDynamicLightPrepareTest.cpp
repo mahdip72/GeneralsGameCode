@@ -641,6 +641,53 @@ static int testServiceAdapterAndEmptyStripe()
 	return 0;
 }
 
+#if defined(_WIN64)
+static int testSingleRangeAdapter()
+{
+	HeightMapDynamicLightBatch batch;
+	RadarTerrainPrepareService service;
+	HeightMapDynamicLightVertex expected[4 * 4 * 32];
+	CHECK("one-range", service.initialize(2, 8));
+	for (unsigned rows = 2; rows <= 32; ++rows)
+	{
+		// Keep the original one-range checks. Taller, thin tiles would
+		// normally dispatch multiple jobs even with one surviving light.
+		const bool inlineSmall = rows >= 16;
+		CHECK("one-range", batch.initialize(4, rows, 1));
+		memset(batch.lights(), 0, sizeof(*batch.lights()));
+		batch.lights()[0].type = HEIGHTMAP_DYNAMIC_LIGHT_DIRECTIONAL;
+		batch.lights()[0].enabled = 1;
+		batch.lights()[0].directionZ = -1.0f;
+		batch.lights()[0].diffuseRed = 0.25f;
+		for (unsigned i = 0; i < batch.snapshot().vertexCount; ++i)
+		{
+			initializeVertex(&batch.inputVertices()[i], static_cast<Real>(i),
+				0.0f, 0.0f, 0x80402010u);
+			batch.inputVertices()[i].applyLighting = (i / 4) % 2;
+		}
+		// Keep padding equal even if assignment only copies individual fields.
+		memset(expected, 0, sizeof(expected));
+		memset(batch.outputVertices(), 0, batch.snapshot().outputCapacityBytes);
+		CHECK("one-range", PrepareHeightMapDynamicLightRows(batch.snapshot(), expected, 0, rows));
+		CHECK("one-range", !batch.run(service, 0, inlineSmall) && service.tryAcquire(5));
+		bool parallel = true;
+		const rts::JobMetricCounter before = rts::JobSystem::instance().metrics().submittedJobCount;
+		CHECK("one-range", batch.run(service, &parallel, inlineSmall) && !parallel && service.hasLease());
+		CHECK("one-range", rts::JobSystem::instance().metrics().submittedJobCount == before);
+		CHECK("one-range", memcmp(batch.outputVertices(), expected,
+			batch.snapshot().vertexCount * sizeof(*expected)) == 0);
+		batch.inputVertices()[batch.snapshot().vertexCount - 1].applyLighting = 2;
+		CHECK("one-range", !batch.run(service, &parallel, inlineSmall) && !parallel && service.hasLease());
+		CHECK("one-range", rts::JobSystem::instance().metrics().submittedJobCount == before);
+		CHECK("one-range", memcmp(batch.outputVertices(), expected,
+			batch.snapshot().vertexCount * sizeof(*expected)) == 0);
+		service.release(5);
+	}
+	service.shutdown();
+	return 0;
+}
+#endif
+
 static int testServiceAdapterWorkerPath()
 {
 	HeightMapDynamicLightSnapshot expectedSnapshot;
@@ -692,6 +739,28 @@ static int testServiceAdapterWorkerPath()
 	service.release(5);
 	CHECK("adapter-worker", memcmp(batch.outputVertices(), expected,
 		sizeof(expected)) == 0);
+#if defined(_WIN64)
+	// At 32 rows, one directional light and 16 cells across, the small
+	// path is exactly at its work limit. One more column must use workers.
+	for (unsigned width = 16; width <= 17; ++width)
+	{
+		CHECK("adapter-threshold", batch.initialize(width, 32, 1));
+		memset(batch.lights(), 0, sizeof(*batch.lights()));
+		batch.lights()[0].type = HEIGHTMAP_DYNAMIC_LIGHT_DIRECTIONAL;
+		batch.lights()[0].enabled = 1;
+		batch.lights()[0].directionZ = -1.0f;
+		batch.lights()[0].diffuseGreen = 0.25f;
+		for (index = 0; index < batch.snapshot().vertexCount; ++index)
+			initializeVertex(&batch.inputVertices()[index],
+				static_cast<Real>(index), 0.0f, 0.0f, 0x80402010u);
+		CHECK("adapter-threshold", service.tryAcquire(5));
+		CHECK("adapter-threshold", batch.run(service, &ranParallel, true));
+		CHECK("adapter-threshold", ranParallel == (width == 17));
+		CHECK("adapter-threshold", ValidatePreparedHeightMapDynamicLightOutput(
+			batch.snapshot(), batch.outputVertices()));
+		service.release(5);
+	}
+#endif
 	service.shutdown();
 	return 0;
 }
@@ -717,6 +786,10 @@ int main()
 	if (testServiceAdapterAndEmptyStripe() != 0)
 		return 1;
 #if !defined(_MSC_VER) || _MSC_VER >= 1300
+#if defined(_WIN64)
+	if (testSingleRangeAdapter() != 0)
+		return 1;
+#endif
 	if (testServiceAdapterWorkerPath() != 0)
 		return 1;
 #endif

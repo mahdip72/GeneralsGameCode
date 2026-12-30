@@ -1015,7 +1015,16 @@ void WorldHeightMap::readTexClass(TXTextureClass *texClass, TileData **tileData)
 					break;
 				}
 			}
-			WorldHeightMap::readTiles(pStr, tileData+texClass->firstTile, width);
+			TileData **tiles = tileData + texClass->firstTile;
+			if (!WorldHeightMap::readTiles(pStr, tiles, width)) {
+				// A truncated file may have filled only part of an allocated
+				// tile. Do not let that partial row leak into a terrain mip.
+				for (Int j = 0; j < width * width; ++j) {
+					if (!tiles[j]) continue;
+					memset(tiles[j]->getDataPtr(), 0, TileData::dataLen());
+					tiles[j]->updateMips();
+				}
+			}
 		}
 		theFile->close();
 	}
@@ -1337,10 +1346,10 @@ Int WorldHeightMap::countTiles(InputStream *pStr, Bool *halfTile)
 	return(0);
 }
 /*Break down a .tga file into a collection of tiles.  numRows * numRows total tiles.*/
-Bool WorldHeightMap::readTiles(InputStream *pStr, TileData **tiles, Int numRows)
+Bool WorldHeightMap::readTiles(InputStream *pStr, TileData **tiles, Int numRows, Bool bulkBGRA)
 {
 	TTargaHeader hdr;
-	pStr->read(&hdr, sizeof(hdr));
+	if (pStr->read(&hdr, sizeof(hdr)) != sizeof(hdr)) return false;
 	Int tileWidth = hdr.imageWidth/TILE_PIXEL_EXTENT;
 	Int tileHeight = hdr.imageHeight/TILE_PIXEL_EXTENT;
 
@@ -1351,7 +1360,7 @@ Bool WorldHeightMap::readTiles(InputStream *pStr, TileData **tiles, Int numRows)
 		tileWidth = 1;
 	}
 
-	if (tileWidth<numRows && tileHeight<numRows) {
+	if (tileWidth<numRows || tileHeight<numRows) {
 		return(false);
 	}
 	Bool compressed = false;
@@ -1368,6 +1377,22 @@ Bool WorldHeightMap::readTiles(InputStream *pStr, TileData **tiles, Int numRows)
 		if (tiles[i] == nullptr)
 			tiles[i] = MSGNEW("WorldHeightMap_readTiles") TileData;
 	}
+	// Stock uncompressed 32-bit squares already use TileData's BGRA order.
+	if (bulkBGRA && hdr.idLength == 0 && hdr.colorMapType == 0 && hdr.imageType == 2 &&
+		hdr.pixelDepth == 32 && hdr.imageWidth == numRows * TILE_PIXEL_EXTENT &&
+		hdr.imageHeight == hdr.imageWidth && numRows > 0) {
+		const Int rowBytes = TILE_PIXEL_EXTENT * TILE_BYTES_PER_PIXEL;
+		for (Int y = 0; y < numRows; ++y) {
+			for (Int line = 0; line < TILE_PIXEL_EXTENT; ++line) {
+				for (Int x = 0; x < numRows; ++x) {
+					UnsignedByte *out = tiles[y * numRows + x]->getDataPtr() + line * rowBytes;
+					if (pStr->read(out, rowBytes) != rowBytes) return false;
+				}
+			}
+		}
+		for (i = 0; i < numRows * numRows; ++i) tiles[i]->updateMips();
+		return true;
+	}
 	UnsignedByte buf[4];
 	int repeatCount = 0;
 //	Bool read = false;
@@ -1378,20 +1403,18 @@ Bool WorldHeightMap::readTiles(InputStream *pStr, TileData **tiles, Int numRows)
 			if (row < hdr.imageHeight) {
 				if (compressed && repeatCount==0) {
 					UnsignedByte flag;
-					pStr->read(&flag, 1);
+					if (pStr->read(&flag, 1) != 1) return false;
 					repeatCount = flag&0x7f;
 					repeatCount++;
 					if (flag&0x80) {
 						running = true;
-						pStr->read(buf, bytesPerPixel);
+						if (pStr->read(buf, bytesPerPixel) != bytesPerPixel) return false;
 					} else {
 						running = false;
 					}
 				}
 				if (compressed) repeatCount--;
-				if (!running) {
-					pStr->read(buf, bytesPerPixel);
-				}
+				if (!running && pStr->read(buf, bytesPerPixel) != bytesPerPixel) return false;
 				r = buf[2]; g = buf[1]; b = buf[0];
 				if (bytesPerPixel==4) {
 					a = buf[3];

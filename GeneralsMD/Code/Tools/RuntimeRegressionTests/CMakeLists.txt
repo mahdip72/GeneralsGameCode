@@ -66,9 +66,21 @@ add_test(NAME z_skirmish_ai_legacy_save_selection_tests COMMAND z_runtime_regres
 set_tests_properties(z_skirmish_ai_legacy_save_selection_tests PROPERTIES TIMEOUT 30)
 
 if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND WIN32 AND NOT IS_VS6_BUILD)
+	foreach(_mode IN ITEMS native tool disabled override off invalid)
+		add_test(NAME z_client_logic_defaults_${_mode}
+			COMMAND z_runtime_regression_tests --client-logic-defaults ${_mode})
+		set_tests_properties(z_client_logic_defaults_${_mode} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+	endforeach()
+	foreach(_setting IN ITEMS 0 1 10)
+		add_test(NAME z_client_lane_${_setting} COMMAND z_runtime_regression_tests --client-lane)
+		set_tests_properties(z_client_lane_${_setting} PROPERTIES
+			ENVIRONMENT "RTS_CLIENT_LANE=${_setting}" TIMEOUT 30)
+	endforeach()
 	add_test(NAME z_resolution_archive_policy_tests
 		COMMAND z_runtime_regression_tests --resolution-archive-policy)
 	set_tests_properties(z_resolution_archive_policy_tests PROPERTIES TIMEOUT 30)
+	add_test(NAME z_light_prefix_tests COMMAND z_runtime_regression_tests --light-prefix)
+	set_tests_properties(z_light_prefix_tests PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 	add_executable(z_point_group_startup_tests
 		"${CMAKE_SOURCE_DIR}/Generals/Code/Tools/RuntimeRegressionTests/PointGroupStartupTest.cpp"
 	)
@@ -303,6 +315,7 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND WIN32 AND NOT IS_VS6_BUILD
 		z_skirmish_ai_legacy_save_selection_tests
 		z_native_logical_audio_tests
 		z_texture_load_queue_contract_tests
+		z_light_prefix_tests
 		PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${FFMPEG_RUNTIME_DIR}"
 	)
 endif()

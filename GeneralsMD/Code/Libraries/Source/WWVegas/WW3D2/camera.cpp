@@ -79,6 +79,9 @@
 #if defined(_WIN64)
 #include <cmath>
 #endif
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#include <typeinfo>
+#endif
 
 
 /***********************************************************************************************
@@ -164,6 +167,9 @@ CameraClass & CameraClass::operator = (const CameraClass & that)
 		ViewPlane = that.ViewPlane;
 		ZNear = that.ZNear;
 		ZFar = that.ZFar;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+		MeshPlanesReady = false;
+#endif
 		FrustumValid = that.FrustumValid;
 		Frustum = that.Frustum;
 		NearClipBBox = that.NearClipBBox;
@@ -601,6 +607,18 @@ bool CameraClass::Cull_Box(const AABoxClass & box) const
 	return CollisionMath::Overlap_Test(frustum,box) == CollisionMath::OUTSIDE;
 }
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+void CameraClass::Prepare_Mesh_Frustum() const
+{
+	MeshPlanes.Prepare(Frustum);
+	// Only the concrete title camera confines edits of protected planes
+	// to Update_Frustum and assignment. Derived cameras can edit in place.
+#if defined(_CPPRTTI) || defined(__cpp_rtti)
+	MeshPlanesReady = typeid(*this) == typeid(CameraClass);
+#endif
+}
+#endif
+
 
 /***********************************************************************************************
  * CameraClass::Update_Frustum -- updates the frustum parameters                               *
@@ -630,7 +648,11 @@ void CameraClass::Update_Frustum() const
    znear = -znear_dist;
    zfar = -zfar_dist;
 
-	// Update the frustum
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	// Any client can be first to refresh after a change. Retire the
+	// packed coefficients before replacing the ordinary planes.
+	MeshPlanesReady = false;
+#endif
 	FrustumValid = true;
 	Frustum.Init(cam_mat,vpmin,vpmax,znear,zfar);
 	ViewSpaceFrustum.Init(Matrix3D(true),vpmin,vpmax,znear,zfar);

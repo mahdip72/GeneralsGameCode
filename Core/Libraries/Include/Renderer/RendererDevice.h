@@ -203,6 +203,50 @@ enum { RENDER_SWAP_INTERVAL_MAX = 3 };
 // Fixed owned batch bound shared by producer and backend.
 enum { RENDER_RIGID_INSTANCE_MAX = 32 };
 
+// Ordered rigid meshes share the vertex and index bindings, textures and
+// all non-world state. Offsets and counts are elements in the original
+// bindings, with the same interpretation as a single indexed packet.
+struct RenderRigidRange
+{
+	unsigned int vertexCount, startVertex, minimumVertexIndex;
+	unsigned int indexCount, startIndex;
+	int baseVertex;
+};
+
+// An optional ordered list of lighting changes for a rigid range draw.
+// Range zero always uses the shared state. Each change applies starting
+// at 'first' and remains active until another change or the end of the draw.
+struct RenderRigidLightRun
+{
+	unsigned int first;
+	RenderFloat4 globalAmbient;
+	LegacyLightState lights[LEGACY_LIGHT_COUNT];
+};
+
+inline bool ValidRigidLightRuns(const RenderRigidLightRun *runs, unsigned int runCount, unsigned int count)
+{
+	if (!runs || !runCount || runCount >= count || count > RENDER_RIGID_INSTANCE_MAX)
+		return false;
+
+	unsigned int previous = 0;
+	for (unsigned int i = 0; i < runCount; ++i)
+	{
+		if (runs[i].first <= previous || runs[i].first >= count)
+			return false;
+		previous = runs[i].first;
+	}
+	return true;
+}
+
+// Ordered XYZ stencil volumes sharing one vertex page and one R16 index
+// page. Starts are absolute element offsets. Indices remain local to a volume.
+enum { RENDER_SHADOW_VOLUME_MAX = 32 };
+struct RenderShadowVolume
+{
+	RenderMatrix4 world;
+	unsigned int vertexStart, vertexCount, indexStart, indexCount;
+};
+
 // Validates the complete neutral texture contract before caller-owned bytes are
 // copied or a backend allocation is attempted.  A zero maximumUploadBytes
 // disables the byte budget; uploadBytes is cleared on every failure.
@@ -582,6 +626,8 @@ enum RenderClearFlags
 	RENDER_CLEAR_STENCIL = 4
 };
 
+struct ImmutableShadowDraw;
+
 class IRenderContext
 {
 public:
@@ -632,6 +678,38 @@ public:
 		(void)worlds; (void)instanceCount;
 		return RENDER_RESULT_UNSUPPORTED;
 	}
+	// The first range and world define the shared draw. A backend must
+	// preserve primitive order, including when vertex ranges overlap.
+	virtual RenderResult drawRigidRanges(const RenderMatrix4 *worlds,
+		const RenderRigidRange *ranges, unsigned int count)
+	{
+		(void)worlds; (void)ranges; (void)count;
+		return RENDER_RESULT_UNSUPPORTED;
+	}
+	// As for drawRigidRanges, keep the ordinary state of the first range.
+	// Only the listed lighting constants may change within the draw.
+	virtual RenderResult drawLitRigidRanges(const RenderMatrix4 *worlds,
+		const RenderRigidRange *ranges, unsigned int count,
+		const RenderRigidLightRun *runs, unsigned int runCount)
+	{
+		(void)worlds; (void)ranges; (void)count; (void)runs; (void)runCount;
+		return RENDER_RESULT_UNSUPPORTED;
+	}
+	// The ordinary bindings and logical state of the final draw are active.
+	// Consume the complete ordered batch synchronously or retain owned copies.
+	virtual RenderResult drawShadowBatch(const RenderShadowVolume *draws, unsigned int count)
+	{
+		(void)draws; (void)count;
+		return RENDER_RESULT_UNSUPPORTED;
+	}
+	// Ordered immutable XYZ/R16 geometry with a per-volume transform. The
+	// caller owns the descriptors through return. A queued consumer copies
+	// the descriptors and retains the geometry. Preserve ordinary IA bindings.
+	virtual RenderResult drawImmutableShadowBatch(const ImmutableShadowDraw *draws, unsigned int count)
+	{
+		(void)draws; (void)count;
+		return RENDER_RESULT_UNSUPPORTED;
+	}
 	virtual RenderResult endFrame() = 0;
 };
 
@@ -644,7 +722,11 @@ public:
 	virtual RenderBackend backend() const = 0;
 	virtual bool isOperational() const = 0;
 	// Cached capability query, no queued commands.
+	virtual bool supportsRigidRanges() const { return false; }
+	virtual bool supportsLitRigidRanges() const { return false; }
 	virtual bool supportsRigidInstancing() const { return false; }
+	virtual bool supportsShadowBatch() const { return false; }
+	virtual bool supportsImmutableShadowBatch() const { return false; }
 	virtual RenderResult initialize(const RenderDeviceParameters &parameters) = 0;
 	virtual void shutdown() = 0;
 	virtual IRenderContext *immediateContext() = 0;

@@ -76,6 +76,11 @@ class LocalFile : public File
 	private:
 
 #if USE_BUFFERED_IO
+#if defined(_WIN64)
+		// Only the native recorder can borrow this stream between header
+		// writes. The File owner still performs all seeks and closes.
+		friend struct NativeReplayRecording;
+#endif
 		// srj sez: this was purely an experiment in optimization.
 		// at the present time, it doesn't appear to be a good one.
 		// TheSuperHackers @info It is a good optimization and will be

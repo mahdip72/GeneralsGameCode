@@ -37,6 +37,9 @@
 #include "GameNetwork/NetworkDefs.h"
 #include "GameLogic/AI.h"
 #include "GameLogic/Module/UpdateModule.h"	// needed for DIRECT_UPDATEMODULE_ACCESS
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+#include "GameLogic/SleepyHeapPriorities.h"
+#endif
 #include "Lib/SimulationPhaseGraphOwnerAdapter.h"
 #if defined(_WIN64)
 #include "Lib/KernelPerformanceDiagnostics.h"
@@ -294,6 +297,10 @@ public:
 
 	// this should be called only by UpdateModule, thanks.
 	void friend_awakenUpdateModule(Object* obj, UpdateModulePtr update, UnsignedInt whenToWakeUp);
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+	const rts::SleepyHeapPriorities &getSleepyPriorities() const { return m_sleepyPriorities; }
+	void friend_invalidateSleepyPriorities() { m_sleepyPriorities.invalidate(); }
+#endif
 
 	Bool isQuitToDesktopRequested() const { return m_quitToDesktopAfterMatch; }
 
@@ -463,6 +470,9 @@ private:
 	// (for an excellent discussion of priority queues, please see:
 	// http://dogma.net/markn/articles/pq_stl/priority.htm)
 	std::vector<UpdateModulePtr> m_sleepyUpdates;
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+	rts::SleepyHeapPriorities m_sleepyPriorities;
+#endif
 
 #ifdef ALLOW_NONSLEEPY_UPDATES
 	// this is a plain old list, not a pq.

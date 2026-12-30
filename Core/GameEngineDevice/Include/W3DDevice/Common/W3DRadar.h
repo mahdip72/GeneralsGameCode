@@ -90,7 +90,11 @@ protected:
 	Bool captureTerrainBatch( TerrainLogic *terrain, RadarTerrainBatch *batch,
 		const RGBColor &waterColor );
 	void drawIcons( Int pixelX, Int pixelY, Int width, Int height );	///< draw all of the radar icons
-	void updateObjectTexture(TextureClass *texture);
+	void updateObjectTexture(TextureClass *texture, Bool duringDraw = FALSE);
+#if defined(_WIN64)
+	Bool prepareObjectOverlay(SurfaceClass *surface, RadarObjectOverlayBatch &batch,
+		const char **rowDispatch);
+#endif
 	static Bool canRenderObject( const RadarObject *rObj, const Player *localPlayer );
 	Bool captureObjectOverlayList( const RadarObject *listHead,
 		const Player *localPlayer, RadarObjectOverlayBatch &batch,

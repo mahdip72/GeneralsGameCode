@@ -1,4 +1,5 @@
 #include "Renderer/NativeW3DResources.h"
+#include "Renderer/DeferredSortedSprites.h"
 #include "Renderer/NativeW3DRenderState.h"
 #include "Lib/FrameTimingDiagnostics.h"
 #include <Utility/interlocked_adapter.h>
@@ -433,7 +434,7 @@ struct NativeW3DResources::Impl
 		bufferCleanupTicketPool(new (std::nothrow)
 			NativeW3DBufferCleanupTicket[capacity]),
 		bufferCleanupTicketCapacity(capacity), cleanupTickets(0),
-		bufferCleanupTickets(0) {}
+		bufferCleanupTickets(0), shuttingDown(false) {}
 	volatile long references;
 	mutable ResourceTableLock cleanupLock;
 	NativeW3DRenderState *state;
@@ -493,6 +494,7 @@ struct NativeW3DResources::Impl
 	NativeW3DOwnerFallbackEntry fallbackCleanup;
 	NativeW3DTextureCleanupTicket *cleanupTickets;
 	NativeW3DBufferCleanupTicket *bufferCleanupTickets;
+	bool shuttingDown; // Owner thread only.
 
 	// A live facade ticket retains this table even after the public registry
 	// disappears. Pin its original state while synchronized with detach. Do
@@ -572,6 +574,96 @@ void NativeW3DTextureRetention::Reset()
 }
 
 bool NativeW3DTextureRetention::IsValid() const { return m_ticket != 0; }
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+bool NativeW3DResources::MatchesStreamedSprite(const NativeW3DRenderer &renderer,
+	const GpuHandle (&textures)[LEGACY_TEXTURE_STAGE_COUNT],
+	const NativeW3DTextureRetention (&pins)[LEGACY_TEXTURE_STAGE_COUNT],
+	const ThreadedRenderOwnerView *continued) const
+{
+#if defined(RTS_RENDERER_HAS_D3D11)
+	// A resource table may be rebound independently. Only a shared live
+	// render state with an exact threaded producer pair proves the backend
+	// probe below cannot pump callbacks or mutate the caller's source bytes.
+	if (!m_impl || m_impl->state != renderer.m_state) return false;
+	if (continued)
+	{
+		// The pinned owner has already checked both tables in this
+		// callback-free command. Still validate every live ticket and
+		// observe the backend again after the slot walk.
+		return renderer.SharesCommandOwner(continued) && MatchesRetainedSlots(textures, pins) &&
+			m_impl->stateGeneration == m_impl->state->m_generation &&
+			NativeW3DRenderer::OwnerViewOperational(*continued);
+	}
+	return renderer.BorrowMeshOwnerView() && MatchesRetainedTextures(textures, pins);
+#else
+	(void)renderer; (void)textures; (void)pins; (void)continued;
+	return false;
+#endif
+}
+#endif
+
+bool NativeW3DResources::MatchesRetainedSlots(
+	const GpuHandle (&textures)[LEGACY_TEXTURE_STAGE_COUNT],
+	const NativeW3DTextureRetention (&pins)[LEGACY_TEXTURE_STAGE_COUNT]) const
+{
+	for (unsigned int stage = 0; stage < LEGACY_TEXTURE_STAGE_COUNT; ++stage)
+	{
+		const NativeW3DTextureCleanupTicket *ticket = pins[stage].m_ticket;
+		if (ticket == 0)
+		{
+			if (textures[stage].isValid())
+				return false;
+			continue;
+		}
+		// These fields are immutable while a pin exists. Do not read the
+		// shared reference count or change the ticket's retirement policy.
+		if (ticket->m_table != m_impl || ticket->m_handle.resource != textures[stage] ||
+			ticket->m_handle.attachmentGeneration != m_impl->generation ||
+			ticket->m_slotIndex >= m_impl->slots.size())
+			return false;
+		// Destroy and RetireTexture refuse this exact pinned allocation.
+		// Only inspect the owner's slot fields, not the cleanup-lock links.
+		const Slot &slot = m_impl->slots[ticket->m_slotIndex];
+		if (slot.kind != 2 || slot.retired || slot.handle != textures[stage])
+			return false;
+	}
+	return true;
+}
+
+bool NativeW3DResources::MatchesRetainedTextures(
+	const GpuHandle (&textures)[LEGACY_TEXTURE_STAGE_COUNT],
+	const NativeW3DTextureRetention (&pins)[LEGACY_TEXTURE_STAGE_COUNT]) const
+{
+#ifdef _WIN64
+	// One accepting-owner observation proves affinity and both attached
+	// pointers. The slot walk cannot call out, close or change generation.
+	const NativeW3DRenderState *state = m_impl ? m_impl->state : nullptr;
+	if (!state || !state->IsOperational()) return false;
+#else
+	if (!IsOwnerThread())
+		return false;
+#endif
+	if (!MatchesRetainedSlots(textures, pins)) return false;
+	// All stages belong to this same attachment. Check the live backend
+	// after reading the owner-only slots, including on consecutive matches.
+#ifdef _WIN64
+	if (const auto *ready = state->ThreadedOperationalFlag())
+		return m_impl->stateGeneration == state->m_generation &&
+			ready->load(std::memory_order_acquire);
+	// A custom device may detach the table inside the virtual probe.
+	// Recheck the owner epoch without rereading caller-owned pin arrays.
+	const unsigned int attachment = m_impl->generation;
+	return m_impl->stateGeneration == state->m_generation && state->m_device->isOperational() &&
+		m_impl->state == state && m_impl->generation == attachment &&
+		state->IsOperational() && m_impl->stateGeneration == state->m_generation;
+#else
+	const NativeW3DRenderState *state = m_impl->state;
+	IRenderDevice *device = state->Device();
+	return device != 0 && state->IsOperational() &&
+		m_impl->stateGeneration == state->Generation() && device->isOperational();
+#endif
+}
 
 RenderResult NativeW3DResources::RetainTexture(GpuHandle resource,
 	NativeW3DTextureRetention *retention)
@@ -941,6 +1033,15 @@ RenderResult NativeW3DResources::Shutdown()
 	{
 		return RENDER_RESULT_INVALID_ARGUMENT;
 	}
+	// A custom backend can call back into this table from a readiness
+	// probe or from resource destruction. Only the outer call may detach.
+	if (m_impl->shuttingDown) return RENDER_RESULT_INVALID_ARGUMENT;
+	m_impl->shuttingDown = true;
+	struct ShutdownScope
+	{
+		bool &busy;
+		~ShutdownScope() { busy = false; }
+	} scope = { m_impl->shuttingDown };
 	IRenderDevice *device = m_impl->state->Device();
 	const bool canDestroy = m_impl->state->IsOperational() && device != 0 &&
 		device->isOperational() &&
@@ -1535,10 +1636,29 @@ RenderResult NativeW3DResources::UpdateBuffer(GpuHandle handle,
 	const void *bytes, size_t byteCount, size_t destinationOffset,
 	RenderBufferUpdateMode mode)
 {
+	return UpdateBufferInternal(handle, bytes, byteCount, destinationOffset, mode, 0);
+}
+
+bool NativeW3DResources::CanStreamBuffer(size_t capacity, bool *streamPages) const
+{
+#if defined(RTS_RENDERER_HAS_D3D11) && defined(_WIN64)
+	IRenderDevice *device = m_impl && m_impl->state ? m_impl->state->Device() : 0;
+	return CanStartThreadedBufferUpload(device, capacity, streamPages);
+#else
+	(void)capacity;
+	(void)streamPages;
+	return false;
+#endif
+}
+
+RenderResult NativeW3DResources::UpdateBufferInternal(GpuHandle handle,
+	const void *bytes, size_t byteCount, size_t destinationOffset,
+	RenderBufferUpdateMode mode, NativeBufferUpload *upload, ThreadedDeferredSprites *deferred)
+{
 	IRenderDevice *device = m_impl == 0 || m_impl->state == 0 ? 0 :
 		m_impl->state->Device();
 	Slot *slot = Find(handle);
-	if (device == 0 || slot == 0 || slot->kind != 1 || slot->retired || bytes == 0 ||
+	if (device == 0 || slot == 0 || slot->kind != 1 || slot->retired || (!bytes && !deferred) ||
 		byteCount == 0 || destinationOffset > slot->buffer.byteCount ||
 		byteCount > slot->buffer.byteCount - destinationOffset ||
 		m_impl->stateGeneration != m_impl->state->Generation())
@@ -1575,6 +1695,19 @@ RenderResult NativeW3DResources::UpdateBuffer(GpuHandle handle,
 	}
 #endif
 	const bool asynchronousPublication = submissionSequence != 0;
+	// Only a live threaded DISCARD can generate its bytes on the owner.
+	// Never let a deferred source reach CPU recovery or synchronous updates.
+	if (deferred)
+	{
+#if defined(RTS_RENDERER_HAS_D3D11) && defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		if (!asynchronousPublication || upload || bytes || destinationOffset ||
+			mode != RENDER_BUFFER_UPDATE_DISCARD || slot->buffer.usage != RENDER_USAGE_DYNAMIC ||
+			slot->buffer.binding != RENDER_BUFFER_INDEX || slot->buffer.stride != sizeof(unsigned short))
+			return RENDER_RESULT_INVALID_ARGUMENT;
+#else
+		return RENDER_RESULT_UNSUPPORTED;
+#endif
+	}
 	if (!asynchronousPublication && !slot->pendingBufferPublications.empty())
 	{
 		// Terrain lighting can update before the next Begin_Render boundary.
@@ -1618,8 +1751,12 @@ RenderResult NativeW3DResources::UpdateBuffer(GpuHandle handle,
 			const NativeW3DContentAuthority nextAuthority =
 				slot->submissionAuthority == NATIVE_W3D_CONTENT_CPU ?
 				NATIVE_W3D_CONTENT_CPU : NATIVE_W3D_CONTENT_INVALID;
-			const RenderResult accepted = device->updateBufferResource(
-				handle, bytes, byteCount, destinationOffset, mode);
+			const RenderResult accepted =
+#if defined(RTS_RENDERER_HAS_D3D11) && defined(_WIN64)
+				upload ? SubmitThreadedBufferUpload(device, handle, bytes, byteCount,
+					destinationOffset, mode, upload) :
+#endif
+				device->updateBufferResource(handle, bytes, byteCount, destinationOffset, mode);
 			if (accepted != RENDER_RESULT_OK)
 				return accepted;
 			slot->submissionInitializedBytes[0].end = nextEnd;
@@ -1707,8 +1844,15 @@ RenderResult NativeW3DResources::UpdateBuffer(GpuHandle handle,
 		return RENDER_RESULT_OUT_OF_MEMORY;
 	}
 
-	const RenderResult accepted = device->updateBufferResource(handle, bytes,
-		byteCount, destinationOffset, mode);
+	const RenderResult accepted =
+#if defined(RTS_RENDERER_HAS_D3D11) && defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		deferred ? deferred->Submit(device, handle, byteCount) :
+#endif
+#if defined(RTS_RENDERER_HAS_D3D11) && defined(_WIN64)
+		asynchronousPublication && upload ? SubmitThreadedBufferUpload(device, handle,
+			bytes, byteCount, destinationOffset, mode, upload) :
+#endif
+		device->updateBufferResource(handle, bytes, byteCount, destinationOffset, mode);
 	if (accepted != RENDER_RESULT_OK)
 	{
 		if (!asynchronousPublication)
@@ -2062,6 +2206,75 @@ RenderResult NativeW3DResources::DescribeTexture(GpuHandle handle,
 	description->authorityEpoch = slot->authorityEpoch;
 	return RENDER_RESULT_OK;
 }
+
+RenderResult NativeW3DResources::QuerySamplingAuthority(NativeW3DTextureHandle handle,
+	const TextureDescriptor &expected, NativeW3DContentAuthority &authority) const
+{
+	authority = NATIVE_W3D_CONTENT_INVALID;
+	// DescribeTexture followed by typed IsValid used to look up this same
+	// allocation three times. The pinned owner serializes all slot changes.
+	// Preserve both backend probes and their distinct failure results.
+	const NativeW3DRenderState *state = m_impl ? m_impl->state : 0;
+#ifdef _WIN64
+	// The final threaded device checks a single live atomic. No code in
+	// this branch can replace slots, close admission or advance generation.
+	// A closed owner still runs the ordinary two-stage error classification.
+	if (const auto *ready = state && state->IsOperational() ? state->ThreadedOperationalFlag() : nullptr)
+	{
+		if (!handle.isValid()) return RENDER_RESULT_INVALID_ARGUMENT;
+		const Slot *slot = Find(handle.resource);
+		if (!slot || slot->kind != 2 || slot->retired || !ready->load(std::memory_order_acquire) ||
+			m_impl->stateGeneration != state->m_generation)
+			return RENDER_RESULT_INVALID_ARGUMENT;
+		const NativeW3DContentAuthority current = EffectiveAuthority(*slot);
+		if (handle.attachmentGeneration != m_impl->generation || !ready->load(std::memory_order_acquire) ||
+			!EqualTextureDescriptors(slot->texture, expected) || !slot->authorityEpoch)
+			return RENDER_RESULT_FAILED;
+		authority = current;
+		return RENDER_RESULT_OK;
+	}
+#endif
+	IRenderDevice *device = state ? state->Device() : 0;
+	if (!device || !handle.isValid())
+		return RENDER_RESULT_INVALID_ARGUMENT;
+	const Slot *slot = Find(handle.resource);
+	const Impl *table = m_impl;
+	const unsigned int attachment = table->generation;
+	const unsigned int backend = state->BackendEpoch();
+	if (!slot || slot->kind != 2 || slot->retired || !device->isOperational() ||
+		m_impl != table || table->state != state || table->stateGeneration != state->Generation() ||
+		state->BackendEpoch() != backend)
+		return RENDER_RESULT_INVALID_ARGUMENT;
+	// Either virtual probe can reenter the table. A failed nested destroy
+	// even leaves a live handle with revoked CPU content. Read authority
+	// only after the last callback and validate its attachment again.
+	if (handle.attachmentGeneration != attachment || m_impl->generation != attachment ||
+		!state->IsOperational() || state->Device() != device)
+		return RENDER_RESULT_FAILED;
+	if (!device->isOperational() || m_impl != table || table->state != state ||
+		table->generation != attachment || !state->IsOperational() ||
+		state->Device() != device || state->BackendEpoch() != backend ||
+		m_impl->stateGeneration != state->Generation() ||
+		slot->handle != handle.resource || slot->kind != 2 || slot->retired ||
+		!EqualTextureDescriptors(slot->texture, expected) || !slot->authorityEpoch)
+		return RENDER_RESULT_FAILED;
+	authority = EffectiveAuthority(*slot);
+	return RENDER_RESULT_OK;
+}
+
+#if defined(_WIN64)
+bool NativeW3DResources::HasStableCpuTexture(NativeW3DTextureHandle handle,
+	const TextureDescriptor &expected) const
+{
+	NativeW3DContentAuthority authority;
+	if (!IsOwnerThread() ||
+		QuerySamplingAuthority(handle, expected, authority) != RENDER_RESULT_OK ||
+		authority != NATIVE_W3D_CONTENT_CPU)
+		return false;
+	const Slot *slot = Find(handle.resource);
+	return slot && slot->pendingTexturePublications.empty();
+}
+#endif
 
 RenderResult NativeW3DResources::ValidateTextureCopy(GpuHandle handle) const
 {
@@ -2894,8 +3107,54 @@ bool NativeW3DResources::IsOwnerThread() const
 		m_impl->state->IsOwnerThread();
 }
 
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11)
+bool NativeW3DRenderer::CheckCommandOwner(const NativeW3DResources &resources,
+	const ThreadedRenderOwnerView *&view)
+{
+	view = nullptr;
+	const auto *state = resources.m_impl ? resources.m_impl->state : nullptr;
+	if (!state) return false;
+	// IsOperational first acquires the cleanup queue's owner/admission
+	// word, then tests device and context. A closed queue may still belong
+	// to this thread, so never convert a readiness miss to an affinity miss.
+	if (!state->IsOperational()) return state->IsOwnerThread();
+	if (state->m_ownerView.operational) view = &state->m_ownerView;
+	return true;
+}
+#endif
+
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+// DispatchPinned verified this table's admitting owner after Apply and handle
+// resolution. Only the clean poll may lend that proof to the same bind.
+bool NativeW3DResources::IsValidOnView(GpuHandle handle, const ThreadedRenderOwnerView &view) const
+{
+	const auto *state = m_impl ? m_impl->state : nullptr;
+	if (!state || &state->m_ownerView != &view) return IsValid(handle);
+	const Slot *slot = Find(handle);
+	return NativeW3DRenderer::OwnerViewOperational(view) && m_impl->stateGeneration == state->m_generation &&
+		slot && !slot->retired;
+}
+#endif
+
 bool NativeW3DResources::IsValid(GpuHandle handle) const
 {
+#ifdef _WIN64
+	// Find is a local table read. Check owner and admission together
+	// before touching it, but never carry an affinity proof through the
+	// virtual backend probe. Even a missing slot still pays that probe.
+	const NativeW3DRenderState *state = m_impl ? m_impl->state : nullptr;
+	if (!state || !state->IsOperational()) return false;
+	const Slot *slot = Find(handle);
+	if (const auto *ready = state->ThreadedOperationalFlag())
+		return ready->load(std::memory_order_acquire) && m_impl->stateGeneration == state->m_generation &&
+			slot && !slot->retired;
+	const unsigned int attachment = m_impl->generation;
+	// Slot storage is fixed, but a callback can clear or replace its contents.
+	return state->m_device->isOperational() && m_impl->state == state &&
+		m_impl->generation == attachment && state->IsOperational() &&
+		m_impl->stateGeneration == state->m_generation &&
+		slot && slot->handle == handle && !slot->retired;
+#else
 	IRenderDevice *device = m_impl == 0 || m_impl->state == 0 ? 0 :
 		m_impl->state->Device();
 	const Slot *slot = Find(handle);
@@ -2904,42 +3163,66 @@ bool NativeW3DResources::IsValid(GpuHandle handle) const
 		device->isOperational() &&
 		m_impl->stateGeneration == m_impl->state->Generation() &&
 		slot != 0 && !slot->retired;
+#endif
 }
 
 bool NativeW3DResources::QueryBufferBinding(GpuHandle handle,
 	NativeW3DBufferBinding &binding) const
 {
+	return QueryBufferBindingImpl(handle, false, binding) != BindingRejected;
+}
+
+NativeW3DResources::BindingProbe NativeW3DResources::QueryBufferBindingImpl(const GpuHandle &handle,
+	const bool &failed, NativeW3DBufferBinding &binding) const
+{
 	binding = NativeW3DBufferBinding();
-#if defined(_WIN64)
-	// IsOperational checks the accepting owner and both attached pointers.
-	// Find only reads the local table. No wait or callback precedes the
-	// generation check, and the live backend probe still runs last.
-	const NativeW3DRenderState *state = m_impl == 0 ? 0 : m_impl->state;
-	if (state == 0 || !state->IsOperational())
-		return false;
+	// Accepting ownership proves affinity before reading the buffer owner's
+	// failure latch or handle. Find copies the handle before any callback.
+	const Impl *table = m_impl;
+	const NativeW3DRenderState *state = table == 0 ? 0 : table->state;
+	if (state == 0 || !state->IsOperational() || failed)
+		return BindingRejected;
 	const Slot *slot = Find(handle);
 	if (slot == 0 || slot->kind != 1 || slot->retired ||
-		m_impl->stateGeneration != state->m_generation ||
-		!state->m_device->isOperational())
-		return false;
-#else
-	IRenderDevice *device = m_impl == 0 || m_impl->state == 0 ? 0 :
-		m_impl->state->Device();
-	if (device == 0 || !m_impl->state->IsOperational())
-		return false;
-	const Slot *slot = Find(handle);
-	if (slot == 0 || slot->kind != 1 || slot->retired ||
-		m_impl->stateGeneration != m_impl->state->Generation() ||
-		!device->isOperational())
-		return false;
+		table->stateGeneration != state->m_generation)
+		return BindingRejected;
+	BindingProbe result = BindingVirtual;
+#ifdef _WIN64
+	if (const auto *ready = state->ThreadedOperationalFlag())
+	{
+		if (!ready->load(std::memory_order_acquire)) return BindingRejected;
+		result = BindingDirect;
+	}
+	else
 #endif
+	{
+		// The device can retire the slot, reset its owner or detach this
+		// table during the probe. Validate the attachment before touching
+		// the old state again. A bound handle can itself be a live member.
+		const GpuHandle requested = handle;
+		const unsigned int attachment = table->generation;
+		const unsigned int generation = table->stateGeneration;
+		const unsigned int backend = state->m_backendEpoch;
+		const unsigned int buffers = state->m_bufferEpoch;
+		if (!state->m_device->isOperational() || m_impl != table ||
+			table->generation != attachment || table->state != state ||
+			!state->IsOperational() || table->stateGeneration != generation ||
+			state->m_generation != generation || state->m_backendEpoch != backend ||
+			state->m_bufferEpoch != buffers || handle != requested || failed ||
+			slot->handle != requested || slot->kind != 1 || slot->retired || Find(requested) != slot)
+		{
+			// A nested query could also have written the caller's output.
+			binding = NativeW3DBufferBinding();
+			return BindingRejected;
+		}
+	}
 
 	// Owner acquisition and command execution can straddle completion
 	// publication or recovery. Each boundary performs its own live lookup.
 	binding.binding = slot->buffer.binding;
 	binding.stride = slot->buffer.stride;
 	binding.authorityFailure = slot->authorityFailure;
-	return true;
+	return result;
 }
 
 bool NativeW3DResources::HasBufferAuthorityFailure(GpuHandle handle) const
@@ -3130,6 +3413,24 @@ void NativeW3DResources::InvalidateAllAuthorities()
 	}
 }
 
+bool NativeW3DResources::HasStableVertexImage(GpuHandle handle, RenderUsage usage) const
+{
+	// A submitted range may depend on an older packet that can still fail.
+	// Only a complete publication can restore authority after that failure.
+	// Decline the optimization without waiting or publishing completions.
+	const Slot *slot = Find(handle);
+	return slot && slot->kind == 1 && slot->buffer.binding == RENDER_BUFFER_VERTEX &&
+		slot->buffer.usage == usage && !slot->authorityFailure &&
+		slot->pendingBufferPublications.empty() && IsValid(handle) &&
+		EffectiveAuthority(*slot) == NATIVE_W3D_CONTENT_CPU &&
+		slot->submissionAuthority == NATIVE_W3D_CONTENT_CPU &&
+		IsBufferRangeInitialized(*slot, 0, slot->buffer.byteCount) &&
+		IsBufferRangeInitializedForSubmission(*slot, 0, slot->buffer.byteCount) &&
+		(usage == RENDER_USAGE_DYNAMIC ||
+		 (usage == RENDER_USAGE_DEFAULT && slot->recoveryBytes.size() == slot->buffer.byteCount &&
+		  ContainsInitializedByteRange(slot->recoveryInitializedBytes, 0, slot->buffer.byteCount)));
+}
+
 bool NativeW3DResources::IsBufferRangeInitialized(const Slot &slot,
 	size_t offset, size_t byteCount) const
 {
@@ -3227,6 +3528,62 @@ bool NativeW3DResources::IsIndexRangeValid(GpuHandle handle,
 	return static_cast<size_t>(offset) + entries * indexSize <=
 		slot->buffer.byteCount &&
 		IsBufferRangeInitialized(*slot, rangeBegin, rangeBytes);
+}
+
+bool NativeW3DResources::AreSortedRangesValidForSubmission(
+	const NativeW3DSortedUpload &upload, const NativeDrawPacket &packet) const
+{
+	// Sorted packets have a zero effective vertex start and zero index byte
+	// offset. Both proofs are made after IsBoundTo's live device probe. No
+	// callback, queue reservation or wait can intervene between these checks.
+	const Slot *vertex = Find(upload.vertex);
+	if (!vertex || vertex->retired || vertex->kind != 1 ||
+		!(vertex->buffer.binding & RENDER_BUFFER_VERTEX) ||
+		!packet.vertexStride || vertex->buffer.stride != packet.vertexStride ||
+		!packet.vertexCount || !m_impl->state)
+		return false;
+	const unsigned int epoch = m_impl->state->BufferEpoch();
+	// All operands are unsigned 32-bit. Widen before multiplying so the
+	// complete byte range can be checked before narrowing to size_t.
+	const uint64_t vertexBytes = static_cast<uint64_t>(packet.vertexCount) * packet.vertexStride;
+	if (vertex->submissionBackendEpoch != epoch ||
+		vertexBytes + packet.vertexOffset > vertex->buffer.byteCount ||
+		!ContainsInitializedByteRange(vertex->submissionInitializedBytes,
+			packet.vertexOffset, static_cast<size_t>(vertexBytes)))
+		return false;
+
+	const Slot *index = Find(upload.index);
+	const unsigned int indexSize = packet.indexFormat == RENDER_FORMAT_R16_UINT ? 2U :
+		(packet.indexFormat == RENDER_FORMAT_R32_UINT ? 4U : 0U);
+	if (!index || index->retired || index->kind != 1 ||
+		!(index->buffer.binding & RENDER_BUFFER_INDEX) ||
+		index->submissionBackendEpoch != epoch || !indexSize || !packet.indexCount)
+		return false;
+	const uint64_t indexBegin = static_cast<uint64_t>(packet.startIndex) * indexSize;
+	const uint64_t indexBytes = static_cast<uint64_t>(packet.indexCount) * indexSize;
+	return indexBegin + indexBytes <= index->buffer.byteCount &&
+		ContainsInitializedByteRange(index->submissionInitializedBytes,
+			static_cast<size_t>(indexBegin), static_cast<size_t>(indexBytes));
+}
+
+// A single synchronous range loop can reuse full coverage. Never expose a
+// slot or cache an epoch beyond that loop. Sparse images use individual checks.
+bool NativeW3DResources::TryRigidRangeLimits(const NativeDrawPacket &packet,
+	size_t &vertices, size_t &indices) const
+{
+	const Slot *vb = Find(packet.vertexBuffer);
+	const Slot *ib = Find(packet.indexBuffer);
+	if (!vb || !ib || vb->kind != 1 || ib->kind != 1 ||
+		!(vb->buffer.binding & RENDER_BUFFER_VERTEX) || !(ib->buffer.binding & RENDER_BUFFER_INDEX) ||
+		!packet.vertexStride || packet.vertexStride != vb->buffer.stride ||
+		packet.indexFormat != RENDER_FORMAT_R16_UINT ||
+		packet.vertexOffset > vb->buffer.byteCount || packet.indexOffset > ib->buffer.byteCount ||
+		!IsBufferRangeInitializedForSubmission(*vb, 0, vb->buffer.byteCount) ||
+		!IsBufferRangeInitializedForSubmission(*ib, 0, ib->buffer.byteCount))
+		return false;
+	vertices = (vb->buffer.byteCount - packet.vertexOffset) / packet.vertexStride;
+	indices = (ib->buffer.byteCount - packet.indexOffset) / 2;
+	return true;
 }
 
 bool NativeW3DResources::IsVertexRangeValidForSubmission(GpuHandle handle,
@@ -3353,20 +3710,21 @@ void NativeW3DResources::ReleaseDeferredResourceTable(void *context)
 
 bool NativeW3DResources::IsBoundTo(const NativeW3DRenderer *renderer) const
 {
-#if defined(_WIN64)
 	const NativeW3DRenderState *state = m_impl == 0 ? 0 : m_impl->state;
-	// Recheck the current table generation after the virtual device probe.
-	return state != 0 && renderer != 0 && state == renderer->m_state &&
-		state->IsOperational() && state->m_device->isOperational() &&
-		m_impl->stateGeneration == m_impl->state->Generation();
-#else
-	IRenderDevice *device = m_impl == 0 || m_impl->state == 0 ? 0 :
-		m_impl->state->Device();
-	return m_impl != 0 && m_impl->state != 0 && renderer != 0 &&
-		m_impl->state == renderer->m_state && m_impl->state->IsOperational() &&
-		device != 0 && device->isOperational() &&
-		m_impl->stateGeneration == m_impl->state->Generation();
+	if (state == 0 || renderer == 0 || state != renderer->m_state || !state->IsOperational())
+		return false;
+#ifdef _WIN64
+	if (const auto *ready = state->ThreadedOperationalFlag())
+		return ready->load(std::memory_order_acquire) && m_impl->stateGeneration == state->m_generation;
 #endif
+	// A custom backend can detach or rebind the table during its virtual
+	// probe. The caller also holds the context from before this call.
+	const unsigned int attachment = m_impl->generation;
+	const unsigned int backend = state->m_backendEpoch;
+	return state->m_device->isOperational() && m_impl->state == state &&
+		m_impl->generation == attachment && renderer->m_state == state &&
+		state->IsOperational() && state->m_backendEpoch == backend &&
+		m_impl->stateGeneration == state->m_generation;
 }
 }
 }

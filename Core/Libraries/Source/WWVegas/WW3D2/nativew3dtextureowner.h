@@ -8,6 +8,8 @@
 
 #include "Renderer/NativeW3DResources.h"
 
+class TextureBaseClass;
+
 namespace rts
 {
 namespace render
@@ -112,11 +114,18 @@ public:
 	// authority while that exact texture remains registered.
 	RenderResult DescribeContentStamp(
 		NativeW3DTextureContentStamp *stamp) const;
+#if defined(_WIN64)
+	bool HasStableCpuContent() const;
+#endif
 	RenderResult Reset();
 
 	unsigned int PublicationGeneration() const;
 
 private:
+	// TextureBaseClass also holds the gate across refresh and retry.
+	friend class ::TextureBaseClass;
+	RenderResult AcquireForSamplingUnderPin(NativeW3DTextureHandle *handle,
+		NativeW3DGpuContentLease *gpuLease) const;
 	NativeW3DTextureOwner(const NativeW3DTextureOwner &);
 	NativeW3DTextureOwner &operator=(const NativeW3DTextureOwner &);
 

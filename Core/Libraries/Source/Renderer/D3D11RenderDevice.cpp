@@ -3,9 +3,13 @@
 #include "Renderer/OffscreenBenchmark.h"
 #include "Renderer/BenchmarkFrameIntegrity.h"
 #include "Renderer/RigidInstancingPolicy.h"
+#include "Renderer/ShadowBatchPolicy.h"
+#include "Renderer/ImmutableShadowBatch.h"
+#include "ImmutableShadowPlan.h"
 #include "Lib/FrameTimingDiagnostics.h"
 
 #include <windows.h>
+#include "Lib/NativePerformanceWin.h"
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <d3d11sdklayers.h>
@@ -16,6 +20,12 @@
 #include "PresentFrameTiming.h"
 #include "OffscreenBenchmarkCapture.h"
 #include "IndexedDrawValidationCache.h"
+#include "D3D11PackedIndices.h"
+#include "D3D11RigidRangeProof.h"
+#include "D3D11BatchTransforms.h"
+#include "DeferredSpritePack.h"
+#include "RigidRangePacking.h"
+#include "MultiplyMatrices.h"
 #include "TransformConstantArenaPolicy.h"
 #include "LegacyFixedFunctionPS.h"
 #include "LegacyFixedFunctionVS.h"
@@ -32,11 +42,16 @@
 #include "LegacyFlatTerrainNoisePS.h"
 #include "LegacyFlatTerrainNoise2PS.h"
 #include "LegacyTexturedFixed1PS.h"
+#include "LegacyModulatePS.h"
+#include "D3D11Modulation.h"
 #include "LegacyTexturedFixed2PS.h"
 #include "LegacyTexturedPS.h"
 #include "LegacyTexturedVS.h"
 #include "LegacyTexturedUnweightedVS.h"
 #include "LegacyRigidInstancedVS.h"
+#include "LegacyRigidPalettedVS.h"
+#include "LegacyRigidLitPalettedVS.h"
+#include "ShadowVolumeVS.h"
 #include "PresentationColorTransformPS.h"
 #include "PresentationColorTransformVS.h"
 
@@ -48,7 +63,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <type_traits>
+#include <typeinfo>
 #include <vector>
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+#include <emmintrin.h>
+#endif
 
 namespace rts
 {
@@ -97,6 +116,8 @@ struct BufferByteRange
 bool IsBufferRangeInitialized(const std::vector<BufferByteRange> &ranges,
 	size_t begin, size_t end)
 {
+	if (ranges.size() == 1)
+		return ranges.front().begin <= begin && ranges.front().end >= end;
 	// ApplyBufferRangeUpdate keeps sorted, disjoint intervals and merges
 	// touching writes. Find the last interval whose beginning is <= begin.
 	size_t first = 0;
@@ -545,6 +566,8 @@ struct ResourceSlot
 	// Buffer descriptors survive recovery, but their bytes do not. Consumers
 	// must republish before a recovered buffer can be rebound.
 	bool bufferContentValid;
+	// Stop retaining packed copies for this slot once its 32-bit key wraps.
+	bool bufferVersionWrapped = false;
 	unsigned int bufferContentVersion;
 	BufferDescriptor bufferDescriptor;
 	TextureDescriptor textureDescriptor;
@@ -554,6 +577,9 @@ struct ResourceSlot
 	// Mutable image supports safe dynamic PRESERVE uploads and exact draw-range
 	// validation. It is discarded on recovery and is not a recovery source.
 	std::vector<unsigned char> bufferImage;
+	// Bytes at and above this offset are already zero in the CPU mirror.
+	// This is independent of GPU validity, which can be revoked by a null Map.
+	size_t bufferImageZeroFrom = size_t(-1);
 	std::vector<BufferByteRange> initializedBufferRanges;
 	std::vector<unsigned char> shadow;
 	std::vector<size_t> subresourceOffsets;
@@ -581,14 +607,17 @@ struct LegacyTransformConstants
 	float materialSpecular[4];
 	float materialEmissive[4];
 	float materialSpecularPower[4];
-	float globalAmbient[4];
-	float lightDiffuse[LEGACY_LIGHT_COUNT][4];
-	float lightAmbient[LEGACY_LIGHT_COUNT][4];
-	float lightSpecular[LEGACY_LIGHT_COUNT][4];
-	float lightPositionAndType[LEGACY_LIGHT_COUNT][4];
-	float lightDirectionAndEnabled[LEGACY_LIGHT_COUNT][4];
-	float lightAttenuation[LEGACY_LIGHT_COUNT][4];
-	float lightSpotParameters[LEGACY_LIGHT_COUNT][4];
+	struct Lighting
+	{
+		float globalAmbient[4];
+		float lightDiffuse[LEGACY_LIGHT_COUNT][4];
+		float lightAmbient[LEGACY_LIGHT_COUNT][4];
+		float lightSpecular[LEGACY_LIGHT_COUNT][4];
+		float lightPositionAndType[LEGACY_LIGHT_COUNT][4];
+		float lightDirectionAndEnabled[LEGACY_LIGHT_COUNT][4];
+		float lightAttenuation[LEGACY_LIGHT_COUNT][4];
+		float lightSpotParameters[LEGACY_LIGHT_COUNT][4];
+	} lighting;
 	unsigned int lightingParameters[4];
 	unsigned int vertexLayoutParameters[4];
 	float viewportParameters[4];
@@ -604,6 +633,54 @@ struct LegacyTransformConstants
 	unsigned int clipPlaneParameters[4];
 	unsigned int fogStateParameters[4];
 };
+
+// b0 holds one such record. The lit rigid shader indexes an array of them at b2.
+static_assert(LEGACY_LIGHT_COUNT == 4 && sizeof(LegacyTransformConstants::Lighting) == 29 * 16 &&
+	offsetof(LegacyTransformConstants, lighting) == 1488, "Legacy lighting shader layout");
+
+inline void PackLegacyLighting(LegacyTransformConstants::Lighting &shaderConstants,
+	const RenderFloat4 &ambient, const LegacyLightState *lights)
+{
+	shaderConstants.globalAmbient[0] = ambient.x;
+	shaderConstants.globalAmbient[1] = ambient.y;
+	shaderConstants.globalAmbient[2] = ambient.z;
+	shaderConstants.globalAmbient[3] = ambient.w;
+	for (unsigned int lightIndex = 0; lightIndex < LEGACY_LIGHT_COUNT;
+		++lightIndex)
+	{
+		const LegacyLightState &light = lights[lightIndex];
+		shaderConstants.lightDiffuse[lightIndex][0] = light.diffuse.x;
+		shaderConstants.lightDiffuse[lightIndex][1] = light.diffuse.y;
+		shaderConstants.lightDiffuse[lightIndex][2] = light.diffuse.z;
+		shaderConstants.lightDiffuse[lightIndex][3] = light.diffuse.w;
+		shaderConstants.lightAmbient[lightIndex][0] = light.ambient.x;
+		shaderConstants.lightAmbient[lightIndex][1] = light.ambient.y;
+		shaderConstants.lightAmbient[lightIndex][2] = light.ambient.z;
+		shaderConstants.lightAmbient[lightIndex][3] = light.ambient.w;
+		shaderConstants.lightSpecular[lightIndex][0] = light.specular.x;
+		shaderConstants.lightSpecular[lightIndex][1] = light.specular.y;
+		shaderConstants.lightSpecular[lightIndex][2] = light.specular.z;
+		shaderConstants.lightSpecular[lightIndex][3] = light.specular.w;
+		shaderConstants.lightPositionAndType[lightIndex][0] = light.position.x;
+		shaderConstants.lightPositionAndType[lightIndex][1] = light.position.y;
+		shaderConstants.lightPositionAndType[lightIndex][2] = light.position.z;
+		shaderConstants.lightPositionAndType[lightIndex][3] =
+			static_cast<float>(light.type);
+		shaderConstants.lightDirectionAndEnabled[lightIndex][0] = light.direction.x;
+		shaderConstants.lightDirectionAndEnabled[lightIndex][1] = light.direction.y;
+		shaderConstants.lightDirectionAndEnabled[lightIndex][2] = light.direction.z;
+		shaderConstants.lightDirectionAndEnabled[lightIndex][3] =
+			light.enabled ? 1.0f : 0.0f;
+		shaderConstants.lightAttenuation[lightIndex][0] = light.range;
+		shaderConstants.lightAttenuation[lightIndex][1] = light.attenuation0;
+		shaderConstants.lightAttenuation[lightIndex][2] = light.attenuation1;
+		shaderConstants.lightAttenuation[lightIndex][3] = light.attenuation2;
+		shaderConstants.lightSpotParameters[lightIndex][0] = light.theta;
+		shaderConstants.lightSpotParameters[lightIndex][1] = light.phi;
+		shaderConstants.lightSpotParameters[lightIndex][2] = light.falloff;
+		shaderConstants.lightSpotParameters[lightIndex][3] = 0.0f;
+	}
+}
 
 struct PresentationColorConstants
 {
@@ -625,22 +702,7 @@ typedef char TransformConstantArenaLayoutProof[
 	 offsetof(LegacyTransformConstants, clipPlanes) == 2848 &&
 	 offsetof(LegacyTransformConstants, fogStateParameters) == 2960) ? 1 : -1];
 
-void MultiplyMatrices(const float *left, const float *right, float *product)
-{
-	for (unsigned int row = 0; row < 4; ++row)
-	{
-		for (unsigned int column = 0; column < 4; ++column)
-		{
-			float value = 0.0f;
-			for (unsigned int component = 0; component < 4; ++component)
-			{
-				value += left[row * 4 + component] *
-					right[component * 4 + column];
-			}
-			product[row * 4 + column] = value;
-		}
-	}
-}
+using detail::MultiplyMatrices;
 
 bool IsSeaWaveVertexLayout(const LegacyVertexLayout &layout)
 {
@@ -664,6 +726,27 @@ bool IsSeaWaveVertexLayout(const LegacyVertexLayout &layout)
 		texture.semanticIndex == 0 &&
 		texture.format == RENDER_VERTEX_DATA_FLOAT2 &&
 		texture.byteOffset == 16;
+}
+
+// Called only for the single-stage fixed-function pixel path. Texture type
+// can change after pipeline binding, so PSModulate still uses SampleLegacyTexture.
+bool CanUseModulationShader(const LegacyPipelineState &pipeline, unsigned int textureMask)
+{
+	const LegacyTextureStageState &s = pipeline.textureStages[0];
+	return (textureMask & 1U) != 0 && pipeline.vertexProgram == RENDER_LEGACY_VERTEX_FIXED_FUNCTION &&
+		s.colorOperation == RENDER_TEXTURE_OP_MODULATE && s.alphaOperation == RENDER_TEXTURE_OP_MODULATE &&
+		s.colorArgument1 == RENDER_TEXTURE_ARG_TEXTURE && s.alphaArgument1 == RENDER_TEXTURE_ARG_TEXTURE &&
+		(s.colorArgument2 == RENDER_TEXTURE_ARG_DIFFUSE || s.colorArgument2 == RENDER_TEXTURE_ARG_CURRENT) &&
+		(s.alphaArgument2 == RENDER_TEXTURE_ARG_DIFFUSE || s.alphaArgument2 == RENDER_TEXTURE_ARG_CURRENT) &&
+		s.resultArgument == RENDER_TEXTURE_ARG_CURRENT &&
+		!s.colorArgument0Complement && !s.colorArgument0AlphaReplicate &&
+		!s.colorArgument1Complement && !s.colorArgument1AlphaReplicate &&
+		!s.colorArgument2Complement && !s.colorArgument2AlphaReplicate &&
+		!s.alphaArgument0Complement && !s.alphaArgument0AlphaReplicate &&
+		!s.alphaArgument1Complement && !s.alphaArgument1AlphaReplicate &&
+		!s.alphaArgument2Complement && !s.alphaArgument2AlphaReplicate &&
+		!s.textureCoordinateIndex && !s.cameraSpacePosition && !s.cameraSpaceNormal &&
+		!s.cameraSpaceReflectionVector && !s.textureTransformEnable && !s.projectedCoordinates;
 }
 
 unsigned int CountActiveFixedFunctionStages(
@@ -743,7 +826,9 @@ public:
 		m_vertexShader(0), m_pixelShader(0), m_positionColorLayout(0),
 		m_texturedVertexShader(0), m_texturedPixelShader(0),
 		m_texturedUnweightedVertexShader(0), m_instancedVertexShader(0), m_instanceBuffer(0), m_instancedInputLayout(0), m_instancedInputLayout32(0),
-		m_texturedFixed1PixelShader(0), m_texturedFixed2PixelShader(0),
+		m_shadowVertexShader(0), m_shadowLayout(0), m_shadowPalette(0),
+		m_shadowStream(0), m_shadowCursor(0),
+		m_texturedFixed1PixelShader(0), m_texturedFixed2PixelShader(0), m_modulationShader(0),
 		m_waterFlatPixelShader(0), m_waterRiverPixelShader(0),
 		m_seaWaveVertexShader(0), m_seaWavePixelShader(0),
 		m_seaWaveLayout(0), m_presentationVertexShader(0),
@@ -802,6 +887,12 @@ public:
 		shutdown();
 	}
 
+	bool modulationBound() const
+	{
+		return isOwner() && m_frameOpen && m_pipelineBound &&
+			m_modulationShader && m_boundPixelShader == m_modulationShader;
+	}
+
 	bool transformConstantArenaEnabled() const
 	{
 		return isOperational() && m_context1 != 0 && m_transformArena != 0;
@@ -825,6 +916,21 @@ public:
 			return RENDER_RESULT_INVALID_ARGUMENT;
 		}
 
+#if defined(_M_X64) || defined(__x86_64__)
+		m_requestRigidRanges = rts::performance::Enabled("RTS_RIGID_RANGES");
+		m_reuseRigidRanges = m_requestRigidRanges && detail::RigidRangeReuseRequested();
+		m_requestRigidLights = m_requestRigidRanges &&
+			rts::performance::Enabled("RTS_RIGID_LIGHTS");
+		char immutable[2] = {};
+		const DWORD configured = GetEnvironmentVariableA("RTS_SHADOW_IMMUTABLE_RUNS",
+			immutable, sizeof(immutable));
+		m_requestImmutableShadows = configured == 1 ? immutable[0] == '1' :
+			!configured && rts::performance::Enabled("RTS_SHADOW_STREAM");
+		m_requestVolumePlan = rts::performance::Enabled("RTS_VOLUME_PLAN");
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)
+		m_drawColumns = detail::DrawColumnsRequested();
+#endif
+#endif
 		m_offscreenBenchmark = IsOffscreenBenchmarkRequested();
 		m_offscreenCaptureRequested = m_offscreenBenchmark && IsOffscreenBenchmarkCaptureRequested();
 		m_offscreenCaptureWritten = false;
@@ -1032,6 +1138,7 @@ public:
 				return RENDER_RESULT_OUT_OF_MEMORY;
 			}
 		}
+		if (m_rigidRanges) reserveRigidMirror(slot, initialData);
 		*buffer = handle;
 		return RENDER_RESULT_OK;
 	}
@@ -1639,7 +1746,17 @@ public:
 		m_context->Flush();
 		for (unsigned int i = 0; i < m_resources.size(); ++i)
 		{
-			releaseNativeSlot(m_resources[i]);
+			ResourceSlot &slot = m_resources[i];
+			releaseNativeSlot(slot);
+			// Release every mutable image before the new device can reserve
+			// mirrors. Late slots still count against the old memory budget.
+			if (slot.kind == RESOURCE_BUFFER && slot.bufferDescriptor.usage != RENDER_USAGE_IMMUTABLE)
+			{
+				std::vector<unsigned char>().swap(slot.bufferImage);
+				std::vector<BufferByteRange>().swap(slot.initializedBufferRanges);
+				slot.bufferImageZeroFrom = size_t(-1);
+				slot.bufferContentValid = false;
+			}
 		}
 		releasePipelineResources();
 		releaseBackBufferTargets();
@@ -1669,13 +1786,7 @@ public:
 			ResourceSlot &slot = m_resources[i];
 			if (slot.kind == RESOURCE_BUFFER)
 			{
-				if (slot.bufferDescriptor.usage != RENDER_USAGE_IMMUTABLE)
-				{
-					std::vector<unsigned char>().swap(slot.bufferImage);
-					std::vector<BufferByteRange>().swap(
-						slot.initializedBufferRanges);
-					slot.bufferContentValid = false;
-				}
+				if (m_rigidRanges) reserveRigidMirror(slot, nullptr);
 				result = recreateBuffer(slot);
 				if (SUCCEEDED(result))
 				{
@@ -1944,6 +2055,11 @@ public:
 		m_gpuTiming.beforePresent();
 		if (m_offscreenBenchmark)
 			return TranslateResult(submitOffscreenFrame());
+#ifdef RTS_HAS_PRESENT_CADENCE
+		// The optional idle interval is never part of DXGI's Present timing.
+		if (auto *pilot = m_presentTiming.pilot())
+			pilot->ready(static_cast<HWND>(m_parameters.window), m_swapInterval);
+#endif
 		const uint64_t cpuPresentStart = detail::BeginPresentTiming(m_gpuTiming, m_presentTiming);
 		const HRESULT presentResult = m_swapChain->Present(
 			m_swapInterval, 0);
@@ -1957,6 +2073,10 @@ public:
 		}
 #if defined(_WIN64)
 		if (BenchmarkFrames().active) BenchmarkFrames().completedPresent(presentResult, finalResult);
+#endif
+#ifdef RTS_HAS_PRESENT_CADENCE
+		if (auto *pilot = m_presentTiming.pilot())
+			pilot->completed(cpuPresentStart, presentResult, finalResult);
 #endif
 		return TranslateResult(finalResult);
 	}
@@ -2174,6 +2294,8 @@ public:
 		}
 		const bool maintainImage =
 			(slot.binding & RENDER_BUFFER_INDEX) != 0 ||
+			(slot.usage == RENDER_USAGE_DEFAULT && slot.binding == RENDER_BUFFER_VERTEX &&
+			 !slot.bufferImage.empty()) ||
 			(slot.usage == RENDER_USAGE_DYNAMIC &&
 			 (slot.binding & (RENDER_BUFFER_VERTEX | RENDER_BUFFER_INDEX)) != 0);
 		// Invalidate before image allocation or a driver call can change bytes.
@@ -2184,6 +2306,7 @@ public:
 			try
 			{
 				slot.bufferImage.assign(slot.byteCount, 0);
+				slot.bufferImageZeroFrom = 0;
 			}
 			catch (...)
 			{
@@ -2211,25 +2334,31 @@ public:
 				slot.initializedBufferRanges.clear();
 				return RENDER_RESULT_FAILED;
 			}
-			if (mode == RENDER_BUFFER_UPDATE_PRESERVE && !fullWrite)
-			{
-				memcpy(mapped.pData, &slot.bufferImage[0], slot.byteCount);
-				memcpy(static_cast<unsigned char *>(mapped.pData) +
-					destinationOffset, data, byteCount);
-			}
-			else
-			{
-				memcpy(static_cast<unsigned char *>(mapped.pData) +
-					destinationOffset, data, byteCount);
-			}
+			// Stream a partial PRESERVE into the renamed buffer in ascending
+			// order. Never write the old bytes and then revisit them on WC memory.
+			unsigned char *destination = static_cast<unsigned char *>(mapped.pData);
+			const bool preserve = mode == RENDER_BUFFER_UPDATE_PRESERVE && !fullWrite;
+			if (preserve && destinationOffset)
+				memcpy(destination, slot.bufferImage.data(), destinationOffset);
+			memcpy(destination + destinationOffset, data, byteCount);
+			if (preserve && destinationEnd < slot.byteCount)
+				memcpy(destination + destinationEnd, slot.bufferImage.data() + destinationEnd,
+					slot.byteCount - destinationEnd);
 			m_context->Unmap(slot.resource, 0);
 			if (maintainImage)
 			{
 				rts::frame_timing::Scope shadowTiming(rts::frame_timing::RendererBufferShadow);
 				if (mode == RENDER_BUFFER_UPDATE_DISCARD)
 				{
-					std::fill(slot.bufferImage.begin() + byteCount, slot.bufferImage.end(), 0);
+					// Most transient pages receive repeated short prefixes. Only
+					// a shrinking prefix or an intervening append dirtied this tail.
+					const size_t end = (std::min)(slot.bufferImageZeroFrom, slot.byteCount);
+					if (byteCount < end)
+						memset(slot.bufferImage.data() + byteCount, 0, end - byteCount);
+					slot.bufferImageZeroFrom = byteCount;
 				}
+				else if (destinationEnd > slot.bufferImageZeroFrom)
+					slot.bufferImageZeroFrom = destinationEnd;
 				memcpy(&slot.bufferImage[destinationOffset], data, byteCount);
 			}
 			ApplyBufferRangeUpdate(&slot.initializedBufferRanges,
@@ -2658,6 +2787,21 @@ public:
 		return true;
 	}
 
+	void publishLegacyBlend(const LegacyLogicalState &state, ID3D11BlendState *blendState,
+		const D3D11_BLEND_DESC &blendDescriptor)
+	{
+		if (m_boundBlendState != blendState ||
+			memcmp(&m_boundBlendDescriptor, &blendDescriptor, sizeof(blendDescriptor)) != 0)
+		{
+			const float blendFactor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+			m_context->OMSetBlendState(blendState, blendFactor, 0xffffffffU);
+		}
+		m_boundBlendDescriptor = blendDescriptor;
+		m_boundBlendState = blendState;
+		m_cachedLegacyState.pipeline.shaderBits = state.pipeline.shaderBits;
+		memcpy(&m_cachedLegacyState.pipeline.blend, &state.pipeline.blend, sizeof(state.pipeline.blend));
+	}
+
 	struct InstancedWorldAdmission
 	{
 		InstancedWorldAdmission(const RenderMatrix4 &source, unsigned int validatedControls) :
@@ -2741,8 +2885,18 @@ public:
 			{
 				return RENDER_RESULT_OK;
 			}
+			// The complete pipeline and layout already matched. The five
+			// texture-stage arrays use only that pipeline, even when the
+			// material, light or texture matrices have changed. Failed
+			// descriptor lookup or upload leaves the publication dirty.
+			bool sameStages = false;
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)
+			sameStages = m_drawColumns && m_stagesPublished &&
+				m_transformConstantsValid && !m_transformConstantsChanged &&
+				m_transformConstantsForInstancing == instancedConstants && !m_transformConstantsOrdinaryRestorePending;
+#endif
 			const HRESULT transformResult = updateTransformConstants(state,
-				vertexLayoutFlags, texturePresenceMask, m_boundCubeTextureMask, instancedConstants, admission);
+				vertexLayoutFlags, texturePresenceMask, m_boundCubeTextureMask, instancedConstants, admission, sameStages);
 			if (FAILED(transformResult))
 			{
 				return TranslateResult(transformResult);
@@ -2750,6 +2904,9 @@ public:
 			m_transformConstantsChanged = false;
 			// Only the successful publication may advance the logical snapshot.
 			memcpy(cached + first, incoming + first, (sameTail ? tail : sizeof(state)) - first);
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)
+			m_stagesPublished = true;
+#endif
 			return RENDER_RESULT_OK;
 		}
 		if (state.pipeline.ambientMaterialSource >
@@ -2831,16 +2988,7 @@ public:
 		{
 			// The existing resolver protects bound objects and reports allocation
 			// failure before this point. Keep no second, unpinned cache entry.
-			if (m_boundBlendState != blendState ||
-				memcmp(&m_boundBlendDescriptor, &blendDescriptor, sizeof(blendDescriptor)) != 0)
-			{
-				const float blendFactor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
-				m_context->OMSetBlendState(blendState, blendFactor, 0xffffffffU);
-			}
-			m_boundBlendDescriptor = blendDescriptor;
-			m_boundBlendState = blendState;
-			m_cachedLegacyState.pipeline.shaderBits = state.pipeline.shaderBits;
-			memcpy(&m_cachedLegacyState.pipeline.blend, &state.pipeline.blend, sizeof(state.pipeline.blend));
+			publishLegacyBlend(state, blendState, blendDescriptor);
 			return RENDER_RESULT_OK;
 		}
 
@@ -2982,7 +3130,9 @@ public:
 				CountActiveFixedFunctionStages(state.pipeline);
 			if (activeStages <= 1)
 			{
-				pixelShader = m_texturedFixed1PixelShader;
+				pixelShader = activeStages == 1 && m_modulationShader &&
+					CanUseModulationShader(state.pipeline, texturePresenceMask) ?
+					m_modulationShader : m_texturedFixed1PixelShader;
 			}
 			else if (activeStages == 2)
 			{
@@ -3102,6 +3252,79 @@ public:
 			vertexLayoutFlags, inputLayout);
 		return RENDER_RESULT_OK;
 	}
+
+#if defined(RTS_HAS_DEFERRED_SPRITE_PACK)
+	RenderResult publishDeferredSprite(detail::DeferredSpritePack &pack,
+		const ThreadedIndexedDraw &draw, unsigned slot)
+	{
+		using Relations = detail::SpriteStateRelations;
+		const auto &state = draw.state;
+		const unsigned mask = draw.texturePresenceMask;
+		// All runs have the same declaration. Between two state calls the
+		// owner only binds geometry and textures and draws; an SRV type
+		// change can still invalidate the constant publication.
+		if (pack.previous != pack.None && isOwner() && m_frameOpen &&
+			m_pipelineStateValid && m_pipelineBound && m_cachedLegacyStateValid &&
+			m_transformConstantsValid && !m_transformConstantsChanged &&
+			!m_transformConstantsForInstancing && !m_transformConstantsOrdinaryRestorePending &&
+			m_cachedLegacyVertexFormat == RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1 &&
+			m_cachedLegacyTexturePresenceMask == mask &&
+			m_cachedLegacyCubeTextureMask == m_boundCubeTextureMask &&
+			m_cachedLegacySignedTextureMask == m_boundSignedTextureMask &&
+			m_lastInputLayoutIndex < m_inputLayouts.size())
+		{
+			auto &layout = m_inputLayouts[m_lastInputLayoutIndex];
+			const auto change = pack.relations.Lookup(pack.previous, slot, m_cachedLegacyState, state);
+			const unsigned blend = pack.blendSlots[slot];
+			if (layout.layout == m_cachedLegacyInputLayout && layout.layout == m_boundInputLayout &&
+				layout.layoutFlags == m_cachedLegacyVertexLayoutFlags &&
+				(change == Relations::Identical || (change == Relations::Blend &&
+					blend && blend <= m_blendStates.size() && (mask & 1U) &&
+					CountActiveFixedFunctionStages(state.pipeline) == 1 &&
+					pack.MatchControls(m_blendPublicationControls, detail::ReadNormalMatrixCacheControls()))))
+			{
+				// Touch the same two LRU entries in the ordinary lookup order.
+				layout.lastUsedSerial = nextStateUseSerial();
+				m_instancedReuseLayoutValid = false;
+				if (change == Relations::Blend)
+				{
+					auto &entry = m_blendStates[blend - 1];
+					entry.lastUsedSerial = nextStateUseSerial();
+					publishLegacyBlend(state, entry.state, entry.descriptor);
+					if (pack.counters) ++pack.counters->blend;
+				}
+				else if (pack.counters) ++pack.counters->identical;
+				pack.previous = slot;
+				return RENDER_RESULT_OK;
+			}
+		}
+
+		// Only a full state call can insert a blend in this scope. Below
+		// capacity an insertion appends; at capacity eviction can shift
+		// every index. Drop all hints before any such call, even on failure.
+		pack.BeginOrdinary(m_blendStates.size() >= STATE_CACHE_CAPACITY);
+		if (pack.counters) ++pack.counters->ordinary;
+		const RenderResult result = setLegacyStateForLayout(state, draw.layout, mask);
+		if (result != RENDER_RESULT_OK || !m_cachedLegacyStateValid ||
+			state.pipeline.vertexProgram != RENDER_LEGACY_VERTEX_FIXED_FUNCTION ||
+			state.pipeline.pixelProgram != RENDER_LEGACY_PIXEL_FIXED_FUNCTION ||
+			memcmp(&m_cachedLegacyState, &state, sizeof(state)) != 0)
+			return result;
+		pack.previous = slot;
+		if (!pack.blendSlots[slot] && state.pipeline.blend.blendEnable)
+			for (unsigned i = 0; i < m_blendStates.size(); ++i)
+			{
+				const auto &entry = m_blendStates[i];
+				if (entry.state == m_boundBlendState &&
+					!memcmp(&entry.descriptor, &m_boundBlendDescriptor, sizeof(entry.descriptor)))
+				{
+					pack.blendSlots[slot] = i + 1;
+					break;
+				}
+			}
+		return result;
+	}
+#endif
 
 	virtual RenderResult setLegacyStateForLayout(const LegacyLogicalState &state,
 		const LegacyVertexLayout &vertexLayout, unsigned int texturePresenceMask)
@@ -3471,19 +3694,42 @@ public:
 		const unsigned int indexSize = m_boundIndexFormat ==
 			RENDER_FORMAT_R16_UINT ? 2U : (m_boundIndexFormat ==
 			RENDER_FORMAT_R32_UINT ? 4U : 0U);
-		if (!isElementRangeWithinBuffer(indexSlot.byteCount,
-			m_boundIndexOffset, indexSize, startIndex, indexCount))
-		{
+		// UINT offset, start and count with at most four bytes per index.
+		// Check the exclusive end in 64 bits before narrowing either address.
+		const uint64_t firstByte = m_boundIndexOffset + static_cast<uint64_t>(startIndex) * indexSize;
+		const uint64_t endByte = firstByte + static_cast<uint64_t>(indexCount) * indexSize;
+		if (!indexSize || !indexCount || endByte > indexSlot.byteCount)
 			return RENDER_RESULT_INVALID_ARGUMENT;
-		}
-		const size_t firstIndexByte = m_boundIndexOffset +
-			static_cast<size_t>(startIndex) * indexSize;
-		const size_t indexByteEnd = firstIndexByte +
-			static_cast<size_t>(indexCount) * indexSize;
+		const size_t firstIndexByte = static_cast<size_t>(firstByte);
+		const size_t indexByteEnd = static_cast<size_t>(endByte);
 		if (!IsBufferRangeInitialized(indexSlot.initializedBufferRanges,
 			firstIndexByte, indexByteEnd))
 		{
 			return RENDER_RESULT_INVALID_ARGUMENT;
+		}
+		// Sorted sprites walk short, usually unique ranges in a dynamic IB.
+		// With one initialized vertex interval its extrema are an exact proof.
+		// Read the current bytes directly rather than looking up and replacing
+		// two cache entries per sprite. Fragmented ranges retain the hole-aware
+		// validation below. All byte arithmetic here is explicitly 64-bit.
+		if (indexSize == 2 && indexCount <= 24 && indexSlot.usage == RENDER_USAGE_DYNAMIC &&
+			vertexSlot.initializedBufferRanges.size() == 1)
+		{
+			if (indexSlot.bufferImage.size() != indexSlot.byteCount || !m_boundVertexStride)
+				return RENDER_RESULT_INVALID_ARGUMENT;
+			const unsigned char *source = indexSlot.bufferImage.data() + firstIndexByte;
+			unsigned int minimum, maximum;
+			detail::ReadR16Extrema(source, indexCount, minimum, maximum);
+			const long long first = static_cast<long long>(baseVertex) + minimum;
+			if (first < 0) return RENDER_RESULT_INVALID_ARGUMENT;
+			// INT_MAX + UINT16_MAX + 1 fits in 32 unsigned bits. Multiplication
+			// by a UINT stride and addition of a UINT offset cannot wrap uint64_t.
+			const uint64_t last = static_cast<long long>(baseVertex) + maximum + 1;
+			const uint64_t begin = m_boundVertexOffset + static_cast<uint64_t>(first) * m_boundVertexStride;
+			const uint64_t end = m_boundVertexOffset + last * m_boundVertexStride;
+			const BufferByteRange &initialized = vertexSlot.initializedBufferRanges.front();
+			return begin >= initialized.begin && end <= initialized.end && end <= vertexSlot.byteCount ?
+				RENDER_RESULT_OK : RENDER_RESULT_INVALID_ARGUMENT;
 		}
 		detail::IndexedDrawValidationKey validationKey;
 		validationKey.vertexBuffer = m_boundVertexBuffer;
@@ -3522,22 +3768,19 @@ public:
 				summaryKey.indexCount = indexCount;
 				if (!m_indexRangeSummaries.find(summaryKey, &minIndex, &maxIndex))
 				{
-					for (unsigned int index = 0; index < indexCount; ++index)
+					const unsigned char *source = indexBytes->data() + firstIndexByte;
+					if (indexSize == 2)
+						detail::ReadR16Extrema(source, indexCount, minIndex, maxIndex);
+					else
 					{
-						const size_t sourceOffset = firstIndexByte +
-							static_cast<size_t>(index) * indexSize;
-						unsigned int value = 0;
-						if (indexSize == 2)
+						for (unsigned int index = 0; index < indexCount; ++index)
 						{
-							unsigned short shortValue = 0;
-							memcpy(&shortValue, &(*indexBytes)[sourceOffset],
-								sizeof(shortValue));
-							value = shortValue;
+							unsigned int value;
+							memcpy(&value, source, sizeof(value));
+							source += sizeof(value);
+							minIndex = (std::min)(minIndex, value);
+							maxIndex = (std::max)(maxIndex, value);
 						}
-						else
-							memcpy(&value, &(*indexBytes)[sourceOffset], sizeof(value));
-						minIndex = (std::min)(minIndex, value);
-						maxIndex = (std::max)(maxIndex, value);
 					}
 					m_indexRangeSummaries.store(summaryKey, minIndex, maxIndex);
 				}
@@ -3545,22 +3788,18 @@ public:
 					static_cast<long long>(minIndex) + baseVertex;
 				const long long maxVertex =
 					static_cast<long long>(maxIndex) + baseVertex;
-				if (minVertex < 0 || maxVertex > UINT_MAX ||
-					!isElementRangeWithinBuffer(vertexSlot.byteCount,
-						m_boundVertexOffset, m_boundVertexStride,
-						static_cast<unsigned int>(minVertex), 1) ||
-					!isElementRangeWithinBuffer(vertexSlot.byteCount,
-						m_boundVertexOffset, m_boundVertexStride,
-						static_cast<unsigned int>(maxVertex), 1))
+				if (minVertex < 0 || maxVertex > UINT_MAX || !m_boundVertexStride)
 					return RENDER_RESULT_INVALID_ARGUMENT;
+				// The extrema are ordered and the stride is positive. Even
+				// (UINT_MAX + 1) * UINT_MAX + UINT_MAX fits uint64_t.
+				const uint64_t vertexEnd = m_boundVertexOffset +
+					static_cast<uint64_t>(maxVertex + 1) * m_boundVertexStride;
+				if (vertexEnd > vertexSlot.byteCount) return RENDER_RESULT_INVALID_ARGUMENT;
 				const size_t vertexByteBegin = m_boundVertexOffset +
 					static_cast<size_t>(minVertex) * m_boundVertexStride;
-				const size_t vertexByteEnd = m_boundVertexOffset +
-					static_cast<size_t>(maxVertex) * m_boundVertexStride +
-					m_boundVertexStride;
 				intervalValidated = IsBufferRangeInitialized(
 					vertexSlot.initializedBufferRanges,
-					vertexByteBegin, vertexByteEnd);
+					vertexByteBegin, static_cast<size_t>(vertexEnd));
 			}
 			for (unsigned int index = 0;
 				!intervalValidated && index < indexCount; ++index)
@@ -3612,6 +3851,798 @@ public:
 		return RENDER_RESULT_OK;
 	}
 
+	virtual bool supportsShadowBatch() const
+	{
+		return m_initialized && m_shadowVertexShader && m_shadowLayout &&
+			m_shadowPalette && m_shadowStream;
+	}
+
+	virtual bool supportsImmutableShadowBatch() const
+	{
+		return supportsShadowBatch() && m_shadowStreamBytes >= SHADOW_IMMUTABLE_STREAM_BYTES;
+	}
+
+	bool hasShadowPipeline() const
+	{
+		if (!m_pipelineBound || !m_pipelineStateValid || !m_cachedLegacyStateValid ||
+			!ShadowBatchEligible(m_cachedLegacyState) || m_boundPixelShader ||
+			!m_topologyBound || m_boundTopology != RENDER_PRIMITIVE_TRIANGLE_LIST)
+			return false;
+		for (const InputLayoutEntry &entry : m_inputLayouts)
+		{
+			if (entry.layout != m_boundInputLayout) continue;
+			const LegacyVertexLayout &layout = entry.descriptor;
+			const LegacyVertexElement &position = layout.elements[0];
+			if (!layout.preTransformed && layout.stride == 12 && layout.elementCount == 1 &&
+				position.semantic == RENDER_VERTEX_SEMANTIC_POSITION && position.semanticIndex == 0 &&
+				position.format == RENDER_VERTEX_DATA_FLOAT3 && position.byteOffset == 0)
+				return true;
+		}
+		return false;
+	}
+
+	virtual RenderResult drawShadowBatch(const RenderShadowVolume *draws, unsigned int count)
+	{
+		if (!isOwner() || !m_frameOpen || !draws || count < 2 ||
+			count > RENDER_SHADOW_VOLUME_MAX)
+			return RENDER_RESULT_INVALID_ARGUMENT;
+		if (!supportsShadowBatch()) return RENDER_RESULT_UNSUPPORTED;
+		if (!m_vertexBufferBound || !m_indexBufferBound ||
+			m_boundVertexStride != 12 || m_boundVertexOffset || m_boundIndexOffset ||
+			m_boundIndexFormat != RENDER_FORMAT_R16_UINT ||
+			!m_handles->isLive(m_boundVertexBuffer) || !m_handles->isLive(m_boundIndexBuffer) ||
+			!hasShadowPipeline() ||
+			memcmp(draws[count - 1].world.values, m_cachedLegacyState.constants.world.values,
+				sizeof(draws[0].world.values)) != 0)
+			return RENDER_RESULT_INVALID_ARGUMENT;
+
+		const ResourceSlot &vertices = m_resources[m_boundVertexBuffer.index()];
+		const ResourceSlot &indices = m_resources[m_boundIndexBuffer.index()];
+		const std::vector<unsigned char> &source = indices.usage == RENDER_USAGE_IMMUTABLE ?
+			indices.immutableBufferRecoverySource : indices.bufferImage;
+		if (!vertices.bufferContentValid || !indices.bufferContentValid ||
+			source.size() != indices.byteCount)
+			return RENDER_RESULT_INVALID_ARGUMENT;
+		unsigned int indexCount = 0, vertexEnd = 0;
+		float transforms[RENDER_SHADOW_VOLUME_MAX][16];
+		{
+			rts::frame_timing::Scope validationTiming(rts::frame_timing::RendererDrawValidation);
+			for (unsigned int i = 0; i < count; ++i)
+			{
+				const RenderShadowVolume &v = draws[i];
+				if (!v.vertexCount || v.vertexStart >= SHADOW_VERTEX_LIMIT ||
+					v.vertexCount > SHADOW_VERTEX_LIMIT - v.vertexStart ||
+					!v.indexCount || v.indexCount % 3 || v.indexStart >= SHADOW_INDEX_LIMIT ||
+					v.indexCount > SHADOW_INDEX_LIMIT - v.indexStart ||
+					v.indexCount > SHADOW_INDEX_LIMIT - indexCount)
+					return RENDER_RESULT_INVALID_ARGUMENT;
+				const unsigned int end = v.vertexStart + v.vertexCount;
+				const unsigned int indexEnd = v.indexStart + v.indexCount;
+				if (end * 12 > vertices.byteCount || indexEnd * 2 > indices.byteCount ||
+					!IsBufferRangeInitialized(vertices.initializedBufferRanges,
+						v.vertexStart * 12, end * 12) ||
+					!IsBufferRangeInitialized(indices.initializedBufferRanges,
+						v.indexStart * 2, indexEnd * 2))
+					return RENDER_RESULT_INVALID_ARGUMENT;
+				// The second pass walks caster groups in a different order. Each
+				// vertex still needs exactly one palette index, even across gaps.
+				for (unsigned int j = 0; j < i; ++j)
+					if (draws[j].vertexStart < end &&
+						v.vertexStart < draws[j].vertexStart + draws[j].vertexCount)
+						return RENDER_RESULT_INVALID_ARGUMENT;
+				for (float value : v.world.values)
+					if (!_finite(value)) return RENDER_RESULT_INVALID_ARGUMENT;
+				float worldView[16];
+				MultiplyMatrices(v.world.values, m_cachedLegacyState.constants.view.values, worldView);
+				MultiplyMatrices(worldView, m_cachedLegacyState.constants.projection.values, transforms[i]);
+				indexCount += v.indexCount;
+				vertexEnd = (std::max)(vertexEnd, end);
+			}
+		}
+		RenderResult result = refreshTransformConstantsForDraw();
+		if (result != RENDER_RESULT_OK) return result;
+
+		// Each append holds a compact R16 index list followed by absolute vertex
+		// IDs. The original XYZ page and its local-index page never change.
+		const unsigned int bytes = (indexCount * 2 + vertexEnd + 3U) & ~3U;
+		UINT start, idOffset;
+		{
+			rts::frame_timing::Scope uploadTiming(rts::frame_timing::RendererBufferUpload);
+			unsigned char *base;
+			result = mapShadowStream(bytes, start, base);
+			if (result != RENDER_RESULT_OK) return result;
+			idOffset = start + indexCount * 2;
+			unsigned short *output = reinterpret_cast<unsigned short *>(base + start);
+			for (unsigned int i = 0; i < count; ++i)
+			{
+				const RenderShadowVolume &v = draws[i];
+				memset(base + idOffset + v.vertexStart, i, v.vertexCount);
+				const unsigned char *local = source.data() + v.indexStart * 2;
+				for (unsigned int n = 0; n < v.indexCount; ++n)
+				{
+					unsigned short index;
+					memcpy(&index, local + n * 2, sizeof(index));
+					if (index >= v.vertexCount)
+					{
+						m_context->Unmap(m_shadowStream, 0);
+						return RENDER_RESULT_INVALID_ARGUMENT;
+					}
+					*output++ = static_cast<unsigned short>(index + v.vertexStart);
+				}
+			}
+			result = finishShadowUpload(start + bytes, transforms, count);
+			if (result != RENDER_RESULT_OK) return result;
+		}
+		return submitShadowBatch(indexCount, start, idOffset, nullptr);
+	}
+
+	virtual RenderResult drawImmutableShadowBatch(const ImmutableShadowDraw *draws, unsigned int count)
+	{
+		static_assert(static_cast<UINT>(ImmutableShadowGeometry::MaxDraws) == RENDER_SHADOW_VOLUME_MAX &&
+			static_cast<UINT>(ImmutableShadowGeometry::MaxVertices) == SHADOW_VERTEX_LIMIT &&
+			static_cast<UINT>(ImmutableShadowGeometry::MaxIndices) == SHADOW_INDEX_LIMIT &&
+			SHADOW_VERTEX_LIMIT <= 65536 &&
+			SHADOW_VERTEX_LIMIT * 13 + SHADOW_INDEX_LIMIT * 2 <= SHADOW_IMMUTABLE_STREAM_BYTES,
+			"one complete XYZ, R16 and palette-ID run must fit the shadow stream");
+		if (!isOwner() || !m_frameOpen || !draws || !count || count > RENDER_SHADOW_VOLUME_MAX)
+			return RENDER_RESULT_INVALID_ARGUMENT;
+		if (!supportsImmutableShadowBatch()) return RENDER_RESULT_UNSUPPORTED;
+		// Slot 0 and the index buffer are borrowed for this draw only. Neither
+		// needs to be set, but any logical binding must be safe to restore.
+		if (!hasShadowPipeline() ||
+			(m_vertexBufferBound && !m_handles->isLive(m_boundVertexBuffer)) ||
+			(m_indexBufferBound && !m_handles->isLive(m_boundIndexBuffer)))
+			return RENDER_RESULT_INVALID_ARGUMENT;
+
+		UINT vertexCount, indexCount;
+		float transforms[RENDER_SHADOW_VOLUME_MAX][16];
+		{
+			rts::frame_timing::Scope validationTiming(rts::frame_timing::RendererDrawValidation);
+			if (!ValidImmutableShadowBatch(draws, count, &vertexCount, &indexCount))
+				return RENDER_RESULT_INVALID_ARGUMENT;
+			const LegacyLogicalState &state = m_cachedLegacyState;
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)
+			if (m_drawColumns && shadow_lanes::Enabled() &&
+				detail::ShadowPaletteProducts::Eligible(count, state.constants.view, state.constants.projection))
+			{
+				const detail::ShadowPaletteProducts products(state.constants.view, state.constants.projection);
+				if (!products.writeBatch(draws, count, state.constants.world, transforms))
+					return RENDER_RESULT_INVALID_ARGUMENT;
+			}
+			else
+#endif
+			for (UINT i = 0; i < count; ++i)
+			{
+				const RenderMatrix4 world = ImmutableShadowWorld(draws[i]);
+				if (i + 1 == count && memcmp(world.values, state.constants.world.values, sizeof(world.values)))
+					return RENDER_RESULT_INVALID_ARGUMENT;
+				float worldView[16];
+				MultiplyMatrices(world.values, state.constants.view.values, worldView);
+				MultiplyMatrices(worldView, state.constants.projection.values, transforms[i]);
+			}
+		}
+		RenderResult result = refreshTransformConstantsForDraw();
+		if (result != RENDER_RESULT_OK) return result;
+
+		if (m_shadowPlan)
+			return drawPlannedShadowBatch(draws, count, vertexCount, indexCount, transforms);
+
+		// Pack in primitive order, even for the reversed second pass. Each
+		// range is written once, without reading write-combined mapped data.
+		const UINT bytes = (vertexCount * 13 + indexCount * 2 + 3U) & ~3U;
+		UINT start, indexOffset, idOffset;
+		{
+			rts::frame_timing::Scope uploadTiming(rts::frame_timing::RendererBufferUpload);
+			unsigned char *base;
+			result = mapShadowStream(bytes, start, base);
+			if (result != RENDER_RESULT_OK) return result;
+			indexOffset = start + vertexCount * 12;
+			idOffset = indexOffset + indexCount * 2;
+			unsigned char *xyz = base + start;
+			for (UINT i = 0; i < count; ++i)
+			{
+				const auto &block = *draws[i].geometry;
+				memcpy(xyz, block.VertexData(), block.VertexCount() * 12);
+				xyz += block.VertexCount() * 12;
+			}
+			auto *output = reinterpret_cast<unsigned short *>(base + indexOffset);
+			UINT vertexBase = 0;
+			for (UINT i = 0; i < count; ++i)
+			{
+				// Creation validated each local R16 index before sealing the
+				// block. The aggregate bound proves the rebase also fits R16.
+				const auto &block = *draws[i].geometry;
+				detail::WriteRebasedR16(output, block.IndexData(), block.IndexCount(), vertexBase);
+				output += block.IndexCount();
+				vertexBase += block.VertexCount();
+			}
+			unsigned char *ids = base + idOffset;
+			for (UINT i = 0; i < count; ++i)
+			{
+				const UINT vertices = draws[i].geometry->VertexCount();
+				memset(ids, i, vertices);
+				ids += vertices;
+			}
+			result = finishShadowUpload(start + bytes, transforms, count);
+			if (result != RENDER_RESULT_OK) return result;
+		}
+		return submitShadowBatch(indexCount, indexOffset, idOffset, &start);
+	}
+
+	RenderResult drawPlannedShadowBatch(const ImmutableShadowDraw *draws, UINT count,
+		UINT vertices, UINT indices, const float transforms[][16])
+	{
+		ImmutableShadowPlan::Request request;
+		const auto match = m_shadowPlan->Find(draws, count, vertices, m_shadowCursor, request);
+		const UINT full = (vertices * 13 + indices * 2 + 3u) & ~3u;
+		m_shadowPlan->requestedBytes += full;
+		{
+			rts::frame_timing::Scope uploadTiming(rts::frame_timing::RendererBufferUpload);
+			if (match == ImmutableShadowPlan::Complete)
+			{
+				// No geometry map, but every draw still consumes its current
+				// view, projection and ordered world transforms.
+				const RenderResult result = uploadShadowPalette(transforms, count);
+				if (result != RENDER_RESULT_OK) { m_shadowCursor = 0; return result; }
+				++m_shadowPlan->complete;
+			}
+			else
+			{
+				// Never reference old XYZ through a DISCARD. Align new ranges
+				// to 12 bytes so disjoint batches share the same vertex grid.
+				const UINT partial = match == ImmutableShadowPlan::Positions ?
+					(indices * 2 + request.span + 3u) & ~3u : 0;
+				const bool reuse = partial && partial <= m_shadowStreamBytes - m_shadowCursor;
+				UINT start;
+				unsigned char *base;
+				RenderResult result = mapShadowStream(reuse ? partial : full + 8, start, base);
+				if (result != RENDER_RESULT_OK) return result;
+				UINT end;
+				if (reuse)
+				{
+					request.indices = start;
+					end = start + partial;
+					++m_shadowPlan->positions;
+				}
+				else
+				{
+					request.xyz = ((start + 11) / 12) * 12;
+					request.indices = request.xyz + vertices * 12;
+					end = request.xyz + full;
+					UINT next = 0;
+					for (UINT i = 0; i < count; ++i)
+					{
+						const auto &block = *draws[i].geometry;
+						request.bases[i] = next;
+						memcpy(base + request.xyz + next * 12, block.VertexData(), block.VertexCount() * 12);
+						next += block.VertexCount();
+					}
+					++m_shadowPlan->uploads;
+				}
+				request.palette = request.indices + indices * 2;
+				auto *output = reinterpret_cast<unsigned short *>(base + request.indices);
+				for (UINT i = 0; i < count; ++i)
+				{
+					const auto &block = *draws[i].geometry;
+					detail::WriteRebasedR16(output, block.IndexData(), block.IndexCount(), request.bases[i]);
+					output += block.IndexCount();
+				}
+				// No rebased index can address holes between XYZ ranges.
+				for (UINT i = 0; i < count; ++i)
+					memset(base + request.palette + request.bases[i], i, draws[i].geometry->VertexCount());
+				result = finishShadowUpload(end, transforms, count);
+				if (result != RENDER_RESULT_OK) return result;
+				m_shadowPlan->reservedBytes += end - start;
+				m_shadowPlan->Remember(request, draws, request.xyz, request.indices, request.palette, !reuse);
+			}
+		}
+		const RenderResult result = submitShadowBatch(indices, request.indices, request.palette, &request.xyz);
+		if (result != RENDER_RESULT_OK) m_shadowCursor = 0;
+		return result;
+	}
+
+	RenderResult mapShadowStream(UINT bytes, UINT &start, unsigned char *&base)
+	{
+		if (bytes > m_shadowStreamBytes) return RENDER_RESULT_INVALID_ARGUMENT;
+		start = bytes > m_shadowStreamBytes - m_shadowCursor ? 0 : m_shadowCursor;
+		if (!start && m_shadowPlan) m_shadowPlan->Discard();
+		D3D11_MAPPED_SUBRESOURCE mapped = {};
+		const HRESULT hr = m_context->Map(m_shadowStream, 0, start ?
+			D3D11_MAP_WRITE_NO_OVERWRITE : D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+		if (FAILED(hr))
+		{
+			if (m_shadowPlan) m_shadowCursor = 0;
+			return TranslateResult(hr);
+		}
+		// A mid-upload rejection forces DISCARD on retry. Never expose a
+		// partially written range or rely on it for a later NO_OVERWRITE.
+		m_shadowCursor = 0;
+		base = static_cast<unsigned char *>(mapped.pData);
+		if (!base)
+		{
+			m_context->Unmap(m_shadowStream, 0);
+			return RENDER_RESULT_FAILED;
+		}
+		return RENDER_RESULT_OK;
+	}
+
+	RenderResult finishShadowUpload(UINT end, const float transforms[][16], UINT count)
+	{
+		m_context->Unmap(m_shadowStream, 0);
+		const RenderResult result = uploadShadowPalette(transforms, count);
+		if (result == RENDER_RESULT_OK) m_shadowCursor = end;
+		return result;
+	}
+
+	RenderResult uploadShadowPalette(const float transforms[][16], UINT count)
+	{
+		D3D11_MAPPED_SUBRESOURCE mapped = {};
+		const HRESULT hr = m_context->Map(m_shadowPalette, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+		if (FAILED(hr)) return TranslateResult(hr);
+		if (!mapped.pData)
+		{
+			m_context->Unmap(m_shadowPalette, 0);
+			return RENDER_RESULT_FAILED;
+		}
+		memcpy(mapped.pData, transforms, count * sizeof(transforms[0]));
+		m_context->Unmap(m_shadowPalette, 0);
+		return RENDER_RESULT_OK;
+	}
+
+	RenderResult submitShadowBatch(UINT indexCount, UINT indexOffset, UINT idOffset, const UINT *xyzOffset)
+	{
+		rts::frame_timing::Scope submitTiming(rts::frame_timing::RendererDrawSubmit);
+		ID3D11Buffer *streams[] = { m_shadowStream, m_shadowStream };
+		UINT strides[] = { 12, 1 }, offsets[] = { xyzOffset ? *xyzOffset : 0, idOffset };
+		const UINT first = xyzOffset ? 0 : 1;
+		m_context->IASetVertexBuffers(first, 2 - first, streams + first, strides + first, offsets + first);
+		m_context->IASetIndexBuffer(m_shadowStream, DXGI_FORMAT_R16_UINT, indexOffset);
+		m_context->IASetInputLayout(m_shadowLayout);
+		m_context->VSSetConstantBuffers(1, 1, &m_shadowPalette);
+		m_context->VSSetShader(m_shadowVertexShader, 0, 0);
+		m_context->DrawIndexed(indexCount, 0, 0);
+
+		// Restore physical bindings before reporting device failure. Slot b0,
+		// the ordinary VS constants, and the logical state remain untouched.
+		ID3D11Buffer *empty = 0;
+		m_context->VSSetShader(m_boundVertexShader, 0, 0);
+		m_context->VSSetConstantBuffers(1, 1, &empty);
+		m_context->IASetInputLayout(m_boundInputLayout);
+		m_context->IASetIndexBuffer(m_indexBufferBound ?
+			static_cast<ID3D11Buffer *>(m_resources[m_boundIndexBuffer.index()].resource) : nullptr,
+			m_indexBufferBound ? TranslateFormat(m_boundIndexFormat) : DXGI_FORMAT_UNKNOWN,
+			m_indexBufferBound ? m_boundIndexOffset : 0);
+		streams[0] = xyzOffset && m_vertexBufferBound ?
+			static_cast<ID3D11Buffer *>(m_resources[m_boundVertexBuffer.index()].resource) : nullptr;
+		streams[1] = nullptr;
+		strides[0] = streams[0] ? m_boundVertexStride : 0;
+		offsets[0] = streams[0] ? m_boundVertexOffset : 0;
+		strides[1] = offsets[1] = 0;
+		m_context->IASetVertexBuffers(first, 2 - first, streams + first, strides + first, offsets + first);
+		return TranslateResult(m_device->GetDeviceRemovedReason());
+	}
+
+	// Both rigid paths consume the same CPU-built rows. b1 in the palette
+	// shader has exactly the same layout as the instance stream.
+	struct InstanceRecord { float wvp[16], wv[16], world[16], normal[12], viewNormal[12]; };
+	static_assert(sizeof(InstanceRecord) == 288 && RENDER_RIGID_INSTANCE_MAX == 32,
+		"rigid shader palette ABI");
+
+	struct RigidSlice
+	{
+		ID3D11Buffer *stream;
+		UINT vertex, ids, index, indexCount;
+	};
+
+	struct RigidCacheEntry
+	{
+		detail::RigidRangeProof proof;
+		RigidSlice slice;
+	};
+
+	enum RigidFallback { RigidPacked, RigidNoMirror, RigidBudget, RigidGaps };
+	enum class RigidLayout { Instanced, Palette, LitPalette, LitOriginal };
+	struct LitRigidResources
+	{
+		ID3D11VertexShader *shader = nullptr;
+		ID3D11InputLayout *layout = nullptr, *layout32 = nullptr;
+		ID3D11InputLayout *original = nullptr, *original32 = nullptr;
+		ID3D11Buffer *lights = nullptr, *identities = nullptr;
+		unsigned long long draws = 0, ranges = 0, hits = 0, lightChanges = 0;
+		unsigned long long reusedRanges = 0;
+		unsigned long long fallbacks[4] = {}, fallbackRanges = 0;
+	};
+	struct RigidRangeResources
+	{
+		enum { CacheSlots = 512, CacheBytes = 16 * 1024 * 1024, StreamBytes = 3 * 1024 * 1024,
+			MaxVertices = 65536, MaxIndices = 196608 };
+		static_assert(MaxVertices * 37 + MaxIndices * 2 + 8 <= StreamBytes && StreamBytes <= CacheBytes);
+		ID3D11VertexShader *shader = nullptr;
+		ID3D11InputLayout *layout = nullptr, *layout32 = nullptr;
+		ID3D11Buffer *palette = nullptr, *cache = nullptr, *stream = nullptr;
+		LitRigidResources lit;
+		RigidCacheEntry entries[CacheSlots];
+		UINT cacheCursor = 0, streamCursor = 0;
+		size_t mirrorBytes = 0;
+		char directory[MAX_PATH] = {};
+		unsigned long long draws = 0, ranges = 0, hits = 0, transient = 0;
+		unsigned long long reusedRanges = 0;
+		unsigned long long fallbacks[4] = {}, fallbackRanges = 0;
+	};
+
+	void reserveRigidMirror(ResourceSlot &slot, const void *initialData)
+	{
+		// WW3D's non-dynamic vertex buffers use DEFAULT and are filled after
+		// creation. Mirror only the two rigid strides; never recover from this
+		// image. Budget exhaustion or allocation failure keeps ordinary draws.
+		if (slot.usage != RENDER_USAGE_DEFAULT || slot.binding != RENDER_BUFFER_VERTEX ||
+			(slot.bufferDescriptor.stride != 32 && slot.bufferDescriptor.stride != 36) ||
+			slot.byteCount > 4U * 1024U * 1024U ||
+			slot.byteCount > 64U * 1024U * 1024U - m_rigidRanges->mirrorBytes)
+			return;
+		try { slot.bufferImage.resize(slot.byteCount); }
+		catch (...) { return; }
+		if (initialData) memcpy(slot.bufferImage.data(), initialData, slot.byteCount);
+		m_rigidRanges->mirrorBytes += slot.byteCount;
+	}
+
+	HRESULT createRigidRangeResources()
+	{
+		m_rigidRanges = new (std::nothrow) RigidRangeResources;
+		if (!m_rigidRanges) return E_OUTOFMEMORY;
+		RigidRangeResources &r = *m_rigidRanges;
+		HRESULT hr = m_device->CreateVertexShader(g_LegacyRigidPalettedVS,
+			sizeof(g_LegacyRigidPalettedVS), nullptr, &r.shader);
+		if (SUCCEEDED(hr)) hr = createRigidInstancedInputLayout(true, &r.layout, RigidLayout::Palette);
+		if (SUCCEEDED(hr)) hr = createRigidInstancedInputLayout(false, &r.layout32, RigidLayout::Palette);
+		D3D11_BUFFER_DESC descriptor = {};
+		descriptor.ByteWidth = sizeof(InstanceRecord) * RENDER_RIGID_INSTANCE_MAX;
+		descriptor.Usage = D3D11_USAGE_DYNAMIC;
+		descriptor.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+		descriptor.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		if (SUCCEEDED(hr)) hr = m_device->CreateBuffer(&descriptor, nullptr, &r.palette);
+		descriptor.BindFlags = D3D11_BIND_INDEX_BUFFER | D3D11_BIND_VERTEX_BUFFER;
+		descriptor.ByteWidth = RigidRangeResources::CacheBytes;
+		if (SUCCEEDED(hr)) hr = m_device->CreateBuffer(&descriptor, nullptr, &r.cache);
+		descriptor.ByteWidth = RigidRangeResources::StreamBytes;
+		if (SUCCEEDED(hr)) hr = m_device->CreateBuffer(&descriptor, nullptr, &r.stream);
+		if (SUCCEEDED(hr))
+		{
+			const DWORD length = GetEnvironmentVariableA("RTS_PRODUCER_CPU_PHASE_DIR",
+				r.directory, sizeof(r.directory));
+			if (!length || length >= sizeof(r.directory)) r.directory[0] = 0;
+		}
+		return hr;
+	}
+
+	HRESULT createLitRigidResources()
+	{
+		LitRigidResources &lit = m_rigidRanges->lit;
+		HRESULT hr = m_device->CreateVertexShader(g_LegacyRigidLitPalettedVS,
+			sizeof(g_LegacyRigidLitPalettedVS), nullptr, &lit.shader);
+		if (SUCCEEDED(hr)) hr = createRigidInstancedInputLayout(true, &lit.layout, RigidLayout::LitPalette);
+		if (SUCCEEDED(hr)) hr = createRigidInstancedInputLayout(false, &lit.layout32, RigidLayout::LitPalette);
+		if (SUCCEEDED(hr)) hr = createRigidInstancedInputLayout(true, &lit.original, RigidLayout::LitOriginal);
+		if (SUCCEEDED(hr)) hr = createRigidInstancedInputLayout(false, &lit.original32, RigidLayout::LitOriginal);
+		if (FAILED(hr)) return hr;
+
+		D3D11_BUFFER_DESC palette = {};
+		static_assert(RENDER_RIGID_INSTANCE_MAX == 32, "Rigid light palette capacity");
+		palette.ByteWidth = sizeof(LegacyTransformConstants::Lighting) * RENDER_RIGID_INSTANCE_MAX;
+		palette.Usage = D3D11_USAGE_DYNAMIC;
+		palette.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+		palette.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		hr = m_device->CreateBuffer(&palette, nullptr, &lit.lights);
+		if (FAILED(hr)) return hr;
+
+		// Original geometry has no per-vertex palette ID. Supply one explicit
+		// byte per instance instead, independent of SV_InstanceID semantics.
+		unsigned char ids[RENDER_RIGID_INSTANCE_MAX];
+		for (UINT i = 0; i < RENDER_RIGID_INSTANCE_MAX; ++i) ids[i] = static_cast<unsigned char>(i);
+		D3D11_BUFFER_DESC identities = {};
+		identities.ByteWidth = sizeof(ids);
+		identities.Usage = D3D11_USAGE_IMMUTABLE;
+		identities.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+		D3D11_SUBRESOURCE_DATA initial = {};
+		initial.pSysMem = ids;
+		return m_device->CreateBuffer(&identities, &initial, &lit.identities);
+	}
+
+	void releaseLitRigidResources()
+	{
+		LitRigidResources &lit = m_rigidRanges->lit;
+		if (lit.identities) lit.identities->Release();
+		if (lit.lights) lit.lights->Release();
+		if (lit.original32) lit.original32->Release();
+		if (lit.original) lit.original->Release();
+		if (lit.layout32) lit.layout32->Release();
+		if (lit.layout) lit.layout->Release();
+		if (lit.shader) lit.shader->Release();
+		lit = {};
+	}
+
+	void releaseRigidRangeResources()
+	{
+		if (!m_rigidRanges) return;
+		RigidRangeResources &r = *m_rigidRanges;
+		if (r.directory[0])
+		{
+			char path[MAX_PATH];
+			const int n = _snprintf(path, sizeof(path), "%s\\rigid-ranges-%lu-%llu.csv",
+				r.directory, GetCurrentProcessId(), GetTickCount64());
+			if (n > 0 && n < static_cast<int>(sizeof(path)))
+				if (FILE *f = fopen(path, "wx"))
+				{
+					fprintf(f, "packed_draws,packed_ranges,cache_hits,transient_draws,"
+						"fallback_no_mirror,fallback_budget,fallback_gaps,fallback_ranges,reused_validation_ranges\n"
+						"%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+						r.draws, r.ranges, r.hits, r.transient, r.fallbacks[RigidNoMirror],
+						r.fallbacks[RigidBudget], r.fallbacks[RigidGaps], r.fallbackRanges, r.reusedRanges);
+					fclose(f);
+				}
+			const LitRigidResources &lit = r.lit;
+			if (lit.shader)
+			{
+				const int length = _snprintf(path, sizeof(path), "%s\\rigid-lights-%lu-%llu.csv",
+					r.directory, GetCurrentProcessId(), GetTickCount64());
+				if (length > 0 && length < static_cast<int>(sizeof(path)))
+					if (FILE *f = fopen(path, "wx"))
+					{
+						fprintf(f, "packed_draws,packed_ranges,cache_hits,light_changes,"
+							"fallback_no_mirror,fallback_budget,fallback_gaps,fallback_ranges,reused_validation_ranges\n"
+							"%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+							lit.draws, lit.ranges, lit.hits, lit.lightChanges, lit.fallbacks[RigidNoMirror],
+							lit.fallbacks[RigidBudget], lit.fallbacks[RigidGaps], lit.fallbackRanges, lit.reusedRanges);
+						fclose(f);
+					}
+			}
+		}
+		releaseLitRigidResources();
+		if (r.stream) r.stream->Release();
+		if (r.cache) r.cache->Release();
+		if (r.palette) r.palette->Release();
+		if (r.layout32) r.layout32->Release();
+		if (r.layout) r.layout->Release();
+		if (r.shader) r.shader->Release();
+		delete m_rigidRanges;
+		m_rigidRanges = nullptr;
+	}
+
+	detail::RigidRangeProof::Binding rigidBinding(const ResourceSlot &vb, const ResourceSlot &ib) const
+	{
+		return {m_boundVertexBuffer, m_boundIndexBuffer, vb.bufferContentVersion,
+			ib.bufferContentVersion, m_boundVertexStride, m_boundVertexOffset, m_boundIndexOffset};
+	}
+
+	RigidCacheEntry &rigidCandidate(const detail::RigidRangeProof::Binding &binding,
+		const RenderRigidRange *ranges, UINT count)
+	{
+		// A collision only selects a candidate. Compare both bindings and
+		// the complete ordered range array before consuming its slice.
+		UINT hash = binding.vb.generation() * 31U + binding.ib.generation();
+		for (UINT i = 0; i < count; ++i)
+			hash = (hash * 16777619U) ^ ranges[i].startIndex ^ (UINT(ranges[i].baseVertex) * 31U);
+		return m_rigidRanges->entries[(hash ^ (hash >> 16)) % RigidRangeResources::CacheSlots];
+	}
+
+	RenderResult prepareRigidGeometry(const RenderRigidRange *ranges, UINT count,
+		RigidSlice &slice, RigidFallback &fallback, bool &hit, bool certify)
+	{
+		using Resources = RigidRangeResources;
+		Resources &r = *m_rigidRanges;
+		const ResourceSlot &vb = m_resources[m_boundVertexBuffer.index()];
+		const ResourceSlot &ib = m_resources[m_boundIndexBuffer.index()];
+		const auto &vertices = vb.usage == RENDER_USAGE_IMMUTABLE ?
+			vb.immutableBufferRecoverySource : vb.bufferImage;
+		const auto &indices = ib.usage == RENDER_USAGE_IMMUTABLE ?
+			ib.immutableBufferRecoverySource : ib.bufferImage;
+		if (vertices.size() != vb.byteCount || indices.size() != ib.byteCount)
+		{
+			fallback = RigidNoMirror;
+			return RENDER_RESULT_OK;
+		}
+
+		// DEFAULT updates advance the version before any mutation, including
+		// an accepted upload that fails. A wrap permanently bypasses caching
+		// for that allocation. Device recovery releases all entries.
+		RigidCacheEntry *entry = nullptr;
+		const auto binding = rigidBinding(vb, ib);
+		if (vb.usage != RENDER_USAGE_DYNAMIC && ib.usage != RENDER_USAGE_DYNAMIC &&
+			!vb.bufferVersionWrapped && !ib.bufferVersionWrapped)
+		{
+			entry = &rigidCandidate(binding, ranges, count);
+			if (entry->proof.matches(binding, ranges, count))
+			{
+				slice = entry->slice;
+				hit = true;
+				return RENDER_RESULT_OK;
+			}
+		}
+
+		RigidRangePackingPlan plan;
+		const RenderResult planned = PlanRigidRangePacking(ranges, count, vertices.data(),
+			vertices.size(), m_boundVertexStride, m_boundVertexOffset, indices.data(),
+			indices.size(), m_boundIndexOffset, Resources::MaxVertices, Resources::MaxIndices, plan);
+		if (planned == RENDER_RESULT_UNSUPPORTED)
+		{
+			fallback = RigidBudget;
+			return RENDER_RESULT_OK;
+		}
+		if (planned != RENDER_RESULT_OK) return planned;
+		for (UINT i = 0; i < count; ++i)
+		{
+			// The original draws can legally skip holes which a contiguous
+			// copy would read. Keep the originals in that case.
+			if (!IsBufferRangeInitialized(vb.initializedBufferRanges,
+				plan.spans[i].vertexByteBegin, plan.spans[i].vertexByteEnd))
+			{
+				fallback = RigidGaps;
+				return RENDER_RESULT_OK;
+			}
+		}
+
+		// One append holds vertices, R8 per-vertex transform IDs, then R16
+		// indices. Keep transient uploads separate from reusable geometry.
+		const UINT vbBytes = plan.vertexCount * m_boundVertexStride;
+		const UINT indexStart = (vbBytes + plan.vertexCount + 3U) & ~3U;
+		const UINT bytes = (indexStart + plan.indexCount * 2U + 3U) & ~3U;
+		UINT &cursor = entry ? r.cacheCursor : r.streamCursor;
+		const UINT capacity = entry ? Resources::CacheBytes : Resources::StreamBytes;
+		const UINT start = bytes > capacity - cursor ? 0 : cursor;
+		slice = { entry ? r.cache : r.stream, start, start + vbBytes,
+			start + indexStart, plan.indexCount };
+		rts::frame_timing::Scope uploadTiming(rts::frame_timing::RendererBufferUpload);
+		D3D11_MAPPED_SUBRESOURCE mapped = {};
+		const HRESULT hr = m_context->Map(slice.stream, 0, start ?
+			D3D11_MAP_WRITE_NO_OVERWRITE : D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+		if (FAILED(hr)) return TranslateResult(hr);
+		if (entry && (!start || !mapped.pData))
+			for (auto &old : r.entries) old.proof.invalidate();
+		if (!mapped.pData)
+		{
+			m_context->Unmap(slice.stream, 0);
+			cursor = 0;
+			return RENDER_RESULT_FAILED;
+		}
+		unsigned char *base = static_cast<unsigned char *>(mapped.pData);
+		PackRigidRanges(plan, base + slice.vertex, base + slice.ids, base + slice.index);
+		m_context->Unmap(slice.stream, 0);
+		cursor = start + bytes;
+		if (entry)
+		{
+			entry->slice = slice;
+			entry->proof.publish(binding, ranges, count, certify);
+		}
+		return RENDER_RESULT_OK;
+	}
+
+	bool hasRigidInput() const
+	{
+		if (!m_cachedLegacyStateValid || m_boundTopology != RENDER_PRIMITIVE_TRIANGLE_LIST ||
+			(m_boundVertexStride != 36 && m_boundVertexStride != 32)) return false;
+		const LegacyPipelineState &p = m_cachedLegacyState.pipeline;
+		if (p.vertexProgram != RENDER_LEGACY_VERTEX_FIXED_FUNCTION ||
+			p.pixelProgram != RENDER_LEGACY_PIXEL_FIXED_FUNCTION ||
+			p.alphaTestEnable || p.blend.blendEnable || p.nPatchEnable) return false;
+		const LegacyVertexLayout canonical = rigidVertexLayout(m_boundVertexStride == 36);
+		bool rigidLayout = false;
+		for (const InputLayoutEntry &entry : m_inputLayouts)
+			if (entry.layout == m_boundInputLayout)
+				rigidLayout = EqualVertexLayouts(entry.descriptor, canonical);
+		return rigidLayout;
+	}
+
+	bool buildRigidRecords(const RenderMatrix4 *worlds, UINT instanceCount, InstanceRecord *records) const
+	{
+		const LegacyLogicalState &state = m_cachedLegacyState;
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)
+		const bool columns = m_drawColumns && detail::DrawColumnsMasked();
+#endif
+		for (unsigned int i = 0; i < instanceCount; ++i)
+		{
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)
+			if (columns)
+			{
+				if (!detail::RigidNormalRows::validWorld(worlds[i], records[i].normal)) return false;
+			}
+			else
+#endif
+			if (!RigidInstancingWorldValid(worlds[i], records[i].normal)) return false;
+			RenderMatrix4 worldView;
+			MultiplyMatrices(worlds[i].values, state.constants.view.values, worldView.values);
+			memcpy(records[i].wv, worldView.values, sizeof(records[i].wv));
+			MultiplyMatrices(worldView.values, state.constants.projection.values, records[i].wvp);
+			memcpy(records[i].world, worlds[i].values, sizeof(records[i].world));
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)
+			if (columns) detail::RigidNormalRows::build(worldView, records[i].viewNormal);
+			else
+#endif
+			BuildLegacyInverseTransposeNormalMatrix(worldView, records[i].viewNormal);
+		}
+		return true;
+	}
+
+	static RenderResult terminalRigidResult(RenderResult result)
+	{
+		return result == RENDER_RESULT_UNSUPPORTED ? RENDER_RESULT_FAILED : result;
+	}
+
+	RenderResult uploadRigidRecords(ID3D11Buffer *buffer, const InstanceRecord *records, UINT count)
+	{
+		RenderResult result = refreshTransformConstantsForDraw(m_transformConstantsForInstancing);
+		if (result != RENDER_RESULT_OK) return terminalRigidResult(result);
+		D3D11_MAPPED_SUBRESOURCE mapped = {};
+		const HRESULT upload = m_context->Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+		if (FAILED(upload)) return terminalRigidResult(TranslateResult(upload));
+		if (mapped.pData == 0)
+		{
+			m_context->Unmap(buffer, 0);
+			return RENDER_RESULT_FAILED;
+		}
+		memcpy(mapped.pData, records, count * sizeof(InstanceRecord));
+		m_context->Unmap(buffer, 0);
+		return RENDER_RESULT_OK;
+	}
+
+	RenderResult uploadRigidLights(ID3D11Buffer *buffer, const RenderRigidLightRun *runs,
+		UINT runCount, UINT count)
+	{
+		D3D11_MAPPED_SUBRESOURCE mapped = {};
+		const HRESULT hr = m_context->Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+		if (FAILED(hr)) return terminalRigidResult(TranslateResult(hr));
+		if (!mapped.pData)
+		{
+			m_context->Unmap(buffer, 0);
+			return RENDER_RESULT_FAILED;
+		}
+		// uploadRigidRecords has refreshed b0. Preserve its exact first light
+		// record and pack each change once, never reading write-combined memory.
+		LegacyTransformConstants::Lighting active = m_lastTransformConstants.lighting;
+		UINT next = 0;
+		for (UINT i = 0; i < count; ++i)
+		{
+			if (next < runCount && runs[next].first == i)
+			{
+				PackLegacyLighting(active, runs[next].globalAmbient, runs[next].lights);
+				++next;
+			}
+			memcpy(static_cast<unsigned char *>(mapped.pData) + i * sizeof(active),
+				&active, sizeof(active));
+		}
+		m_context->Unmap(buffer, 0);
+		return RENDER_RESULT_OK;
+	}
+
+	RenderResult submitRigidInstances(const InstanceRecord *records, UINT count,
+		UINT indexCount, UINT startIndex, int baseVertex, const RenderRigidRange *ranges)
+	{
+		RenderResult result = uploadRigidRecords(m_instanceBuffer, records, count);
+		if (result != RENDER_RESULT_OK) return result;
+		UINT stride = sizeof(InstanceRecord), offset = 0;
+		m_context->IASetVertexBuffers(1, 1, &m_instanceBuffer, &stride, &offset);
+		m_context->IASetInputLayout(m_boundVertexStride == 36 ? m_instancedInputLayout : m_instancedInputLayout32);
+		m_context->VSSetShader(m_instancedVertexShader, 0, 0);
+		if (ranges)
+		{
+			// Prevalidated original VB/IB and one instance per draw. StartInstanceLocation
+			// selects the corresponding world without changing b0 or the state cache.
+			for (UINT i = 0; i < count; ++i)
+			{
+				m_context->DrawIndexedInstanced(ranges[i].indexCount, 1,
+					ranges[i].startIndex, ranges[i].baseVertex, i);
+				result = terminalRigidResult(TranslateResult(m_device->GetDeviceRemovedReason()));
+				if (result != RENDER_RESULT_OK) break;
+			}
+		}
+		else
+			m_context->DrawIndexedInstanced(indexCount, count, startIndex, baseVertex, 0);
+		m_context->VSSetShader(m_boundVertexShader, 0, 0);
+		m_context->IASetInputLayout(m_boundInputLayout);
+		ID3D11Buffer *nullBuffer = 0; stride = offset = 0;
+		m_context->IASetVertexBuffers(1, 1, &nullBuffer, &stride, &offset);
+		return ranges ? result : terminalRigidResult(TranslateResult(m_device->GetDeviceRemovedReason()));
+	}
+
 	virtual bool supportsRigidInstancing() const
 	{
 		return m_initialized && m_instancedVertexShader && m_instanceBuffer && m_instancedInputLayout && m_instancedInputLayout32;
@@ -3623,67 +4654,197 @@ public:
 	{
 		if (!isOwner() || !m_frameOpen || !worlds || instanceCount < 2 ||
 			instanceCount > RENDER_RIGID_INSTANCE_MAX) return RENDER_RESULT_INVALID_ARGUMENT;
-		if (!supportsRigidInstancing()) return RENDER_RESULT_UNSUPPORTED;
-		if (!m_cachedLegacyStateValid || m_boundTopology != RENDER_PRIMITIVE_TRIANGLE_LIST ||
-			(m_boundVertexStride != 36 && m_boundVertexStride != 32)) return RENDER_RESULT_UNSUPPORTED;
-		const LegacyLogicalState &state = m_cachedLegacyState;
-		if (state.pipeline.vertexProgram != RENDER_LEGACY_VERTEX_FIXED_FUNCTION ||
-			state.pipeline.pixelProgram != RENDER_LEGACY_PIXEL_FIXED_FUNCTION ||
-			state.pipeline.alphaTestEnable || state.pipeline.blend.blendEnable ||
-			state.pipeline.nPatchEnable) return RENDER_RESULT_UNSUPPORTED;
-		bool rigidLayout = false;
-		const LegacyVertexLayout canonical = rigidVertexLayout(m_boundVertexStride == 36);
-		for (unsigned int i = 0; i < m_inputLayouts.size(); ++i)
-			if (m_inputLayouts[i].layout == m_boundInputLayout)
-				rigidLayout = EqualVertexLayouts(m_inputLayouts[i].descriptor, canonical);
-		if (!rigidLayout) return RENDER_RESULT_UNSUPPORTED;
-		ID3D11InputLayout *layout = m_boundVertexStride == 36 ? m_instancedInputLayout : m_instancedInputLayout32;
-		RenderResult result = validateIndexedDraw(indexCount, startIndex, baseVertex);
+		if (!supportsRigidInstancing() || !hasRigidInput()) return RENDER_RESULT_UNSUPPORTED;
+		const RenderResult result = validateIndexedDraw(indexCount, startIndex, baseVertex);
 		if (result != RENDER_RESULT_OK) return result;
-		// These records retain the exact CPU multiply and padded normal builder.
-		struct InstanceRecord { float wvp[16], wv[16], world[16], normal[12], viewNormal[12]; };
-		static_assert(sizeof(InstanceRecord) == 288, "rigid instance upload ABI");
 		InstanceRecord records[RENDER_RIGID_INSTANCE_MAX];
-		for (unsigned int i = 0; i < instanceCount; ++i)
+		if (!buildRigidRecords(worlds, instanceCount, records)) return RENDER_RESULT_INVALID_ARGUMENT;
+		return submitRigidInstances(records, instanceCount, indexCount, startIndex, baseVertex, nullptr);
+	}
+
+	virtual bool supportsRigidRanges() const
+	{
+		return m_rigidRanges && supportsRigidInstancing();
+	}
+
+	virtual bool supportsLitRigidRanges() const
+	{
+		if (!m_requestRigidLights || !supportsRigidRanges()) return false;
+		const LitRigidResources &lit = m_rigidRanges->lit;
+		return lit.shader && lit.layout && lit.layout32 && lit.original && lit.original32 &&
+			lit.lights && lit.identities;
+	}
+
+	virtual RenderResult drawRigidRanges(const RenderMatrix4 *worlds,
+		const RenderRigidRange *ranges, unsigned int count)
+	{
+		return drawRigidRangeBatch(worlds, ranges, count, nullptr, 0);
+	}
+
+	virtual RenderResult drawLitRigidRanges(const RenderMatrix4 *worlds,
+		const RenderRigidRange *ranges, unsigned int count,
+		const RenderRigidLightRun *runs, unsigned int runCount)
+	{
+		if (!runs) return RENDER_RESULT_INVALID_ARGUMENT;
+		return drawRigidRangeBatch(worlds, ranges, count, runs, runCount);
+	}
+
+	RenderResult drawRigidRangeBatch(const RenderMatrix4 *worlds,
+		const RenderRigidRange *ranges, UINT count, const RenderRigidLightRun *runs, UINT runCount)
+	{
+		if (!isOwner() || !m_frameOpen || !worlds || !ranges || count < 2 ||
+			count > RENDER_RIGID_INSTANCE_MAX || (runs && !ValidRigidLightRuns(runs, runCount, count)))
+			return RENDER_RESULT_INVALID_ARGUMENT;
+		if (runs ? !supportsLitRigidRanges() : !supportsRigidRanges()) return RENDER_RESULT_UNSUPPORTED;
+		if (!m_pipelineBound || !m_pipelineStateValid || !m_cachedLegacyStateValid ||
+			!m_vertexBufferBound || !m_indexBufferBound || !m_topologyBound ||
+			!m_handles->isLive(m_boundVertexBuffer) || !m_handles->isLive(m_boundIndexBuffer))
+			return RENDER_RESULT_INVALID_ARGUMENT;
+		if (m_boundIndexFormat != RENDER_FORMAT_R16_UINT || !hasRigidInput())
+			return RENDER_RESULT_UNSUPPORTED;
+		if (memcmp(worlds[0].values, m_cachedLegacyState.constants.world.values,
+			sizeof(worlds[0].values)) != 0) return RENDER_RESULT_INVALID_ARGUMENT;
+
+		// Only this owner's previously validated, successfully packed static
+		// geometry can certify the whole sequence. No application or device
+		// call intervenes before record construction. A miss, a transient
+		// upload or an absent mirror still requires every interval and index.
+		const ResourceSlot &vb = m_resources[m_boundVertexBuffer.index()];
+		const ResourceSlot &ib = m_resources[m_boundIndexBuffer.index()];
+		RigidSlice slice = {};
+		bool reused = false;
+		const bool certify = m_reuseRigidRanges && detail::RigidRangeProof::canReuse(vb, ib);
+		if (certify)
 		{
-			if (!RigidInstancingWorldValid(worlds[i], records[i].normal)) return RENDER_RESULT_INVALID_ARGUMENT;
-			RenderMatrix4 worldView;
-			MultiplyMatrices(worlds[i].values, state.constants.view.values, worldView.values);
-			memcpy(records[i].wv, worldView.values, sizeof(records[i].wv));
-			MultiplyMatrices(worldView.values, state.constants.projection.values, records[i].wvp);
-			memcpy(records[i].world, worlds[i].values, sizeof(records[i].world));
-			BuildLegacyInverseTransposeNormalMatrix(worldView, records[i].viewNormal);
+			const auto binding = rigidBinding(vb, ib);
+			const auto &entry = rigidCandidate(binding, ranges, count);
+			if (entry.proof.certifies(binding, ranges, count))
+			{
+				slice = entry.slice;
+				reused = true;
+			}
 		}
-		result = refreshTransformConstantsForDraw(m_transformConstantsForInstancing);
-		if (result != RENDER_RESULT_OK)
-			return result == RENDER_RESULT_UNSUPPORTED ? RENDER_RESULT_FAILED : result;
-		D3D11_MAPPED_SUBRESOURCE mapped = {};
-		const HRESULT upload = m_context->Map(m_instanceBuffer, 0,
-			D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-		if (FAILED(upload))
+		const UINT checks = reused ? 0 : count;
+		for (UINT i = 0; i < checks; ++i)
 		{
-			result = TranslateResult(upload);
-			return result == RENDER_RESULT_UNSUPPORTED ? RENDER_RESULT_FAILED : result;
+			const RenderRigidRange &range = ranges[i];
+			const long long first = static_cast<long long>(range.baseVertex) + range.minimumVertexIndex;
+			if (first < 0 || first > UINT_MAX || !range.indexCount || range.indexCount % 3 ||
+				!isElementRangeWithinBuffer(vb.byteCount, m_boundVertexOffset, m_boundVertexStride,
+					static_cast<UINT>(first), range.vertexCount))
+				return RENDER_RESULT_INVALID_ARGUMENT;
+			const RenderResult valid = validateIndexedDraw(range.indexCount, range.startIndex, range.baseVertex);
+			if (valid != RENDER_RESULT_OK) return valid;
 		}
-		if (mapped.pData == 0)
+		InstanceRecord records[RENDER_RIGID_INSTANCE_MAX];
+		if (!buildRigidRecords(worlds, count, records)) return RENDER_RESULT_INVALID_ARGUMENT;
+		RigidRangeResources &r = *m_rigidRanges;
+		RigidFallback fallback = RigidPacked;
+		bool hit = reused;
+		RenderResult result = reused ? RENDER_RESULT_OK :
+			prepareRigidGeometry(ranges, count, slice, fallback, hit, certify);
+		if (result != RENDER_RESULT_OK) return terminalRigidResult(result);
+		if (fallback != RigidPacked && !runs)
 		{
-			m_context->Unmap(m_instanceBuffer, 0);
-			return RENDER_RESULT_FAILED;
+			result = submitRigidInstances(records, count, 0, 0, 0, ranges);
+			if (result == RENDER_RESULT_OK && r.directory[0])
+			{
+				++r.fallbacks[fallback];
+				r.fallbackRanges += count;
+			}
+			return result;
 		}
-		memcpy(mapped.pData, records, instanceCount * sizeof(InstanceRecord));
-		m_context->Unmap(m_instanceBuffer, 0);
-		UINT stride = sizeof(InstanceRecord), offset = 0;
-		m_context->IASetVertexBuffers(1, 1, &m_instanceBuffer, &stride, &offset);
+		result = uploadRigidRecords(r.palette, records, count);
+		if (result != RENDER_RESULT_OK) return result;
+		LitRigidResources &lit = r.lit;
+		if (runs)
+		{
+			result = uploadRigidLights(lit.lights, runs, runCount, count);
+			if (result != RENDER_RESULT_OK) return result;
+		}
+
+		rts::frame_timing::Scope submitTiming(rts::frame_timing::RendererDrawSubmit);
+		ID3D11Buffer *streams[] = { slice.stream, slice.stream };
+		UINT strides[] = { m_boundVertexStride, 1 };
+		UINT offsets[] = { slice.vertex, slice.ids };
+		const bool diffuse = m_boundVertexStride == 36;
+		ID3D11InputLayout *layout = diffuse ? r.layout : r.layout32;
+		if (fallback == RigidPacked)
+		{
+			m_context->IASetVertexBuffers(0, 2, streams, strides, offsets);
+			m_context->IASetIndexBuffer(slice.stream, DXGI_FORMAT_R16_UINT, slice.index);
+			if (runs) layout = diffuse ? lit.layout : lit.layout32;
+		}
+		else
+		{
+			// Keep the prevalidated VB and IB. StartInstanceLocation selects a
+			// byte in slot 1, indexing both palettes in original draw order.
+			const UINT offset = 0;
+			m_context->IASetVertexBuffers(1, 1, &lit.identities, &strides[1], &offset);
+			layout = diffuse ? lit.original : lit.original32;
+		}
 		m_context->IASetInputLayout(layout);
-		m_context->VSSetShader(m_instancedVertexShader, 0, 0);
-		m_context->DrawIndexedInstanced(indexCount, instanceCount, startIndex, baseVertex, 0);
-		// Restore physical bindings while keeping ordinary cache publication valid.
-		m_context->VSSetShader(m_boundVertexShader, 0, 0);
+		ID3D11Buffer *palettes[] = { r.palette, lit.lights };
+		const UINT paletteCount = runs ? 2 : 1;
+		m_context->VSSetConstantBuffers(1, paletteCount, palettes);
+		m_context->VSSetShader(runs ? lit.shader : r.shader, nullptr, 0);
+		if (fallback == RigidPacked)
+			m_context->DrawIndexed(slice.indexCount, 0, 0);
+		else
+		{
+			for (UINT i = 0; i < count; ++i)
+			{
+				m_context->DrawIndexedInstanced(ranges[i].indexCount, 1,
+					ranges[i].startIndex, ranges[i].baseVertex, i);
+				result = terminalRigidResult(TranslateResult(m_device->GetDeviceRemovedReason()));
+				if (result != RENDER_RESULT_OK) break;
+			}
+		}
+
+		// The physical IA and VS must agree with the ordinary cache on every
+		// exit. Slot 1, b1 and (for lit batches) b2 are temporary.
+		ID3D11Buffer *empty[2] = {};
+		m_context->VSSetShader(m_boundVertexShader, nullptr, 0);
+		m_context->VSSetConstantBuffers(1, paletteCount, empty);
 		m_context->IASetInputLayout(m_boundInputLayout);
-		ID3D11Buffer *nullBuffer = 0; stride = offset = 0;
-		m_context->IASetVertexBuffers(1, 1, &nullBuffer, &stride, &offset);
-		result = TranslateResult(m_device->GetDeviceRemovedReason());
-		return result == RENDER_RESULT_UNSUPPORTED ? RENDER_RESULT_FAILED : result;
+		m_context->IASetIndexBuffer(static_cast<ID3D11Buffer *>(ib.resource),
+			DXGI_FORMAT_R16_UINT, m_boundIndexOffset);
+		streams[0] = static_cast<ID3D11Buffer *>(vb.resource);
+		streams[1] = nullptr;
+		strides[1] = 0;
+		offsets[0] = m_boundVertexOffset;
+		offsets[1] = 0;
+		m_context->IASetVertexBuffers(0, 2, streams, strides, offsets);
+		if (result == RENDER_RESULT_OK)
+			result = terminalRigidResult(TranslateResult(m_device->GetDeviceRemovedReason()));
+		if (result == RENDER_RESULT_OK && r.directory[0])
+		{
+			if (runs)
+			{
+				lit.lightChanges += runCount;
+				if (fallback == RigidPacked)
+				{
+					++lit.draws;
+					lit.ranges += count;
+					lit.hits += hit;
+					if (reused) lit.reusedRanges += count;
+				}
+				else
+				{
+					++lit.fallbacks[fallback];
+					lit.fallbackRanges += count;
+				}
+			}
+			else
+			{
+				++r.draws;
+				r.ranges += count;
+				r.hits += hit;
+				if (reused) r.reusedRanges += count;
+				r.transient += slice.stream == r.stream;
+			}
+		}
+		return result;
 	}
 
 	virtual RenderResult endFrame()
@@ -4501,15 +5662,25 @@ private:
 		m_cachedLegacyInputLayout = inputLayout;
 		m_cachedLegacyStateValid = true;
 		m_blendPublicationControls = m_transformConstantsForInstancing ? 0 : m_ordinaryPackControls;
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)
+		m_stagesPublished = true;
+#endif
 	}
 
 	// Only a successful full bind publishes an ordinary pack for blend reuse.
 	// Zero fails the masked-exception guard, including on non-MSVC-x64 builds.
 	unsigned int m_ordinaryPackControls = 0;
 	unsigned int m_blendPublicationControls = 0;
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)
+	bool m_drawColumns = false;
+	bool m_stagesPublished = false;
+#endif
 
 	void invalidatePipelineBindings()
 	{
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)
+		m_stagesPublished = false;
+#endif
 		m_transformConstantsOrdinaryRestorePending = false;
 		m_pipelineStateValid = false;
 		m_pipelineBound = false;
@@ -4659,6 +5830,7 @@ private:
 		++slot.bufferContentVersion;
 		if (slot.bufferContentVersion == 0)
 		{
+			slot.bufferVersionWrapped = true;
 			m_indexedDrawValidation.clear();
 			m_indexRangeSummaries.clear();
 		}
@@ -4848,6 +6020,99 @@ private:
 		return RENDER_RESULT_OK;
 	}
 
+	enum { SHADOW_VERTEX_LIMIT = 16384, SHADOW_INDEX_LIMIT = 49152,
+		SHADOW_STREAM_BYTES = 256 * 1024, SHADOW_IMMUTABLE_STREAM_BYTES = 512 * 1024 };
+
+	HRESULT createShadowResources()
+	{
+		static_assert(RENDER_SHADOW_VOLUME_MAX == 32, "ShadowVolume.hlsl palette length");
+		const D3D11_INPUT_ELEMENT_DESC elements[] = {
+			{ "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+			{ "TEXCOORD", 0, DXGI_FORMAT_R8_UINT, 1, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 }
+		};
+		HRESULT result = m_device->CreateVertexShader(g_ShadowVolumeVS,
+			sizeof(g_ShadowVolumeVS), 0, &m_shadowVertexShader);
+		if (FAILED(result)) return result;
+		result = m_device->CreateInputLayout(elements, 2,
+			g_ShadowVolumeVS, sizeof(g_ShadowVolumeVS), &m_shadowLayout);
+		if (FAILED(result)) return result;
+
+		D3D11_BUFFER_DESC descriptor = {};
+		descriptor.ByteWidth = RENDER_SHADOW_VOLUME_MAX * 16 * sizeof(float);
+		descriptor.Usage = D3D11_USAGE_DYNAMIC;
+		descriptor.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+		descriptor.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		result = m_device->CreateBuffer(&descriptor, 0, &m_shadowPalette);
+		if (FAILED(result)) return result;
+		descriptor.BindFlags = D3D11_BIND_INDEX_BUFFER | D3D11_BIND_VERTEX_BUFFER;
+		if (m_requestImmutableShadows)
+		{
+			if (m_requestVolumePlan)
+			{
+				m_shadowPlan = new (std::nothrow) ImmutableShadowPlan;
+				if (m_shadowPlan)
+				{
+					descriptor.ByteWidth = ImmutableShadowPlan::Bytes;
+					result = m_device->CreateBuffer(&descriptor, 0, &m_shadowStream);
+					if (SUCCEEDED(result))
+					{
+						m_shadowStreamBytes = descriptor.ByteWidth;
+						return result;
+					}
+					delete m_shadowPlan;
+					m_shadowPlan = nullptr;
+					if (TranslateResult(result) == RENDER_RESULT_DEVICE_REMOVED) return result;
+					const HRESULT removed = m_device->GetDeviceRemovedReason();
+					if (FAILED(removed)) return removed;
+				}
+			}
+			// A full run additionally carries packed XYZ in the same append.
+			// Failure here must leave ordinary page-backed batching available.
+			descriptor.ByteWidth = SHADOW_IMMUTABLE_STREAM_BYTES;
+			result = m_device->CreateBuffer(&descriptor, 0, &m_shadowStream);
+			if (SUCCEEDED(result))
+			{
+				m_shadowStreamBytes = descriptor.ByteWidth;
+				return result;
+			}
+			if (TranslateResult(result) == RENDER_RESULT_DEVICE_REMOVED) return result;
+			const HRESULT removed = m_device->GetDeviceRemovedReason();
+			if (FAILED(removed)) return removed;
+		}
+		descriptor.ByteWidth = SHADOW_STREAM_BYTES;
+		return m_device->CreateBuffer(&descriptor, 0, &m_shadowStream);
+	}
+
+	void releaseShadowResources()
+	{
+		if (m_shadowPlan)
+		{
+			char dir[MAX_PATH], path[MAX_PATH];
+			const DWORD length = GetEnvironmentVariableA("RTS_PRODUCER_CPU_PHASE_DIR", dir, sizeof(dir));
+			if (length && length < sizeof(dir))
+			{
+				const int n = _snprintf(path, sizeof(path), "%s\\shadow-residency-%lu-%llu.csv",
+					dir, GetCurrentProcessId(), GetTickCount64());
+				if (n > 0 && n < static_cast<int>(sizeof(path)))
+					if (FILE *f = fopen(path, "wx"))
+					{
+						fprintf(f, "full_uploads,position_hits,complete_hits,requested_bytes,reserved_bytes\n"
+							"%llu,%llu,%llu,%llu,%llu\n", m_shadowPlan->uploads, m_shadowPlan->positions,
+							m_shadowPlan->complete, m_shadowPlan->requestedBytes, m_shadowPlan->reservedBytes);
+						fclose(f);
+					}
+			}
+			delete m_shadowPlan;
+			m_shadowPlan = nullptr;
+		}
+		m_shadowCursor = 0;
+		m_shadowStreamBytes = SHADOW_STREAM_BYTES;
+		if (m_shadowStream) { m_shadowStream->Release(); m_shadowStream = 0; }
+		if (m_shadowPalette) { m_shadowPalette->Release(); m_shadowPalette = 0; }
+		if (m_shadowLayout) { m_shadowLayout->Release(); m_shadowLayout = 0; }
+		if (m_shadowVertexShader) { m_shadowVertexShader->Release(); m_shadowVertexShader = 0; }
+	}
+
 	HRESULT createPipelineResources()
 	{
 		D3D11_BUFFER_DESC constantDescriptor;
@@ -4937,7 +6202,7 @@ private:
 		if (SUCCEEDED(result))
 		{
 			D3D11_BUFFER_DESC instanceDescriptor = {};
-			instanceDescriptor.ByteWidth = 288 * RENDER_RIGID_INSTANCE_MAX;
+			instanceDescriptor.ByteWidth = sizeof(InstanceRecord) * RENDER_RIGID_INSTANCE_MAX;
 			instanceDescriptor.Usage = D3D11_USAGE_DYNAMIC;
 			instanceDescriptor.BindFlags = D3D11_BIND_VERTEX_BUFFER;
 			instanceDescriptor.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -4957,6 +6222,37 @@ private:
 			if (FAILED(deviceResult)) return deviceResult;
 			if (TranslateResult(result) == RENDER_RESULT_DEVICE_REMOVED) return result;
 		}
+		if (m_requestRigidRanges && m_instancedVertexShader)
+		{
+			result = createRigidRangeResources();
+			if (FAILED(result))
+			{
+				releaseRigidRangeResources();
+				const HRESULT deviceResult = m_device->GetDeviceRemovedReason();
+				if (FAILED(deviceResult)) return deviceResult;
+				if (TranslateResult(result) == RENDER_RESULT_DEVICE_REMOVED) return result;
+			}
+		}
+		if (m_requestRigidLights && m_rigidRanges)
+		{
+			result = createLitRigidResources();
+			if (FAILED(result))
+			{
+				releaseLitRigidResources();
+				const HRESULT deviceResult = m_device->GetDeviceRemovedReason();
+				if (FAILED(deviceResult)) return deviceResult;
+				if (TranslateResult(result) == RENDER_RESULT_DEVICE_REMOVED) return result;
+			}
+		}
+		result = createShadowResources();
+		if (FAILED(result))
+		{
+			// Keep ordinary draws available if this optional lane is unsupported.
+			releaseShadowResources();
+			const HRESULT deviceResult = m_device->GetDeviceRemovedReason();
+			if (FAILED(deviceResult)) return deviceResult;
+			if (TranslateResult(result) == RENDER_RESULT_DEVICE_REMOVED) return result;
+		}
 	result = m_device->CreatePixelShader(g_LegacyTexturedFixed1PS,
 		sizeof(g_LegacyTexturedFixed1PS), 0, &m_texturedFixed1PixelShader);
 	if (FAILED(result))
@@ -4968,6 +6264,17 @@ private:
 	if (FAILED(result))
 	{
 		return result;
+	}
+	// Optional, created once per device alongside the reference shader.
+	result = m_device->CreatePixelShader(g_LegacyModulatePS,
+		sizeof(g_LegacyModulatePS), 0, &m_modulationShader);
+	if (FAILED(result))
+	{
+		const HRESULT deviceResult = m_device->GetDeviceRemovedReason();
+		if (FAILED(deviceResult)) return deviceResult;
+		if (TranslateResult(result) == RENDER_RESULT_DEVICE_REMOVED) return result;
+		m_modulationShader = 0;
+		result = S_OK;
 	}
 	struct TerrainPixelShaderBlob
 	{
@@ -5167,11 +6474,17 @@ private:
 
 	HRESULT updateTransformConstants(const LegacyLogicalState &state,
 		unsigned int vertexLayoutFlags, unsigned int texturePresenceMask,
-		unsigned int cubeTextureMask, bool instancedConstants = false, const InstancedWorldAdmission *admission = 0)
+		unsigned int cubeTextureMask, bool instancedConstants = false,
+		const InstancedWorldAdmission *admission = 0, bool sameStages = false)
 	{
 		// A later descriptor lookup can fail even after constants were uploaded.
 		// Partial refreshes and failed retries must not authorize blend reuse.
 		m_blendPublicationControls = 0;
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)
+		// A retry can match a physical pack whose logical bind failed.
+		// Clear the proof until the matching state is also committed.
+		m_stagesPublished = false;
+#endif
 		bool originalWorldAdmitted = false;
 #if defined(_MSC_VER) && defined(_M_X64)
 		// A stack-local proof is consumed only for the same immutable owner-call argument.
@@ -5188,7 +6501,7 @@ private:
 			// RenderMatrix4 constructs identity. No full logical state copy.
 			const RenderMatrix4 canonicalWorld;
 			return updateTransformConstantsPacked(state, vertexLayoutFlags,
-				texturePresenceMask, cubeTextureMask, true, canonicalWorld);
+				texturePresenceMask, cubeTextureMask, true, canonicalWorld, sameStages);
 		}
 		if (instancedConstants) m_originalWorldAdmissionValid = false;
 		m_instancedReuseLayoutValid = false;
@@ -5196,12 +6509,12 @@ private:
 		if (m_transformConstantsForInstancing)
 			m_transformConstantsOrdinaryRestorePending = true;
 		return updateTransformConstantsPacked(state, vertexLayoutFlags,
-			texturePresenceMask, cubeTextureMask, false, state.constants.world);
+			texturePresenceMask, cubeTextureMask, false, state.constants.world, sameStages);
 	}
 
 	HRESULT updateTransformConstantsPacked(const LegacyLogicalState &state,
 		unsigned int vertexLayoutFlags, unsigned int texturePresenceMask,
-		unsigned int cubeTextureMask, bool instancedConstants, const RenderMatrix4 &world)
+		unsigned int cubeTextureMask, bool instancedConstants, const RenderMatrix4 &world, bool sameStages)
 	{
 		rts::frame_timing::Scope packingTiming(rts::frame_timing::RendererConstantPack);
 		LegacyTransformConstants shaderConstants;
@@ -5289,6 +6602,17 @@ private:
 		shaderConstants.fogStateParameters[1] = 0;
 		shaderConstants.fogStateParameters[2] = 0;
 		shaderConstants.fogStateParameters[3] = 0;
+		if (sameStages)
+		{
+			// No device call occurs between acceptance and this local copy.
+			// Texture factors and all independently mutable inputs stay live.
+			constexpr size_t first = offsetof(LegacyTransformConstants, textureColorParameters);
+			constexpr size_t bytes = offsetof(LegacyTransformConstants, textureFactor) - first;
+			static_assert(bytes == 5 * LEGACY_TEXTURE_STAGE_COUNT * 16, "five complete texture-stage arrays");
+			memcpy(reinterpret_cast<unsigned char *>(&shaderConstants) + first,
+				reinterpret_cast<const unsigned char *>(&m_lastTransformConstants) + first, bytes);
+		}
+		else
 		for (unsigned int stage = 0; stage < LEGACY_TEXTURE_STAGE_COUNT; ++stage)
 		{
 			const LegacyTextureStageState &textureStage =
@@ -5309,6 +6633,23 @@ private:
 				static_cast<unsigned int>(textureStage.alphaArgument1);
 			shaderConstants.textureAlphaParameters[stage][3] =
 				static_cast<unsigned int>(textureStage.alphaArgument2);
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+			// The twelve adjacent bools are already in shader bit order.
+			// Compare bytes with zero. Discard the final four lanes, which
+			// belong to resultArgument and are packed separately below.
+			constexpr size_t flags = offsetof(LegacyTextureStageState, colorArgument0Complement);
+			static_assert(sizeof(bool) == 1 &&
+				offsetof(LegacyTextureStageState, alphaArgument0Complement) == flags + 6 &&
+				offsetof(LegacyTextureStageState, alphaArgument2AlphaReplicate) == flags + 11 &&
+				offsetof(LegacyTextureStageState, resultArgument) == flags + 12 &&
+				sizeof(textureStage.resultArgument) == 4, "contiguous texture argument flags");
+			__m128i bytes;
+			memcpy(&bytes, reinterpret_cast<const unsigned char *>(&textureStage) + flags, sizeof(bytes));
+			const unsigned modifiers = ~static_cast<unsigned>(
+				_mm_movemask_epi8(_mm_cmpeq_epi8(bytes, _mm_setzero_si128())));
+			shaderConstants.textureModifierParameters[stage][0] = modifiers & 63u;
+			shaderConstants.textureModifierParameters[stage][1] = (modifiers >> 6) & 63u;
+#else
 			shaderConstants.textureModifierParameters[stage][0] =
 				(static_cast<unsigned int>(textureStage.colorArgument0Complement) << 0) |
 				(static_cast<unsigned int>(textureStage.colorArgument0AlphaReplicate) << 1) |
@@ -5323,6 +6664,7 @@ private:
 				(static_cast<unsigned int>(textureStage.alphaArgument1AlphaReplicate) << 3) |
 				(static_cast<unsigned int>(textureStage.alphaArgument2Complement) << 4) |
 				(static_cast<unsigned int>(textureStage.alphaArgument2AlphaReplicate) << 5);
+#endif
 			shaderConstants.textureModifierParameters[stage][2] =
 				(textureStage.textureCoordinateIndex & 7U) |
 				(textureStage.resultArgument == RENDER_TEXTURE_ARG_TEMP ? 0x100U : 0U);
@@ -5388,45 +6730,8 @@ private:
 		shaderConstants.materialSpecularPower[1] = 0.0f;
 		shaderConstants.materialSpecularPower[2] = 0.0f;
 		shaderConstants.materialSpecularPower[3] = 0.0f;
-		shaderConstants.globalAmbient[0] = state.constants.globalAmbient.x;
-		shaderConstants.globalAmbient[1] = state.constants.globalAmbient.y;
-		shaderConstants.globalAmbient[2] = state.constants.globalAmbient.z;
-		shaderConstants.globalAmbient[3] = state.constants.globalAmbient.w;
-		for (unsigned int lightIndex = 0; lightIndex < LEGACY_LIGHT_COUNT;
-			++lightIndex)
-		{
-			const LegacyLightState &light = state.constants.lights[lightIndex];
-			shaderConstants.lightDiffuse[lightIndex][0] = light.diffuse.x;
-			shaderConstants.lightDiffuse[lightIndex][1] = light.diffuse.y;
-			shaderConstants.lightDiffuse[lightIndex][2] = light.diffuse.z;
-			shaderConstants.lightDiffuse[lightIndex][3] = light.diffuse.w;
-			shaderConstants.lightAmbient[lightIndex][0] = light.ambient.x;
-			shaderConstants.lightAmbient[lightIndex][1] = light.ambient.y;
-			shaderConstants.lightAmbient[lightIndex][2] = light.ambient.z;
-			shaderConstants.lightAmbient[lightIndex][3] = light.ambient.w;
-			shaderConstants.lightSpecular[lightIndex][0] = light.specular.x;
-			shaderConstants.lightSpecular[lightIndex][1] = light.specular.y;
-			shaderConstants.lightSpecular[lightIndex][2] = light.specular.z;
-			shaderConstants.lightSpecular[lightIndex][3] = light.specular.w;
-			shaderConstants.lightPositionAndType[lightIndex][0] = light.position.x;
-			shaderConstants.lightPositionAndType[lightIndex][1] = light.position.y;
-			shaderConstants.lightPositionAndType[lightIndex][2] = light.position.z;
-			shaderConstants.lightPositionAndType[lightIndex][3] =
-				static_cast<float>(light.type);
-			shaderConstants.lightDirectionAndEnabled[lightIndex][0] = light.direction.x;
-			shaderConstants.lightDirectionAndEnabled[lightIndex][1] = light.direction.y;
-			shaderConstants.lightDirectionAndEnabled[lightIndex][2] = light.direction.z;
-			shaderConstants.lightDirectionAndEnabled[lightIndex][3] =
-				light.enabled ? 1.0f : 0.0f;
-			shaderConstants.lightAttenuation[lightIndex][0] = light.range;
-			shaderConstants.lightAttenuation[lightIndex][1] = light.attenuation0;
-			shaderConstants.lightAttenuation[lightIndex][2] = light.attenuation1;
-			shaderConstants.lightAttenuation[lightIndex][3] = light.attenuation2;
-			shaderConstants.lightSpotParameters[lightIndex][0] = light.theta;
-			shaderConstants.lightSpotParameters[lightIndex][1] = light.phi;
-			shaderConstants.lightSpotParameters[lightIndex][2] = light.falloff;
-			shaderConstants.lightSpotParameters[lightIndex][3] = 0.0f;
-		}
+		PackLegacyLighting(shaderConstants.lighting, state.constants.globalAmbient,
+			state.constants.lights);
 		shaderConstants.lightingParameters[0] =
 			state.pipeline.lightingEnable ? 1U : 0U;
 		shaderConstants.lightingParameters[1] =
@@ -6633,13 +7938,26 @@ private:
 		return S_OK;
 	}
 
-	HRESULT createRigidInstancedInputLayout(bool hasDiffuse, ID3D11InputLayout **layout)
+	HRESULT createRigidInstancedInputLayout(bool hasDiffuse, ID3D11InputLayout **layout,
+		RigidLayout kind = RigidLayout::Instanced)
 	{
 		D3D11_INPUT_ELEMENT_DESC elements[
 			LegacyVertexLayout::MAX_ELEMENT_COUNT + LEGACY_TEXTURE_STAGE_COUNT + 24];
 		unsigned int count = 0;
 		const HRESULT result = buildNativeInputElements(rigidVertexLayout(hasDiffuse), elements, count);
 		if (FAILED(result)) return result;
+		if (kind != RigidLayout::Instanced)
+		{
+			const bool original = kind == RigidLayout::LitOriginal;
+			elements[count] = { "INSTANCE", 0, DXGI_FORMAT_R8_UINT, 1, 0,
+				original ? D3D11_INPUT_PER_INSTANCE_DATA : D3D11_INPUT_PER_VERTEX_DATA,
+				original ? 1U : 0U };
+			if (kind != RigidLayout::Palette)
+				return m_device->CreateInputLayout(elements, count + 1,
+					g_LegacyRigidLitPalettedVS, sizeof(g_LegacyRigidLitPalettedVS), layout);
+			return m_device->CreateInputLayout(elements, count + 1,
+				g_LegacyRigidPalettedVS, sizeof(g_LegacyRigidPalettedVS), layout);
+		}
 		for (unsigned int row = 0; row < 18; ++row)
 		{
 			D3D11_INPUT_ELEMENT_DESC &e = elements[count + row];
@@ -6923,6 +8241,9 @@ private:
 	{
 		if (slot.kind == RESOURCE_BUFFER)
 		{
+			if (m_rigidRanges && slot.usage == RENDER_USAGE_DEFAULT && slot.binding == RENDER_BUFFER_VERTEX)
+				m_rigidRanges->mirrorBytes -= slot.bufferImage.size();
+			slot.bufferVersionWrapped = false;
 			m_indexedDrawValidation.clear();
 			m_indexRangeSummaries.clear();
 		}
@@ -6953,6 +8274,7 @@ private:
 		slot.gpuAuthoritative = false;
 		slot.bufferContentValid = false;
 		slot.bufferDescriptor = BufferDescriptor();
+		slot.bufferImageZeroFrom = size_t(-1);
 		// This logical resource is gone, unlike an in-place refresh or device
 		// recovery. Do not retain its largest CPU shadow in the reusable slot.
 		std::vector<unsigned char>().swap(slot.immutableBufferRecoverySource);
@@ -7038,6 +8360,8 @@ private:
 
 	void releasePipelineResources()
 	{
+		releaseRigidRangeResources();
+		releaseShadowResources();
 		if (m_transformArena != 0)
 		{
 			m_transformArena->Release();
@@ -7117,6 +8441,11 @@ private:
 				m_terrainPixelShaders[programIndex]->Release();
 				m_terrainPixelShaders[programIndex] = 0;
 			}
+		}
+		if (m_modulationShader)
+		{
+			m_modulationShader->Release();
+			m_modulationShader = 0;
 		}
 		if (m_texturedFixed2PixelShader != 0)
 		{
@@ -7267,13 +8596,27 @@ private:
 	ID3D11InputLayout *m_positionColorLayout;
 	ID3D11VertexShader *m_texturedVertexShader;
 	ID3D11VertexShader *m_texturedUnweightedVertexShader;
+	bool m_requestRigidRanges = false;
+	bool m_reuseRigidRanges = false;
+	bool m_requestRigidLights = false;
+	RigidRangeResources *m_rigidRanges = nullptr;
 	ID3D11VertexShader *m_instancedVertexShader;
 	ID3D11Buffer *m_instanceBuffer;
 	ID3D11InputLayout *m_instancedInputLayout;
 	ID3D11InputLayout *m_instancedInputLayout32;
+	ID3D11VertexShader *m_shadowVertexShader;
+	ID3D11InputLayout *m_shadowLayout;
+	ID3D11Buffer *m_shadowPalette;
+	ID3D11Buffer *m_shadowStream;
+	unsigned int m_shadowCursor;
+	unsigned int m_shadowStreamBytes = SHADOW_STREAM_BYTES;
+	bool m_requestImmutableShadows = false;
+	bool m_requestVolumePlan = false;
+	ImmutableShadowPlan *m_shadowPlan = nullptr;
 	ID3D11PixelShader *m_texturedPixelShader;
 	ID3D11PixelShader *m_texturedFixed1PixelShader;
 	ID3D11PixelShader *m_texturedFixed2PixelShader;
+	ID3D11PixelShader *m_modulationShader;
 	ID3D11PixelShader *m_terrainPixelShaders[TERRAIN_PIXEL_PROGRAM_COUNT];
 	ID3D11PixelShader *m_waterFlatPixelShader;
 	ID3D11PixelShader *m_waterRiverPixelShader;
@@ -7383,6 +8726,21 @@ private:
 };
 }
 
+#if defined(RTS_HAS_DEFERRED_SPRITE_PACK)
+bool detail::DeferredSpritePack::Attach(IRenderDevice *device, IRenderContext *immediate)
+{
+	if (!immediate || typeid(*immediate) != typeid(D3D11RenderDevice) ||
+		static_cast<D3D11RenderDevice *>(immediate) != device) return false;
+	context = immediate;
+	return true;
+}
+
+RenderResult detail::DeferredSpritePack::Publish(const ThreadedIndexedDraw &draw, unsigned slot)
+{
+	return static_cast<D3D11RenderDevice *>(context)->publishDeferredSprite(*this, draw, slot);
+}
+#endif
+
 IRenderDevice *CreateD3D11RenderDevice()
 {
 	try
@@ -7393,6 +8751,12 @@ IRenderDevice *CreateD3D11RenderDevice()
 	{
 		return 0;
 	}
+}
+
+bool detail::D3D11ModulationBound(IRenderDevice *device)
+{
+	return device && device->backend() == RENDER_BACKEND_D3D11 && !device->threadedDevice() &&
+		static_cast<D3D11RenderDevice *>(device)->modulationBound();
 }
 
 bool detail::D3D11TransformConstantArenaEnabled(IRenderDevice *device)

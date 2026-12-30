@@ -758,11 +758,57 @@ static int testOwnerCaptureCellSeam()
 		cell.backForwardHeightDelta[2] == 138 &&
 		cell.backForwardHeightDelta[3] == 149);
 
-	/* On the 32-bit retail target, row-offset arithmetic must reject a
-	 * dimension product that wraps before indexing the caller's storage. */
+	/* Exercise every central cell with each outer sample position. Mirrored
+	 * neighbors cover reversed, clamped and wrapped slopes. Local coordinates
+	 * can be negative even though the physical sample is inside the map. */
+	for (Int y = 0; y < 4; ++y)
+	for (Int x = 0; x < 5; ++x)
+	for (Int neighbor = 0; neighbor < 30; ++neighbor)
+	{
+		const Int left = neighbor % 6, right = 5 - left;
+		const Int top = neighbor / 6, bottom = 4 - top;
+		CHECK(testName, CaptureHeightMapTerrainCellInput(cell, source, 6, 5,
+			2, 3, x - 2, y - 3, left - 2, right - 2, top - 3, bottom - 3,
+			x, y, 1, 2.0f, u1, v1, u2, v2, alpha, 1));
+		for (Int corner = 0; corner < 4; ++corner)
+		{
+			const bool east = corner == 1 || corner == 2;
+			const bool south = corner >= 2;
+			const Int column = x + (east ? 1 : 0);
+			const Int row = y + (south ? 1 : 0);
+			CHECK(testName, cell.vertexHeight[corner] == source[row * 6 + column]);
+			CHECK(testName, cell.leftRightHeightDelta[corner] ==
+				source[row * 6 + (east ? right : x + 1)] -
+				source[row * 6 + (east ? x : left)]);
+			CHECK(testName, cell.backForwardHeightDelta[corner] ==
+				source[(south ? bottom : y + 1) * 6 + column] -
+				source[(south ? y : top) * 6 + column]);
+		}
+	}
+
+	/* Multiplication or addition can overflow the unsigned index. Neither
+	 * an invalid offset nor an invalid neighbor may partially write a cell. */
+	HeightMapTerrainCellInput before;
+	memcpy(&before, &cell, sizeof(cell));
 	CHECK(testName, !CaptureHeightMapTerrainCellInput(cell, source,
 		UINT_MAX, UINT_MAX, 0, 0, 3, 1, 2, 4, 0, 2, 4, 5, 0, 1.0f,
 		u1, v1, u2, v2, alpha, 0));
+	CHECK(testName, !CaptureHeightMapTerrainCellInput(cell, source,
+		UINT_MAX, 2, 0, 0, 0, 0, 0, 1, 0, 1, 4, 5, 0, 1.0f,
+		u1, v1, u2, v2, alpha, 0));
+	CHECK(testName, !CaptureHeightMapTerrainCellInput(cell, source,
+		6, 5, 1, 1, 1, 1, 0, 3, 0, 4, 4, 5, 0, 1.0f,
+		u1, v1, u2, v2, alpha, 0));
+	// Each wrapped row can start at UINT_MAX with its second byte
+	// out of range, even when the ordinary rows are both valid.
+	for (int swap = 0; swap != 2; ++swap)
+	{
+		const Int last = 1431655765;
+		CHECK(testName, !CaptureHeightMapTerrainCellInput(cell, source,
+			3, last + 1, 0, 0, 0, 0, 0, 1, swap ? 1 : last, swap ? last : 1,
+			4, 5, 0, 1.0f, u1, v1, u2, v2, alpha, 0));
+	}
+	CHECK(testName, !memcmp(&before, &cell, sizeof(cell)));
 	return 0;
 }
 
@@ -960,6 +1006,64 @@ static Real makeNaNReal()
 {
 	volatile Real zero = 0.0f;
 	return zero / zero;
+}
+
+static int testTerrainValidationBoundaries()
+{
+	const char *testName = "testTerrainValidationBoundaries";
+	TerrainFixture fixture;
+	OutputStorage storage;
+	initializePaddedFixture(&fixture);
+	initializeOutput(&storage);
+	HeightMapTerrainVertex *vertices = outputVertices(&storage);
+	HeightMapTerrainCellInput *cell = fixtureCell(&fixture, 1, 1);
+	Real *fields[] = {cell->x, cell->y, cell->u1, cell->v1, cell->u2, cell->v2};
+	Int *slopes[] = {cell->leftRightHeightDelta, cell->backForwardHeightDelta};
+	unsigned field, corner;
+	for (field = 0; field < 6; ++field)
+	for (corner = 0; corner < 4; ++corner)
+	{
+		Real &value = fields[field][corner];
+		const Real saved = value;
+		const Real sign = corner & 1 ? -1.0f : 1.0f;
+		value = sign * 1048576.0f;
+		CHECK(testName, ValidateHeightMapTerrainInput(fixture.snapshot, vertices));
+		value = sign * 1048576.125f;
+		CHECK(testName, !ValidateHeightMapTerrainInput(fixture.snapshot, vertices));
+		value = saved;
+	}
+	for (field = 0; field < 2; ++field)
+	for (corner = 0; corner < 4; ++corner)
+	{
+		Int &value = slopes[field][corner];
+		const Int saved = value;
+		value = corner & 1 ? -255 : 255;
+		CHECK(testName, ValidateHeightMapTerrainInput(fixture.snapshot, vertices));
+		value = corner & 1 ? INT_MIN : INT_MAX;
+		CHECK(testName, !ValidateHeightMapTerrainInput(fixture.snapshot, vertices));
+		value = saved;
+	}
+
+	CHECK(testName, PrepareHeightMapTerrainRows(fixture.snapshot, vertices, 0, 2));
+	HeightMapTerrainVertex &last = reinterpret_cast<HeightMapTerrainVertex *>(
+		outputBytes(&storage) + fixture.snapshot.outputStrideBytes)[7];
+	Real *components[] = {&last.x, &last.y, &last.z, &last.u1, &last.v1, &last.u2, &last.v2};
+	/* Signed zero, subnormal, maximum finite, infinities and NaN. Packed
+	 * diffuse looks like a NaN but has no floating-point meaning. */
+	const unsigned patterns[] = {0x80000000u, 1u, 0xff7fffffu, 0x7f800000u, 0xff800000u, 0x7fc00001u};
+	last.diffuse = 0xffffffffu;
+	for (field = 0; field < 7; ++field)
+	{
+		const Real saved = *components[field];
+		for (unsigned i = 0; i < sizeof(patterns) / sizeof(patterns[0]); ++i)
+		{
+			memcpy(components[field], &patterns[i], sizeof(Real));
+			CHECK(testName, ValidatePreparedHeightMapTerrainOutput(fixture.snapshot, vertices) == (i < 3));
+		}
+		*components[field] = saved;
+	}
+	CHECK(testName, checkOutputGuards(&storage, &fixture, testName) == 0);
+	return 0;
 }
 
 static int testPreparedOutputValidation()
@@ -2134,6 +2238,7 @@ int main()
 	result |= testDepthFadeAtAndAroundWaterThreshold();
 	result |= testInvalidInputsDoNotWrite();
 	result |= testOwnerBatchBoundsAndCompleteStorage();
+	result |= testTerrainValidationBoundaries();
 	result |= testPreparedOutputValidation();
 	result |= testPreparedRowScatter();
 	result |= testOwnerBatchSerialSmallAndInvalidFallback();

@@ -92,6 +92,7 @@ private:
 	Int												m_state;
 	Int												m_frames;
 	Bool											m_finalStop;
+	Bool											m_posed;	///< Transient frame-zero pose, reset by setAnimNames on load.
 	Shadow*										m_shadow;													///< Updates/Renders shadows of this object
 
 };

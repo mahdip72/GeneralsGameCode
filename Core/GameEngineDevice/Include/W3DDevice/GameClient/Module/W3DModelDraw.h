@@ -376,7 +376,12 @@ public:
 	virtual Int getCurrentBonePositions(const char* boneNamePrefix, Int startIndex, Coord3D* positions, Matrix3D* transforms, Int maxBones) const override;
 	virtual Bool getCurrentWorldspaceClientBonePositions(const char* boneName, Matrix3D& transform) const override;
 	virtual Bool getProjectileLaunchOffset(const ModelConditionFlags& condition, WeaponSlotType wslot, Int specificBarrelToUse, Matrix3D* launchPos, WhichTurretType tur, Coord3D* turretRotPos, Coord3D* turretPitchPos = nullptr) const override;
+#if RTS_ZEROHOUR && defined(_M_X64) && !defined(_M_ARM64EC)
+	// The live clip mask in DrawModule certifies this exact callback and receiver.
+	void updateProjectileClipStatus( UnsignedInt shotsRemaining, UnsignedInt maxShots, WeaponSlotType slot ) override final;
+#else
 	virtual void updateProjectileClipStatus( UnsignedInt shotsRemaining, UnsignedInt maxShots, WeaponSlotType slot ) override; ///< This will do the show/hide work if ProjectileBoneFeedbackEnabled is set.
+#endif
 	virtual void updateDrawModuleSupplyStatus( Int maxSupply, Int currentSupply ) override; ///< This will do visual feedback on Supplies carried
 	virtual void notifyDrawModuleDependencyCleared() override {}///< if you were waiting for something before you drew, it's ready now
 
@@ -418,11 +423,24 @@ public:
 	virtual Real getAnimationScrubScalar() const;
 #endif
 
+#if RTS_ZEROHOUR && defined(_M_X64) && !defined(_M_ARM64EC)
+	ObjectDrawInterface* getObjectDrawInterface() override final { return this; }
+#else
 	virtual ObjectDrawInterface* getObjectDrawInterface() override { return this; }
+#endif
 	virtual const ObjectDrawInterface* getObjectDrawInterface() const override { return this; }
 
 	///@todo: I had to make this public because W3DDevice needs access for casting shadows -MW
 	RenderObjClass *getRenderObject() { return m_renderObject; }
+#if RTS_ZEROHOUR && defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	bool hasIndependentMotionRoot(RenderObjClass *root)
+	{
+		const auto *data = getW3DModelDrawModuleData();
+		return m_renderObject == root && m_curState && !m_nextState && !m_terrainDecal &&
+			m_particleSystemIDs.empty() && m_curState->m_particleSysBones.empty() && data &&
+			data->m_attachToDrawableBone.isEmpty() && !data->m_particlesAttachedToAnimatedBones;
+	}
+#endif
 	virtual Bool updateBonesForClientParticleSystems() override;///< this will reposition particle systems on the fly ML
 
 	virtual void onDrawableBoundToObject() override;

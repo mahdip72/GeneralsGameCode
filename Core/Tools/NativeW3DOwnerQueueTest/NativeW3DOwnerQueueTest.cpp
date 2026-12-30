@@ -1,6 +1,8 @@
 #include "Renderer/NativeW3DOwnerQueue.h"
 
 #include <cstdio>
+#include <cstdlib>
+#include <new>
 #include <windows.h>
 
 namespace
@@ -58,6 +60,7 @@ struct WrongOwnerDrain
 	unsigned int drained;
 	bool ownerThread;
 	bool ownerAccepting;
+	bool independentQueue;
 };
 
 DWORD WINAPI DrainFromWrongOwner(void *parameter)
@@ -67,15 +70,78 @@ DWORD WINAPI DrainFromWrongOwner(void *parameter)
 	test->closeResult = test->queue->Close();
 	test->ownerThread = test->queue->IsOwnerThread();
 	test->ownerAccepting = test->queue->IsOwnerAccepting();
+	// Alternate two queues on one warmed thread, including a local close.
+	rts::render::NativeW3DOwnerQueue other(1);
+	test->independentQueue = other.BindOwner() == rts::render::RENDER_RESULT_OK &&
+		other.IsOwnerThread() && other.IsOwnerAccepting() &&
+		!test->queue->IsOwnerThread() && !test->queue->IsOwnerAccepting() &&
+		other.Close() == rts::render::RENDER_RESULT_OK &&
+		other.IsOwnerThread() && !other.IsOwnerAccepting() &&
+		!test->queue->IsOwnerThread() && !test->queue->IsOwnerAccepting();
 	test->drained = 0;
 	test->result = test->queue->Drain(0, &test->drained);
 	return 0;
 }
 }
 
-int main()
+#if defined(_M_X64) && defined(NDEBUG)
+#include "Lib/NativePerformanceWin.h"
+#include "Renderer/ThreadedRenderDevice.h"
+#include <cstring>
+#include <initializer_list>
+
+static int CheckTitleOptions()
 {
+	using namespace rts::performance;
+	// This executable is not a title. Before opt-in it sees exactly the
+	// ordinary tool/library settings, even in Release.
+	if (UseNativeDefaults()) return 1;
+	for (const char *name : {"RTS_ZH_OPTIMIZATIONS", "RTS_READY_INLINE",
+		"RTS_UPLOAD_STREAM", "RTS_QUEUE_FAST_STATE", "RTS_OWNER_VIEW"})
+		if (_putenv_s(name, "")) return 2;
+	if (Option("RTS_READY_INLINE") || Enabled("RTS_READY_INLINE")) return 3;
+	rts::render::ThreadedRenderOptions before;
+	if (before.uploadStream || before.fastState || before.ownerView) return 4;
+	for (const char *off : {"10", "0", "false"})
+	{
+		if (_putenv_s("RTS_ZH_OPTIMIZATIONS", off)) return 5;
+		SelectZeroHourDefaults();
+		if (UseNativeDefaults()) return 6;
+	}
+	if (_putenv_s("RTS_ZH_OPTIMIZATIONS", "")) return 7;
+	SelectZeroHourDefaults();
+	if (!UseNativeDefaults() || !IsOne(Option("RTS_READY_INLINE")) ||
+		!Enabled(L"RTS_READY_INLINE") || !Enabled("RTS_READY_INLINE")) return 8;
+	// The linked library must see the same selection. A feature's explicit
+	// value still wins. No process option has been created by title startup.
+	if (!rts::render::NativeW3DOwnerQueue::InlineReadyEnabled() ||
+		std::getenv("RTS_READY_INLINE") || _putenv_s("RTS_QUEUE_FAST_STATE", "10") ||
+		_putenv_s("RTS_OWNER_VIEW", "0")) return 9;
+	rts::render::ThreadedRenderOptions chosen;
+	if (!chosen.uploadStream || chosen.fastState || chosen.ownerView ||
+		Enabled("RTS_OWNER_VIEW") || Enabled(L"RTS_QUEUE_FAST_STATE")) return 10;
+	if (_putenv_s("RTS_UPLOAD_STREAM", "1") || _putenv_s("RTS_ZH_OPTIMIZATIONS", "0")) return 11;
+	SelectZeroHourDefaults();
+	rts::render::ThreadedRenderOptions explicitOptions;
+	return !UseNativeDefaults() && explicitOptions.uploadStream && Enabled("RTS_UPLOAD_STREAM") &&
+		!explicitOptions.ownerView ? 0 : 12;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#if defined(_M_X64) && defined(NDEBUG)
+	if (argc == 2 && !std::strcmp(argv[1], "--zero-hour-options")) return CheckTitleOptions();
+#else
+	(void)argc;
+	(void)argv;
+#endif
 	int result = 0;
+#ifdef _WIN64
+	const char *flag = std::getenv("RTS_READY_INLINE");
+	result |= Check(rts::render::NativeW3DOwnerQueue::InlineReadyEnabled() ==
+		(flag && flag[0] == '1' && !flag[1]), "owner proof mode matches the requested process setting");
+#endif
 	rts::render::NativeW3DOwnerQueue unavailableQueue(0);
 	result |= Check(unavailableQueue.BindOwner() ==
 		rts::render::RENDER_RESULT_OUT_OF_MEMORY &&
@@ -110,6 +176,36 @@ int main()
 		"owner binding is idempotent on the owner thread");
 	result |= Check(queue.IsBound() && queue.IsOwnerThread(),
 		"owner queue reports its bound owner");
+#ifdef _WIN64
+	// Exercise both queries on the same warmed thread across queues. Binding
+	// and closing a second queue must not grant or revoke the first one's work.
+	rts::render::NativeW3DOwnerQueue peer(1);
+	result |= Check(!peer.IsOwnerThread() && !peer.IsOwnerAccepting() &&
+		queue.IsOwnerAccepting() && peer.BindOwner() == rts::render::RENDER_RESULT_OK &&
+		peer.IsOwnerAccepting() && peer.IsOwnerThread() &&
+		peer.Close() == rts::render::RENDER_RESULT_OK &&
+		queue.IsOwnerAccepting() && !peer.IsOwnerAccepting() &&
+		peer.IsOwnerThread() && queue.IsOwnerThread() && queue.IsOwnerAccepting(),
+		"warmed owner queries recheck each live queue and its admission bit");
+	// Alternating open, closed and never-bound queues at the exact same
+	// address must not inherit a previous owner's successful comparison.
+	using Queue = rts::render::NativeW3DOwnerQueue;
+	alignas(Queue) unsigned char storage[sizeof(Queue)];
+	for (unsigned int pass = 0; pass != 4; ++pass)
+	{
+		Queue *rebuilt = new (storage) Queue(1);
+		result |= Check(!rebuilt->IsOwnerAccepting() && !rebuilt->IsOwnerThread() &&
+			rebuilt->BindOwner() == rts::render::RENDER_RESULT_OK &&
+			rebuilt->IsOwnerThread() && rebuilt->IsOwnerAccepting(),
+			"a reconstructed queue starts with an independent owner word");
+		if (pass & 1U)
+			result |= Check(rebuilt->Close() == rts::render::RENDER_RESULT_OK &&
+				!rebuilt->IsOwnerAccepting() && rebuilt->IsOwnerThread() &&
+				rebuilt->IsOwnerThread() && !rebuilt->IsOwnerAccepting(),
+				"repeated closed-owner queries retain only drain authority");
+		rebuilt->~Queue();
+	}
+#endif
 
 	result |= Check(queue.Enqueue(Increment, token) ==
 		rts::render::RENDER_RESULT_OK,
@@ -150,6 +246,8 @@ int main()
 			"wrong-owner rejection leaves commands pending");
 		result |= Check(!wrongOwner.ownerThread && !wrongOwner.ownerAccepting,
 			"foreign thread has neither affinity nor admission with pending cleanup");
+		result |= Check(wrongOwner.independentQueue && queue.IsOwnerAccepting(),
+			"a thread's live admission is independent for each queue");
 		result |= Check(wrongOwner.closeResult ==
 			rts::render::RENDER_RESULT_INVALID_ARGUMENT && queue.IsOwnerAccepting(),
 			"wrong-owner close preserves the true owner's admission");

@@ -31,6 +31,7 @@
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
 
 #include "Common/FramePacer.h"
+#include "Lib/SkirmishCadence.h"
 #include "Common/GameEngine.h"
 #include "Common/GameState.h"
 #include "Common/MessageStream.h"
@@ -197,6 +198,10 @@ static void restartMissionMenu()
 	Int rankPointsStartedWith = TheGameLogic->getRankPointsToAddAtGameStart();// must write down before reset
 	GameDifficulty diff = TheScriptEngine->getGlobalDifficulty();
 	Int fps = TheFramePacer->getFramesPerSecondLimit();
+#ifdef RTS_HAS_SKIRMISH_CADENCE
+	if (gameMode == GAME_SKIRMISH)
+		fps = rts::skirmish_cadence::Current().restartSpeed(fps);
+#endif
 
 	TheGameLogic->clearGameData(FALSE);
 	TheGameEngine->setQuitting(FALSE);

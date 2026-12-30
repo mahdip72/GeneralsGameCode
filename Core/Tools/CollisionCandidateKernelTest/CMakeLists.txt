@@ -102,7 +102,7 @@ if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT IS_VS6_BUILD)
             "class PartitionContactListNode : public MemoryPoolObject"
             "#ifdef FASTER_GCO" _native_types)
         _collision_native_block(_text
-            "inline UnsignedInt hash2ints(" "void PartitionContactList::processContactList()"
+            "inline UnsignedInt hash2ints(" "PartitionManager::PartitionManager()"
             _native_contacts)
         _collision_native_block(_text
             "void PartitionData::addPossibleCollisions(" "Bool PartitionData::collidesWith("
@@ -120,6 +120,9 @@ if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT IS_VS6_BUILD)
             CollisionNativeBypassTitleTest.cpp)
         target_include_directories(${_target} PRIVATE "${_generated}")
         target_compile_definitions(${_target} PRIVATE COLLISION_PERFORMANCE_TITLE="${_title}")
+        if(_title STREQUAL "GeneralsMD")
+            target_compile_definitions(${_target} PRIVATE TEST_ZH_CONTACT_PACK=1)
+        endif()
         if(RTS_BUILD_CORE_EXTRAS)
             target_compile_definitions(${_target} PRIVATE RTS_BUILD_CORE_EXTRAS)
         endif()
@@ -128,5 +131,36 @@ if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT IS_VS6_BUILD)
             CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
         add_test(NAME ${_target} COMMAND ${_target})
         set_tests_properties(${_target} PROPERTIES TIMEOUT 30)
+        if(_title STREQUAL "GeneralsMD" AND MSVC AND (CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64"
+                OR CMAKE_GENERATOR_PLATFORM STREQUAL "x64"
+                OR (NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")))
+            # Compare the live scalar and packed branches using the same toolchain.
+            string(FIND "${_text}" "static void testRotatedPointsAgainstRect(" _impl REVERSE)
+            if(_impl LESS 0)
+                message(FATAL_ERROR "Missing scalar projection implementation")
+            endif()
+            string(SUBSTRING "${_text}" ${_impl} -1 _tail)
+            _collision_native_block(_tail "static void testRotatedPointsAgainstRect("
+                "static Bool xy_collideTest_Circle_Rect(" _scalar)
+            _collision_native_block(_text
+                "#if defined(_WIN64) && defined(_M_X64) && !defined(INTENSE_DEBUG)\nstatic bool ordinaryRectPair("
+                "inline Bool z_collideTest_Sphere_Nonsphere(" _pair)
+            set(_circle_source "${CMAKE_SOURCE_DIR}/Core/GameEngine/Source/Common/DiscreteCircle.cpp")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_circle_source}")
+            file(READ "${_circle_source}" _circle)
+            string(REPLACE "#include \"PreRTS.h\"" "" _circle "${_circle}")
+            string(REPLACE "zh_logic::pack()" "active" _circle "${_circle}")
+            string(REPLACE "zh_logic::pack()" "active" _pair "${_pair}")
+            configure_file(LogicPackTest.cpp.in "${_generated}/LogicPack.cpp" @ONLY)
+            add_executable(core_logic_pack_generalsmd_tests "${_generated}/LogicPack.cpp")
+            target_include_directories(core_logic_pack_generalsmd_tests PRIVATE
+                "${CMAKE_SOURCE_DIR}/GeneralsMD/Code/GameEngine/Include"
+                "${CMAKE_SOURCE_DIR}/Core/Libraries/Include"
+                "${CMAKE_SOURCE_DIR}/Core/GameEngine/Include")
+            target_compile_features(core_logic_pack_generalsmd_tests PRIVATE cxx_std_20)
+            target_compile_options(core_logic_pack_generalsmd_tests PRIVATE /fp:precise)
+            add_test(NAME core_logic_pack_generalsmd_tests COMMAND core_logic_pack_generalsmd_tests)
+            set_tests_properties(core_logic_pack_generalsmd_tests PROPERTIES TIMEOUT 30)
+        endif()
     endforeach()
 endif()

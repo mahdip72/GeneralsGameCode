@@ -4,6 +4,7 @@
 #include "XAudio2AudioDevice/XAudio2PcmVoice.h"
 
 #include <xaudio2.h>
+#include "Lib/BenchmarkAudio.h"
 
 #include <atomic>
 #include <cstdint>
@@ -53,6 +54,8 @@ public:
 		if (!begin(token)) {
 			return;
 		}
+		auto &mix = rts::benchmark_audio::Mix();
+		if (mix.enabled) mix.failed.store(true, std::memory_order_relaxed);
 		CriticalErrorCallback sink = m_sink.load(std::memory_order_acquire);
 		void *context = m_context.load(std::memory_order_acquire);
 		if (sink != nullptr) {
@@ -81,6 +84,7 @@ private:
 class NativeSourceVoiceCallback final : public IXAudio2VoiceCallback
 {
 public:
+	explicit NativeSourceVoiceCallback(rts::benchmark_audio::Session *mix) noexcept : m_mix(mix) {}
 	void setSink(IXAudio2VoiceCallback *sink) noexcept
 	{
 		disableAndWait();
@@ -129,6 +133,7 @@ public:
 		IXAudio2VoiceCallback *sink = nullptr;
 		XAudio2CallbackGate::Token token;
 		if (begin(sink, token)) {
+			if (m_mix) m_mix->bufferStarted();
 			sink->OnBufferStart(context);
 			end(token);
 		}
@@ -159,6 +164,7 @@ public:
 		IXAudio2VoiceCallback *sink = nullptr;
 		XAudio2CallbackGate::Token token;
 		if (begin(sink, token)) {
+			if (m_mix) m_mix->failed.store(true, std::memory_order_relaxed);
 			sink->OnVoiceError(context, error);
 			end(token);
 		}
@@ -185,6 +191,7 @@ private:
 
 	XAudio2CallbackGate m_gate;
 	std::atomic<std::uint64_t> m_generation { 0 };
+	rts::benchmark_audio::Session *const m_mix;
 	std::atomic<IXAudio2VoiceCallback *> m_sink { nullptr };
 };
 
@@ -192,10 +199,12 @@ class NativePcmVoiceBackend final : public IXAudio2PcmVoiceBackend
 {
 public:
 	NativePcmVoiceBackend(IXAudio2 *engine, IXAudio2MasteringVoice *masteringVoice,
-		UINT32 destinationChannels) :
+		UINT32 destinationChannels, rts::benchmark_audio::Session *measurement) :
 		m_engine(engine),
 		m_masteringVoice(masteringVoice),
-		m_destinationChannels(destinationChannels)
+		m_destinationChannels(destinationChannels),
+		m_measurement(measurement),
+		m_callback(measurement)
 	{
 	}
 
@@ -219,22 +228,28 @@ public:
 		} else {
 			m_sourceChannels = format.nChannels;
 		}
-		return result;
+		return checked(result);
 	}
 
 	HRESULT submit(const XAUDIO2_BUFFER &buffer) noexcept override
 	{
-		return m_voice != nullptr ? m_voice->SubmitSourceBuffer(&buffer, nullptr) : E_HANDLE;
+		const auto result = m_voice != nullptr ? m_voice->SubmitSourceBuffer(&buffer, nullptr) : E_HANDLE;
+		if (m_measurement && result == S_OK && buffer.AudioBytes)
+			m_measurement->submitted.fetch_add(1, std::memory_order_relaxed);
+		return checked(result);
 	}
 
 	HRESULT start() noexcept override
 	{
-		return m_voice != nullptr ? m_voice->Start(0, 0) : E_HANDLE;
+		const auto result = m_voice != nullptr ? m_voice->Start(0, 0) : E_HANDLE;
+		if (m_measurement && result == S_OK)
+			m_measurement->started.fetch_add(1, std::memory_order_relaxed);
+		return checked(result);
 	}
 
 	HRESULT stop() noexcept override
 	{
-		return m_voice != nullptr ? m_voice->Stop(0, 0) : E_HANDLE;
+		return checked(m_voice != nullptr ? m_voice->Stop(0, 0) : E_HANDLE);
 	}
 
 	HRESULT pause() noexcept override
@@ -244,17 +259,17 @@ public:
 
 	HRESULT resume() noexcept override
 	{
-		return m_voice != nullptr ? m_voice->Start(0, 0) : E_HANDLE;
+		return checked(m_voice != nullptr ? m_voice->Start(0, 0) : E_HANDLE);
 	}
 
 	HRESULT setVolume(float volume) noexcept override
 	{
-		return m_voice != nullptr ? m_voice->SetVolume(volume) : E_HANDLE;
+		return checked(m_voice != nullptr ? m_voice->SetVolume(volume) : E_HANDLE);
 	}
 
 	HRESULT setFrequencyRatio(float ratio) noexcept override
 	{
-		return m_voice != nullptr ? m_voice->SetFrequencyRatio(ratio, XAUDIO2_COMMIT_NOW) : E_HANDLE;
+		return checked(m_voice != nullptr ? m_voice->SetFrequencyRatio(ratio, XAUDIO2_COMMIT_NOW) : E_HANDLE);
 	}
 
 	HRESULT setOutputMatrix(UINT32 sourceChannels, UINT32 destinationChannels,
@@ -266,13 +281,13 @@ public:
 		if (sourceChannels != m_sourceChannels || destinationChannels != m_destinationChannels) {
 			return E_INVALIDARG;
 		}
-		return m_voice->SetOutputMatrix(m_masteringVoice, sourceChannels,
-			destinationChannels, matrix, XAUDIO2_COMMIT_NOW);
+		return checked(m_voice->SetOutputMatrix(m_masteringVoice, sourceChannels,
+			destinationChannels, matrix, XAUDIO2_COMMIT_NOW));
 	}
 
 	HRESULT flush() noexcept override
 	{
-		return m_voice != nullptr ? m_voice->FlushSourceBuffers() : E_HANDLE;
+		return checked(m_voice != nullptr ? m_voice->FlushSourceBuffers() : E_HANDLE);
 	}
 
 	HRESULT getCriticalError() const noexcept override
@@ -308,15 +323,23 @@ public:
 		voice->DestroyVoice();
 		m_voice = nullptr;
 		m_callback.disableAndWait();
-		return firstFailure;
+		return checked(firstFailure);
 	}
 
 private:
+	HRESULT checked(HRESULT result) const noexcept
+	{
+		if (FAILED(result) && m_measurement)
+			m_measurement->failed.store(true, std::memory_order_relaxed);
+		return result;
+	}
+
 	IXAudio2 *m_engine;
 	IXAudio2MasteringVoice *m_masteringVoice;
 	IXAudio2SourceVoice *m_voice = nullptr;
 	UINT32 m_sourceChannels = 0;
 	UINT32 m_destinationChannels;
+	rts::benchmark_audio::Session *m_measurement;
 	NativeSourceVoiceCallback m_callback;
 	std::atomic<HRESULT> m_criticalError { S_OK };
 };
@@ -355,6 +378,14 @@ public:
 			close();
 			return result;
 		}
+		auto &mix = rts::benchmark_audio::Mix();
+		if (mix.enabled) {
+			if (!mix.mute(*m_masteringVoice)) {
+				close();
+				return E_FAIL;
+			}
+			m_measurement = &mix;
+		}
 		XAUDIO2_VOICE_DETAILS details = {};
 		m_masteringVoice->GetVoiceDetails(&details);
 		DWORD channelMask = 0;
@@ -385,7 +416,7 @@ public:
 			return E_HANDLE;
 		}
 		NativePcmVoiceBackend *nativeVoice = new (std::nothrow) NativePcmVoiceBackend(
-			m_engine, m_masteringVoice, m_outputDetails.channelCount);
+			m_engine, m_masteringVoice, m_outputDetails.channelCount, m_measurement);
 		if (nativeVoice == nullptr) {
 			return E_OUTOFMEMORY;
 		}
@@ -429,6 +460,10 @@ public:
 			m_callbacksRegistered = false;
 		}
 		if (m_masteringVoice != nullptr) {
+			if (m_measurement) {
+				m_measurement->finish(*m_masteringVoice);
+				m_measurement = nullptr;
+			}
 			m_masteringVoice->DestroyVoice();
 			m_masteringVoice = nullptr;
 		}
@@ -442,6 +477,7 @@ public:
 private:
 	IXAudio2 *m_engine = nullptr;
 	IXAudio2MasteringVoice *m_masteringVoice = nullptr;
+	rts::benchmark_audio::Session *m_measurement = nullptr;
 	XAudio2OutputDetails m_outputDetails;
 	NativeEngineCallback m_callback;
 	bool m_callbacksRegistered = false;
@@ -457,12 +493,18 @@ XAudio2NativeAudioEngine::~XAudio2NativeAudioEngine() = default;
 
 HRESULT XAudio2NativeAudioEngine::open(CriticalErrorCallback callback, void *context) noexcept
 {
-	return m_impl->open(callback, context);
+	const HRESULT result = m_impl->open(callback, context);
+	auto &mix = rts::benchmark_audio::Mix();
+	if (mix.enabled && FAILED(result)) mix.failed.store(true, std::memory_order_relaxed);
+	return result;
 }
 
 HRESULT XAudio2NativeAudioEngine::start() noexcept
 {
-	return m_impl->start();
+	const HRESULT result = m_impl->start();
+	auto &mix = rts::benchmark_audio::Mix();
+	if (mix.enabled && FAILED(result)) mix.failed.store(true, std::memory_order_relaxed);
+	return result;
 }
 
 HRESULT XAudio2NativeAudioEngine::createPcmVoice(std::unique_ptr<IXAudio2PcmVoiceBackend> &voice) noexcept

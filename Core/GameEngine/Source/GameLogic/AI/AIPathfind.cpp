@@ -26,8 +26,14 @@
 // AI pathfinding system
 // Author: Michael S. Booth, October 2001
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
+#if defined(_WIN64)
+#include "Lib/NativePerformanceWin.h"
+#endif
 
 #include "GameLogic/AIPathfind.h"
+#ifdef RTS_HAVE_COMPACT_ROUTE
+#include <new>
+#endif
 
 #include "Common/PerfTimer.h"
 #include "Common/Player.h"
@@ -73,6 +79,9 @@
 #include "Common/Xfer.h"
 #include "Common/XferCRC.h"
 #include "Lib/BoundedFreeCounter.h"
+#if defined(_WIN64) && RTS_ZEROHOUR
+#include "Lib/ProducerCpuPhaseDiagnostics.h"
+#endif
 
 #if !defined(_MSC_VER) || _MSC_VER >= 1300
 #include "GameNetwork/MultiplayerSimulationRuntimePolicy.h"
@@ -85,6 +94,14 @@
 #if defined(_MSC_VER) && !defined(DEBUG_CRASHING)
 #include <intrin.h>
 #define PATHFIND_GROUND_SUMMARY
+#if defined(_M_X64) && !defined(MEMORYPOOL_OVERRIDE_MALLOC)
+#define PATHFIND_SIM_LANES
+#include <stdio.h>
+#include <string.h>
+#include <climits>
+#include <new>
+#include <type_traits>
+#endif
 #endif
 #endif
 #include <algorithm>
@@ -98,6 +115,561 @@
 
 //-------------------------------------------------------------------------------------------------
 
+
+#ifdef PATHFIND_SIM_LANES
+namespace {
+struct PathfindLaneCounts
+{
+	unsigned long long parents, diagonalCuts, prefixes, inserts, tails;
+	unsigned long long lines, fullChecks, strips, overlapCells, fallbacks;
+	unsigned long long streamSearches, streamPops, streamFallbacks;
+	unsigned long long navParents, navInserts, navComplete;
+	unsigned long long frontierCloses, frontierDirect, frontierDrains, frontierPrefetch, frontierQuads;
+	unsigned long long journalCloses, journalReopens, journalDrains, journalMaterialized;
+	unsigned long long directParents, directInserts, directTails;
+	unsigned long long windowVisits, windowHeads, windowTies;
+	unsigned long long stackAdvances, stackMismatches;
+	unsigned long long headEligible, headAccepted;
+	unsigned long long dryPops, dryHeadings;
+	unsigned long long floorPops, floorInserts, floorBlocked, floorDenied;
+	unsigned long long floorTerrain, floorPinched, floorCuts;
+#if RTS_ZEROHOUR
+	unsigned long long floorStopListed, floorListed;
+#endif
+	enum FloorStop { Empty, Goal, Edge, Layer, Logical, Ray, Pool, Stale, Uncertified, Footprint, StopCount };
+	unsigned long long floorStops[StopCount];
+	unsigned poolMisses;
+};
+
+// The bottom free record has slot zero. A push overwrites the slot at
+// its new depth, and a pop leaves every lower slot intact. The prefetch
+// pilot can start late (zero means unseen). Only a table seeded with the
+// entire new pool and maintained on every release can advance the head.
+template <unsigned Capacity>
+struct PathfindFreeOrder
+{
+	enum { Ahead = 8 };
+	unsigned slots[Capacity];
+	bool recording;
+	bool reading;
+	bool stack;
+	PathfindLaneCounts *counts;
+
+	void reset(bool seed = false)
+	{
+		if (seed || recording)
+			for (unsigned i = 0; i < Capacity; ++i) slots[i] = seed ? Capacity - i : 0;
+		stack = recording = seed;
+		reading = false;
+		counts = nullptr;
+	}
+
+	void invalidate()
+	{
+		if (stack && counts) ++counts->stackMismatches;
+		stack = false;
+	}
+
+	void remember(unsigned freeCount, unsigned index)
+	{
+		if (freeCount && freeCount <= Capacity && index < Capacity)
+			slots[freeCount - 1] = index + 1;
+		else
+			invalidate();
+	}
+
+	// Called after the bounded decrement. Use the live link on the last
+	// pop or on any inconsistency. Never resume a suspect table mid-pool.
+	template<class Record>
+	bool advance(unsigned remaining, Record *base, Record *&head)
+	{
+		if (!reading || !stack || !remaining)
+			return false;
+		if (remaining < Capacity) {
+			const unsigned current = slots[remaining] - 1;
+			const unsigned next = slots[remaining - 1] - 1;
+			if (current < Capacity && next < Capacity && current != next && head == base + current) {
+				head = base + next;
+				if (counts) ++counts->stackAdvances;
+				return true;
+			}
+		}
+		invalidate();
+		return false;
+	}
+
+	unsigned ahead(unsigned remaining) const
+	{
+		return remaining >= Ahead && remaining <= Capacity ? slots[remaining - Ahead] : 0;
+	}
+};
+
+#if RTS_ZEROHOUR
+struct PathfindHeadCounts
+{
+	unsigned batches, staged, committed, grouped, trimmed, keyStops;
+};
+
+// Diagnostic owner thread only. Count each non-origin callback once,
+// including short searches before a line cache or summary is available.
+// The final three counts describe subsets of the same callbacks.
+struct PathfindRayCounts
+{
+	unsigned live, tunnel, terrain, zone, pinched, logical;
+	unsigned movement, enemy, cachedBlock, ally, multiAlly, cliff;
+	unsigned saturated, unchanged, inserted, repriced, reopened;
+	unsigned pilot, proofReads, summaryHits;
+};
+static thread_local PathfindRayCounts *s_capturedRays;
+
+// A requested path can still imply omitted prerequisites when running
+// without native defaults. Never infer a prerequisite that was explicitly
+// disabled (including empty or malformed values).
+template<class Options, class Enabled, class Missing>
+static void selectPathfindLanes(Options &o, Enabled enabled, Missing missing)
+{
+	const auto request = [&](const char *name, bool child) {
+		return enabled(name) || (child && missing(name));
+	};
+	o.enabled = enabled("RTS_SIM_LANES");
+	o.local = enabled("RTS_ROUTE_LOCAL");
+	o.extend = request("RTS_ROUTE_EXTEND", o.local);
+	o.route = request("RTS_ROUTE_PAGE", o.extend);
+	o.frontier = request("RTS_FRONTIER_STREAM", o.route);
+	o.nav = request("RTS_NAV_STREAM", o.frontier);
+	o.stream = request("RTS_SEARCH_STREAM", o.nav);
+	o.nav = o.stream && o.nav;
+	o.frontier = o.nav && o.frontier;
+	o.route = o.frontier && o.route;
+	o.extend = o.route && o.extend;
+	o.local = o.extend && o.local;
+	// Only local searches that migrate to the native frontier can use the
+	// earlier summary. A marked map still needs exact zone and terrain proof.
+	o.earlySummary = o.local && enabled("RTS_ROUTE_EARLY_SUMMARY");
+	o.routeMarked = o.local && enabled("RTS_ROUTE_MARKED") &&
+		missing("RTS_ROUTE_ARCS") && missing("RTS_ROUTE_PROOF");
+	// The independent terminal experiment still needs both explicit switches.
+	o.routeTerminal = o.routeMarked && !missing("RTS_ROUTE_MARKED") &&
+		!missing("RTS_ROUTE_TERMINAL") && enabled("RTS_ROUTE_TERMINAL");
+}
+
+// The cache derives omitted prerequisites only for eligible requests.
+// Keep explicit, independent requests even if another branch is vetoed.
+template<class Options, class OptIn, class Missing>
+static void selectPathfindRayLanes(Options &o, OptIn optIn, Missing missing)
+{
+	o.rayStep = optIn("RTS_RAY_STEP");
+	o.arcStop = o.local && optIn("RTS_ROUTE_ARC_STOP");
+	const bool allowStop = o.local && (o.arcStop || missing("RTS_ROUTE_ARC_STOP"));
+	o.suffix = allowStop && optIn("RTS_ROUTE_SUFFIX");
+	const bool allowSuffix = allowStop && (o.suffix || missing("RTS_ROUTE_SUFFIX"));
+	o.accel = allowSuffix && optIn("RTS_ROUTE_ACCEL") && (o.rayStep || missing("RTS_RAY_STEP"));
+	o.cursor = o.accel && optIn("RTS_ROUTE_CURSOR");
+	o.fast = allowSuffix && optIn("RTS_ROUTE_FAST");
+}
+
+// A competing route mode retains priority. Each dry specialization requires
+// its parent, and only an absent setting may inherit the native default.
+template<class Options, class OptIn, class Missing>
+static void selectPathfindDryLanes(Options &o, bool nativeDefaults, OptIn optIn, Missing missing)
+{
+	const auto requested = [&](const char *name) {
+		return optIn(name) || (nativeDefaults && missing(name));
+	};
+	o.routeDry = o.local && !o.routeHead && !o.routeHeads && !o.routeWindow && !o.routeInsert &&
+		!o.routeProof && requested("RTS_ROUTE_DRY");
+	o.routeFloor = o.routeDry && requested("RTS_ROUTE_FLOOR");
+	o.routeSides = o.routeFloor && requested("RTS_ROUTE_SIDES");
+	o.routeFront = o.routeSides && optIn("RTS_ROUTE_FRONT");
+	o.routeFused = o.routeSides && optIn("RTS_ROUTE_FUSED");
+	o.routeListed = o.routeSides && optIn("RTS_ROUTE_LISTED");
+}
+#endif
+
+struct PathfindLaneOptions
+{
+	bool enabled;
+	bool stream;
+	bool nav;
+	bool frontier;
+	bool route;
+	bool extend;
+	bool local;
+	bool wave;
+	bool arcStop;
+	bool suffix;
+	bool accel;
+	bool cursor;
+	bool fast;
+	bool routePhases;
+	bool arcs;
+	bool rayStep;
+	bool routeInsert;
+	bool routeStack;
+	bool routeProof;
+	bool routeMarked;
+	bool routeTerminal;
+	bool chord;
+	bool routeWindow;
+	bool routeHead;
+	bool routeHeads;
+	bool routeDry;
+	bool routeFloor;
+	bool routeSides;
+	bool routeFront;
+	bool routeFused;
+	bool routeListed;
+	bool routeStop;
+	bool earlySummary;
+	bool batchSummary;
+	DWORD owner;
+	char directory[MAX_PATH];
+	PathfindLaneCounts counts;
+
+	PathfindLaneOptions() : stream(false), nav(false), frontier(false), route(false), extend(false), local(false),
+		wave(false), arcStop(false), suffix(false), accel(false), cursor(false), fast(false), routePhases(false),
+		arcs(false), rayStep(false), routeInsert(false), routeStack(false), routeProof(false),
+		routeMarked(false), routeTerminal(false), chord(false), routeWindow(false), routeHead(false), routeHeads(false),
+		routeDry(false), routeFloor(false), routeSides(false), routeFront(false), routeFused(false), routeListed(false),
+		routeStop(false), earlySummary(false), batchSummary(false), owner(0), counts()
+	{
+#if RTS_ZEROHOUR
+		const auto missing = [](const char *name) {
+			SetLastError(ERROR_SUCCESS);
+			return GetEnvironmentVariableA(name, nullptr, 0) == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND;
+		};
+		selectPathfindLanes(*this, [](const char *name) { return rts::performance::Enabled(name); }, missing);
+		const auto optIn = [](const char *name) {
+			char value[2];
+			return GetEnvironmentVariableA(name, value, sizeof(value)) == 1 && value[0] == '1';
+		};
+		selectPathfindRayLanes(*this, optIn, missing);
+		batchSummary = optIn("RTS_ROUTE_SUMMARY");
+		char value[2];
+		wave = local && GetEnvironmentVariableA("RTS_ROUTE_WAVE", value, sizeof(value)) == 1 && value[0] == '1';
+		routePhases = local && GetEnvironmentVariableA("RTS_ROUTE_PHASES", value, sizeof(value)) == 1 && value[0] == '1';
+		arcs = local && !wave && GetEnvironmentVariableA("RTS_ROUTE_ARCS", value, sizeof(value)) == 1 && value[0] == '1';
+		routeInsert = local && GetEnvironmentVariableA("RTS_ROUTE_INSERT", value, sizeof(value)) == 1 && value[0] == '1';
+		routeStack = local && GetEnvironmentVariableA("RTS_ROUTE_STACK", value, sizeof(value)) == 1 && value[0] == '1';
+		chord = local && !wave && !arcs && GetEnvironmentVariableA("RTS_ROUTE_CHORD", value, sizeof(value)) == 1 && value[0] == '1';
+		routeProof = local && GetEnvironmentVariableA("RTS_ROUTE_PROOF", value, sizeof(value)) == 1 && value[0] == '1';
+		routeWindow = local && GetEnvironmentVariableA("RTS_ROUTE_WINDOW", value, sizeof(value)) == 1 && value[0] == '1';
+		routeHead = local && GetEnvironmentVariableA("RTS_ROUTE_HEAD", value, sizeof(value)) == 1 && value[0] == '1';
+		routeHeads = local && !routeHead && !routeWindow && !routeInsert && !routeProof &&
+			GetEnvironmentVariableA("RTS_ROUTE_HEADS", value, sizeof(value)) == 1 && value[0] == '1';
+		selectPathfindDryLanes(*this, rts::performance::UseNativeDefaults(), optIn, missing);
+		routeStop = chord && routeProof && GetEnvironmentVariableA("RTS_ROUTE_STOP", value, sizeof(value)) == 1 && value[0] == '1';
+#else
+		char value[2];
+		enabled = GetEnvironmentVariableA("RTS_SIM_LANES", value, sizeof(value)) == 1 && value[0] == '1';
+#endif
+		if (enabled || stream || nav || rayStep) {
+			const DWORD n = GetEnvironmentVariableA("RTS_PRODUCER_CPU_PHASE_DIR", directory, sizeof(directory));
+			if (n && n < sizeof(directory))
+				owner = GetCurrentThreadId();
+		}
+	}
+
+	PathfindLaneCounts *counters()
+	{
+		return owner && owner == GetCurrentThreadId() ? &counts : nullptr;
+	}
+
+	~PathfindLaneOptions()
+	{
+		if (!owner)
+			return;
+		char path[MAX_PATH + 48];
+		_snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\sim-lanes-%lu.csv", directory, GetCurrentProcessId());
+		FILE *file = nullptr;
+		if (fopen_s(&file, path, "wx") != 0)
+			return;
+		fprintf(file, "ground_parents,parents_with_diagonal_cuts,clear_prefixes,clear_inserts,generic_tails,"
+			"armed_ground_lines,full_footprints,incoming_strips,reused_overlap_cells,live_fallbacks,"
+			"stream_searches,stream_pops,stream_fallbacks,nav_parents,nav_inserts,nav_complete,"
+			"frontier_closes,frontier_direct,frontier_drains,frontier_prefetch,frontier_quads,"
+			"journal_closes,journal_reopens,journal_drains,journal_materialized,"
+			"route_insert_parents,route_inserts,route_insert_tails,window_visits,window_heads,window_ties,"
+			"stack_advances,stack_mismatches,route_head_eligible,route_head_accepted,dry_pops,dry_headings,"
+			"floor_pops,floor_inserts,floor_blocked,floor_denied,floor_stop_empty,floor_stop_goal,floor_stop_edge,"
+			"floor_stop_layer,floor_stop_logical,floor_stop_ray,floor_stop_pool,floor_stop_stale,floor_stop_uncertified,floor_stop_footprint,"
+			"floor_terrain,floor_pinched,floor_cuts"
+#if RTS_ZEROHOUR
+			",floor_stop_listed,floor_listed"
+#endif
+			"\n"
+			"%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,"
+			"%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,"
+			"%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu"
+#if RTS_ZEROHOUR
+			",%llu,%llu"
+#endif
+			"\n",
+			counts.parents, counts.diagonalCuts, counts.prefixes, counts.inserts, counts.tails,
+			counts.lines, counts.fullChecks, counts.strips, counts.overlapCells, counts.fallbacks,
+			counts.streamSearches, counts.streamPops, counts.streamFallbacks,
+			counts.navParents, counts.navInserts, counts.navComplete,
+			counts.frontierCloses, counts.frontierDirect, counts.frontierDrains, counts.frontierPrefetch, counts.frontierQuads,
+			counts.journalCloses, counts.journalReopens, counts.journalDrains, counts.journalMaterialized,
+			counts.directParents, counts.directInserts, counts.directTails,
+			counts.windowVisits, counts.windowHeads, counts.windowTies, counts.stackAdvances, counts.stackMismatches,
+			counts.headEligible, counts.headAccepted, counts.dryPops, counts.dryHeadings,
+			counts.floorPops, counts.floorInserts, counts.floorBlocked, counts.floorDenied,
+			counts.floorStops[PathfindLaneCounts::Empty], counts.floorStops[PathfindLaneCounts::Goal],
+			counts.floorStops[PathfindLaneCounts::Edge], counts.floorStops[PathfindLaneCounts::Layer],
+			counts.floorStops[PathfindLaneCounts::Logical], counts.floorStops[PathfindLaneCounts::Ray],
+			counts.floorStops[PathfindLaneCounts::Pool], counts.floorStops[PathfindLaneCounts::Stale],
+			counts.floorStops[PathfindLaneCounts::Uncertified], counts.floorStops[PathfindLaneCounts::Footprint],
+			counts.floorTerrain, counts.floorPinched, counts.floorCuts
+#if RTS_ZEROHOUR
+			, counts.floorStopListed, counts.floorListed
+#endif
+			);
+		fclose(file);
+	}
+};
+
+static PathfindLaneOptions &pathfindLanes()
+{
+	static PathfindLaneOptions options;
+	return options;
+}
+
+#if RTS_ZEROHOUR
+// Owner-only, bounded and written once at shutdown. A queue request can
+// perform multiple searches or none. Retain the raw clock for phase joins.
+struct PathfindRouteLog
+{
+	struct Row {
+		LARGE_INTEGER start, end, expansionEnd;
+		unsigned frame, id, revision, freeBefore, freeAfter;
+		int queued, charged, x, y, gx, gy, radius, layer, destination;
+		unsigned surfaces, reached, pops, pages, parents, longest;
+		unsigned summary, exactZones, allMarked, rayParents, rayTails;
+		PathfindLineAdmissionCache::SpanCounts spans;
+		PathfindRayCounts rays;
+		unsigned poolOffset, poolMisses;
+		PathfindHeadCounts heads;
+		int freeAfterExpansion, goalGroundEntry;
+		LARGE_INTEGER summaryEnd;
+		unsigned samples, changedSamples, accelSamples;
+		long long sampleTicks, clockTicks, changedTicks, accelTicks;
+	};
+	enum { Capacity = 16384 };
+	Row rows[Capacity];
+	unsigned used, dropped;
+
+	~PathfindRouteLog()
+	{
+		char path[MAX_PATH + 48];
+		_snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\route-page-%lu.csv",
+			pathfindLanes().directory, GetCurrentProcessId());
+		FILE *file = nullptr;
+		if (fopen_s(&file, path, "wx") != 0)
+			return;
+		LARGE_INTEGER frequency;
+		QueryPerformanceFrequency(&frequency);
+		fprintf(file, "event,frame,object,revision,start_qpc,end_qpc,qpc_hz,x,y,gx,gy,radius,layer,"
+			"destination,surfaces,reached,pops,pages,page_parents,longest,free_before,free_after,charged,dropped,"
+			"summary,exact_zones,all_marked,ray_parents,ray_tails,span_hits,span_misses,pool_mod64,record_bytes,"
+			"ray_octets,ray_octet_misses,wave_rays,wave_prefix_steps,wave_live_steps,"
+			"wave_clear_footprints,wave_admitted_steps,wave_column_packets,"
+			"arc_rays,arc_reused_steps,arc_learned_steps,arc_misses,"
+			"arc_intervals,arc_extensions,arc_interval_steps,pool_misses,free_after_expansion,goal_ground_entry,"
+			"ray_live,ray_tunnel,ray_terrain,ray_zone,ray_pinched,ray_logical,"
+			"ray_movement,ray_enemy_fixed,ray_cached_block,ray_ally,ray_multi_ally,ray_cliff,"
+			"ray_saturated,ray_unchanged,ray_inserted,ray_repriced,ray_reopened,"
+			"ray_step_pilot,ray_proof_reads,ray_summary_hits,expansion_end_qpc,route_cost_seeds,route_heading_reads,chord_rays,chord_learned_steps,chord_reused_steps,"
+			"stop_probes,stop_rays,stop_skipped_steps,stop_learned_steps,"
+			"head_batches,heads_staged,heads_committed,heads_grouped,heads_trimmed,head_key_stops,"
+			"arc_stop_probes,arc_stop_terrain,arc_stop_pinched,arc_stop_logical,arc_stop_blocked,arc_stop_ally,"
+			"suffix_probes,suffix_learned_steps,suffix_reused_steps,"
+			"accel_probes,accel_rays,accel_skipped_steps,accel_rekeys,accel_preserved,accel_inserts,"
+			"edge_angle_rays,edge_angle_octets,edge_angle_misses,long_rays,long_octets,long_misses,"
+			"summary_end_qpc,ray_samples,ray_sample_qpc,ray_clock_qpc,changed_samples,changed_qpc,accel_samples,accel_qpc,"
+			"cursor_rays,cursor_steps,cursor_jumps\n");
+		for (unsigned i = 0; i < used; ++i) {
+			const Row &r = rows[i];
+			fprintf(file, "%s,%u,%u,%u,%lld,%lld,%lld,%d,%d,%d,%d,%d,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,%d,%u,"
+				"%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,"
+				"%u,%u,%u,%u,%d,%d,"
+				"%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%lld,%u,%u,%u,%u,%u,%u,%u,%u,%u,"
+				"%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,"
+				"%u,%u,%u,%u,%u,%u,%lld,%u,%lld,%lld,%u,%lld,%u,%lld,%u,%u,%u\n",
+				r.queued ? "queue" : "search", r.frame, r.id, r.revision, r.start.QuadPart, r.end.QuadPart,
+				frequency.QuadPart, r.x, r.y, r.gx, r.gy, r.radius, r.layer, r.destination, r.surfaces,
+				r.reached, r.pops, r.pages, r.parents, r.longest, r.freeBefore, r.freeAfter, r.charged, dropped,
+				r.summary, r.exactZones, r.allMarked, r.rayParents, r.rayTails,
+				r.spans.hits, r.spans.misses, r.poolOffset, static_cast<unsigned>(sizeof(PathfindCellInfo)),
+				r.spans.octets, r.spans.rejectedOctets, r.spans.waves, r.spans.prefixSteps,
+				r.spans.liveSteps, r.spans.clearSteps, r.spans.admittedSteps, r.spans.columnPackets,
+				r.spans.arcRays, r.spans.arcReused, r.spans.arcLearned, r.spans.arcMisses,
+				r.spans.arcIntervals, r.spans.arcExtensions, r.spans.arcIntervalSteps,
+				r.poolMisses, r.freeAfterExpansion, r.goalGroundEntry,
+				r.rays.live, r.rays.tunnel, r.rays.terrain, r.rays.zone, r.rays.pinched, r.rays.logical,
+				r.rays.movement, r.rays.enemy, r.rays.cachedBlock, r.rays.ally, r.rays.multiAlly, r.rays.cliff,
+				r.rays.saturated, r.rays.unchanged, r.rays.inserted, r.rays.repriced, r.rays.reopened,
+				r.rays.pilot, r.rays.proofReads, r.rays.summaryHits, r.expansionEnd.QuadPart,
+				r.spans.costSeeds, r.spans.headingReads, r.spans.chordRays, r.spans.chordLearned, r.spans.chordReused,
+				r.spans.stopProbes, r.spans.stopRays, r.spans.stopSkipped, r.spans.stopLearned,
+				r.heads.batches, r.heads.staged, r.heads.committed, r.heads.grouped, r.heads.trimmed, r.heads.keyStops,
+				r.spans.arcStopProbes, r.spans.arcStopTerrain, r.spans.arcStopPinched,
+				r.spans.arcStopLogical, r.spans.arcStopBlocked, r.spans.arcStopAlly,
+				r.spans.suffixProbes, r.spans.suffixLearned, r.spans.suffixReused,
+				r.spans.accelProbes, r.spans.accelRays, r.spans.accelSkipped,
+				r.spans.accelRekeys, r.spans.accelPreserved, r.spans.accelInserts,
+				r.spans.edgeRays, r.spans.edgeOctets, r.spans.edgeMisses,
+				r.spans.longRays, r.spans.longOctets, r.spans.longMisses,
+				r.summaryEnd.QuadPart, r.samples, r.sampleTicks, r.clockTicks,
+				r.changedSamples, r.changedTicks, r.accelSamples, r.accelTicks,
+				r.spans.cursorRays, r.spans.cursorSteps, r.spans.cursorJumps);
+		}
+		fclose(file);
+	}
+};
+
+// Timings are observational only. Sample the same marked page ordinals
+// across variants without using the game RNG. Report back-to-back clock
+// readings separately so the sample bias can be estimated offline.
+struct PathfindRaySample
+{
+	PathfindRouteLog::Row *row;
+	LARGE_INTEGER calibration, start;
+	unsigned changes, hits;
+
+	explicit PathfindRaySample(PathfindRouteLog::Row *current) : row(nullptr)
+	{
+		if (!current || !current->summaryEnd.QuadPart || (current->rayParents * 2654435769u) >> 26)
+			return;
+		row = current;
+		changes = row->rays.inserted + row->rays.repriced + row->rays.reopened;
+		hits = row->spans.accelRays;
+		QueryPerformanceCounter(&calibration);
+		QueryPerformanceCounter(&start);
+	}
+	~PathfindRaySample()
+	{
+		if (!row) return;
+		LARGE_INTEGER end;
+		QueryPerformanceCounter(&end);
+		const long long elapsed = end.QuadPart - start.QuadPart;
+		++row->samples;
+		row->sampleTicks += elapsed;
+		row->clockTicks += start.QuadPart - calibration.QuadPart;
+		if (changes != row->rays.inserted + row->rays.repriced + row->rays.reopened) {
+			++row->changedSamples;
+			row->changedTicks += elapsed;
+		} else if (hits != row->spans.accelRays) {
+			++row->accelSamples;
+			row->accelTicks += elapsed;
+		}
+	}
+};
+
+struct PathfindRouteEvent
+{
+	PathfindRouteLog::Row *row = nullptr;
+	PathfindRayCounts *previousRays = nullptr;
+	const int *cumulative;
+	void begin(unsigned id, unsigned revision, const int &allocated, bool queued)
+	{
+		if ((!pathfindLanes().route && !pathfindLanes().rayStep) || !pathfindLanes().counters())
+			return;
+		static PathfindRouteLog log;
+		if (log.used == PathfindRouteLog::Capacity) {
+			++log.dropped;
+			return;
+		}
+		row = &log.rows[log.used++];
+		row->frame = TheGameLogic ? TheGameLogic->getFrame() : 0;
+		row->id = id;
+		row->revision = revision;
+		row->queued = queued;
+		if (!queued) {
+			previousRays = s_capturedRays;
+			s_capturedRays = &row->rays;
+		}
+		row->freeBefore = PathfindCellInfo::countFreeCellInfos();
+		row->poolOffset = PathfindCellInfo::diagnosticPoolOffset();
+		row->poolMisses = pathfindLanes().counts.poolMisses;
+		row->freeAfterExpansion = row->goalGroundEntry = -1;
+		cumulative = &allocated;
+		row->charged = allocated;
+		QueryPerformanceCounter(&row->start);
+	}
+
+	// Sample the pool before path construction or cleanup. Ground flags
+	// describe the cached footprint and cannot establish reachability.
+	// Queue rows and unavailable ground summaries keep the -1 sentinel.
+	void afterExpansion(const PathfindLineAdmissionCache &cache)
+	{
+		// The remaining time includes list cleanup and, on success, path
+		// construction. Queue rows keep their zero-initialized timestamp.
+		QueryPerformanceCounter(&row->expansionEnd);
+		row->freeAfterExpansion = static_cast<int>(PathfindCellInfo::countFreeCellInfos());
+		if (row->destination == LAYER_GROUND) {
+			if (const unsigned char *entry = cache.interior(row->gx, row->gy, row->radius))
+				row->goalGroundEntry = *entry;
+		}
+	}
+
+	~PathfindRouteEvent()
+	{
+		if (row) {
+			QueryPerformanceCounter(&row->end);
+			if (!row->queued) s_capturedRays = previousRays;
+			row->freeAfter = PathfindCellInfo::countFreeCellInfos();
+			row->poolMisses = pathfindLanes().counts.poolMisses - row->poolMisses;
+			row->charged = *cumulative - row->charged;
+		}
+	}
+};
+#endif
+}
+#endif
+
+#ifdef PATHFIND_GROUND_SUMMARY
+static bool usePathRayBlocks()
+{
+	return rts::performance::Enabled("RTS_PATH_RAYS");
+}
+
+static bool usePathRaySpans()
+{
+	char value[2];
+	return GetEnvironmentVariableA("RTS_PATH_SPANS", value, sizeof(value)) == 1 && value[0] == '1';
+}
+
+static bool useLogicPeaks()
+{
+#if defined(_M_X64)
+	return rts::performance::Enabled("RTS_LOGIC_PEAKS");
+#else
+	return false;
+#endif
+}
+
+static bool usePathBuckets()
+{
+	return rts::performance::Enabled("RTS_PATH_BUCKETS");
+}
+
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+static bool useCloseJournal()
+{
+	return rts::performance::UseNativeDefaults() && rts::performance::Enabled("RTS_CLOSE_JOURNAL");
+}
+#endif
+
+static bool usePathLocality()
+{
+#if defined(_M_X64) && !defined(MEMORYPOOL_OVERRIDE_MALLOC)
+	return rts::performance::Enabled("RTS_PATH_LOCALITY");
+#else
+	return false;
+#endif
+}
+#endif
 
 static inline Bool IS_IMPASSABLE(PathfindCell::CellType type) {
 	// Return true if cell is impassable to ground units. jba. [8/18/2003]
@@ -153,6 +725,79 @@ constexpr const UnsignedInt CURRENT_PATHFIND_CELL_INFO_CAPACITY = 150000;
 // recordings carrying the pathfinding-capacity epoch use the larger bounded pool
 // to leave modern eight-player matches room for transient A* records.
 static UnsignedInt s_cellInfosToAllocate = CELL_INFOS_TO_ALLOCATE;
+
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+// Keep the allocation returned by the title allocator separate from the
+// aligned view, including across resizes. A line holds one or two records.
+// No static destructor may run after the game's allocator has shut down.
+template<class Record>
+struct PathfindRecordStorage
+{
+	enum { Line = 64 };
+
+	static Record *construct(unsigned char *storage, unsigned count)
+	{
+		static_assert(std::is_trivially_default_constructible<Record>::value &&
+			std::is_trivially_destructible<Record>::value, "Plain pathfind records required");
+		const size_t offset = (Line - (reinterpret_cast<size_t>(storage) & (Line - 1))) & (Line - 1);
+		return ::new (static_cast<void *>(storage + offset)) Record[count];
+	}
+
+	template<class Bytes>
+	static Record *tryAligned(unsigned count, unsigned char *&owner, Bytes allocate)
+	{
+		// The title DMA takes a signed byte count. A future layout with
+		// a different stride must stay on the ordinary typed array path.
+		constexpr unsigned stride = sizeof(Record);
+		if ((stride != Line && stride != Line / 2) || !count || count > (INT_MAX - (Line - 1)) / stride)
+			return nullptr;
+		unsigned char *raw = nullptr;
+		try {
+			raw = allocate(count * stride + (Line - 1));
+		} catch (...) {
+			return nullptr;
+		}
+		if (!raw)
+			return nullptr;
+		Record *records = construct(raw, count);
+		owner = raw;
+		return records;
+	}
+
+	static void release(Record *records, unsigned char *owner)
+	{
+		if (owner)
+			delete[] owner;
+		else
+			delete[] records;
+	}
+};
+
+static unsigned char *s_pathfindRecordOwner = nullptr;
+
+// The pool is serial and global. Remember returns across searches, but
+// issue prefetches only within a sustained native fixed search. Leave the
+// zero-initialized table untouched unless the pilot is enabled.
+static PathfindFreeOrder<PATHFIND_CELL_INFO_CURRENT_CAPACITY> s_frontierOrder;
+struct PathfindFrontierScope
+{
+	bool active = false;
+	void begin(PathfindLaneCounts *counts)
+	{
+		if (s_cellInfosToAllocate == PATHFIND_CELL_INFO_CURRENT_CAPACITY && !s_frontierOrder.reading) {
+			active = s_frontierOrder.recording = s_frontierOrder.reading = true;
+			s_frontierOrder.counts = counts;
+		}
+	}
+	~PathfindFrontierScope()
+	{
+		if (active) {
+			s_frontierOrder.reading = false;
+			s_frontierOrder.counts = nullptr;
+		}
+	}
+};
+#endif
 
 #if !defined(_MSC_VER) || _MSC_VER >= 1300
 #if defined(_WIN64)
@@ -1725,6 +2370,13 @@ Real Path::computeFlightDistToGoal( const Coord3D *pos, Coord3D& goalPos )
 }
 //-----------------------------------------------------------------------------------
 
+#ifdef RTS_HAVE_COMPACT_ROUTE
+static_assert(sizeof(PathfindCellInfo) == 32, "Expected two records per cache line");
+static_assert(CELL_INFOS_TO_ALLOCATE <= PathfindRouteRecord::MaxCapacity &&
+	CURRENT_PATHFIND_CELL_INFO_CAPACITY <= PathfindRouteRecord::MaxCapacity,
+	"Pathfind cell pool exceeds compact link capacity");
+PathfindRouteRecord::ObjectIDs *PathfindCellInfo::s_objectIDs = nullptr;
+#endif
 PathfindCellInfo *PathfindCellInfo::s_infoArray = nullptr;
 PathfindCellInfo *PathfindCellInfo::s_firstFree = nullptr;
 UnsignedInt PathfindCellInfo::s_freeCount = 0;
@@ -1739,7 +2391,7 @@ void PathfindCellInfo::forceCleanPathFindCellInfos()
 {
 	for (UnsignedInt i = 0; i < s_cellInfosToAllocate; i++) {
 		s_infoArray[i].m_nextOpen = nullptr;
-		s_infoArray[i].m_prevOpen = nullptr;
+		s_infoArray[i].setPreviousOpen(nullptr);
 		s_infoArray[i].m_open = FALSE;
 		s_infoArray[i].m_closed = FALSE;
 	}
@@ -1797,15 +2449,47 @@ void PathfindCellInfo::allocateCellInfos()
 	// resize cannot be completed, while retaining the original startup failure
 	// behavior if the first pool itself cannot be created.
 	PathfindCellInfo *newInfoArray = nullptr;
+#ifdef RTS_HAVE_COMPACT_ROUTE
+	if (!desiredCapacity || desiredCapacity > PathfindRouteRecord::MaxCapacity) {
+		DEBUG_CRASH(("Invalid compact pathfind cell pool capacity."));
+		return;
+	}
+	ObjectIDs *newObjectIDs = nullptr;
+#endif
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+	unsigned char *newOwner = nullptr;
+	if (desiredCapacity == PATHFIND_CELL_INFO_CURRENT_CAPACITY && pathfindLanes().local) {
+		newInfoArray = PathfindRecordStorage<PathfindCellInfo>::tryAligned(desiredCapacity, newOwner,
+			[](unsigned bytes) { return MSGNEW("PathfindCellInfo") unsigned char[bytes]; });
+	}
+#endif
 	try {
-		newInfoArray = MSGNEW("PathfindCellInfo") PathfindCellInfo[desiredCapacity];
+		if (!newInfoArray)
+			newInfoArray = MSGNEW("PathfindCellInfo") PathfindCellInfo[desiredCapacity];
+#ifdef RTS_HAVE_COMPACT_ROUTE
+		if (!newInfoArray)
+			throw std::bad_alloc();
+		newObjectIDs = MSGNEW("PathfindCellInfoIDs") ObjectIDs[desiredCapacity];
+		if (!newObjectIDs)
+			throw std::bad_alloc();
+		initializeFreeRecords(newInfoArray, desiredCapacity);
+#else
 		newInfoArray[desiredCapacity-1].m_pathParent = nullptr;
 		newInfoArray[desiredCapacity-1].m_isFree = true;
 		for (UnsignedInt i=0; i<desiredCapacity-1; i++) {
 			newInfoArray[i].m_pathParent = &newInfoArray[i+1];
 			newInfoArray[i].m_isFree = true;
 		}
+#endif
 	} catch (...) {
+#ifdef RTS_HAVE_COMPACT_ROUTE
+		delete[] newObjectIDs;
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+		PathfindRecordStorage<PathfindCellInfo>::release(newInfoArray, newOwner);
+#else
+		delete[] newInfoArray;
+#endif
+#endif
 		if (oldInfoArray != nullptr) {
 			DEBUG_LOG(("Unable to resize pathfind cell pool; retaining the existing pool."));
 			return;
@@ -1813,11 +2497,27 @@ void PathfindCellInfo::allocateCellInfos()
 		throw;
 	}
 
+#ifdef RTS_HAVE_COMPACT_ROUTE
+	ObjectIDs *oldObjectIDs = s_objectIDs;
+	s_objectIDs = newObjectIDs;
+#endif
 	s_infoArray = newInfoArray;
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+	unsigned char *oldOwner = s_pathfindRecordOwner;
+	s_pathfindRecordOwner = newOwner;
+	s_frontierOrder.reset(desiredCapacity == PATHFIND_CELL_INFO_CURRENT_CAPACITY && pathfindLanes().routeStack);
+#endif
 	s_firstFree = newInfoArray;
 	s_cellInfosToAllocate = desiredCapacity;
 	s_freeCount = desiredCapacity;
+#ifdef RTS_HAVE_COMPACT_ROUTE
+	delete[] oldObjectIDs;
+#endif
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+	PathfindRecordStorage<PathfindCellInfo>::release(oldInfoArray, oldOwner);
+#else
 	delete[] oldInfoArray;
+#endif
 #if defined(RTS_DEBUG) || defined(PATHFIND_DIAGNOSTICS)
 	s_pathfindCellInfoInUse = 0;
 	s_pathfindCellInfoHighWater = 0;
@@ -1830,6 +2530,9 @@ void PathfindCellInfo::allocateCellInfos()
  */
 void PathfindCellInfo::releaseCellInfos()
 {
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+	s_frontierOrder.reset();
+#endif
 	if (s_infoArray==nullptr) {
 		DEBUG_ASSERTCRASH(s_freeCount == 0,
 			("Missing pathfind cell pool has a nonzero free count."));
@@ -1840,12 +2543,21 @@ void PathfindCellInfo::releaseCellInfos()
 	while (s_firstFree && count < s_cellInfosToAllocate) {
 		count++;
 		DEBUG_ASSERTCRASH(s_firstFree->m_isFree, ("Should be freed."));
-		s_firstFree = s_firstFree->m_pathParent;
+		s_firstFree = s_firstFree->pathParent();
 	}
 	DEBUG_ASSERTCRASH(s_firstFree == nullptr &&
 		count == s_cellInfosToAllocate && s_freeCount == s_cellInfosToAllocate,
 		("Error - Allocated cellinfos or corrupt free count."));
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+	PathfindRecordStorage<PathfindCellInfo>::release(s_infoArray, s_pathfindRecordOwner);
+	s_pathfindRecordOwner = nullptr;
+#else
 	delete[] s_infoArray;
+#endif
+#ifdef RTS_HAVE_COMPACT_ROUTE
+	delete[] s_objectIDs;
+	s_objectIDs = nullptr;
+#endif
 	s_infoArray = nullptr;
 	s_firstFree = nullptr;
 	s_freeCount = 0;
@@ -1862,10 +2574,10 @@ UnsignedInt PathfindCellInfo::countFreeCellInfos()
 		s_freeCount : 0;
 }
 
-/**
- * Gets a pathfindcellinfo.
- */
-PathfindCellInfo *PathfindCellInfo::getACellInfo(PathfindCell *cell,const ICoord2D &pos)
+// Take the live free head with the same validation and accounting for
+// every claim. Its old parent is the free link. Only after consuming it
+// may the caller replace the record, before publishing it to any observer.
+inline PathfindCellInfo *PathfindCellInfo::takeFreeCellInfo()
 {
 	PathfindCellInfo *info = s_firstFree;
 	if (s_firstFree) {
@@ -1873,28 +2585,27 @@ PathfindCellInfo *PathfindCellInfo::getACellInfo(PathfindCell *cell,const ICoord
 		if (!rts::TryConsumeBoundedFreeCount(s_cellInfosToAllocate,
 			s_freeCount))
 		{
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+			s_frontierOrder.invalidate();
+#endif
 			DEBUG_CRASH(("Pathfind cell free count underflow or corruption."));
 			return nullptr;
 		}
-		s_firstFree = s_firstFree->m_pathParent;
-		info->m_isFree = false;  // Just allocated it.
-		info->m_cell = cell;
-		info->m_pos = pos;
-
-		info->m_nextOpen = nullptr;
-		info->m_prevOpen = nullptr;
-		info->m_pathParent = nullptr;
-		info->m_costSoFar = 0;
-		info->m_totalCost = 0;
-		info->m_open = 0;
-		info->m_closed = 0;
-		info->m_obstacleID = INVALID_ID;
-		info->m_goalUnitID = INVALID_ID;
-		info->m_posUnitID = INVALID_ID;
-		info->m_goalAircraftID = INVALID_ID;
-		info->m_obstacleIsFence = false;
-		info->m_obstacleIsTransparent = false;
-		info->m_blockedByAlly = false;
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+		if (s_frontierOrder.reading) {
+			const unsigned ordinal = s_frontierOrder.ahead(s_freeCount);
+			if (ordinal && ordinal <= s_cellInfosToAllocate) {
+				const char *future = reinterpret_cast<const char *>(s_infoArray + (ordinal - 1));
+				_mm_prefetch(future, _MM_HINT_T0);
+				_mm_prefetch(future + sizeof(*info) - 1, _MM_HINT_T0);
+				if (s_frontierOrder.counts) ++s_frontierOrder.counts->frontierPrefetch;
+			}
+		}
+		if (!s_frontierOrder.advance(s_freeCount, s_infoArray, s_firstFree))
+#endif
+		{
+			s_firstFree = info->pathParent();
+		}
 #if defined(RTS_DEBUG) || defined(PATHFIND_DIAGNOSTICS)
 		++s_pathfindCellInfoInUse;
 		if (s_pathfindCellInfoInUse > s_pathfindCellInfoHighWater)
@@ -1904,6 +2615,11 @@ PathfindCellInfo *PathfindCellInfo::getACellInfo(PathfindCell *cell,const ICoord
 	{
 		DEBUG_ASSERTCRASH(s_freeCount == 0,
 			("Empty pathfind free list has a nonzero free count."));
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+		if (s_freeCount) s_frontierOrder.invalidate();
+		if (auto *stats = pathfindLanes().counters())
+			++stats->poolMisses;
+#endif
 #if defined(RTS_DEBUG) || defined(PATHFIND_DIAGNOSTICS)
 		++s_pathfindCellInfoAllocationFailureCount;
 		if (s_pathfindCellInfoAllocationFailureCount == 1 ||
@@ -1918,6 +2634,47 @@ PathfindCellInfo *PathfindCellInfo::getACellInfo(PathfindCell *cell,const ICoord
 	return info;
 }
 
+inline PathfindCellInfo *PathfindCellInfo::claimCellInfo(PathfindCell *cell, const ICoord2D &pos)
+{
+	PathfindCellInfo *info = takeFreeCellInfo();
+	if (info) {
+		info->m_isFree = false;  // Just allocated it.
+#if defined(RTS_TEST_PATH_BUCKETS) || (defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR)
+		info->m_routeStep = 0;
+#endif
+		info->m_cell = cell;
+		info->m_pos = pos;
+
+#ifdef RTS_HAVE_COMPACT_ROUTE
+		info->resetObjectIDs();
+#else
+		info->m_obstacleID = INVALID_ID;
+		info->m_goalUnitID = INVALID_ID;
+		info->m_posUnitID = INVALID_ID;
+		info->m_goalAircraftID = INVALID_ID;
+#endif
+		info->m_obstacleIsFence = false;
+		info->m_obstacleIsTransparent = false;
+		info->m_blockedByAlly = false;
+	}
+	return info;
+}
+
+PathfindCellInfo *PathfindCellInfo::getACellInfo(PathfindCell *cell,const ICoord2D &pos)
+{
+	PathfindCellInfo *info = claimCellInfo(cell, pos);
+	if (info) {
+		info->m_nextOpen = nullptr;
+		info->setPreviousOpen(nullptr);
+		info->setPathParent(nullptr);
+		info->m_costSoFar = 0;
+		info->m_totalCost = 0;
+		info->m_open = 0;
+		info->m_closed = 0;
+	}
+	return info;
+}
+
 /**
  * Returns a pathfindcellinfo.
  */
@@ -1925,19 +2682,29 @@ void PathfindCellInfo::releaseACellInfo(PathfindCellInfo *theInfo)
 {
 	if (theInfo == nullptr || theInfo->m_isFree)
 	{
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+		s_frontierOrder.invalidate();
+#endif
 		DEBUG_CRASH(("Attempted to release an invalid or already-free pathfind cell info."));
 		return;
 	}
 	if (!rts::TryRestoreBoundedFreeCount(s_cellInfosToAllocate, s_freeCount))
 	{
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+		s_frontierOrder.invalidate();
+#endif
 		DEBUG_CRASH(("Pathfind cell free count overflow or corruption."));
 		return;
 	}
 	//@ todo -fix this assert on usa04.  jba.
 	//DEBUG_ASSERTCRASH(theInfo->m_obstacleID==0, ("Shouldn't be obstacle."));
-	theInfo->m_pathParent = s_firstFree;
+	theInfo->setPathParent(s_firstFree);
 	s_firstFree = theInfo;
 	s_firstFree->m_isFree = true;
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+	if (s_frontierOrder.recording)
+		s_frontierOrder.remember(s_freeCount, static_cast<unsigned>(theInfo - s_infoArray));
+#endif
 #if defined(RTS_DEBUG) || defined(PATHFIND_DIAGNOSTICS)
 	if (s_pathfindCellInfoInUse > 0)
 		--s_pathfindCellInfoInUse;
@@ -1990,7 +2757,7 @@ void PathfindCell::reset()
 	m_aircraftGoal = false;
 	m_pinched = false;
 	if (m_info) {
-		m_info->m_obstacleID = INVALID_ID;
+		m_info->editObjectIDs().m_obstacleID = INVALID_ID;
 		PathfindCellInfo::releaseACellInfo(m_info);
 		m_info = nullptr;
 	}
@@ -2011,8 +2778,8 @@ Bool PathfindCell::startPathfind( PathfindCell *goalCell  )
 {
 	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
 	m_info->m_nextOpen = nullptr;
-	m_info->m_prevOpen = nullptr;
-	m_info->m_pathParent = nullptr;
+	m_info->setPreviousOpen(nullptr);
+	m_info->setPathParent(nullptr);
 	m_info->m_costSoFar = 0;		// start node, no cost to get here
 	m_info->m_totalCost = 0;
 	if (goalCell) {
@@ -2078,7 +2845,10 @@ inline UnsignedInt PathfindCell::getTotalCostDifference(PathfindCell& other) con
 void PathfindCell::setParentCell( PathfindCell* parent  )
 {
 	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
-	m_info->m_pathParent = parent->m_info;
+	m_info->setPathParent(parent->m_info);
+#if defined(RTS_TEST_PATH_BUCKETS) || (defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR)
+	m_info->m_routeStep = 0;
+#endif
 	Int dx = m_info->m_pos.x - parent->m_info->m_pos.x;
 	Int dy = m_info->m_pos.y - parent->m_info->m_pos.y;
 	if (dx<-1 || dx>1 || dy<-1 || dy>1) {
@@ -2092,7 +2862,10 @@ void PathfindCell::setParentCell( PathfindCell* parent  )
 void PathfindCell::setParentCellHierarchical( PathfindCell* parent  )
 {
 	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
-	m_info->m_pathParent = parent->m_info;
+	m_info->setPathParent(parent->m_info);
+#if defined(RTS_TEST_PATH_BUCKETS) || (defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR)
+	m_info->m_routeStep = 0;
+#endif
 }
 
 /**
@@ -2101,7 +2874,7 @@ void PathfindCell::setParentCellHierarchical( PathfindCell* parent  )
 void PathfindCell::clearParentCell(  )
 {
 	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
-	m_info->m_pathParent = nullptr;
+	m_info->setPathParent(nullptr);
 }
 
 
@@ -2130,7 +2903,7 @@ void PathfindCell::releaseInfo()
 #endif
 	{
 		if (m_info) {
-			m_info->m_pathParent = nullptr;
+			m_info->setPathParent(nullptr);
 		}
 	}
 
@@ -2142,11 +2915,11 @@ void PathfindCell::releaseInfo()
 		return;
 	}
 
-	DEBUG_ASSERTCRASH(m_info->m_prevOpen==nullptr && m_info->m_nextOpen==nullptr, ("Shouldn't be linked."));
+	DEBUG_ASSERTCRASH(m_info->previousOpen()==nullptr && m_info->m_nextOpen==nullptr, ("Shouldn't be linked."));
 	DEBUG_ASSERTCRASH(m_info->m_open==0 && m_info->m_closed==0, ("Shouldn't be linked."));
-	DEBUG_ASSERTCRASH(m_info->m_goalUnitID==INVALID_ID && m_info->m_posUnitID==INVALID_ID, ("Shouldn't be occupied."));
-	DEBUG_ASSERTCRASH(m_info->m_goalAircraftID==INVALID_ID , ("Shouldn't be occupied by aircraft."));
-	if (m_info->m_prevOpen || m_info->m_nextOpen || m_info->m_open || m_info->m_closed) {
+	DEBUG_ASSERTCRASH(m_info->objectIDs().m_goalUnitID==INVALID_ID && m_info->objectIDs().m_posUnitID==INVALID_ID, ("Shouldn't be occupied."));
+	DEBUG_ASSERTCRASH(m_info->objectIDs().m_goalAircraftID==INVALID_ID , ("Shouldn't be occupied by aircraft."));
+	if (m_info->previousOpen() || m_info->m_nextOpen || m_info->m_open || m_info->m_closed) {
 		// Bad release.  Skip for now, better leak than crash.  jba.
 		return;
 	}
@@ -2164,8 +2937,8 @@ void PathfindCell::setGoalUnit(ObjectID unitID, const ICoord2D &pos )
 	if (unitID==INVALID_ID) {
 		// removing goal.
 		if (m_info) {
-			m_info->m_goalUnitID = INVALID_ID;
-			if (m_info->m_posUnitID == INVALID_ID) {
+			m_info->editObjectIDs().m_goalUnitID = INVALID_ID;
+			if (m_info->objectIDs().m_posUnitID == INVALID_ID) {
 				// No units here.
 				DEBUG_ASSERTCRASH(m_flags==UNIT_GOAL, ("Bad flags."));
 				m_flags = NO_UNITS;
@@ -2186,10 +2959,10 @@ void PathfindCell::setGoalUnit(ObjectID unitID, const ICoord2D &pos )
 			DEBUG_CRASH(("Ran out of pathfind cells - fatal error!!!!! jba."));
 			return;
 		}
-		m_info->m_goalUnitID = unitID;
-		if (unitID==m_info->m_posUnitID) {
+		m_info->editObjectIDs().m_goalUnitID = unitID;
+		if (unitID==m_info->objectIDs().m_posUnitID) {
 			m_flags = UNIT_PRESENT_FIXED;
-		} else if (m_info->m_posUnitID==INVALID_ID) {
+		} else if (m_info->objectIDs().m_posUnitID==INVALID_ID) {
 			m_flags = UNIT_GOAL;
 		}	else {
 			m_flags = UNIT_GOAL_OTHER_MOVING;
@@ -2206,7 +2979,7 @@ void PathfindCell::setGoalAircraft(ObjectID unitID, const ICoord2D &pos )
 	if (unitID==INVALID_ID) {
 		// removing goal.
 		if (m_info) {
-			m_info->m_goalAircraftID = INVALID_ID;
+			m_info->editObjectIDs().m_goalAircraftID = INVALID_ID;
 			m_aircraftGoal = false;
 			releaseInfo();
 		}	else {
@@ -2222,7 +2995,7 @@ void PathfindCell::setGoalAircraft(ObjectID unitID, const ICoord2D &pos )
 			DEBUG_CRASH(("Ran out of pathfind cells - fatal error!!!!! jba."));
 			return;
 		}
-		m_info->m_goalAircraftID = unitID;
+		m_info->editObjectIDs().m_goalAircraftID = unitID;
 		m_aircraftGoal = true;
 	}
 }
@@ -2236,8 +3009,8 @@ void PathfindCell::setPosUnit(ObjectID unitID, const ICoord2D &pos )
 	if (unitID==INVALID_ID) {
 		// removing position.
 		if (m_info) {
-			m_info->m_posUnitID = INVALID_ID;
-			if (m_info->m_goalUnitID == INVALID_ID) {
+			m_info->editObjectIDs().m_posUnitID = INVALID_ID;
+			if (m_info->objectIDs().m_goalUnitID == INVALID_ID) {
 				// No units here.
 				DEBUG_ASSERTCRASH(m_flags==UNIT_PRESENT_MOVING, ("Bad flags."));
 				m_flags = NO_UNITS;
@@ -2258,14 +3031,14 @@ void PathfindCell::setPosUnit(ObjectID unitID, const ICoord2D &pos )
 			DEBUG_CRASH(("Ran out of pathfind cells - fatal error!!!!! jba."));
 			return;
 		}
-		if (m_info->m_goalUnitID!=INVALID_ID && (m_info->m_goalUnitID==m_info->m_posUnitID)) {
+		if (m_info->objectIDs().m_goalUnitID!=INVALID_ID && (m_info->objectIDs().m_goalUnitID==m_info->objectIDs().m_posUnitID)) {
 			// A unit is already occupying this cell.
 			return;
 		}
-		m_info->m_posUnitID = unitID;
-		if (unitID==m_info->m_goalUnitID) {
+		m_info->editObjectIDs().m_posUnitID = unitID;
+		if (unitID==m_info->objectIDs().m_goalUnitID) {
 			m_flags = UNIT_PRESENT_FIXED;
-		} else if (m_info->m_goalUnitID==INVALID_ID) {
+		} else if (m_info->objectIDs().m_goalUnitID==INVALID_ID) {
 			m_flags = UNIT_PRESENT_MOVING;
 		}	else {
 			m_flags = UNIT_GOAL_OTHER_MOVING;
@@ -2284,7 +3057,7 @@ inline ObjectID PathfindCell::getObstacleID() const
 		return m_obstacleID;
 	}
 
-	return m_info ? m_info->m_obstacleID : INVALID_ID;
+	return m_info ? m_info->objectIDs().m_obstacleID : INVALID_ID;
 #else
 	return m_obstacleID;
 #endif
@@ -2318,7 +3091,7 @@ Bool PathfindCell::setTypeAsObstacle( Object *obstacle, Bool isFence, const ICoo
 		}
 
 		if (m_info) {
-			m_info->m_obstacleID = INVALID_ID;
+			m_info->editObjectIDs().m_obstacleID = INVALID_ID;
 			releaseInfo();
 		}
 #endif
@@ -2343,7 +3116,7 @@ Bool PathfindCell::setTypeAsObstacle( Object *obstacle, Bool isFence, const ICoo
 			return false;
 		}
 	}
-	m_info->m_obstacleID = obstacle->getID();
+	m_info->editObjectIDs().m_obstacleID = obstacle->getID();
 	m_info->m_obstacleIsFence = isFence;
 	m_info->m_obstacleIsTransparent = obstacle->isKindOf(KINDOF_CAN_SEE_THROUGH_STRUCTURE);
 #endif
@@ -2364,7 +3137,7 @@ void PathfindCell::setType( CellType type )
 		}
 	}
 
-	if (m_info && (m_info->m_obstacleID != INVALID_ID)) {
+	if (m_info && (m_info->objectIDs().m_obstacleID != INVALID_ID)) {
 		DEBUG_ASSERTCRASH(type==PathfindCell::CELL_OBSTACLE, ("Wrong type."));
 		m_type = PathfindCell::CELL_OBSTACLE;
 		return;
@@ -2399,9 +3172,9 @@ Bool PathfindCell::removeObstacle( Object *obstacle )
 	}
 
 	if (!m_info) return false;
-	if (m_info->m_obstacleID != obstacle->getID()) return false;
+	if (m_info->objectIDs().m_obstacleID != obstacle->getID()) return false;
 	m_type = PathfindCell::CELL_CLEAR;
-	m_info->m_obstacleID = INVALID_ID;
+	m_info->editObjectIDs().m_obstacleID = INVALID_ID;
 	releaseInfo();
 
 #else
@@ -2428,7 +3201,7 @@ void PathfindCell::forwardInsertionSortRetailCompatible(PathfindCellList& list)
 	if (list.m_head == nullptr)
 	{
 		list.m_head = this;
-		m_info->m_prevOpen = nullptr;
+		m_info->setPreviousOpen(nullptr);
 		m_info->m_nextOpen = nullptr;
 		return;
 	}
@@ -2456,13 +3229,13 @@ void PathfindCell::forwardInsertionSortRetailCompatible(PathfindCellList& list)
 	if (currentCell)
 	{
 		// insert just before "currentCell"
-		if (currentCell->m_info->m_prevOpen)
-			currentCell->m_info->m_prevOpen->m_nextOpen = this->m_info;
+		if (currentCell->m_info->previousOpen())
+			currentCell->m_info->previousOpen()->m_nextOpen = this->m_info;
 		else
 			list.m_head = this;
 
-		m_info->m_prevOpen = currentCell->m_info->m_prevOpen;
-		currentCell->m_info->m_prevOpen = this->m_info;
+		m_info->setPreviousOpen(currentCell->m_info->previousOpen());
+		currentCell->m_info->setPreviousOpen(this->m_info);
 
 		m_info->m_nextOpen = currentCell->m_info;
 
@@ -2471,7 +3244,7 @@ void PathfindCell::forwardInsertionSortRetailCompatible(PathfindCellList& list)
 	{
 		// append after "previousCell" - we are at the end of the list
 		previousCell->m_info->m_nextOpen = this->m_info;
-		m_info->m_prevOpen = previousCell->m_info;
+		m_info->setPreviousOpen(previousCell->m_info);
 		m_info->m_nextOpen = nullptr;
 	}
 }
@@ -2488,7 +3261,7 @@ void PathfindCell::forwardInsertionSort(PathfindCellList& list, PathfindCell *af
 	m_info->m_closed = false;
 
 	if (list.m_head == nullptr) {
-		m_info->m_prevOpen = nullptr;
+		m_info->setPreviousOpen(nullptr);
 		m_info->m_nextOpen = nullptr;
 		list.m_head = this;
 		list.m_tail = this;
@@ -2497,8 +3270,8 @@ void PathfindCell::forwardInsertionSort(PathfindCellList& list, PathfindCell *af
 
 	// If the node needs inserting before the current list head
 	if (m_info->m_totalCost < list.m_head->m_info->m_totalCost) {
-		m_info->m_prevOpen = nullptr;
-		list.m_head->m_info->m_prevOpen = this->m_info;
+		m_info->setPreviousOpen(nullptr);
+		list.m_head->m_info->setPreviousOpen(this->m_info);
 		m_info->m_nextOpen = list.m_head->m_info;
 		list.m_head = this;
 		return;
@@ -2513,14 +3286,14 @@ void PathfindCell::forwardInsertionSort(PathfindCellList& list, PathfindCell *af
 	// Insert the new node in the correct position
 	m_info->m_nextOpen = current->m_info->m_nextOpen;
 	if (current->m_info->m_nextOpen != nullptr) {
-		current->m_info->m_nextOpen->m_prevOpen = this->m_info;
+		current->m_info->m_nextOpen->setPreviousOpen(this->m_info);
 	}
 	else {
 		list.m_tail = this;
 	}
 
 	current->m_info->m_nextOpen = this->m_info;
-	m_info->m_prevOpen = current->m_info;
+	m_info->setPreviousOpen(current->m_info);
 }
 
 // Reverse insertion sort, returns early if the list is being initialized or we are appending the list
@@ -2534,7 +3307,7 @@ void PathfindCell::reverseInsertionSort(PathfindCellList& list)
 	m_info->m_closed = false;
 
 	if (list.m_tail == nullptr) {
-		m_info->m_prevOpen = nullptr;
+		m_info->setPreviousOpen(nullptr);
 		m_info->m_nextOpen = nullptr;
 		list.m_tail = this;
 		list.m_head = this;
@@ -2543,7 +3316,7 @@ void PathfindCell::reverseInsertionSort(PathfindCellList& list)
 
 	// If the node needs inserting after the current list tail
 	if (m_info->m_totalCost >= list.m_tail->m_info->m_totalCost) {
-		m_info->m_prevOpen = list.m_tail->m_info;
+		m_info->setPreviousOpen(list.m_tail->m_info);
 		list.m_tail->m_info->m_nextOpen = this->m_info;
 		m_info->m_nextOpen = nullptr;
 		list.m_tail = this;
@@ -2552,22 +3325,101 @@ void PathfindCell::reverseInsertionSort(PathfindCellList& list)
 
 	// Traverse the list to find correct position
 	PathfindCell* current = list.m_tail;
-	while (current->m_info->m_prevOpen && current->m_info->m_prevOpen->m_totalCost > m_info->m_totalCost) {
+	while (current->m_info->previousOpen() && current->m_info->previousOpen()->m_totalCost > m_info->m_totalCost) {
 		current = current->getPrevOpen();
 	}
 
 	// Insert the new node in the correct position
-	m_info->m_prevOpen = current->m_info->m_prevOpen;
-	if (current->m_info->m_prevOpen != nullptr) {
-		current->m_info->m_prevOpen->m_nextOpen = this->m_info;
+	m_info->setPreviousOpen(current->m_info->previousOpen());
+	if (current->m_info->previousOpen() != nullptr) {
+		current->m_info->previousOpen()->m_nextOpen = this->m_info;
 	}
 	else {
 		list.m_head = this;
 	}
 
-	current->m_info->m_prevOpen = this->m_info;
+	current->m_info->setPreviousOpen(this->m_info);
 	m_info->m_nextOpen = current->m_info;
 }
+
+#ifdef RTS_HAVE_PATH_BUCKETS
+bool PathfindCell::beginOpenBuckets(PathfindCellList &list)
+{
+#if RETAIL_COMPATIBLE_PATHFINDING
+	if (!s_useFixedPathfinding || s_forceCleanCells)
+		return false;
+#endif
+	PathfindOpenDirectory &directory = list.m_directory;
+	if (!list.m_head || !list.m_tail || !directory.enabled() || directory.m_buckets)
+		return false;
+
+	// Validate the complete fixed ordering and back-links before changing
+	// any of them. A repeated node cannot have both required predecessors.
+	PathfindCellInfo *first = list.m_head->m_info;
+	if (!first || first->m_cell != list.m_head)
+		return false;
+	PathfindCellInfo *previous = nullptr;
+	for (PathfindCellInfo *info = first; info; info = info->m_nextOpen) {
+		if (info->previousOpen() != previous || !info->m_cell || info->m_cell->m_info != info ||
+			!info->m_open || info->m_closed || info->m_isFree ||
+			(previous && previous->m_totalCost > info->m_totalCost))
+			return false;
+		previous = info;
+	}
+	if (previous->m_cell != list.m_tail || !directory.activateBuckets())
+		return false;
+
+	// Split only between unequal keys. The ordinary search loop sees the
+	// same live head. No callbacks or allocations during this conversion.
+	for (PathfindCellInfo *info = first; info; ) {
+		PathfindCellInfo *next = info->m_nextOpen;
+		const unsigned key = info->m_totalCost;
+		info->m_openBucketCost = key;
+		PathfindOpenDirectory::Bucket &bucket = directory.m_buckets[key];
+		if (!bucket.first) {
+			directory.occupy(key);
+			bucket.first = info;
+			info->setPreviousOpen(nullptr);
+		}
+		if (!next || next->m_totalCost != key) {
+			bucket.last = info;
+			info->m_nextOpen = nullptr;
+		}
+		info = next;
+	}
+	list.m_tail = nullptr; // Tail and directory predecessors are restored on exit.
+	return true;
+}
+
+void PathfindCell::finishOpenBuckets(PathfindCellList &list)
+{
+	PathfindOpenDirectory &directory = list.m_directory;
+	if (!directory.m_buckets)
+		return;
+
+	// Stitch populated buckets in descending order using the live masks.
+	// Restore the directory as well as links before any whole-list observer.
+	PathfindCellInfo *next = nullptr;
+	unsigned key = directory.findKey(PathfindOpenDirectory::noKey - 1);
+	while (key != PathfindOpenDirectory::noKey) {
+		PathfindOpenDirectory::Bucket &bucket = directory.m_buckets[key];
+		directory.m_index->last[key] = bucket.last->m_cell;
+		bucket.last->m_nextOpen = next;
+		if (next)
+			next->setPreviousOpen(bucket.last);
+		else
+			list.m_tail = bucket.last->m_cell;
+		next = bucket.first;
+		bucket.first = bucket.last = nullptr;
+		key = key ? directory.findKey(key - 1) : PathfindOpenDirectory::noKey;
+	}
+	if (list.m_streamKey != PathfindCellList::StreamOff) {
+		list.m_head = next ? next->m_cell : nullptr;
+		list.m_streamKey = PathfindCellList::StreamOff;
+	}
+	directory.m_buckets = nullptr;
+}
+#endif
 
 /// put self on "open" list in ascending cost order, return new list
 void PathfindCell::putOnSortedOpenList(PathfindCellList &list)
@@ -2580,6 +3432,13 @@ void PathfindCell::putOnSortedOpenList(PathfindCellList &list)
 #endif
 
 	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
+#ifdef RTS_HAVE_PATH_BUCKETS
+	if (list.m_directory.m_buckets) {
+		if (list.appendBucket(m_info) && (!list.m_head || m_info->m_totalCost < list.m_head->m_info->m_openBucketCost))
+			list.m_head = this;
+		return;
+	}
+#endif
 	if (!list.m_head)
 		list.m_directory.begin();
 
@@ -2602,40 +3461,246 @@ void PathfindCell::putOnSortedOpenList(PathfindCellList &list)
 	list.m_directory.record(cost, this);
 }
 
+#if defined(RTS_TEST_PATH_BUCKETS) || (defined(_M_X64) && RTS_ZEROHOUR)
+void PathfindCellList::retireCloseJournal(bool drained) const
+{
+	DEBUG_ASSERTCRASH(m_journalLive >= 0 && m_journalLive <= m_hintCount, ("Invalid close journal."));
+#if defined(RTS_TEST_PATH_BUCKETS) || (defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR)
+	if (auto *stats = pathfindLanes().counters()) {
+		stats->journalCloses += m_hintCount;
+		stats->journalReopens += m_hintCount - m_journalLive;
+		if (drained) {
+			stats->journalDrains += m_journalLive;
+			stats->frontierDrains += m_journalLive;
+		} else {
+			stats->journalMaterialized += m_journalLive;
+		}
+	}
+#endif
+	if (!drained && m_journalLive) {
+		// Newest first. A reopened entry is either no longer closed or
+		// has a later close already linked here (first or non-null prev).
+		// There is no release or reuse of live records between pops.
+		PathfindCellInfo *first = nullptr, *last = nullptr;
+		int linked = 0;
+		for (int i = m_hintCount; i > 0 && linked < m_journalLive; ) {
+			const CloseHint &h = journalEntry(--i);
+			PathfindCellInfo *info = h.info;
+			if (h.cell->m_info != info || !info->m_closed || info == first || info->previousOpen())
+				continue;
+			info->setPreviousOpen(last);
+			if (last)
+				last->m_nextOpen = info;
+			else
+				first = info;
+			last = info;
+			++linked;
+		}
+		DEBUG_ASSERTCRASH(linked == m_journalLive, ("Missing close journal entry."));
+		if (last) {
+			last->m_nextOpen = m_head ? m_head->m_info : nullptr;
+			if (last->m_nextOpen)
+				last->m_nextOpen->setPreviousOpen(last);
+			m_head = first->m_cell;
+		}
+	}
+	m_journalLive = -1;
+}
+#endif
+
+#if defined(RTS_TEST_PATH_BUCKETS) || (defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR)
+// The search cannot release cell records between pops. A ray can reopen
+// the last closed cell, so its info is reusable only while it is the live
+// head. No path or cost information is cached across the expansion.
+PathfindCell *PathfindCell::popFrontier(PathfindCellList &open, PathfindCellList &closed,
+	PathfindCell *goal, PathfindCellInfo *&previous)
+{
+	PathfindCellInfo *info = open.takeStreamHead();
+	PathfindCell *cell = info->m_cell;
+	if (cell == goal) {
+		info->m_nextOpen = nullptr;
+		if (closed.m_journalLive >= 0)
+			closed.retireCloseJournal(false);
+		return cell;
+	}
+	if (closed.m_journalLive >= 0) {
+		// takeStreamHead already cleared membership and the head had
+		// no predecessor. Reopens need only clear the live closed flag.
+		if (
+#if RETAIL_COMPATIBLE_PATHFINDING
+			s_useFixedPathfinding && !s_forceCleanCells &&
+#endif
+			static_cast<unsigned>(closed.m_hintCount) < PathfindCellList::HintCapacity) {
+			info->m_nextOpen = nullptr;
+			info->m_closed = true;
+			closed.rememberClose(cell, info, PathfindCellInfo::s_firstFree);
+			++closed.m_journalLive;
+			return cell;
+		}
+		// Never let the hint ring wrap over an authoritative entry.
+		closed.retireCloseJournal(false);
+		previous = nullptr;
+	}
+	if (!previous || previous->m_cell != closed.m_head)
+		previous = closed.m_head ? closed.m_head->m_info : nullptr;
+	// The first item in a bucket has no predecessor. Only its successor
+	// and membership change when moving it directly onto the closed list.
+	info->m_closed = true;
+	closed.rememberClose(cell, info, PathfindCellInfo::s_firstFree);
+	info->m_nextOpen = previous;
+	if (previous)
+		previous->setPreviousOpen(info);
+	closed.m_head = cell;
+	previous = info;
+	return cell;
+}
+
+// Only called for a fresh neighbor of a committed non-ray page head.
+// There is no callback between fresh(), claiming the record and appending
+// it. appendBucket writes both links and both membership flags, including
+// when the pop just emptied the stream. Never allocate from a hint.
+inline bool PathfindCell::openFreshOnFrontier(PathfindCellList &list, const ICoord2D &pos,
+	PathfindCell *parent, unsigned cost, unsigned remaining, int &cellCount)
+{
+	DEBUG_ASSERTCRASH(!m_info && list.m_directory.m_buckets && list.m_streamKey != PathfindCellList::StreamOff,
+		("Expected a fresh cell and an active search stream."));
+	m_info = PathfindCellInfo::claimCellInfo(this, pos);
+	if (!m_info)
+		return false;
+	++cellCount;
+	setBlockedByAlly(false);
+	m_info->m_costSoFar = static_cast<UnsignedShort>(cost);
+	setParentCell(parent);
+	m_info->m_totalCost = static_cast<UnsignedShort>(m_info->m_costSoFar + remaining);
+	list.appendBucket(m_info);
+	return true;
+}
+
+#ifdef RTS_HAVE_COMPACT_ROUTE
+// A dry page has already certified a fresh ground neighbor and its step.
+// No callback or rekey intervenes. Build the packed flags, parent, key,
+// heading and predecessor together, without editing the old free link.
+inline bool PathfindCell::openDryOnFrontier(PathfindCellList &list, const ICoord2D &pos,
+	PathfindCell *parent, unsigned cost, unsigned remaining, int &cellCount, unsigned direction)
+{
+	DEBUG_ASSERTCRASH(!m_info && list.m_directory.m_buckets && list.m_streamKey != PathfindCellList::StreamOff &&
+		direction < 8, ("Expected a fresh dry step and an active search stream."));
+	PathfindCellInfo *info = PathfindCellInfo::takeFreeCellInfo();
+	if (!info)
+		return false;
+
+	PathfindCellInfo *from = parent->m_info;
+	const Int dx = pos.x - from->m_pos.x, dy = pos.y - from->m_pos.y;
+	if (dx < -1 || dx > 1 || dy < -1 || dy > 1) {
+		DEBUG_CRASH(("Invalid parent index."));
+	}
+
+	// Value initialization clears next, free, closed, obstacle and
+	// ally flags and invalidates the lazy ID row without touching it.
+	PathfindCellInfo fresh{};
+	fresh.m_cell = this;
+	fresh.m_pos = pos;
+	fresh.m_costSoFar = static_cast<UnsignedShort>(cost);
+	const UnsignedShort key = static_cast<UnsignedShort>(fresh.m_costSoFar + remaining);
+	PathfindOpenDirectory::Bucket &bucket = list.m_directory.m_buckets[key];
+	fresh.m_totalCost = key;
+	fresh.setPreviousOpen(bucket.last);
+	fresh.setPathParent(from);
+	fresh.m_openBucketCost = key;
+	fresh.m_routeStep = direction + 1;
+	fresh.m_open = true;
+	*info = fresh;
+	m_info = info;
+	++cellCount;
+	setBlockedByAlly(false);
+	list.linkBucket(bucket, key, info);
+	return true;
+}
+#endif
+
+bool PathfindCell::putOnFrontier(PathfindCellList &list)
+{
+	if (list.m_streamKey == PathfindCellList::StreamOff) {
+		putOnSortedOpenList(list);
+		return false;
+	}
+	list.appendBucket(m_info);
+	return true;
+}
+#endif
+
 /// remove self from "open" list
 void PathfindCell::removeFromOpenList( PathfindCellList &list )
 {
 	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
 	DEBUG_ASSERTCRASH(m_info->m_closed==FALSE && m_info->m_open==TRUE, ("Serious error - Invalid flags. jba"));
+#ifdef RTS_HAVE_PATH_BUCKETS
+	PathfindOpenDirectory &directory = list.m_directory;
+	if (directory.m_buckets) {
+		const unsigned key = m_info->m_openBucketCost;
+		PathfindOpenDirectory::Bucket &bucket = directory.m_buckets[key];
+		PathfindCellInfo *previous = m_info->previousOpen();
+		PathfindCellInfo *next = m_info->m_nextOpen;
+		if (previous)
+			previous->m_nextOpen = next;
+		else
+			bucket.first = next;
+		if (next)
+			next->setPreviousOpen(previous);
+		else
+			bucket.last = previous;
+		if (!bucket.first) {
+			directory.vacate(key);
+			// Ray relaxation can remove the head after overwriting its
+			// total cost. The original bucket key is still authoritative.
+			if (key == list.m_streamKey)
+				list.advanceStream();
+		}
+		if (list.m_head == this) {
+			if (next)
+				list.m_head = next->m_cell;
+			else
+				list.m_head = directory.m_index->groups ?
+					directory.m_buckets[directory.firstKey()].first->m_cell : nullptr;
+		}
+		m_info->m_open = false;
+		m_info->setPreviousOpen(nullptr);
+		m_info->m_nextOpen = nullptr;
+		return;
+	}
+#endif
 #if RETAIL_COMPATIBLE_PATHFINDING
 	if (s_useFixedPathfinding)
 #endif
 	{
-		PathfindCellInfo *previous = m_info->m_prevOpen;
+		PathfindCellInfo *previous = m_info->previousOpen();
 		PathfindCellInfo *next = m_info->m_nextOpen;
 		list.m_directory.remove(this, previous ? previous->m_cell : nullptr,
 			previous ? previous->m_totalCost : 0, next ? next->m_totalCost : PathfindOpenDirectory::noKey);
 	}
 	if (m_info->m_nextOpen)
-		m_info->m_nextOpen->m_prevOpen = m_info->m_prevOpen;
+		m_info->m_nextOpen->setPreviousOpen(m_info->previousOpen());
 	else {
 		list.m_tail = getPrevOpen();
 	}
 
-	if (m_info->m_prevOpen)
-		m_info->m_prevOpen->m_nextOpen = m_info->m_nextOpen;
+	if (m_info->previousOpen())
+		m_info->previousOpen()->m_nextOpen = m_info->m_nextOpen;
 	else
 		list.m_head = getNextOpen();
 
 	m_info->m_open = false;
 	m_info->m_nextOpen = nullptr;
-	m_info->m_prevOpen = nullptr;
+	m_info->setPreviousOpen(nullptr);
 
 }
 
 /// remove all cells from "open" list
 Int PathfindCell::releaseOpenList( PathfindCellList &list )
 {
+#ifdef RTS_HAVE_PATH_BUCKETS
+	finishOpenBuckets(list);
+#endif
 	Int count = 0;
 	while (list.m_head) {
 		count++;
@@ -2662,7 +3727,7 @@ Int PathfindCell::releaseOpenList( PathfindCellList &list )
 		}
 		DEBUG_ASSERTCRASH(cur == curInfo->m_cell, ("Bad backpointer in PathfindCellInfo"));
 		curInfo->m_nextOpen = nullptr;
-		curInfo->m_prevOpen = nullptr;
+		curInfo->setPreviousOpen(nullptr);
 		curInfo->m_open = FALSE;
 		cur->releaseInfo();
 	}
@@ -2673,7 +3738,118 @@ Int PathfindCell::releaseOpenList( PathfindCellList &list )
 Int PathfindCell::releaseClosedList( PathfindCellList &list )
 {
 	Int count = 0;
+#if defined(RTS_TEST_PATH_BUCKETS) || (defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR)
+	if (list.m_journalLive >= 0) {
+#if RETAIL_COMPATIBLE_PATHFINDING
+		if (!s_useFixedPathfinding || s_forceCleanCells) {
+			list.retireCloseJournal(false);
+		} else
+#endif
+		{
+			// Release the newest live occurrence exactly once. releaseInfo
+			// may keep the record on a flagged cell, so clear membership
+			// before release. The physical prefix is drained normally below.
+			for (int i = list.m_hintCount; i > 0 && count < list.m_journalLive; ) {
+				const auto &h = list.journalEntry(--i);
+				if (h.cell->m_info != h.info || !h.info->m_closed)
+					continue;
+				DEBUG_ASSERTCRASH(h.info->m_cell == h.cell && !h.info->m_open &&
+					!h.info->m_nextOpen && !h.info->previousOpen(), ("Invalid journal owner."));
+				h.info->m_closed = false;
+				h.cell->releaseInfo();
+				++count;
+			}
+			DEBUG_ASSERTCRASH(count == list.m_journalLive, ("Incomplete journal drain."));
+			list.retireCloseJournal(true);
+			list.endCloseHints();
+			if (!list.m_head) {
+				list.reset();
+				return count;
+			}
+		}
+	}
+	if (list.m_hintCount > 0 && list.m_head &&
+#if RETAIL_COMPATIBLE_PATHFINDING
+		s_useFixedPathfinding && !s_forceCleanCells &&
+#endif
+		pathfindLanes().frontier) {
+		// The owner drains without callbacks. releaseInfo only touches this
+		// cell, its record and the free stack. Keep the live cursor locally
+		// and publish the next head once, including on a scalar handoff.
+		using Hint = PathfindCellList::CloseHint;
+		const auto valid = [](const Hint &h) {
+			return h.info && h.cell && h.info->m_cell == h.cell && h.cell->m_info == h.info &&
+				h.info->m_closed && !h.info->m_open;
+		};
+		const auto release = [](const Hint &h) {
+			h.info->m_nextOpen = nullptr;
+			h.info->setPreviousOpen(nullptr);
+			h.info->m_closed = false;
+			h.cell->releaseInfo();
+		};
+		const auto warm = [&](int i) {
+			const Hint &ahead = list.m_hints[i - PathfindCellList::LookAhead];
+			list.prefetch(ahead.cell);
+			list.prefetchInfo(ahead.info);
+		};
+
+		int quads = 0;
+		PathfindCellInfo *cursor = list.m_head->m_info;
+		while (cursor && list.m_hintCount > 0) {
+			const int i = --list.m_hintCount;
+			const Hint &a = list.m_hints[i];
+			if (i >= PathfindCellList::LookAhead)
+				warm(i);
+			if (a.info != cursor)
+				continue;
+			if ((!count && a.cell != list.m_head) || !valid(a))
+				break;
+
+			// A ray reopen can leave a hole anywhere in these four hints.
+			// Follow only verified live links. A miss consumes just a, so
+			// the scalar walk still sees every remaining hint in order.
+			if (i >= PathfindCellList::LookAhead + 3) {
+				const Hint &b = list.m_hints[i - 1], &c = list.m_hints[i - 2], &d = list.m_hints[i - 3];
+				if (a.info->m_nextOpen == b.info && valid(b) &&
+					b.info->m_nextOpen == c.info && valid(c) &&
+					c.info->m_nextOpen == d.info && valid(d) &&
+					d.info != a.info && d.info != b.info && d.info != c.info) {
+					// Along a single successor chain any repeated record in
+					// the group would also repeat the last one.
+					warm(i - 1);
+					warm(i - 2);
+					warm(i - 3);
+					list.m_hintCount -= 3;
+					cursor = d.info->m_nextOpen;
+					release(a);
+					release(b);
+					release(c);
+					release(d);
+					count += 4;
+					++quads;
+					continue;
+				}
+			}
+			cursor = a.info->m_nextOpen;
+			release(a);
+			++count;
+		}
+		if (count) {
+			if (cursor)
+				list.m_head = cursor->m_cell;
+			else
+				list.reset();
+		}
+		if (auto *stats = pathfindLanes().counters()) {
+			stats->frontierDrains += count;
+			stats->frontierQuads += quads;
+		}
+	}
+#endif
 	while (list.m_head) {
+#ifdef RTS_HAVE_PATH_BUCKETS
+		list.prefetchClosed();
+#endif
 		count++;
 		DEBUG_ASSERTCRASH(list.m_head->m_info, ("Has to have info."));
 		DEBUG_ASSERTCRASH(list.m_head->m_info->m_closed==TRUE && list.m_head->m_info->m_open==FALSE, ("Serious error - Invalid flags. jba"));
@@ -2697,7 +3873,7 @@ Int PathfindCell::releaseClosedList( PathfindCellList &list )
 		}
 		DEBUG_ASSERTCRASH(cur == curInfo->m_cell, ("Bad backpointer in PathfindCellInfo"));
 		curInfo->m_nextOpen = nullptr;
-		curInfo->m_prevOpen = nullptr;
+		curInfo->setPreviousOpen(nullptr);
 		curInfo->m_closed = FALSE;
 		cur->releaseInfo();
 	}
@@ -2707,6 +3883,10 @@ Int PathfindCell::releaseClosedList( PathfindCellList &list )
 /// put self on "closed" list, return new list
 void PathfindCell::putOnClosedList( PathfindCellList &list )
 {
+#if defined(RTS_TEST_PATH_BUCKETS) || (defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR)
+	if (list.m_journalLive >= 0)
+		list.retireCloseJournal(false);
+#endif
 	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
 	DEBUG_ASSERTCRASH(m_info->m_closed==FALSE && m_info->m_open==FALSE, ("Serious error - Invalid flags. jba"));
 	// only put on list if not already on it
@@ -2714,8 +3894,11 @@ void PathfindCell::putOnClosedList( PathfindCellList &list )
 	{
 		m_info->m_closed = FALSE;
 		m_info->m_closed = TRUE;
+#ifdef RTS_HAVE_PATH_BUCKETS
+		list.rememberClose(this, m_info, PathfindCellInfo::s_firstFree);
+#endif
 
-		m_info->m_prevOpen = nullptr;
+		m_info->setPreviousOpen(nullptr);
 		m_info->m_nextOpen = list.m_head ? list.m_head->m_info : nullptr;
 		if (list.m_head)
 #if RETAIL_COMPATIBLE_PATHFINDING
@@ -2725,11 +3908,11 @@ void PathfindCell::putOnClosedList( PathfindCellList &list )
 		{
 			if (list.m_head->m_info)
 			{
-				list.m_head->m_info->m_prevOpen = this->m_info;
+				list.m_head->m_info->setPreviousOpen(this->m_info);
 			}
 		}
 #else
-			list.m_head->m_info->m_prevOpen = this->m_info;
+			list.m_head->m_info->setPreviousOpen(this->m_info);
 #endif
 
 		list.m_head = this;
@@ -2742,17 +3925,26 @@ void PathfindCell::removeFromClosedList( PathfindCellList &list )
 {
 	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
 	DEBUG_ASSERTCRASH(m_info->m_closed==TRUE && m_info->m_open==FALSE, ("Serious error - Invalid flags. jba"));
+#if defined(RTS_TEST_PATH_BUCKETS) || (defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR)
+	// A singleton in the linked prefix also has two null links, but
+	// must be its head. Leave the journal entry in place as a hole.
+	if (list.m_journalLive > 0 && !m_info->m_nextOpen && !m_info->previousOpen() && list.m_head != this) {
+		--list.m_journalLive;
+		m_info->m_closed = false;
+		return;
+	}
+#endif
 	if (m_info->m_nextOpen)
-		m_info->m_nextOpen->m_prevOpen = m_info->m_prevOpen;
+		m_info->m_nextOpen->setPreviousOpen(m_info->previousOpen());
 
-	if (m_info->m_prevOpen)
-		m_info->m_prevOpen->m_nextOpen = m_info->m_nextOpen;
+	if (m_info->previousOpen())
+		m_info->previousOpen()->m_nextOpen = m_info->m_nextOpen;
 	else
 		list.m_head = getNextOpen();
 
 	m_info->m_closed = false;
 	m_info->m_nextOpen = nullptr;
-	m_info->m_prevOpen = nullptr;
+	m_info->setPreviousOpen(nullptr);
 
 }
 
@@ -2769,7 +3961,7 @@ inline Bool PathfindCell::isObstaclePresent(ObjectID objID) const
 		}
 
 		DEBUG_ASSERTCRASH(m_info, ("Should have info to be obstacle."));
-		return (m_info && m_info->m_obstacleID == objID);
+		return (m_info && m_info->objectIDs().m_obstacleID == objID);
 #else
 		return m_obstacleID == objID;
 #endif
@@ -3045,7 +4237,61 @@ static void __fastcall resolveZones(Int srcZone, Int targetZone, zoneStorageType
 	}
 }
 
-static void flattenZones(zoneStorageType *zoneArray, zoneStorageType *zoneHierarchical, Int sizeOfZones)
+// Before flattening, every table starts at identity and only merges into
+// the lower representative. Keep a decreasing parent chain instead of
+// relabelling the whole table on every union. Cell writes still get the
+// exact representative at the point of the write, including within a block.
+static inline Int zoneRepresentative(zoneStorageType *zones, Int zone)
+{
+#if defined(_WIN64)
+	while (zones[zone] != zone) {
+		zones[zone] = zones[zones[zone]];
+		zone = zones[zone];
+	}
+	return zone;
+#else
+	return zones[zone];
+#endif
+}
+
+static inline void mergeZoneRoots(Int source, Int target, zoneStorageType *zones, Int count)
+{
+#if defined(_WIN64)
+	DEBUG_ASSERTCRASH(source != 0 && target != 0 && source < count && target < count,
+		("Invalid zone merge."));
+	if (source < target)
+		zones[target] = (zoneStorageType)source;
+	else
+		zones[source] = (zoneStorageType)target;
+#else
+	resolveZones(source, target, zones, count);
+#endif
+}
+
+#if defined(_WIN64)
+// The first flatten pass can produce noncanonical tables. From here on,
+// resolveZones replaces entries by their current value, not by connectivity.
+// Keep an inverse list for each value and move only the matching entries.
+static inline void moveZoneEntries(zoneStorageType *zones, zoneStorageType *heads,
+	Int *links, Int oldValue, zoneStorageType newValue)
+{
+	if (oldValue == newValue)
+		return;
+	const zoneStorageType end = (zoneStorageType)-1;
+	Int index = heads[oldValue];
+	heads[oldValue] = end;
+	while (index != end) {
+		const Int next = links[index];
+		zones[index] = newValue;
+		links[index] = heads[newValue];
+		heads[newValue] = (zoneStorageType)index;
+		index = next;
+	}
+}
+#endif
+
+static void flattenZones(zoneStorageType *zoneArray, zoneStorageType *zoneHierarchical,
+	Int sizeOfZones, zoneStorageType *heads, Int *links, Int capacity)
 {
 	Int i;
 	for (i=0; i<sizeOfZones; i++) {
@@ -3055,8 +4301,32 @@ static void flattenZones(zoneStorageType *zoneArray, zoneStorageType *zoneHierar
 		zone2 = zoneHierarchical[zone1];
 		zoneArray[i] = zone2;
 	}
-#if 1
-
+#if defined(_WIN64)
+	// The layer zones are added after the block-zone scratch was sized.
+	// Keep the scalar pass available if they push us past that capacity.
+	if (sizeOfZones <= capacity) {
+		for (i=0; i<sizeOfZones; ++i)
+			heads[i] = (zoneStorageType)-1;
+		for (i=0; i<sizeOfZones; ++i) {
+			links[i] = heads[zoneArray[i]];
+			heads[zoneArray[i]] = (zoneStorageType)i;
+		}
+		for (i=0; i<sizeOfZones; ++i) {
+			const Int zone1 = zoneArray[i];
+			const Int zone2 = zoneHierarchical[i];
+			if (zone1 == zone2)
+				continue;
+			// Preserve both lookups in resolveZones, including the last
+			// lookup through the smaller value before either list moves.
+			const Int source = zoneArray[zone1];
+			const Int target = zoneArray[zone2];
+			const zoneStorageType finalZone = zoneArray[source < target ? source : target];
+			moveZoneEntries(zoneArray, heads, links, source, finalZone);
+			moveZoneEntries(zoneArray, heads, links, target, finalZone);
+		}
+		return;
+	}
+#endif
 	for (i=0; i<sizeOfZones; i++) {
 		Int zone1 = zoneArray[i];
 		Int zone2 = zoneHierarchical[i];
@@ -3064,14 +4334,13 @@ static void flattenZones(zoneStorageType *zoneArray, zoneStorageType *zoneHierar
 			resolveZones(zone1, zone2, zoneArray, sizeOfZones);
 		}
 	}
-#endif
 }
 
 inline void applyZone(PathfindCell &targetCell, const PathfindCell &sourceCell, zoneStorageType *zoneEquivalency, Int sizeOfZE)
 {
 	DEBUG_ASSERTCRASH(sourceCell.getZone()!=0, ("Unset source zone."));
-	Int srcZone = zoneEquivalency[sourceCell.getZone()];
-	Int targetZone = zoneEquivalency[targetCell.getZone()];
+	Int srcZone = zoneRepresentative(zoneEquivalency, sourceCell.getZone());
+	Int targetZone = zoneRepresentative(zoneEquivalency, targetCell.getZone());
 
 	if (targetZone == 0) {
 		targetCell.setZone(srcZone);
@@ -3080,7 +4349,7 @@ inline void applyZone(PathfindCell &targetCell, const PathfindCell &sourceCell, 
 	if (targetZone == srcZone) {
 		return; // already match.
 	}
-	resolveZones(srcZone, targetZone, zoneEquivalency, sizeOfZE);
+	mergeZoneRoots(srcZone, targetZone, zoneEquivalency, sizeOfZE);
 
 }
 
@@ -3508,7 +4777,8 @@ void PathfindZoneManager::calculateZones( PathfindCell **map, PathfindLayer laye
 
 	Int totalZones = m_maxZone;
 
-	// Collapse the zones into a 1,2,3... sequence, removing collapsed zones.
+	// Collapse in ascending order: a non-root's lower parent has already
+	// received its final dense zone number, even for a multilevel chain.
 	m_maxZone = 1;
 	Int collapsedZones[maxZones];
 	collapsedZones[0] = 0;
@@ -3593,7 +4863,12 @@ void PathfindZoneManager::calculateZones( PathfindCell **map, PathfindLayer laye
 			if ( (r_thisCell.getConnectLayer() > LAYER_GROUND) &&
 				(r_thisCell.getType() == PathfindCell::CELL_CLEAR) ) {
 				PathfindLayer *layer = layers + r_thisCell.getConnectLayer();
+#if defined(_WIN64)
+				mergeZoneRoots(zoneRepresentative(m_hierarchicalZones, r_thisCell.getZone()),
+					zoneRepresentative(m_hierarchicalZones, layer->getZone()), m_hierarchicalZones, m_maxZone);
+#else
 				resolveZones(r_thisCell.getZone(), layer->getZone(), m_hierarchicalZones, m_maxZone);
+#endif
 			}
 
 			if ( i > globalBounds.lo.x && r_thisCell.getZone() != map[i-1][j].getZone() ) {
@@ -3709,14 +4984,24 @@ void PathfindZoneManager::calculateZones( PathfindCell **map, PathfindLayer laye
 	for (i=1; i<m_maxZone; i++) {
 		Int zone = m_hierarchicalZones[i];
 		m_hierarchicalZones[i] = m_hierarchicalZones[zone];
+#if defined(_WIN64)
+		// Every non-root points to a smaller zone. Its parent is already
+		// materialized by this ascending pass, just as for the hierarchy.
+		m_groundCliffZones[i] = m_groundCliffZones[m_groundCliffZones[i]];
+		m_groundWaterZones[i] = m_groundWaterZones[m_groundWaterZones[i]];
+		m_groundRubbleZones[i] = m_groundRubbleZones[m_groundRubbleZones[i]];
+		m_terrainZones[i] = m_terrainZones[m_terrainZones[i]];
+		m_crusherZones[i] = m_crusherZones[m_crusherZones[i]];
+#endif
 	}
 
-	//THIS BLOCK IS 20%
-	flattenZones(m_groundCliffZones, m_hierarchicalZones, m_maxZone);
-	flattenZones(m_groundWaterZones, m_hierarchicalZones, m_maxZone);
-	flattenZones(m_groundRubbleZones, m_hierarchicalZones, m_maxZone);
-	flattenZones(m_terrainZones, m_hierarchicalZones, m_maxZone);
-	flattenZones(m_crusherZones, m_hierarchicalZones, m_maxZone);
+	// The temporary block equivalence and collapse tables are no longer
+	// live. Reuse them for inverse lists, without growing the owner stack.
+	flattenZones(m_groundCliffZones, m_hierarchicalZones, m_maxZone, zoneEquivalency, collapsedZones, maxZones);
+	flattenZones(m_groundWaterZones, m_hierarchicalZones, m_maxZone, zoneEquivalency, collapsedZones, maxZones);
+	flattenZones(m_groundRubbleZones, m_hierarchicalZones, m_maxZone, zoneEquivalency, collapsedZones, maxZones);
+	flattenZones(m_terrainZones, m_hierarchicalZones, m_maxZone, zoneEquivalency, collapsedZones, maxZones);
+	flattenZones(m_crusherZones, m_hierarchicalZones, m_maxZone, zoneEquivalency, collapsedZones, maxZones);
 
 #ifdef DEBUG_QPF
 #if defined(DEBUG_LOGGING)
@@ -5901,6 +7186,12 @@ void Pathfinder::cleanOpenAndClosedLists() {
 		count += PathfindCell::releaseClosedList(m_closedList);
 		m_closedList.reset();
 	}
+#ifdef RTS_HAVE_PATH_BUCKETS
+	else {
+		// Even a completely reopened list must forget this search.
+		m_closedList.endCloseHints();
+	}
+#endif
 
 #if RETAIL_COMPATIBLE_PATHFINDING
 	// TheSuperHackers @info this is here and performs the same function as the above block, but for when the crash occurs within the closed list.
@@ -6034,7 +7325,7 @@ Bool Pathfinder::checkDestination(const Object *obj, Int cellX, Int cellY, Pathf
  * Returns false if there are other units already there.
  * Assumes your locomotor already said you can go there.
  */
-Bool Pathfinder::checkForMovement(const Object *obj, TCheckMovementInfo &info)
+Bool Pathfinder::checkForMovement(const Object *obj, TCheckMovementInfo &info, Bool needMovingAlly)
 {
 	info.allyFixedCount = 0;
 	info.allyMoving = false;
@@ -6049,18 +7340,54 @@ Bool Pathfinder::checkForMovement(const Object *obj, TCheckMovementInfo &info)
 		return true; // not object can move there.
 	}
 
+	Int numCellsAbove = info.radius;
+	if (info.centerInCell) numCellsAbove++;
+	Int i = info.cell.x - info.radius, j;
+#ifdef PATHFIND_GROUND_SUMMARY
+	// Check the entire ground rectangle once. Keep the original per-cell
+	// lookup at an edge (including its partial outputs) or on any other layer.
+	const bool interior = info.layer == LAYER_GROUND &&
+		info.cell.x - info.radius >= m_extent.lo.x && info.cell.x + numCellsAbove - 1 <= m_extent.hi.x &&
+		info.cell.y - info.radius >= m_extent.lo.y && info.cell.y + numCellsAbove - 1 <= m_extent.hi.y;
+	if (interior && info.radius >= 1 && info.radius <= 2) {
+		// getRadiusAndCenter caps ordinary multi-cell movers at 5x5.
+		typedef PathfindLineAdmissionCache Cache;
+		const Int y = info.cell.y - info.radius;
+		const bool ignoreMoving = !info.considerTransient && !needMovingAlly;
+		bool goal = false;
+		PathfindCell *const *rows = m_map + i;
+		switch (info.radius + numCellsAbove) {
+			case 2: i += Cache::simpleGroundRows<2>(rows, y, ignoreMoving, goal); break;
+			case 3: i += Cache::simpleGroundRows<3>(rows, y, ignoreMoving, goal); break;
+			case 4: i += Cache::simpleGroundRows<4>(rows, y, ignoreMoving, goal); break;
+			case 5: i += Cache::simpleGroundRows<5>(rows, y, ignoreMoving, goal); break;
+		}
+		info.allyGoal = goal;
+		if (i == info.cell.x + numCellsAbove)
+			return true;
+	}
+#endif
 	ObjectID ignoreId = INVALID_ID;
 	if (obj->getAIUpdateInterface()) {
 		ignoreId =  obj->getAIUpdateInterface()->getIgnoredObstacleID();
 	}
 
-	Int numCellsAbove = info.radius;
-	if (info.centerInCell) numCellsAbove++;
-	Int i, j;
-//	Bool isInfantry = obj->isKindOf(KINDOF_INFANTRY);
-	for (i=info.cell.x-info.radius; i<info.cell.x+numCellsAbove; i++) {
+#ifdef PATHFIND_GROUND_SUMMARY
+	// A vehicle can occupy many consecutive cells of this footprint.
+	// Only reuse a completed read within this call and for the same flags.
+	ObjectID lastUnit = ignoreId;
+	PathfindCell::CellFlags lastFlags = PathfindCell::NO_UNITS;
+#endif
+	for (; i<info.cell.x+numCellsAbove; i++) {
+#ifdef PATHFIND_GROUND_SUMMARY
+		PathfindCell *row = interior ? m_map[i] : nullptr;
+#endif
 		for (j=info.cell.y-info.radius; j<info.cell.y+numCellsAbove; j++) {
-			PathfindCell	*cell = getCell(info.layer,i, j);
+#ifdef PATHFIND_GROUND_SUMMARY
+			PathfindCell *cell = row ? &row[j] : getCell(info.layer, i, j);
+#else
+			PathfindCell *cell = getCell(info.layer, i, j);
+#endif
 			if (!cell) {
 				return false; // off the map, so can't move here.
 			}
@@ -6072,6 +7399,15 @@ Bool Pathfinder::checkForMovement(const Object *obj, TCheckMovementInfo &info)
 				continue;  // Nobody is here, so it's ok.
 			}
 
+#ifdef PATHFIND_GROUND_SUMMARY
+			// Goal-only cells have no occupancy effect. A transient occupant
+			// with considerTransient off can only set allyMoving. Ray checks
+			// discard that field, but the shared ground cache always needs it.
+			if (flags == PathfindCell::UNIT_GOAL ||
+				(flags != PathfindCell::UNIT_PRESENT_FIXED && !info.considerTransient &&
+				 (!needMovingAlly || info.allyMoving)))
+				continue;
+#endif
 			ObjectID posUnit = cell->getPosUnit();
 			if (posUnit == obj->getID()) {
 				continue; // we got it.
@@ -6080,6 +7416,14 @@ Bool Pathfinder::checkForMovement(const Object *obj, TCheckMovementInfo &info)
 			if (posUnit == ignoreId) {
 				continue; // we are ignoring this one.
 			}
+#ifdef PATHFIND_GROUND_SUMMARY
+			// Once the five tracked ally slots fill, the original loop counts
+			// each occurrence of any further ally, even repeat cells.
+			if (posUnit == lastUnit && flags == lastFlags && numAlly < maxAlly)
+				continue;
+			lastUnit = posUnit;
+			lastFlags = flags;
+#endif
 
 			Bool check = false;
 			Object *unit = nullptr;
@@ -6148,6 +7492,40 @@ Bool Pathfinder::checkForMovement(const Object *obj, TCheckMovementInfo &info)
 	}
 	return true;
 }
+
+#ifdef PATHFIND_GROUND_SUMMARY
+// Entries belong to one synchronous search with a fixed mover, footprint,
+// ground layer and considerTransient=false. Callers reject a failed check
+// or enemyFixed before consuming any of the other output fields.
+inline Bool Pathfinder::checkGroundFootprint(const Object *obj, TCheckMovementInfo &info,
+	unsigned char &entry, Bool needMovingAlly)
+{
+	typedef PathfindLineAdmissionCache Cache;
+	if ((entry & Cache::CheckFootprint) && !(entry & Cache::Checked)) {
+		if (!checkForMovement(obj, info, needMovingAlly) || info.enemyFixed) {
+			entry |= Cache::Checked | Cache::Blocked;
+			return false;
+		}
+		// Preserve the exact count, including Generals' per-ally cost.
+		// A distant neighbor does not need the moving-ally penalty. Do
+		// not publish its partial result if allocation later fails.
+		if (needMovingAlly && info.allyFixedCount <= 1) {
+			entry |= Cache::Checked;
+			if (info.allyFixedCount) entry |= Cache::FixedAlly;
+			if (info.allyMoving) entry |= Cache::MovingAlly;
+			if (info.allyGoal) entry |= Cache::AllyGoal;
+		}
+		return true;
+	}
+	if (entry & Cache::Blocked)
+		return false;
+	info.enemyFixed = false;
+	info.allyFixedCount = (entry & Cache::FixedAlly) != 0;
+	info.allyMoving = (entry & Cache::MovingAlly) != 0;
+	info.allyGoal = (entry & Cache::AllyGoal) != 0;
+	return true;
+}
+#endif
 
 /**
  * Adjusts a coordinate to the center of it's cell.
@@ -6977,6 +8355,9 @@ void Pathfinder::processPathfindQueue()
 #endif
 
 	if (m_zoneManager.needToCalculateZones()) {
+#if defined(_WIN64) && RTS_ZEROHOUR
+		rts::producer_cpu::Scope zones(rts::producer_cpu::PathZoneRebuild);
+#endif
 		m_zoneManager.calculateZones(m_map, m_layers, m_extent);
 	#if defined(RTS_DEBUG) || defined(PATHFIND_DIAGNOSTICS)
 		++s_pathfindZoneDeferCount;
@@ -7087,6 +8468,9 @@ void Pathfinder::processPathfindQueue()
 								rts::performance::KERNEL_PERFORMANCE_PATH, 1);
 					directPathBatchContext.performanceCompletion.reset(requestCount);
 					#endif
+					#if defined(_WIN64) && RTS_ZEROHOUR
+					rts::producer_cpu::Scope directBatch(rts::producer_cpu::PathDirectBatch);
+					#endif
 					const Bool completed = directPathBatchContext.batch.executeSynchronously(
 						jobs, snapshots.data(), requestCount, 50
 						#if defined(_WIN64)
@@ -7096,6 +8480,9 @@ void Pathfinder::processPathfindQueue()
 						, directPathBatchContext.performanceReferenceAttempt
 						#endif
 						) ? TRUE : FALSE;
+					#if defined(_WIN64) && RTS_ZEROHOUR
+					directBatch.finish();
+					#endif
 					const rts::DeterministicDirectPathBatchExecutionSnapshot execution =
 						directPathBatchContext.batch.executionSnapshot();
 					#if defined(_WIN64)
@@ -7227,6 +8614,9 @@ void Pathfinder::processPathfindQueue()
 				ordinaryPathBatchContext.performanceCompletion.reset(requestCount);
 				#endif
 				m_ordinaryPathBatchContext = &ordinaryPathBatchContext;
+				#if defined(_WIN64) && RTS_ZEROHOUR
+				rts::producer_cpu::Scope ordinaryBatch(rts::producer_cpu::PathOrdinaryBatch);
+				#endif
 				const Bool completed = ordinaryPathBatchContext.batch.executeSynchronously(
 					jobs, ordinaryPathBatchContext.grid,
 					ordinaryPathBatchContext.requests.data(), requestCount, 100
@@ -7239,6 +8629,9 @@ void Pathfinder::processPathfindQueue()
 					#endif
 					) ?
 					TRUE : FALSE;
+				#if defined(_WIN64) && RTS_ZEROHOUR
+				ordinaryBatch.finish();
+				#endif
 				const rts::DeterministicOrdinaryPathBatchExecutionSnapshot execution =
 					ordinaryPathBatchContext.batch.executionSnapshot();
 				#if defined(_WIN64)
@@ -7340,6 +8733,10 @@ void Pathfinder::processPathfindQueue()
 						std::numeric_limits<std::size_t>::max();
 				}
 			#endif
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+				PathfindRouteEvent request;
+				request.begin(requestID, m_navigationRevision, m_cumulativeCellsAllocated, true);
+#endif
 				ai->doPathfind(this);
 				pathsFound++;
 			}
@@ -7466,6 +8863,862 @@ template <class Visit>
 static Int walkPathfindLine(Pathfinder *pathfinder, const ICoord2D &start, const ICoord2D &end,
 	PathfindLayerEnum layer, Visit visit, void *userData);
 
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR && !defined(REAL_DIST)
+#ifndef RTS_HAVE_COMPACT_ROUTE
+static_assert(sizeof(PathfindCellInfo) == 64, "Route metadata must fit the existing record");
+#endif
+struct PathfindRoutePage
+{
+	// Warm independent bucket heads before the minimum advances. A tie
+	// needs just the next FIFO link of the already accessed head. Never
+	// retain addresses or assume that a key will still win after a ray,
+	// a layer change or a 16-bit cost wrap.
+	struct Window
+	{
+		enum { Width = 6, Empty = 65536 };
+		unsigned previous = Empty, through = 0;
+		unsigned visits = 0, heads = 0, ties = 0;
+
+		void reset() { previous = Empty; }
+
+		template<class Bucket, class Hint>
+		void visit(unsigned key, unsigned long long costs, const Bucket *block, Hint hint)
+		{
+			++visits;
+			// These bounds suppress duplicate hints only. A new or
+			// repriced minimum always uses the ordinary live pop.
+			const unsigned last = previous;
+			previous = key;
+			if (key == last || (key > last && key < through))
+				return;
+			through = key;
+			// The minimum is the lowest occupied bit in its word.
+			costs &= costs - 1;
+			for (int i = 0; i < Width && costs; ++i) {
+				unsigned long bit;
+				_BitScanForward64(&bit, costs);
+				hint(block[bit].first);
+				through = (key & ~63u) + bit;
+				++heads;
+				costs &= costs - 1;
+			}
+		}
+	};
+
+	// Dispatch once per page so the default pop has no window state or
+	// per-head switch. The active variant adds hints only after a real pop.
+	template<class Open, class Head, class Peek, class Pop, class... Args>
+	static unsigned dispatch(bool enabled, bool indexed, PathfindLaneCounts *stats, PathfindCell **map,
+		Open &open, Head head, Peek peek, Pop pop, Args &&... args)
+	{
+		const auto expand = [&](auto commit) {
+			if (indexed)
+				return run<true>(map, open, peek, commit, args...);
+			return run(map, open, head, commit, args...);
+		};
+		if (!enabled)
+			return expand(pop);
+		Window window;
+		const unsigned consumed = expand([&]() {
+			pop();
+			open.prefetchRouteWindow(window);
+		});
+		if (stats) {
+			stats->windowVisits += window.visits;
+			stats->windowHeads += window.heads;
+			stats->windowTies += window.ties;
+		}
+		return consumed;
+	}
+
+	static const ICoord2D &step(unsigned i)
+	{
+		static const ICoord2D delta[] = {
+			{ 1, 0 }, { 0, 1 }, { -1, 0 }, { 0, -1 },
+			{ 1, 1 }, { -1, 1 }, { -1, -1 }, { 1, -1 }
+		};
+		return delta[i];
+	}
+
+	static bool fresh(unsigned char entry, const PathfindCell *cell)
+	{
+		return !(entry & ~PathfindLineAdmissionCache::MayTakeRayStep) &&
+			!cell->hasInfo() && cell->getType() == PathfindCell::CELL_CLEAR && !cell->getPinched();
+	}
+
+	// On x64 the first byte of each column occupies the low bits. Parents
+	// normally have a margin of radius+1 >= 2, so even y+2 is in bounds.
+	// The fourth byte is ignored. Keep the one-cell margin safe too.
+	struct Ring
+	{
+		unsigned east, west, middle;
+
+		template<unsigned Bytes>
+		static Ring read(const unsigned char *at, int stride)
+		{
+			static_assert((Bytes == 3 || Bytes == 4) && sizeof(unsigned) == 4, "Expected a 3- or 4-byte column");
+			Ring ring = {};
+			memcpy(&ring.east, at + stride - 1, Bytes);
+			memcpy(&ring.west, at - stride - 1, Bytes);
+			memcpy(&ring.middle, at - 1, Bytes);
+			return ring;
+		}
+
+		bool mayRay() const
+		{
+			const unsigned flag = PathfindLineAdmissionCache::MayTakeRayStep;
+			return ((east | west) & (flag << 8)) || (middle & (flag | (flag << 16)));
+		}
+
+		// When every side is listed and none can start a ray, both
+		// approaches to every diagonal are already cut. Ignore all
+		// footprint flags and the fourth byte of padded column reads.
+		bool settledSides() const
+		{
+			return (((east & west) >> 8) & middle & (middle >> 16) &
+				PathfindLineAdmissionCache::Listed) != 0;
+		}
+
+		bool unlistedDiagonal() const
+		{
+			const unsigned listed = PathfindLineAdmissionCache::Listed;
+			return (east & west & (listed | (listed << 16))) != (listed | (listed << 16));
+		}
+
+		unsigned unlisted() const
+		{
+			static_assert(PathfindLineAdmissionCache::Listed == 1, "Expected the low membership bit");
+			// Place E,W,C in the bottom three bits of each byte. C is
+			// absent from the middle byte. The multiply gathers the
+			// groups at bit offsets 16,8,0 into offsets 16,19,21.
+			const unsigned bits = (east & 0x10101u) | ((west & 0x10101u) << 1) |
+				((middle & 0x10001u) << 2);
+			return 255u ^ (((bits * ((1u << 21) | (1u << 11) | 1u)) >> 16) & 255u);
+		}
+	};
+
+	struct Selection
+	{
+		unsigned order;
+		unsigned char mask, pending;
+	};
+
+	// The table encodes the original diagonal cut and the exact increasing
+	// direction order. A nibble has a nonzero high bit even for direction 0.
+	struct Selections
+	{
+		Selection plans[256];
+		constexpr Selections() : plans{}
+		{
+			// Packed order is NE, NW, N, E, W, SE, SW, S.
+			const unsigned directions[] = { 4, 5, 1, 0, 2, 7, 6, 3 };
+			for (unsigned key = 0; key < 256; ++key) {
+				unsigned mask = 0, order = 0;
+				for (unsigned j = 0; j < 8; ++j)
+					mask |= ((key >> j) & 1u) << directions[j];
+				const unsigned sides = mask & 15u;
+				const unsigned pending = mask & (sides | ((sides | (sides >> 1) | (sides << 3)) << 4));
+				for (int i = 7; i >= 0; --i)
+					if (pending & (1u << i)) order = (order << 4) | (8u + i);
+				plans[key].order = order;
+				plans[key].mask = static_cast<unsigned char>(mask);
+				plans[key].pending = static_cast<unsigned char>(pending);
+			}
+		}
+	};
+
+	static const Selection &select(const Ring &ring)
+	{
+		static constexpr Selections choices{};
+		return choices.plans[ring.unlisted()];
+	}
+
+	// Step indices 0..3 are cardinal, 4..7 diagonal. In eighths of a
+	// revolution, a turn of 1 has positive dot product, 2 is orthogonal,
+	// and 3 or 4 has negative dot product. No zero-length layer step is
+	// ever recorded. The ordinary integer cost remains live for all others.
+	struct StepCosts
+	{
+		unsigned char price[8][8];
+		constexpr StepCosts() : price{}
+		{
+			const unsigned angle[] = { 0, 2, 4, 6, 1, 3, 5, 7 };
+			const unsigned turn[] = { 0, 4, 8, 16, 16, 16, 8, 4 };
+			for (unsigned in = 0; in < 8; ++in)
+				for (unsigned out = 0; out < 8; ++out)
+					price[in][out] = static_cast<unsigned char>((out < 4 ? COST_ORTHOGONAL : COST_DIAGONAL)
+						+ turn[(angle[out] + 8 - angle[in]) & 7u]);
+		}
+	};
+
+	struct Candidate
+	{
+		PathfindCell *cell;
+		unsigned char *entry;
+		ICoord2D pos;
+	};
+
+	struct Price { unsigned cost, remaining; };
+
+	// Same integer arithmetic as costSoFar and costToGoal. A layer
+	// transition has a zero vector but still turns.
+	static Price priceStep(unsigned cost, bool turn, int inX, int inY, int dx, int dy,
+		unsigned char entry, const ICoord2D &pos, int goalX, int goalY)
+	{
+		if (turn && (inX != dx || inY != dy)) {
+			const int dot = inX * dx + inY * dy;
+			cost += dot > 0 ? 4 : dot == 0 ? 8 : 16;
+		}
+		if (!(entry & PathfindLineAdmissionCache::MayTakeRayStep))
+			cost += 100 * COST_ORTHOGONAL;
+		const int gx = abs(pos.x - goalX), gy = abs(pos.y - goalY);
+		const int remaining = COST_ORTHOGONAL * (gx > gy ? gx : gy) +
+			(COST_ORTHOGONAL * (gx > gy ? gy : gx)) / 2;
+		return { cost, static_cast<unsigned>(remaining) };
+	}
+
+	// A prepared expansion is certified before the pop. Prefix modes
+	// stop before the first uncertain direction. An allocation failure
+	// ends the parent immediately in every mode.
+	struct DryPrice {
+		unsigned base;
+		int gx, gy;
+		const unsigned char *floor;
+		unsigned blocked, denied;
+		PathfindLaneCounts::FloorStop stop;
+		unsigned terrain, pinched, cuts, openSides;
+		bool listed;
+		PathfindLaneCounts *profile;
+	};
+
+	static void rejectSide(unsigned &possible, unsigned direction)
+	{
+		if (direction < 4) {
+			const unsigned sides = (possible & 15u) & ~(1u << direction);
+			possible = sides | ((sides | (sides >> 1) | (sides << 3)) << 4);
+		}
+	}
+
+	enum Insertion { Prefix, Prepared, RayPrefix, DirectPrefix, Staged, DryPrefix, FloorPrefix, SidesPrefix };
+	// Select the claim implementation once per dry loop. All admission,
+	// direction and fallback decisions remain upstream of either claim.
+	template<bool fused, class Open>
+	static bool openNeighbor(PathfindCell &cell, Open &open, const ICoord2D &pos, PathfindCell *parent,
+		unsigned cost, unsigned remaining, int &count, unsigned direction)
+	{
+#ifdef RTS_HAVE_COMPACT_ROUTE
+		if (fused)
+			return cell.openDryOnFrontier(open, pos, parent, cost, remaining, count, direction);
+#endif
+		return cell.openFreshOnFrontier(open, pos, parent, cost, remaining, count);
+	}
+
+	template<Insertion mode, bool front = false, bool fused = false, class Open>
+	static bool insert(PathfindCell **m_map, Open &m_openList, PathfindCell *parentCell,
+		PathfindCell *goalCell, int x, int y, unsigned char *ground, int stride,
+		unsigned &pending, int &cellCount, PathfindLaneCounts *stats, bool directBuckets,
+		const Candidate *prepared, unsigned order = 0, PathfindLineAdmissionCache *proof = nullptr,
+		unsigned incoming = 0, const Price *staged = nullptr, DryPrice *dry = nullptr)
+	{
+		if (stats) ++stats->navParents;
+		static constexpr StepCosts costs{};
+		const unsigned char *price = incoming ? costs.price[incoming - 1] : nullptr;
+		const bool isFloor = mode == FloorPrefix || mode == SidesPrefix;
+		const bool isDry = mode == DryPrefix || isFloor;
+		const int goalX = isDry ? dry->gx : goalCell->getXIndex();
+		const int goalY = isDry ? dry->gy : goalCell->getYIndex();
+		const unsigned base = isDry ? dry->base : parentCell->getCostSoFar();
+		// Keep the full side mask even across a partial fast prefix. A
+		// later terrain rejection must still see earlier successful sides.
+		unsigned possible = pending;
+		bool learnedListed = false;
+		static_assert(!(front || fused) || mode == SidesPrefix, "Expected the ground-only floor lane");
+		if (front && price && !stats) {
+			// A positive floor byte plus an empty live entry certifies
+			// fresh unmarked ground, no pinch and no footprint check.
+			// Charge the real turn and zone penalty before narrowing.
+			do {
+				const unsigned i = order & 7u;
+				const ICoord2D &d = step(i);
+				const int offset = d.x * stride + d.y;
+				if (!dry->floor[offset] || ground[offset])
+					break;
+				const ICoord2D pos = { x + d.x, y + d.y };
+				const Price quote = priceStep(base + price[i], false, 0, 0, d.x, d.y, 0, pos, goalX, goalY);
+				m_openList.prefetchRouteTail(quote.cost + quote.remaining);
+				PathfindCell &cell = m_map[pos.x][pos.y];
+				if (!openNeighbor<fused>(cell, m_openList, pos, parentCell, quote.cost, quote.remaining, cellCount, i)) {
+					++dry->denied;
+					return true;
+				}
+				ground[offset] = PathfindLineAdmissionCache::Listed;
+				if (!fused) cell.rememberRouteStep(i);
+				pending &= pending - 1;
+				order >>= 4;
+			} while (pending);
+			if (!pending) return true;
+		}
+		const PathfindCell *prev = incoming || mode == Staged ? nullptr : parentCell->getParentCell();
+		const bool turn = prev && prev->hasInfo();
+		const int inX = turn ? x - prev->getXIndex() : 0;
+		const int inY = turn ? y - prev->getYIndex() : 0;
+		// Only a movement denial can invalidate the original diagonal
+		// cut. Keep the original direction order even after such a denial.
+		do {
+			// A stale predecessor could gain info from an allocation.
+			// Keep all its cost reads live on the ordinary route.
+			if (mode != Prepared && prev && !turn) {
+				if (isFloor) dry->stop = PathfindLaneCounts::Stale;
+				break;
+			}
+			PathfindCell *cell;
+			unsigned char *entry;
+			ICoord2D pos;
+			unsigned pinch = 0;
+			const unsigned direction = order & 7u;
+			order >>= 4;
+			if (mode == Prepared || mode == Staged) {
+				cell = prepared->cell;
+				entry = prepared->entry;
+				pos = prepared->pos;
+				++prepared;
+			} else {
+				unsigned long i = direction;
+				if (mode == Prefix)
+					_BitScanForward(&i, pending);
+				const int dx = step(i).x, dy = step(i).y;
+				entry = ground + dx * stride + dy;
+				pos.x = x + dx;
+				pos.y = y + dy;
+				if (isFloor) {
+					// The low bit of pending matches the next nibble in order.
+					// A rejected side can only remove a later diagonal.
+					typedef PathfindLineAdmissionCache Cache;
+					if (mode == SidesPrefix && !(possible & (1u << direction))) {
+						// After a live hit the ordinary suffix would still learn
+						// membership before checking the diagonal approaches.
+						if (learnedListed && !dry->floor[dx * stride + dy]) {
+							const PathfindCell &target = m_map[pos.x][pos.y];
+							if (target.hasInfo() && (target.getOpen() || target.getClosed()))
+								*entry |= Cache::Listed;
+						}
+						++dry->cuts;
+						pending &= pending - 1;
+						continue;
+					}
+					if (!dry->floor[dx * stride + dy]) {
+						if (mode == SidesPrefix) {
+							const PathfindCell &target = m_map[pos.x][pos.y];
+							// A pre-summary insertion or a revoked floor byte can
+							// leave a live list member with a cold membership hint.
+							// Like the scalar suffix, skip it before movement and
+							// footprint checks, without opening a diagonal approach.
+							if (target.hasInfo()) {
+								if ((dry->listed || dry->profile) && !(*entry & Cache::MayTakeRayStep) &&
+									target.getLayer() == LAYER_GROUND && (target.getOpen() || target.getClosed())) {
+									if (dry->listed) {
+										*entry |= Cache::Listed;
+										learnedListed = true;
+										rejectSide(possible, direction);
+										if (dry->profile) ++dry->profile->floorListed;
+										pending &= pending - 1;
+										continue;
+									}
+									++dry->profile->floorStopListed;
+								}
+							} else if (target.getLayer() == LAYER_GROUND) {
+								// Obstacles and fences retain the ignore, dozer and crusher paths.
+								const auto type = target.getType();
+								if (type == PathfindCell::CELL_CLEAR && target.getPinched())
+									pinch = COST_DIAGONAL + COST_ORTHOGONAL;
+								else if (type != PathfindCell::CELL_CLEAR && type != PathfindCell::CELL_OBSTACLE &&
+									!target.isObstacleFence()) {
+									rejectSide(possible, direction);
+									++dry->terrain;
+									pending &= pending - 1;
+									continue;
+								}
+							}
+						}
+						if (!pinch) {
+							dry->stop = PathfindLaneCounts::Uncertified;
+							break;
+						}
+					}
+					if (*entry & ~Cache::MayTakeRayStep) {
+						// Movement succeeded before the cached footprint denial.
+						// Keep this side open for both diagonals, without claiming
+						// a record, setting Listed or repeating a callback.
+						const unsigned denial = Cache::CheckFootprint | Cache::Checked | Cache::Blocked;
+						if ((*entry & denial) != denial) {
+							dry->stop = PathfindLaneCounts::Footprint;
+							break;
+						}
+						++dry->blocked;
+						pending &= pending - 1;
+						continue;
+					}
+				}
+				cell = &m_map[pos.x][pos.y];
+				if (!isFloor && !fresh(*entry, cell))
+					break;
+			}
+
+			// The low four bits run before every diagonal.
+			const Price quote = mode == Staged ? staged[direction] :
+				priceStep(base + (price ? price[direction] : ((pending & 15u) ? COST_ORTHOGONAL : COST_DIAGONAL)),
+					turn, inX, inY, pos.x - x, pos.y - y, *entry, pos, goalX, goalY);
+			// costSoFar charges a diagonal for a pinch. The ordinary
+			// neighbor loop then adds another orthogonal before narrowing.
+			const unsigned cost = quote.cost + pinch, remaining = quote.remaining;
+			if (mode != Prefix && mode != Staged)
+				m_openList.prefetchRouteTail(cost + remaining);
+			// A committed marked ray has already finished changing the
+			// frontier. fresh() just proved there is no owning record.
+			const bool accelInsert = mode == RayPrefix && directBuckets && proof && proof->accel();
+			if (mode == DirectPrefix || isDry || accelInsert) {
+				if (!openNeighbor<fused>(*cell, m_openList, pos, parentCell, cost, remaining, cellCount, direction)) {
+					if (isFloor) ++dry->denied;
+					return true;
+				}
+				if (mode == SidesPrefix && pinch) ++dry->pinched;
+				if (accelInsert) proof->observeAccelInsert();
+				if (stats) {
+					++stats->frontierDirect;
+					if (!accelInsert) ++stats->directInserts;
+				}
+			} else {
+				if (!cell->allocateInfo(pos))
+					return true;
+				++cellCount;
+				cell->setBlockedByAlly(false);
+				cell->setCostSoFar(cost);
+				cell->setParentCell(parentCell);
+				cell->setTotalCost(cell->getCostSoFar() + remaining);
+				if (directBuckets) {
+					const bool direct = cell->putOnFrontier(m_openList);
+					if (stats && direct) ++stats->frontierDirect;
+				} else {
+					cell->putOnSortedOpenList(m_openList);
+				}
+			}
+			*entry |= PathfindLineAdmissionCache::Listed;
+			if (isDry || (mode != Prefix && proof)) {
+				// The parent and these distinct neighbors retain their owning
+				// records until cleanup. Any later reparent clears the step,
+				// including a ray rekey before the next page reads the head.
+				if (!fused) cell->rememberRouteStep(direction);
+				if (!isDry && proof->allMarked())
+					proof->seedFreshCost(pos.x, pos.y, cell->getCostSoFar());
+			}
+			if (stats) {
+				++stats->navInserts;
+				++stats->inserts;
+			}
+			pending &= pending - 1;
+		} while (pending);
+		if (!pending) {
+			if (stats) ++stats->navComplete;
+			return true;
+		}
+		if (mode == SidesPrefix) dry->openSides = possible & ~pending & 15u;
+		return false;
+	}
+
+	// Most heads outside marked zones cannot take even one ray step.
+	// Commit those individually, with no candidate array, lookahead or
+	// proof table. Only a fresh in-bounds move can certify its direction.
+	// Both linked records survive until cleanup and a reparent clears it.
+	template<bool useFloor, bool useSides = false, bool front = false, bool fused = false, class Open, class Pop, class Bounds>
+	static unsigned dryLoop(PathfindCell **map, Open &open, Pop pop, PathfindCell *goal,
+		const Bounds &extent, const Bounds &logical, bool human, int margin,
+		PathfindLineAdmissionCache &cache, int &count, PathfindLaneCounts *stats, unsigned &resume,
+		bool listed = false)
+	{
+		if (!cache.ground() || !cache.exactZones() || cache.allMarked() || cache.routeProofs() ||
+			margin < 2 || extent.hi.x > 65535 || extent.hi.y > 65535)
+			return 0;
+		const int stride = cache.stride(), before = count;
+		typedef PathfindLaneCounts Counts;
+		DryPrice price = { 0, goal->getXIndex(), goal->getYIndex(), nullptr, 0, 0, Counts::Empty, 0, 0, 0, 0,
+			useSides && listed && cache.blockRays(), stats };
+		unsigned consumed = 0, cuts = 0, prefixes = 0, headings = 0, complete = 0;
+		unsigned incoming = 0;
+		int x = 0, y = 0;
+		while (PathfindCell *parent = open.peekDryHead(x, y, price.base, incoming)) {
+			if (parent == goal) { price.stop = Counts::Goal; break; }
+			if (x < extent.lo.x + margin || y < extent.lo.y + margin ||
+				x + margin > extent.hi.x || y + margin > extent.hi.y) {
+				price.stop = Counts::Edge;
+				break;
+			}
+			if (&map[x][y] != parent || parent->getConnectLayer() != LAYER_INVALID ||
+				parent->getLayer() != LAYER_GROUND) {
+				price.stop = Counts::Layer;
+				break;
+			}
+			if (human && (x <= logical.lo.x || y <= logical.lo.y || x >= logical.hi.x || y >= logical.hi.y)) {
+				price.stop = Counts::Logical;
+				break;
+			}
+			unsigned char *ground = cache.ground() + x * stride + y;
+			const Ring ring = Ring::read<4>(ground, stride);
+			if (ring.mayRay()) { price.stop = Counts::Ray; break; }
+			if (front && ring.settledSides()) {
+				// No diagonal has an open approach. This is still a real
+				// FIFO pop, including the close journal and handoff state.
+				pop();
+				++consumed;
+				cuts += ring.unlistedDiagonal();
+				continue;
+			}
+			const Selection &plan = select(ring);
+			unsigned pending = plan.pending;
+			// Keep the ordinary preflight at the pool boundary. Neither a
+			// failed claim nor an uncertain neighbor can replay this pop.
+			if (pending && PathfindCellInfo::countFreeCellInfos() < 8) {
+				price.stop = Counts::Pool;
+				break;
+			}
+			pop();
+			++consumed;
+			cuts += pending != plan.mask;
+			if (!pending)
+				continue;
+			++prefixes;
+			headings += incoming != 0;
+			if (useFloor) price.floor = cache.floorMap() + x * stride + y;
+			if (!insert<useSides ? SidesPrefix : useFloor ? FloorPrefix : DryPrefix, front, fused>(map, open, parent, goal, x, y, ground, stride, pending,
+				count, nullptr, true, nullptr, plan.order, nullptr, incoming, nullptr, &price)) {
+				// A cached footprint denial leaves the side open. A terrain
+				// denial does not. Neither publishes a Listed bit.
+				const unsigned sides = useSides ? price.openSides : ((plan.pending ^ pending) & 15u);
+				resume = useFloor ? pending | (sides << 8) : plan.pending;
+				break;
+			}
+			complete += !pending;
+		}
+		// No callbacks or generic suffix ran in this loop. Every allocation
+		// charged here is exactly one successful fresh frontier insertion.
+		if (stats) {
+			const unsigned inserted = count - before;
+			if (useFloor) {
+				stats->floorPops += consumed;
+				stats->floorInserts += inserted;
+				stats->floorBlocked += price.blocked;
+				stats->floorDenied += price.denied;
+				stats->floorTerrain += price.terrain;
+				stats->floorPinched += price.pinched;
+				stats->floorCuts += price.cuts;
+				++stats->floorStops[price.stop];
+			}
+			stats->dryPops += consumed;
+			stats->dryHeadings += headings;
+			stats->streamPops += consumed;
+			stats->frontierCloses += consumed;
+			stats->parents += consumed;
+			stats->diagonalCuts += cuts;
+			stats->prefixes += prefixes;
+			stats->navParents += prefixes;
+			stats->directParents += prefixes;
+			stats->navComplete += complete;
+			stats->directTails += resume != 0;
+			stats->frontierDirect += inserted;
+			stats->directInserts += inserted;
+			stats->navInserts += inserted;
+			stats->inserts += inserted;
+		}
+		return consumed;
+	}
+
+	template<class Open, class Pop, class Bounds>
+	static unsigned runDry(PathfindCell **map, Open &open, Pop pop, PathfindCell *goal,
+		const Bounds &extent, const Bounds &logical, bool human, int margin,
+		PathfindLineAdmissionCache &cache, int &count, PathfindLaneCounts *stats, unsigned &resume,
+		bool sides = false, bool front = false, bool fused = false, bool listed = false)
+	{
+#ifdef RTS_HAVE_COMPACT_ROUTE
+		if (fused && sides && cache.floorMap()) {
+			if (front)
+				return dryLoop<true, true, true, true>(map, open, pop, goal, extent, logical, human, margin, cache, count, stats, resume, listed);
+			return dryLoop<true, true, false, true>(map, open, pop, goal, extent, logical, human, margin, cache, count, stats, resume, listed);
+		}
+#endif
+		if (front && sides && cache.floorMap())
+			return dryLoop<true, true, true>(map, open, pop, goal, extent, logical, human, margin, cache, count, stats, resume, listed);
+		if (sides && cache.floorMap())
+			return dryLoop<true, true>(map, open, pop, goal, extent, logical, human, margin, cache, count, stats, resume, listed);
+		if (cache.floorMap())
+			return dryLoop<true>(map, open, pop, goal, extent, logical, human, margin, cache, count, stats, resume);
+		return dryLoop<false>(map, open, pop, goal, extent, logical, human, margin, cache, count, stats, resume);
+	}
+
+	struct Head
+	{
+		const PathfindCellInfo *info;
+		PathfindCell *parent;
+		const PathfindCell *previous;
+		unsigned key;
+		int x, y;
+		unsigned char *ground;
+		Selection plan;
+		Price prices[8];
+	};
+
+	// Read ahead only on the ordinary Prepared path. No record is reserved
+	// and no hint, admission, proof or list is published during preparation.
+	template<class Open, class Pop, class Bounds>
+	static unsigned runHeads(PathfindCell **map, Open &open, Pop pop, PathfindCell *goal,
+		const Bounds &extent, const Bounds &logical, bool human, int margin,
+		PathfindLineAdmissionCache &cache, int &count, PathfindLaneCounts *stats, PathfindHeadCounts *trace)
+	{
+		if (!cache.ground() || !cache.exactZones() || cache.allMarked() || cache.routeProofs() || margin < 2)
+			return 0;
+		enum { Width = 4 };
+		const int stride = cache.stride(), gx = goal->getXIndex(), gy = goal->getYIndex();
+		unsigned consumed = 0;
+		while (PathfindCellInfo::countFreeCellInfos() >= 8 * Width) {
+			Head heads[Width];
+			const unsigned n = open.gatherRouteHeads(heads, Width);
+			unsigned staged = 0;
+			for (; staged < n; ) {
+				Head &h = heads[staged];
+				const int x = h.x, y = h.y;
+				if (h.parent == goal || x < extent.lo.x + margin || y < extent.lo.y + margin ||
+					x + margin > extent.hi.x || y + margin > extent.hi.y ||
+					&map[x][y] != h.parent || h.parent->getConnectLayer() != LAYER_INVALID ||
+					h.parent->getLayer() != LAYER_GROUND || (human && (x <= logical.lo.x ||
+						y <= logical.lo.y || x >= logical.hi.x || y >= logical.hi.y)))
+					break;
+				h.ground = cache.ground() + x * stride + y;
+				const Ring ring = Ring::read<4>(h.ground, stride);
+				if (ring.mayRay())
+					break;
+				h.plan = select(ring);
+				if (!h.plan.pending) {
+					++staged;
+					continue;
+				}
+				if (!open.readRoutePredecessor(h))
+					break;
+				const int inX = h.previous ? x - h.previous->getXIndex() : 0;
+				const int inY = h.previous ? y - h.previous->getYIndex() : 0;
+				const unsigned base = h.parent->getCostSoFar();
+				bool last = false;
+				for (unsigned bits = h.plan.order; bits; bits >>= 4) {
+					const unsigned i = bits & 7u;
+					const int dx = step(i).x, dy = step(i).y;
+					const ICoord2D pos = { x + dx, y + dy };
+					Price &p = h.prices[i];
+					p = priceStep(base + (i < 4 ? COST_ORTHOGONAL : COST_DIAGONAL),
+						h.previous != nullptr, inX, inY, dx, dy, h.ground[dx * stride + dy], pos, gx, gy);
+					// A marked diagonal or a wrapped key could win immediately.
+					// Only stage another bucket if every possible append is
+					// beyond the entire current cost word.
+					const unsigned key = static_cast<unsigned short>(p.cost + p.remaining);
+					open.prefetchRouteTail(key);
+					if (key <= (h.key | 63u)) last = true;
+				}
+				++staged;
+				if (last) {
+					if (trace) ++trace->keyStops;
+					break;
+				}
+			}
+			if (!staged)
+				break;
+			if (trace) {
+				++trace->batches;
+				trace->staged += staged;
+			}
+			for (unsigned j = 0; j < staged; ++j) {
+				const Head &h = heads[j];
+				if (!open.matchesRouteHead(h))
+					return consumed;
+				// Earlier successful inserts only add Listed. The diagonal
+				// cut is monotone, so a live plan can only lose directions.
+				// Re-read the ring before accepting any overlapping siblings.
+				const Selection &live = j ? select(Ring::read<4>(h.ground, stride)) : h.plan;
+				unsigned pending = live.pending;
+				if ((pending & ~h.plan.pending) ||
+					(j && pending && h.parent->getParentCell() != h.previous))
+					return consumed;
+				Candidate prepared[8];
+				Candidate *out = prepared;
+				for (unsigned bits = live.order; bits; bits >>= 4) {
+					const unsigned i = bits & 7u;
+					const int dx = step(i).x, dy = step(i).y;
+					const ICoord2D pos = { h.x + dx, h.y + dy };
+					unsigned char *entry = h.ground + dx * stride + dy;
+					PathfindCell *cell = &map[pos.x][pos.y];
+					if (!fresh(*entry, cell))
+						return consumed;
+					*out++ = { cell, entry, pos };
+				}
+				pop();
+				++consumed;
+				if (trace) {
+					++trace->committed;
+					if (j) trace->grouped += j == 1 ? 2 : 1;
+					if (pending != h.plan.pending) ++trace->trimmed;
+				}
+				if (stats) {
+					++stats->streamPops;
+					++stats->frontierCloses;
+					++stats->parents;
+					if (pending != live.mask) ++stats->diagonalCuts;
+					if (pending) ++stats->prefixes;
+				}
+				if (pending) {
+					insert<Staged>(map, open, h.parent, goal, h.x, h.y, h.ground, stride,
+						pending, count, stats, true, prepared, live.order, nullptr, 0, h.prices);
+					if (pending) return consumed; // A failed claim already ended this parent.
+				}
+			}
+		}
+		return consumed;
+	}
+
+	// Consume a contiguous run of certified heads. Inspect only the current
+	// head. A newly inserted cheaper key can immediately win the next pop.
+	template<bool indexed = false, class Bounds, class Open, class Head, class Pop, class Ray, class Tail>
+	static unsigned run(PathfindCell **map, Open &open, Head head, Pop pop,
+		PathfindCell *goal, const Bounds &extent, const Bounds &logical, bool human,
+		int margin, PathfindLineAdmissionCache &cache, int &count, PathfindLaneCounts *stats,
+		bool extend, Ray ray, Tail tail, unsigned *rayPending = nullptr, bool direct = false)
+	{
+		const int stride = cache.stride();
+		const bool allMarked = rayPending && cache.allMarked();
+		PathfindLineAdmissionCache *proof = cache.routeProofs() ? &cache : nullptr;
+		unsigned consumed = 0;
+		int x = 0, y = 0;
+		while (PathfindCell *parent = head(x, y)) {
+			// checkChangeLayers returns immediately for LAYER_INVALID.
+			if (parent == goal || parent->getConnectLayer() != LAYER_INVALID ||
+				parent->getLayer() != LAYER_GROUND)
+				break;
+			if (!indexed) {
+				x = parent->getXIndex();
+				y = parent->getYIndex();
+			}
+			if (x < extent.lo.x + margin || y < extent.lo.y + margin ||
+				x + margin > extent.hi.x || y + margin > extent.hi.y ||
+				&map[x][y] != parent || (human && (x <= logical.lo.x || y <= logical.lo.y ||
+					x >= logical.hi.x || y >= logical.hi.y)))
+				break;
+			unsigned char *ground = cache.ground() + x * stride + y;
+			// prepareGround sets MayTakeRayStep on every marked cell.
+			// Membership and footprint updates only OR in other flags.
+			Ring ring = {};
+			if (!allMarked)
+				ring = margin >= 2 ? Ring::read<4>(ground, stride) : Ring::read<3>(ground, stride);
+			const bool liveRay = allMarked || ring.mayRay();
+			if (indexed && !liveRay) {
+				if (stats) ++stats->headEligible;
+				if (ring.settledSides()) {
+					// Use the same journal and prefetch path. A new minimum
+					// or an empty queue is observed afresh on the next peek.
+					pop();
+					++consumed;
+					if (stats) {
+						++stats->headAccepted;
+						++stats->streamPops;
+						++stats->frontierCloses;
+						++stats->parents;
+						if (ring.unlistedDiagonal()) ++stats->diagonalCuts;
+					}
+					continue;
+				}
+			}
+			if (liveRay) {
+				if (!extend)
+					break;
+				// A ray may decrease a key, reopen the previous close, or
+				// insert an entirely new minimum. Close first, then run it
+				// exactly once before inspecting any neighbor or parent link.
+				pop();
+				ray(parent);
+				ring = margin >= 2 ? Ring::read<4>(ground, stride) : Ring::read<3>(ground, stride);
+			}
+			const Selection &selection = select(ring);
+			unsigned pending = selection.pending;
+			const unsigned incoming = proof && pending ? parent->getRouteStep() : 0;
+			if (incoming) proof->observeRouteHeading();
+			// A live ray has already committed this pop. Otherwise !mayRay
+			// is the same four unmarked sides as rejectsFirstStep, and the
+			// caller has validated the ground goal. No callback or layer
+			// change can intervene. Direct mode can therefore commit before
+			// checking the neighbors too. Keep preflight near exhaustion.
+			const bool streamPrefix = (liveRay || direct) && rayPending && pending &&
+				PathfindCellInfo::countFreeCellInfos() >= 8;
+			Candidate prepared[8];
+			bool clear = true;
+			if (pending && !streamPrefix) {
+				const PathfindCell *prev = incoming ? nullptr : parent->getParentCell();
+				clear = !prev || prev->hasInfo();
+				// Closing preserves the parent's info. No ray, layer insertion
+				// or callback can now interleave with these distinct neighbors.
+				Candidate *out = prepared;
+				for (unsigned bits = selection.order; clear && bits; bits >>= 4) {
+					const unsigned i = bits & 7u;
+					const int dx = step(i).x, dy = step(i).y;
+					const ICoord2D pos = { x + dx, y + dy };
+					unsigned char *entry = ground + dx * stride + dy;
+					PathfindCell *cell = &map[pos.x][pos.y];
+					clear = fresh(*entry, cell);
+					if (clear)
+						*out++ = { cell, entry, pos };
+				}
+			}
+
+			if (!liveRay) {
+				if (!clear)
+					break;
+				pop();
+			}
+			++consumed;
+			if (stats) {
+				++stats->streamPops;
+				++stats->frontierCloses;
+			}
+			if (!clear) {
+				// Only the ray has executed. Resume with every direction
+				// pending in the ordinary loop, then recheck the outer guards.
+				count += tail(parent, true);
+				break;
+			}
+			if (stats) {
+				++stats->parents;
+				if (pending != selection.mask) ++stats->diagonalCuts;
+			}
+			if (pending) {
+				if (stats) ++stats->prefixes;
+				if (streamPrefix) {
+					if (!liveRay && stats) ++stats->directParents;
+					const bool complete = liveRay ?
+						insert<RayPrefix>(map, open, parent, goal, x, y, ground, stride,
+							pending, count, stats, true, nullptr, selection.order, proof, incoming) :
+						insert<DirectPrefix>(map, open, parent, goal, x, y, ground, stride,
+							pending, count, stats, true, nullptr, selection.order, proof, incoming);
+					if (!complete) {
+						// Only successful inserts set Listed. The original mask
+						// lets the tail recover their exact orthogonal side flags.
+						if (!liveRay && stats) ++stats->directTails;
+						*rayPending = selection.pending;
+						count += tail(parent, liveRay);
+						break;
+					}
+				} else {
+					insert<Prepared>(map, open, parent, goal, x, y, ground, stride,
+						pending, count, stats, true, prepared, selection.order, proof, incoming);
+				}
+			}
+		}
+		return consumed;
+	}
+};
+#endif // route page
+
 struct ExamineCellsStruct
 {
 	Pathfinder					*thePathfinder;
@@ -7483,53 +9736,179 @@ struct ExamineCellsStruct
 /*static*/ Int Pathfinder::examineCellsCallback(Pathfinder* pathfinder, PathfindCell* from, PathfindCell* to, Int to_x, Int to_y, void* userData)
 {
 	ExamineCellsStruct* d = (ExamineCellsStruct*)userData;
-	if (d->thePathfinder->m_isTunneling) return 1; // abort.
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+	PathfindRayCounts *const rayCounts = s_capturedRays;
+#define PATHFIND_COUNT_RAY(field) do { if (rayCounts) ++rayCounts->field; } while (false)
+#else
+#define PATHFIND_COUNT_RAY(field) ((void)0)
+#endif
+	if (d->thePathfinder->m_isTunneling) {
+		if (from && to) {
+			PATHFIND_COUNT_RAY(live);
+			PATHFIND_COUNT_RAY(tunnel);
+		}
+		return 1;
+	}
 	if (from && to) {
-		unsigned short *admission = d->lineAdmissions ? &d->lineAdmissions->get(to_x, to_y) : nullptr;
-		const bool needsAdmission = !admission || !*admission;
+		PATHFIND_COUNT_RAY(live);
+		unsigned short *admission = nullptr;
+		bool needsAdmission;
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+		const bool rayStep = d->lineAdmissions && d->lineAdmissions->raySteps();
+		if (rayStep) {
+			// The walker owns this cache entry. A positive admission cannot
+			// be rewritten by the callback. On a rekey relax() invalidates
+			// once, before the next edge or proof can see the changed cost.
+			unsigned short seen;
+			admission = d->lineAdmissions->beginRayAdmission(to_x, to_y, seen);
+			needsAdmission = !seen;
+			PATHFIND_COUNT_RAY(pilot);
+			if (seen > 1) PATHFIND_COUNT_RAY(proofReads);
+			// A positive cost certifies an already admitted, listed
+			// target. Only a strict improvement can reach this branch
+			// through the ground walker. Keep the live owner and list
+			// checks here so all other cases take the ordinary path.
+			if (seen > 1 && d->lineAdmissions->accel() && !d->invalidateLineCosts &&
+				to->hasInfo() && to->getCostSoFar() == seen && (to->getClosed() || to->getOpen())) {
+				const unsigned price = from->getCostSoFar() + COST_ORTHOGONAL / 2;
+				if (price < seen) {
+					d->lineAdmissions->observeAccelRekey();
+					to->setBlockedByAlly(false);
+					const unsigned remaining = to->costToGoal(d->goalCell);
+					to->setCostSoFar(price);
+					to->setParentCell(from);
+					to->setTotalCost(to->getCostSoFar() + remaining);
+					if (to->getClosed()) {
+						PATHFIND_COUNT_RAY(reopened);
+						to->removeFromClosedList(d->thePathfinder->m_closedList);
+					} else {
+						PATHFIND_COUNT_RAY(repriced);
+						to->removeFromOpenList(d->thePathfinder->m_openList);
+					}
+					to->putOnFrontier(d->thePathfinder->m_openList);
+					// relax() publishes the new price and rechecks the
+					// incident arc proofs before continuing this line.
+					return 0;
+				}
+			}
+		} else
+#elif defined(PATHFIND_GROUND_SUMMARY)
+		const bool rayStep = false;
+#endif
+		{
+			admission = d->lineAdmissions ? &d->lineAdmissions->get(to_x, to_y) : nullptr;
+			needsAdmission = !admission || !*admission;
+		}
+#if defined(PATHFIND_GROUND_SUMMARY) && defined(_M_X64) && RTS_ZEROHOUR
+		// All blocks on this ground map were marked passable. The
+		// snapshot uses the very same block lookup as isPassable().
+		const bool wave = d->lineAdmissions && d->lineAdmissions->wave();
+		if (wave) d->lineAdmissions->observeWaveStep(!needsAdmission);
+#else
+		const bool wave = false;
+#endif
 		if (needsAdmission) {
 			if (!d->thePathfinder->validMovementPosition( d->isCrusher, d->theLoco->getValidSurfaces(), to, from )) {
+				PATHFIND_COUNT_RAY(terrain);
 				return 1;
 			}
-			if ( (to->getLayer() == LAYER_GROUND) && !d->thePathfinder->m_zoneManager.isPassable(to_x, to_y) ) {
-				return 1;
+			if (!wave &&
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+				!(rayStep && d->lineAdmissions->allMarked()) &&
+#endif
+				to->getLayer() == LAYER_GROUND) {
+				const bool passable =
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+					rayStep ? d->lineAdmissions->rayZoneMarked(to_x, to_y) :
+#endif
+					d->thePathfinder->m_zoneManager.isPassable(to_x, to_y);
+				if (!passable) {
+					PATHFIND_COUNT_RAY(zone);
+					return 1;
+				}
 			}
-
 			if (to->getPinched()) {
-				return 1; // abort.
+				PATHFIND_COUNT_RAY(pinched);
+				return 1;
 			}
-			if (d->isHuman) {
-				// check if new cell is in logical map.	(computer can move off logical map)
-				if (to_x < d->thePathfinder->m_logicalExtent.lo.x) return 1; // abort
-				if (to_y < d->thePathfinder->m_logicalExtent.lo.y) return 1; // abort
-				if (to_x > d->thePathfinder->m_logicalExtent.hi.x) return 1; // abort
-				if (to_y > d->thePathfinder->m_logicalExtent.hi.y) return 1; // abort
+			if (d->isHuman && (to_x < d->thePathfinder->m_logicalExtent.lo.x ||
+				to_y < d->thePathfinder->m_logicalExtent.lo.y ||
+				to_x > d->thePathfinder->m_logicalExtent.hi.x ||
+				to_y > d->thePathfinder->m_logicalExtent.hi.y)) {
+				PATHFIND_COUNT_RAY(logical);
+				return 1;
 			}
-			TCheckMovementInfo info;
-			info.cell.x = to_x;
-			info.cell.y = to_y;
-			info.layer = from->getLayer();
-			info.centerInCell = d->centerInCell;
-			info.radius = d->radius;
-			info.considerTransient = false;
-			info.acceptableSurfaces = d->theLoco->getValidSurfaces();
-			if (!d->thePathfinder->checkForMovement(d->obj, info)) {
-				return 1; //abort.
-			}
+			const PathfindLayerEnum layer = from->getLayer();
+#ifdef PATHFIND_GROUND_SUMMARY
+			unsigned char *entry = d->lineAdmissions && layer == LAYER_GROUND ?
+				d->lineAdmissions->interior(to_x, to_y, d->radius) : nullptr;
+			// A clear entry excludes fixed occupants. The ray ignores goals
+			// and moving units. Terrain and logical checks already passed.
+			if ((wave || rayStep) && entry && !(*entry & ~(PathfindLineAdmissionCache::Listed |
+				PathfindLineAdmissionCache::MayTakeRayStep))) {
+				if (wave) d->lineAdmissions->observeClearFootprint();
+				if (rayStep) PATHFIND_COUNT_RAY(summaryHits);
+			} else if (rayStep && entry && (*entry & PathfindLineAdmissionCache::Checked)) {
+				// These are the only checked-footprint outputs read by a ray.
+				// Counts above one never publish Checked. The ordinary path
+				// still computes their exact count and all occupancy effects.
+				PATHFIND_COUNT_RAY(summaryHits);
+				if (*entry & PathfindLineAdmissionCache::Blocked) {
+					PATHFIND_COUNT_RAY(cachedBlock);
+					return 1;
+				}
+				if (*entry & PathfindLineAdmissionCache::FixedAlly) {
+					PATHFIND_COUNT_RAY(ally);
+					return 1;
+				}
+			} else
+#endif
+			{
+				TCheckMovementInfo info;
+				info.cell.x = to_x;
+				info.cell.y = to_y;
+				info.layer = layer;
+				info.centerInCell = d->centerInCell;
+				info.radius = d->radius;
+				info.considerTransient = false;
+				info.acceptableSurfaces = d->theLoco->getValidSurfaces();
+#ifdef PATHFIND_GROUND_SUMMARY
+				if (entry) {
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+					const bool cached = (*entry & PathfindLineAdmissionCache::Blocked) != 0;
+#endif
+					if (!d->thePathfinder->checkGroundFootprint(d->obj, info, *entry)) {
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+						// Cached rejection has no initialized movement outputs.
+						if (cached) PATHFIND_COUNT_RAY(cachedBlock);
+						else if (info.enemyFixed) PATHFIND_COUNT_RAY(enemy);
+						else PATHFIND_COUNT_RAY(movement);
+#endif
+						return 1;
+					}
+				} else
+#endif
+				if (!d->thePathfinder->checkForMovement(d->obj, info, false) || info.enemyFixed) {
+					if (info.enemyFixed) PATHFIND_COUNT_RAY(enemy);
+					else PATHFIND_COUNT_RAY(movement);
+					return 1;
+				}
 
-			if (info.enemyFixed) {
-				return 1; //abort.
-			}
-
-			if (info.allyFixedCount) {
-				return 1; //abort.
+				if (info.allyFixedCount) {
+					if (info.allyFixedCount > 1) PATHFIND_COUNT_RAY(multiAlly);
+					else PATHFIND_COUNT_RAY(ally);
+					return 1;
+				}
 			}
 		}
 
 		UnsignedInt newCostSoFar = from->getCostSoFar() + 0.5f*COST_ORTHOGONAL;
 		if (needsAdmission) {
-			if (to->getType() == PathfindCell::CELL_CLIFF)
+			if (to->getType() == PathfindCell::CELL_CLIFF) {
+				PATHFIND_COUNT_RAY(cliff);
 				return 1;
+			}
+			// Keep the original positive admission even if allocation fails.
 			if (admission)
 				*admission = 1;
 		}
@@ -7539,7 +9918,7 @@ struct ExamineCellsStruct
 		newCellCoord.y = to_y;
 
 		if (!to->allocateInfo(newCellCoord)) {
-			// Out of cells for pathing...
+			PATHFIND_COUNT_RAY(saturated);
 			return 1;
 		}
 		to->setBlockedByAlly(false);
@@ -7550,10 +9929,19 @@ struct ExamineCellsStruct
 		{
 			// already on one of the lists - if existing costSoFar is less,
 			// the new cell is on a longer path, so skip it
-			if (to->getCostSoFar() <= newCostSoFar)
-				return 0; // keep going.
+			if (to->getCostSoFar() <= newCostSoFar) {
+				PATHFIND_COUNT_RAY(unchanged);
+				return 0;
+			}
 		}
 
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+		if (rayCounts) {
+			if (to->getClosed()) ++rayCounts->reopened;
+			else if (to->getOpen()) ++rayCounts->repriced;
+			else ++rayCounts->inserted;
+		}
+#endif
 		Int costRemaining = to->costToGoal( d->goalCell );
 		to->setCostSoFar(newCostSoFar);
 		// keep track of path we're building - point back to cell we moved here from
@@ -7575,13 +9963,19 @@ struct ExamineCellsStruct
 			d->invalidateLineCosts->invalidateCost(to_x, to_y);
 	}
 
+#undef PATHFIND_COUNT_RAY
 	return 0;	// keep going
 }
 
 
 Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *goalCell, const LocomotorSet& locomotorSet,
 																		 Bool isHuman, Bool centerInCell, Int radius, const ICoord2D &startCellNdx,
-																	 const Object *obj, Int attackDistance, Bool skipDirectLine, PathfindLineAdmissionCache *lineAdmissions)
+																	 const Object *obj, Int attackDistance, Bool skipDirectLine, PathfindLineAdmissionCache *lineAdmissions,
+																	 PathfindGroundWindow *neighbors
+#if defined(_M_X64) && RTS_ZEROHOUR
+																	 , unsigned rayPending
+#endif
+																	 )
 {
 		Bool canPathThroughUnits = false;
 		if (obj && obj->getAIUpdateInterface()) {
@@ -7591,7 +9985,8 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 #ifdef PATHFIND_GROUND_SUMMARY
 		unsigned char *ground = nullptr;
 		int stride = 0;
-		if (lineAdmissions && lineAdmissions->ground() &&
+		const bool summarized = lineAdmissions && lineAdmissions->ground();
+		if ((summarized || neighbors) &&
 #if RETAIL_COMPATIBLE_PATHFINDING
 			s_useFixedPathfinding && !s_forceCleanCells &&
 #endif
@@ -7599,15 +9994,25 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 			const int x = parentCell->getXIndex(), y = parentCell->getYIndex();
 			// Keep a full step plus the complete footprint inside the map.
 			const int margin = radius + 1;
-			if (x >= margin && x + margin <= m_extent.hi.x &&
-				y >= margin && y + margin <= m_extent.hi.y && &m_map[x][y] == parentCell) {
-				stride = lineAdmissions->stride();
-				ground = lineAdmissions->ground() + x * stride + y;
-				// The callbacks before zone rejection are read-only. A cold
-				// unmarked ground admission cannot turn positive in this search.
-				if (goalCell && PathfindLineAdmissionCache::rejectsFirstStep(ground, stride) &&
-					getCell(LAYER_GROUND, goalCell->getXIndex(), goalCell->getYIndex()))
-					skipDirectLine = true;
+			if (x >= m_extent.lo.x + margin && x + margin <= m_extent.hi.x &&
+				y >= m_extent.lo.y + margin && y + margin <= m_extent.hi.y && &m_map[x][y] == parentCell) {
+				if (!summarized) {
+					stride = PathfindGroundWindow::Width;
+					const bool cold = neighbors->warmingUp();
+					ground = neighbors->center(x, y);
+					if (cold && ground && !ShouldUseCurrentNativeFixedPathfinding()) {
+						neighbors->disable();
+						ground = nullptr;
+					}
+				} else {
+					stride = lineAdmissions->stride();
+					ground = lineAdmissions->ground() + x * stride + y;
+					// The callbacks before zone rejection are read-only. A cold
+					// unmarked ground admission cannot turn positive in this search.
+					if (goalCell && PathfindLineAdmissionCache::rejectsFirstStep(ground, stride) &&
+						getCell(LAYER_GROUND, goalCell->getXIndex(), goalCell->getYIndex()))
+						skipDirectLine = true;
+				}
 			}
 		}
 #endif
@@ -7629,6 +10034,9 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 			end.x = goalCell->getXIndex();
 			end.y = goalCell->getYIndex();
 			if (info.lineAdmissions &&
+#ifdef PATHFIND_GROUND_SUMMARY
+				info.lineAdmissions->coversRay(start.x, start.y, end.x, end.y) &&
+#endif
 #if RETAIL_COMPATIBLE_PATHFINDING
 				s_useFixedPathfinding && !s_forceCleanCells &&
 #endif
@@ -7672,6 +10080,120 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 		// Take the snapshot after the ray. Misses, including pre-activation
 		// and layer insertions, always reach the live membership check.
 		unsigned pending = ground ? PathfindLineAdmissionCache::pendingNeighbors(ground, stride) : 0;
+		const bool simpleGround = ground && summarized && lineAdmissions->exactZones() &&
+			attackDistance == NO_ATTACK && !locomotorSet.isDownhillOnly();
+		const auto insertClear = [&](PathfindCell *cell, const ICoord2D &position,
+			unsigned char *entry, Bool notZonePassable) -> bool {
+			if (!cell->hasInfo()) {
+				if (!cell->allocateInfo(position))
+					return false;
+				++cellCount;
+			}
+			UnsignedInt cost = cell->costSoFar(parentCell);
+			cell->setBlockedByAlly(false);
+			const Int remaining = goalCell ? cell->costToGoal(goalCell) : 0;
+			if (notZonePassable)
+				cost += 100*COST_ORTHOGONAL;
+			cell->setCostSoFar(cost);
+			cell->setParentCell(parentCell);
+			// Read back the stored 16-bit value before adding the heuristic.
+			cell->setTotalCost(cell->getCostSoFar() + remaining);
+			cell->putOnSortedOpenList(m_openList);
+			*entry |= PathfindLineAdmissionCache::Listed;
+			return true;
+		};
+
+#ifdef PATHFIND_SIM_LANES
+		// The ray is complete. A listed orthogonal is skipped before its
+		// side flag is set, so a diagonal between two listed sides cannot
+		// possibly move. Omitting it may leave a positive membership hint
+		// cold, never stale: a cold entry always checks the live lists.
+		if (ground && (pathfindLanes().enabled || (pathfindLanes().nav && simpleGround))) {
+			PathfindLaneCounts *stats = pathfindLanes().counters();
+#if RTS_ZEROHOUR
+			const unsigned resume = rayPending;
+#else
+			const unsigned resume = 0;
+#endif
+			if (resume) {
+				// The page took its mask after any ray and already applied
+				// the diagonal cut. Restore sides from successful inserts
+				// or explicit terrain-valid flags above the direction mask.
+				const unsigned openSides = (resume & ~pending) | (resume >> 8);
+				for (int side = 0; side < firstDiagonal; ++side)
+					neighborFlags[side] = (openSides & (1u << side)) != 0;
+				pending &= resume;
+			} else {
+				const unsigned sides = pending & 15u;
+				const unsigned possible = sides | ((sides | (sides >> 1) | (sides << 3)) << 4);
+				if (stats) {
+					++stats->parents;
+					if (pending & ~possible) ++stats->diagonalCuts;
+				}
+				pending &= possible;
+			}
+			if (!pending)
+				return cellCount;
+
+			const int x = parentCell->getXIndex(), y = parentCell->getYIndex();
+			if (simpleGround && (!isHuman || (x > m_logicalExtent.lo.x && x < m_logicalExtent.hi.x &&
+				y > m_logicalExtent.lo.y && y < m_logicalExtent.hi.y))) {
+
+				if (stats && !resume) ++stats->prefixes;
+#if RTS_ZEROHOUR && !defined(REAL_DIST)
+				// A fresh clear cell takes its coordinates from allocateInfo.
+				// Keep the direction and goal in registers across the prefix
+				// instead of chasing the same parent links for every sibling.
+				// This runs after the ray, which can change costs and parents.
+				// validMovementPosition always accepts CELL_CLEAR on these
+				// surfaces. Its obstacle and crusher exceptions only grant
+				// additional access and remain in the ordinary fallback.
+				if (!resume && pathfindLanes().nav && goalCell &&
+					(locomotorSet.getValidSurfaces() & validLocomotorSurfacesForCellType(PathfindCell::CELL_CLEAR))) {
+					const unsigned initial = pending;
+					if (PathfindRoutePage::insert<PathfindRoutePage::Prefix>(m_map, m_openList, parentCell, goalCell,
+						x, y, ground, stride, pending, cellCount, stats, pathfindLanes().frontier, nullptr))
+						return cellCount;
+					// The first uncertain direction is still pending. Neither
+					// the ray nor an accepted insert may be repeated.
+					for (int side = 0; side < firstDiagonal; ++side)
+						neighborFlags[side] = ((initial ^ pending) & (1u << side)) != 0;
+				}
+#endif
+				// Consume only the clear prefix, retaining both the current
+				// bit and all successful side flags on a generic handoff.
+				while (pending) {
+					unsigned long direction;
+					_BitScanForward(&direction, pending);
+					const int i = static_cast<int>(direction);
+					unsigned char *entry = ground + delta[i].x * stride + delta[i].y;
+					if (*entry & ~PathfindLineAdmissionCache::MayTakeRayStep)
+						break;
+					newCellCoord.x = x + delta[i].x;
+					newCellCoord.y = y + delta[i].y;
+					newCell = &m_map[newCellCoord.x][newCellCoord.y];
+					if (newCell->hasInfo() && (newCell->getOpen() || newCell->getClosed())) {
+						if (lineAdmissions->blockRays())
+							*entry |= PathfindLineAdmissionCache::Listed;
+					} else if (i < firstDiagonal || neighborFlags[adjacent[i-4]] || neighborFlags[adjacent[i-3]]) {
+						if (newCell->getType() != PathfindCell::CELL_CLEAR || newCell->getPinched())
+							break;
+						if (validMovementPosition(isCrusher, locomotorSet.getValidSurfaces(), newCell, parentCell)) {
+							neighborFlags[i] = true;
+							if (!insertClear(newCell, newCellCoord, entry,
+								!(*entry & PathfindLineAdmissionCache::MayTakeRayStep)))
+								return cellCount;
+							if (stats) ++stats->inserts;
+						}
+					}
+					pending &= pending - 1;
+				}
+				if (!pending)
+					return cellCount;
+				if (stats) ++stats->tails;
+			}
+		}
+#endif
 #endif
 		for( int i=0; i<numNeighbors; i++ )
 		{
@@ -7705,7 +10227,9 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 
 			Bool notZonePassable = false;
 #ifdef PATHFIND_GROUND_SUMMARY
-			if (entry && !(*entry & PathfindLineAdmissionCache::MayTakeRayStep))
+			if (simpleGround)
+				notZonePassable = !(*entry & PathfindLineAdmissionCache::MayTakeRayStep);
+			else if (entry && !(*entry & PathfindLineAdmissionCache::MayTakeRayStep))
 				notZonePassable = true;
 			else
 #endif
@@ -7719,8 +10243,15 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 
 			// check if this neighbor cell is already on the open (waiting to be tried)
 			// or closed (already tried) lists
-			if ( newCell->hasInfo() && (newCell->getOpen() || newCell->getClosed()) )
+			if ( newCell->hasInfo() && (newCell->getOpen() || newCell->getClosed()) ) {
+#ifdef PATHFIND_GROUND_SUMMARY
+				// This also learns about cells listed by earlier rays or a
+				// layer transition before the window was active.
+				if (entry && (!summarized || lineAdmissions->blockRays()))
+					*entry |= PathfindLineAdmissionCache::Listed;
+#endif
 				continue;
+			}
 
 			if (i>=firstDiagonal) {
 				// make sure one of the adjacent sides is open.
@@ -7763,6 +10294,20 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 			if (!dozerHack)
 				neighborFlags[i] = true;
 
+#ifdef PATHFIND_GROUND_SUMMARY
+			// The ray, membership, adjacent-side and movement checks above
+			// stay live. In this interior, non-tunneling search a clear
+			// footprint has no relevant ally, goal or blocker effects. Clear
+			// terrain excludes the dozer, cliff, pinch and obstacle penalties.
+			if (simpleGround && !(*entry & ~PathfindLineAdmissionCache::MayTakeRayStep) &&
+				newCell->getType() == PathfindCell::CELL_CLEAR && !newCell->getPinched())
+			{
+				if (!insertClear(newCell, newCellCoord, entry, notZonePassable))
+					return cellCount;
+				continue;
+			}
+#endif
+
 			TCheckMovementInfo info;
 			info.cell = newCellCoord;
 			info.layer = parentCell->getLayer();
@@ -7774,15 +10319,17 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 			Int dy = newCellCoord.y-startCellNdx.y;
 			if (dx<0) dx = -dx;
 			if (dy<0) dy = -dy;
+			const Bool nearStart = dx < PathfindLineAdmissionCache::MovingPenaltyRange &&
+				dy < PathfindLineAdmissionCache::MovingPenaltyRange;
 			if (dx>1+radius) info.considerTransient = false;
 			if (dy>1+radius) info.considerTransient = false;
 #ifdef PATHFIND_GROUND_SUMMARY
-			if (entry && !(*entry & PathfindLineAdmissionCache::CheckFootprint)) {
-				info.allyFixedCount = 0;
-				info.allyMoving = info.allyGoal = info.enemyFixed = false;
+			if (entry) {
+				if (!checkGroundFootprint(obj, info, *entry, summarized || nearStart))
+					continue;
 			} else
 #endif
-			if (!checkForMovement(obj, info) || info.enemyFixed) {
+			if (!checkForMovement(obj, info, nearStart) || info.enemyFixed) {
 				if (!m_isTunneling) {
 					continue;
 				}
@@ -7803,7 +10350,7 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 			}
 
 			newCostSoFar = newCell->costSoFar( parentCell );
-			if (info.allyMoving && dx<10 && dy<10) {
+			if (info.allyMoving && nearStart) {
 				newCostSoFar += 3*COST_DIAGONAL;
 			}
 
@@ -7895,6 +10442,8 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 			// immediately followed by reinsertion, so a positive stays live.
 			if (entry)
 				*entry |= PathfindLineAdmissionCache::Listed;
+			else if (summarized)
+				lineAdmissions->revokeFloor(newCellCoord.x, newCellCoord.y);
 #endif
 		}
 	return cellCount;
@@ -9618,21 +12167,54 @@ Path *Pathfinder::internalFindPath( Object *obj, const LocomotorSet& locomotorSe
 	m_closedList.reset();
 
 	Int cellCount = 0;
+	PathfindGroundWindow neighbors;
+#ifdef PATHFIND_GROUND_SUMMARY
+	unsigned int beforeBuckets = 2049;
+#endif
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+	bool stream = false;
+	bool warmNav = false;
+	bool frontier = false;
+	bool route = false;
+	bool extend = false;
+	PathfindCellInfo *previousClose = nullptr;
+	PathfindFrontierScope frontierScope;
+	PathfindLaneCounts *streamCounts = nullptr;
+	PathfindRouteEvent search;
+	search.begin(obj ? obj->getID() : INVALID_ID, m_navigationRevision, m_cumulativeCellsAllocated, false);
+	if (search.row) {
+		search.row->x = startCellNdx.x;
+		search.row->y = startCellNdx.y;
+		search.row->gx = cell.x;
+		search.row->gy = cell.y;
+		search.row->radius = radius;
+		search.row->layer = layer;
+		search.row->destination = destinationLayer;
+		search.row->surfaces = locomotorSet.getValidSurfaces();
+	}
+#endif
 	PathfindLineAdmissionCache lineAdmissions;
 	Int remainingBeforeCaching = 0;
+	const Int expansionsBeforeCaching = 512;
 #ifdef PATHFIND_GROUND_SUMMARY
 	// Defer the map scan to long searches. Recheck the session policy
 	// before activation since retail recovery can switch the live lists.
-	Int remainingBeforeSummary = 8192;
+	const Int summaryDelay = 8192;
+	Int remainingBeforeSummary = summaryDelay;
 #endif
 #if !defined(MEMORYPOOL_OVERRIDE_MALLOC) && (!defined(_MSC_VER) || _MSC_VER >= 1300)
-	// Wait for repeated ground expansions to amortize the map-sized allocation.
-	const Int expansionsBeforeCaching = 512;
+	// Single-cell movers have the same stable ground admission inputs.
+	// Restrict the additional cases to native fixed-path searches.
+	bool cacheFootprint = radius > 0;
+#ifdef PATHFIND_GROUND_SUMMARY
+	if (!radius && centerInCell && ShouldUseCurrentNativeFixedPathfinding())
+		cacheFootprint = true;
+#endif
 	if (
 #if RETAIL_COMPATIBLE_PATHFINDING
 		s_useFixedPathfinding && !s_forceCleanCells &&
 #endif
-		obj && radius > 0 && !locomotorSet.isDownhillOnly() &&
+		obj && cacheFootprint && !locomotorSet.isDownhillOnly() &&
 		m_extent.lo.x >= 0 && m_extent.lo.y >= 0)
 	{
 		remainingBeforeCaching = expansionsBeforeCaching;
@@ -9643,14 +12225,83 @@ Path *Pathfinder::internalFindPath( Object *obj, const LocomotorSet& locomotorSe
 	// Continue search until "open" list is empty, or
 	// until goal is found.
 	//
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+	if (search.row) lineAdmissions.observeSpans(&search.row->spans);
+#endif
 	while( !m_openList.empty() )
 	{
+#ifdef PATHFIND_GROUND_SUMMARY
+		if (beforeBuckets && --beforeBuckets == 0) {
+			static const bool enabled = usePathBuckets();
+			if (enabled && ShouldUseCurrentNativeFixedPathfinding()) {
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+				const bool migrated = PathfindCell::beginOpenBuckets(m_openList);
+				if (pathfindLanes().stream || pathfindLanes().nav) {
+					stream = migrated && m_openList.beginSearchStream();
+					warmNav = stream && pathfindLanes().nav;
+					frontier = stream && pathfindLanes().frontier;
+					route = frontier && pathfindLanes().route;
+					extend = route && pathfindLanes().extend;
+					// This one-time migration precedes the 4096th eligible ground
+					// expansion. Keep all progress, even if layers or tunneling
+					// delayed the cache. Activation counts the cache-opening pop.
+					if (route && pathfindLanes().earlySummary) {
+						const Int delay = 4096 - expansionsBeforeCaching + 1;
+						remainingBeforeSummary -= summaryDelay - delay;
+					}
+					streamCounts = pathfindLanes().counters();
+					if (frontier)
+						frontierScope.begin(streamCounts);
+					if (streamCounts) {
+						if (stream) ++streamCounts->streamSearches;
+						else ++streamCounts->streamFallbacks;
+					}
+				}
+#else
+				PathfindCell::beginOpenBuckets(m_openList);
+#endif
+			}
+			static const bool locality = usePathLocality();
+			if (locality &&
+#if RETAIL_COMPATIBLE_PATHFINDING
+				s_useFixedPathfinding && !s_forceCleanCells &&
+#endif
+				ShouldUseCurrentNativeFixedPathfinding()) {
+				m_closedList.beginCloseHints();
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+				static const bool journal = useCloseJournal();
+				if (frontier && journal)
+					m_closedList.beginCloseJournal();
+#endif
+			}
+		}
+#endif
 		// take head cell off of open list - it has lowest estimated total path cost
-		parentCell = m_openList.getHead();
-		parentCell->removeFromOpenList(m_openList);
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+		if (search.row) ++search.row->pops;
+		if (stream) {
+			parentCell = frontier ?
+				PathfindCell::popFrontier(m_openList, m_closedList, goalCell, previousClose) :
+				m_openList.popStreamHead();
+			if (streamCounts) ++streamCounts->streamPops;
+		} else
+#endif
+		{
+			parentCell = m_openList.getHead();
+			parentCell->removeFromOpenList(m_openList);
+		}
 
 		if (parentCell == goalCell)
 		{
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+			if (search.row) {
+				search.row->reached = 1;
+				search.afterExpansion(lineAdmissions);
+			}
+#endif
+#ifdef PATHFIND_GROUND_SUMMARY
+			PathfindCell::finishOpenBuckets(m_openList);
+#endif
 			// success - found a path to the goal
 			Bool show = TheGlobalData->m_debugAI==AI_DEBUG_PATHS;
 #ifdef INTENSE_DEBUG
@@ -9693,33 +12344,224 @@ Path *Pathfinder::internalFindPath( Object *obj, const LocomotorSet& locomotorSe
 		}
 
 		// put parent cell onto closed list - its evaluation is finished
-		parentCell->putOnClosedList( m_closedList );
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+		if (frontier) {
+			if (streamCounts) ++streamCounts->frontierCloses;
+		} else
+#endif
+			parentCell->putOnClosedList( m_closedList );
 
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+		if (warmNav)
+			m_openList.prefetchNavHead();
+#endif
 		// Check to see if we can change layers in this cell.
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+		// A transition can claim only this coordinate. It need not be
+		// visible in the ordinary ground membership summary.
+		lineAdmissions.beforeLayerChange(parentCell, LAYER_INVALID);
+#endif
 		checkChangeLayers(parentCell);
 
-		if (remainingBeforeCaching > 0 && parentCell->getLayer() == LAYER_GROUND && !m_isTunneling &&
-			--remainingBeforeCaching == 0)
+		if (remainingBeforeCaching > 0 && parentCell->getLayer() == LAYER_GROUND && !m_isTunneling)
 		{
-			lineAdmissions.activate(m_extent.hi.x, m_extent.hi.y);
+			--remainingBeforeCaching;
+#ifdef PATHFIND_GROUND_SUMMARY
+			if (remainingBeforeCaching == expansionsBeforeCaching - 4 && goalCell &&
+				ShouldUseCurrentNativeFixedPathfinding())
+			{
+				lineAdmissions.activateWindow(parentCell->getXIndex(), parentCell->getYIndex(),
+					goalCell->getXIndex(), goalCell->getYIndex());
+			}
+#endif
+			if (remainingBeforeCaching == 0) {
+#ifdef PATHFIND_GROUND_SUMMARY
+				// Entries only suppress redundant checks. Starting cold is
+				// safe, including when the larger allocation fails.
+				lineAdmissions.retireWindow();
+#endif
+				lineAdmissions.activate(m_extent.hi.x, m_extent.hi.y);
+#ifdef PATHFIND_GROUND_SUMMARY
+				static const bool blockRays = usePathRayBlocks();
+				static const bool spanRays = usePathRaySpans();
+				lineAdmissions.setBlockRays((blockRays || spanRays) && lineAdmissions.isActive() &&
+					ShouldUseCurrentNativeFixedPathfinding());
+				if (spanRays)
+					lineAdmissions.requestSpans();
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+				else if (pathfindLanes().local) {
+					lineAdmissions.requestOctets(pathfindLanes().wave, pathfindLanes().arcs);
+					if (pathfindLanes().chord) lineAdmissions.requestChords(pathfindLanes().routeStop);
+				}
+#endif
+#endif
+			}
 		}
 #ifdef PATHFIND_GROUND_SUMMARY
-		if (remainingBeforeSummary > 0 && lineAdmissions.isActive() &&
+		if (!remainingBeforeCaching && remainingBeforeSummary > 0 && lineAdmissions.isActive() &&
 			parentCell->getLayer() == LAYER_GROUND && !m_isTunneling &&
 			--remainingBeforeSummary == 0 && m_extent.lo.x == 0 && m_extent.lo.y == 0 &&
 			ShouldUseCurrentNativeFixedPathfinding())
 		{
-			lineAdmissions.prepareGround(m_map, m_zoneManager,
-				LAYER_GROUND, radius, centerInCell != FALSE);
+#ifdef PATHFIND_SIM_LANES
+			// Clear-prefix inserts require the same exact zone penalty proof.
+			static const bool peaks = useLogicPeaks() || pathfindLanes().enabled || pathfindLanes().nav;
+#else
+			static const bool peaks = useLogicPeaks();
+#endif
+			ICoord2D summaryStart = { -1, -1 };
+			bool routeProof = false, routeMarked = false, routeTerminal = false;
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+			if (route) {
+				summaryStart = startCellNdx;
+				if (pathfindLanes().routeFloor) lineAdmissions.requestFloor();
+				routeProof = pathfindLanes().routeProof;
+				routeMarked = pathfindLanes().routeMarked;
+				routeTerminal = pathfindLanes().routeTerminal;
+			}
+			if (pathfindLanes().batchSummary)
+				lineAdmissions.prepareGround<true>(m_map, m_zoneManager,
+					LAYER_GROUND, radius, centerInCell != FALSE, peaks, summaryStart.x, summaryStart.y, routeProof, routeMarked, routeTerminal);
+			else
+#endif
+				lineAdmissions.prepareGround(m_map, m_zoneManager,
+					LAYER_GROUND, radius, centerInCell != FALSE, peaks, summaryStart.x, summaryStart.y, routeProof, routeMarked, routeTerminal);
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+			if (pathfindLanes().fast)
+				lineAdmissions.requestFast(pathfindLanes().accel);
+			else if (pathfindLanes().accel)
+				lineAdmissions.requestAccel();
+			else if (pathfindLanes().suffix)
+				lineAdmissions.requestSuffix();
+			else if (pathfindLanes().arcStop)
+				lineAdmissions.requestArcStops();
+			if (pathfindLanes().cursor)
+				lineAdmissions.requestCursor();
+			if (pathfindLanes().rayStep)
+				lineAdmissions.enableRaySteps();
+#endif
 		}
 #endif
 		// The serial search leaves terrain, occupancy and movement inputs stable.
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+		if (search.row && !search.row->summary && lineAdmissions.ground()) {
+			search.row->summary = 1;
+			search.row->exactZones = lineAdmissions.exactZones();
+			search.row->allMarked = lineAdmissions.allMarked();
+			if (search.row->allMarked && pathfindLanes().routePhases)
+				QueryPerformanceCounter(&search.row->summaryEnd);
+		}
+#endif
 		// Exact listed costs skip only ground steps with no route or list update.
 		cellCount += examineNeighboringCells(parentCell, goalCell, locomotorSet, isHuman, centerInCell, radius,
-			startCellNdx, obj, NO_ATTACK, FALSE, lineAdmissions.isActive() ? &lineAdmissions : nullptr);
-
+			startCellNdx, obj, NO_ATTACK, FALSE, lineAdmissions.isActive() ? &lineAdmissions : nullptr, &neighbors);
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR && !defined(REAL_DIST)
+		// The summary starts after all warm-up countdowns have expired.
+		// At each handoff the next head is still on the live open list.
+		if (route && lineAdmissions.ground() && lineAdmissions.exactZones() &&
+#if RETAIL_COMPATIBLE_PATHFINDING
+			s_useFixedPathfinding && !s_forceCleanCells &&
+#endif
+			!m_isTunneling && !locomotorSet.isDownhillOnly() &&
+			(locomotorSet.getValidSurfaces() & validLocomotorSurfacesForCellType(PathfindCell::CELL_CLEAR)) &&
+			getCell(LAYER_GROUND, goalCell->getXIndex(), goalCell->getYIndex())) {
+			unsigned rayPending = 0;
+			const auto pop = [&]() {
+				parentCell = PathfindCell::popFrontier(m_openList, m_closedList, goalCell, previousClose);
+				m_openList.prefetchRouteHead(m_map, lineAdmissions.ground(), m_extent.hi.x, lineAdmissions.stride());
+			};
+			unsigned consumed = 0;
+			const PathfindLaneOptions &lanes = pathfindLanes();
+			if (lanes.routeDry) {
+				consumed = PathfindRoutePage::runDry(m_map, m_openList, pop, goalCell, m_extent, m_logicalExtent,
+					isHuman, radius + 1, lineAdmissions, cellCount, streamCounts, rayPending,
+					lanes.routeSides && locomotorSet.getValidSurfaces() == LOCOMOTORSURFACE_GROUND, lanes.routeFront, lanes.routeFused,
+					lanes.routeListed);
+			}
+			if (lanes.routeHeads)
+				consumed = PathfindRoutePage::runHeads(m_map, m_openList, pop, goalCell, m_extent, m_logicalExtent,
+					isHuman, radius + 1, lineAdmissions, cellCount, streamCounts, search.row ? &search.row->heads : nullptr);
+			if (rayPending) {
+				cellCount += examineNeighboringCells(parentCell, goalCell, locomotorSet, isHuman, centerInCell, radius,
+					startCellNdx, obj, NO_ATTACK, TRUE, &lineAdmissions, &neighbors, rayPending);
+			} else consumed += PathfindRoutePage::dispatch(pathfindLanes().routeWindow &&
+				!lineAdmissions.allMarked(), pathfindLanes().routeHead && !lineAdmissions.allMarked(),
+				streamCounts, m_map, m_openList,
+				[&](int &, int &) { return m_openList.getHead(); },
+				[&](int &x, int &y) { return m_openList.peekRouteHead(x, y); },
+				pop, goalCell, m_extent, m_logicalExtent, isHuman, radius + 1, lineAdmissions, cellCount, streamCounts,
+				extend, [&](PathfindCell *parent) {
+					if (search.row) ++search.row->rayParents;
+					PathfindRaySample sample(search.row);
+					// prepareGround requires the full map. Both endpoints are
+					// in bounds and getCell resolves to the ground array here.
+					const Bool rayCrusher = obj ? obj->getCrusherLevel() > 0 : false;
+					PathfindGroundLineVisit<Pathfinder, PathfindCell, CellAlongLineProc> visit(
+						lineAdmissions, examineCellsCallback, parent->getCostSoFar(), COST_ORTHOGONAL / 2);
+					if (lineAdmissions.accel() && !lineAdmissions.cursorEnabled() &&
+						visit.stopsOnAccel(m_map, parent->getXIndex(), parent->getYIndex(),
+							goalCell->getXIndex(), goalCell->getYIndex(), radius))
+						return;
+					if (lineAdmissions.routeStops() && visit.stopsAtPinch(m_map, parent->getXIndex(),
+						parent->getYIndex(), goalCell->getXIndex(), goalCell->getYIndex()))
+						return;
+					ExamineCellsStruct info = { this, &locomotorSet, centerInCell, isHuman,
+						rayCrusher, radius, obj, goalCell, &lineAdmissions, nullptr };
+					const auto rejectArc = [&](PathfindCell *from, PathfindCell *to, int tx, int ty) {
+						// Same rejection order as examineCellsCallback on a verified
+						// all-marked ground map. An unexamined footprint still needs
+						// its live scan, including any cache publication or denial.
+						typedef PathfindLineAdmissionCache Cache;
+						if (!validMovementPosition(rayCrusher, locomotorSet.getValidSurfaces(), to, from))
+							return Cache::ArcTerrain;
+						if (to->getPinched()) return Cache::ArcPinched;
+						if (isHuman && (tx < m_logicalExtent.lo.x || ty < m_logicalExtent.lo.y ||
+							tx > m_logicalExtent.hi.x || ty > m_logicalExtent.hi.y))
+							return Cache::ArcLogical;
+						const unsigned char *flag = lineAdmissions.interior(tx, ty, radius);
+						if (flag && (*flag & Cache::Checked)) {
+							if (*flag & Cache::Blocked) return Cache::ArcBlocked;
+							if (*flag & Cache::FixedAlly) return Cache::ArcAlly;
+						}
+						return Cache::ArcContinue;
+					};
+					if (lineAdmissions.cursorEnabled() && visit.tryCursor(this, m_map, LAYER_GROUND,
+						parent->getXIndex(), parent->getYIndex(), goalCell->getXIndex(), goalCell->getYIndex(),
+						&info, rejectArc))
+						return;
+					visit.walkGround(this, m_map, LAYER_GROUND, parent->getXIndex(), parent->getYIndex(),
+						goalCell->getXIndex(), goalCell->getYIndex(), &info, [&](int tx, int ty) {
+							// Only a cold ground target can reach these rejections.
+							// Earlier terrain, zone and logical checks are read-only.
+							// Reuse only completed footprints, never a pending scan.
+							if (m_map[tx][ty].getPinched()) return true;
+							const unsigned char *flag = lineAdmissions.interior(tx, ty, radius);
+							return flag && (*flag & PathfindLineAdmissionCache::Checked) &&
+								(*flag & (PathfindLineAdmissionCache::Blocked | PathfindLineAdmissionCache::FixedAlly));
+						}, rejectArc);
+				}, [&](PathfindCell *parent, bool ranRay) {
+					if (ranRay && search.row) ++search.row->rayTails;
+					return examineNeighboringCells(parent, goalCell, locomotorSet, isHuman, centerInCell, radius,
+						startCellNdx, obj, NO_ATTACK, TRUE, &lineAdmissions, &neighbors, rayPending);
+				}, pathfindLanes().local ? &rayPending : nullptr, pathfindLanes().routeInsert);
+			if (search.row && consumed) {
+				search.row->pops += consumed;
+				++search.row->pages;
+				search.row->parents += consumed;
+				if (consumed > search.row->longest) search.row->longest = consumed;
+			}
+		}
+#endif
 	}
 
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+	if (search.row) search.afterExpansion(lineAdmissions);
+#endif
+#ifdef PATHFIND_GROUND_SUMMARY
+	// An empty frontier can be refilled during a pop. End bucket mode
+	// only on search exit, even when cleanup sees an already empty list.
+	PathfindCell::finishOpenBuckets(m_openList);
+#endif
 	// failure - goal cannot be reached
 #if defined(RTS_DEBUG)
 #ifdef INTENSE_DEBUG
@@ -11875,6 +14717,7 @@ Path *Pathfinder::findClosestPath( Object *obj, const LocomotorSet& locomotorSet
 	// until goal is found.
 	//
 	Bool foundGoal = false;
+	PathfindGroundWindow neighbors;
 	while( !m_openList.empty() )
 	{
 		Real dx;
@@ -11981,7 +14824,8 @@ Path *Pathfinder::findClosestPath( Object *obj, const LocomotorSet& locomotorSet
 		if (!foundGoal) {
 			// Check to see if we can change layers in this cell.
 			checkChangeLayers(parentCell);
-			count += examineNeighboringCells(parentCell, goalCell, locomotorSet, isHuman, centerInCell, radius, startCellNdx, obj, NO_ATTACK);
+			count += examineNeighboringCells(parentCell, goalCell, locomotorSet, isHuman, centerInCell, radius,
+				startCellNdx, obj, NO_ATTACK, FALSE, nullptr, &neighbors);
 		}
 	}
 
@@ -12701,8 +15545,75 @@ Bool Pathfinder::circleClipsTallBuilding(	const Coord3D *from, const Coord3D *to
 
 //-----------------------------------------------------------------------------
 
+#ifdef PATHFIND_SIM_LANES
+// Local to one synchronous linePassableCallback walk. With transient
+// checks disabled, only fixed occupants can block the mover. A certified
+// step performs no object lookups, and the remaining terrain checks are
+// reads. Forget the proof *before* any ordinary live movement check.
+struct PathfindLineSweep
+{
+	PathfindLaneCounts *stats;
+	int width, lastX, lastY;
+	bool known;
+
+	template <int Width>
+	bool clear(PathfindCell *const *rows, int x, int y) const
+	{
+		// The production walker visits the minor step separately, so
+		// consecutive calls differ by one cell on exactly one axis.
+		if (known) {
+			if (x != lastX) {
+				const PathfindCell *row = rows[x > lastX ? x + Width - 1 : x] + y;
+				for (int j = 0; j < Width; ++j)
+					if (row[j].getFlags() == PathfindCell::UNIT_PRESENT_FIXED)
+						return false;
+			} else {
+				const int edge = y > lastY ? y + Width - 1 : y;
+				for (int i = 0; i < Width; ++i)
+					if (rows[x + i][edge].getFlags() == PathfindCell::UNIT_PRESENT_FIXED)
+						return false;
+			}
+			return true;
+		}
+		for (int i = 0; i < Width; ++i)
+			for (int j = 0; j < Width; ++j)
+				if (rows[x + i][y + j].getFlags() == PathfindCell::UNIT_PRESENT_FIXED)
+					return false;
+		return true;
+	}
+
+	bool accepts(PathfindCell *const *rows, PathfindLayerEnum layer, int x, int y)
+	{
+		bool ok = false;
+		if (layer == LAYER_GROUND) {
+			switch (width) {
+				case 1: ok = rows[x][y].getFlags() != PathfindCell::UNIT_PRESENT_FIXED; break;
+				case 2: ok = clear<2>(rows, x, y); break;
+				case 3: ok = clear<3>(rows, x, y); break;
+				case 4: ok = clear<4>(rows, x, y); break;
+				case 5: ok = clear<5>(rows, x, y); break;
+			}
+		}
+		if (stats) {
+			if (!ok) ++stats->fallbacks;
+			else if (known && width > 1) {
+				++stats->strips;
+				stats->overlapCells += width * (width - 1);
+			} else ++stats->fullChecks;
+		}
+		known = ok;
+		lastX = x;
+		lastY = y;
+		return ok;
+	}
+};
+#endif
+
 struct LinePassableStruct
 {
+#ifdef PATHFIND_SIM_LANES
+	mutable PathfindLineSweep sweep;
+#endif
 	const Object *obj;
 	LocomotorSurfaceTypeMask acceptableSurfaces;
 	Int radius;
@@ -12716,22 +15627,28 @@ struct LinePassableStruct
 	const LinePassableStruct* d = (const LinePassableStruct*)userData;
 
 	Bool isCrusher = d->obj ? d->obj->getCrusherLevel() > 0 : false;
-	TCheckMovementInfo info;
-	info.cell.x = to_x;
-	info.cell.y = to_y;
-	info.layer = to->getLayer();
-	info.centerInCell = d->centerInCell;
-	info.radius = d->radius;
-	info.considerTransient = d->blocked;
-	info.acceptableSurfaces = d->acceptableSurfaces;
-	if (!pathfinder->checkForMovement(d->obj, info))
+#ifdef PATHFIND_SIM_LANES
+	if (!d->sweep.width || !d->sweep.accepts(pathfinder->m_map, to->getLayer(),
+		to_x - d->radius, to_y - d->radius))
+#endif
 	{
-		return 1;	// bail out
-	}
+		TCheckMovementInfo info;
+		info.cell.x = to_x;
+		info.cell.y = to_y;
+		info.layer = to->getLayer();
+		info.centerInCell = d->centerInCell;
+		info.radius = d->radius;
+		info.considerTransient = d->blocked;
+		info.acceptableSurfaces = d->acceptableSurfaces;
+		if (!pathfinder->checkForMovement(d->obj, info, false))
+		{
+			return 1;	// bail out
+		}
 
-	if (info.allyFixedCount || info.enemyFixed)
-	{
-		return 1;	// bail out
+		if (info.allyFixedCount || info.enemyFixed)
+		{
+			return 1;	// bail out
+		}
 	}
 
 	if (!d->allowPinched && to->getPinched()) {
@@ -12758,12 +15675,71 @@ struct GroundPathPassableStruct
 {
 	Int		diameter;
 	Bool	crusher;
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+	bool sweep, known;
+	int lastX, lastY;
+
+	static bool clear(const PathfindCell &cell)
+	{
+		return cell.getType() == PathfindCell::CELL_CLEAR &&
+			cell.getFlags() != PathfindCell::UNIT_PRESENT_FIXED;
+	}
+
+	// Ground group paths ask if the original diameter fits. Prove only
+	// a complete success. A fence, unit or blocked tile needs the original
+	// checks, including its crusher rules and smaller diameter retries.
+	template<int Width>
+	bool fits(PathfindCell *const *rows, int x, int y) const
+	{
+		if (!known) {
+			for (int i = 0; i < Width; ++i) {
+				const int cut = i == 0 || i == Width - 1;
+				for (int j = cut; j < Width - cut; ++j)
+					if (!clear(rows[x + i][y + j]))
+						return false;
+			}
+			return true;
+		}
+
+		// walkPathfindLine delivers each minor step separately. A move
+		// adds a short outer edge and BOTH clipped corners of the old
+		// footprint immediately behind it. All other cells overlap.
+		if (x != lastX) {
+			const int edge = x > lastX ? x + Width - 1 : x;
+			const int inner = x > lastX ? edge - 1 : edge + 1;
+			for (int j = 1; j < Width - 1; ++j)
+				if (!clear(rows[edge][y + j])) return false;
+			return clear(rows[inner][y]) && clear(rows[inner][y + Width - 1]);
+		}
+		const int edge = y > lastY ? y + Width - 1 : y;
+		const int inner = y > lastY ? edge - 1 : edge + 1;
+		for (int i = 1; i < Width - 1; ++i)
+			if (!clear(rows[x + i][edge])) return false;
+		return clear(rows[x][inner]) && clear(rows[x + Width - 1][inner]);
+	}
+
+	bool accepts(PathfindCell *const *rows, PathfindLayerEnum layer, int x, int y)
+	{
+		x -= diameter / 2;
+		y -= diameter / 2;
+		known = layer == LAYER_GROUND && (diameter == 6 ? fits<6>(rows, x, y) : fits<4>(rows, x, y));
+		lastX = x;
+		lastY = y;
+		return known;
+	}
+#endif
 };
 
 /*static*/ Int Pathfinder::groundPathPassableCallback(Pathfinder* pathfinder, PathfindCell* from, PathfindCell* to, Int to_x, Int to_y, void* userData)
 {
-	const GroundPathPassableStruct* d = (const GroundPathPassableStruct*)userData;
+	GroundPathPassableStruct* d = (GroundPathPassableStruct*)userData;
 
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+	// Drop the overlap proof before every ordinary check. The next
+	// footprint then needs a full proof even if this callback succeeds.
+	if (d->sweep && d->accepts(pathfinder->m_map, to->getLayer(), to_x, to_y))
+		return 0;
+#endif
 	Int curDiameter = pathfinder->clearCellForDiameter(d->crusher, to_x, to_y, to->getLayer(), d->diameter);
 	if (curDiameter==d->diameter) return 0;	//  good to go.
 	if (from && to->getLayer() != LAYER_GROUND && from->getLayer() == to->getLayer()) {
@@ -12793,6 +15769,31 @@ Bool Pathfinder::isLinePassable( const Object *obj, LocomotorSurfaceTypeMask acc
 	info.blocked = blocked;
 	info.allowPinched = allowPinched;
 
+#ifdef PATHFIND_SIM_LANES
+	info.sweep.width = 0;
+	if (obj && !blocked && layer == LAYER_GROUND && info.radius >= 0 && info.radius <= 2 &&
+#if RETAIL_COMPATIBLE_PATHFINDING
+		s_useFixedPathfinding && !s_forceCleanCells &&
+#endif
+		pathfindLanes().enabled && ShouldUseCurrentNativeFixedPathfinding()) {
+		ICoord2D start, end;
+		worldToCell(&startWorld, &start);
+		worldToCell(&endWorld, &end);
+		// The original walker can visit one extra minor step after the
+		// endpoint, even on a zero-length line. Reserve that margin too.
+		const int margin = info.radius + 1;
+		if (start.x >= m_extent.lo.x + margin && start.x + margin <= m_extent.hi.x &&
+			start.y >= m_extent.lo.y + margin && start.y + margin <= m_extent.hi.y &&
+			end.x >= m_extent.lo.x + margin && end.x + margin <= m_extent.hi.x &&
+			end.y >= m_extent.lo.y + margin && end.y + margin <= m_extent.hi.y) {
+			info.sweep.width = 2 * info.radius + (info.centerInCell ? 1 : 0);
+			info.sweep.known = false;
+			info.sweep.stats = pathfindLanes().counters();
+			if (info.sweep.stats) ++info.sweep.stats->lines;
+		}
+		return iterateCellsAlongLine(start, end, layer, linePassableCallback, &info) == 0;
+	}
+#endif
 	Int ret = iterateCellsAlongLine(startWorld, endWorld, layer, linePassableCallback, (void*)&info);
 	return ret == 0;
 }
@@ -12811,6 +15812,27 @@ Bool Pathfinder::isGroundPathPassable( Bool isCrusher, const Coord3D& startWorld
 	info.diameter = pathDiameter;
 	info.crusher = isCrusher;
 
+#if defined(PATHFIND_SIM_LANES) && RTS_ZEROHOUR
+	info.sweep = false;
+	if (startLayer == LAYER_GROUND && (pathDiameter == 4 || pathDiameter == 6) &&
+#if RETAIL_COMPATIBLE_PATHFINDING
+		s_useFixedPathfinding && !s_forceCleanCells &&
+#endif
+		pathfindLanes().enabled && ShouldUseCurrentNativeFixedPathfinding()) {
+		ICoord2D start, end;
+		worldToCell(&startWorld, &start);
+		worldToCell(&endWorld, &end);
+		// Reserve the possible step beyond the endpoint on the minor
+		// axis (also visited for a zero-length path).
+		const int margin = pathDiameter / 2 + 1;
+		info.sweep = start.x >= m_extent.lo.x + margin && start.x + margin <= m_extent.hi.x &&
+			start.y >= m_extent.lo.y + margin && start.y + margin <= m_extent.hi.y &&
+			end.x >= m_extent.lo.x + margin && end.x + margin <= m_extent.hi.x &&
+			end.y >= m_extent.lo.y + margin && end.y + margin <= m_extent.hi.y;
+		info.known = false;
+		return iterateCellsAlongLine(start, end, startLayer, groundPathPassableCallback, &info) == 0;
+	}
+#endif
 	Int ret = iterateCellsAlongLine(startWorld, endWorld, startLayer, groundPathPassableCallback, (void*)&info);
 	return ret == 0;
 }
@@ -13646,7 +16668,7 @@ Path *Pathfinder::patchPath( const Object *obj, const LocomotorSet& locomotorSet
 		Int dy = cellCoord.y-startCellNdx.y;
 		if (dx<-2 || dx>2) info.considerTransient = false;
 		if (dy<-2 || dy>2) info.considerTransient = false;
-		if (!checkForMovement(obj, info)) {
+		if (!checkForMovement(obj, info, false)) {
 			break;
 		}
 		if (info.allyFixedCount || info.enemyFixed) {
@@ -13699,6 +16721,7 @@ Path *Pathfinder::patchPath( const Object *obj, const LocomotorSet& locomotorSet
 		return nullptr;
 	}
 
+	PathfindGroundWindow neighbors;
 	while( !m_openList.empty() )
 	{
 		// take head cell off of open list - it has lowest estimated total path cost
@@ -13752,7 +16775,7 @@ Path *Pathfinder::patchPath( const Object *obj, const LocomotorSet& locomotorSet
 		if (cellCount < CELL_LIMIT) {
 			// Check to see if we can change layers in this cell.
 			checkChangeLayers(parentCell);
-			cellCount += examineNeighboringCells(parentCell, nullptr, locomotorSet, isHuman, centerInCell, radius, startCellNdx, obj, NO_ATTACK);
+			cellCount += examineNeighboringCells(parentCell, nullptr, locomotorSet, isHuman, centerInCell, radius, startCellNdx, obj, NO_ATTACK, FALSE, nullptr, &neighbors);
 		}
 	}
 
@@ -13932,6 +16955,7 @@ Path *Pathfinder::findAttackPath( const Object *obj, const LocomotorSet& locomot
 		checkLOS = true;
 	}
 
+	PathfindGroundWindow neighbors;
 	while( !m_openList.empty() )
 	{
 		// take head cell off of open list - it has lowest estimated total path cost
@@ -14031,7 +17055,7 @@ Path *Pathfinder::findAttackPath( const Object *obj, const LocomotorSet& locomot
 								unitIdle = true;
 							}
 						}
-						Bool checkMovement = checkForMovement(obj, info);
+						Bool checkMovement = checkForMovement(obj, info, false);
 						Bool blockedByEnemy = info.enemyFixed;
 						Bool blockedByAllies = info.allyFixedCount || info.allyGoal;
 						if (unitIdle) {
@@ -14094,7 +17118,7 @@ Path *Pathfinder::findAttackPath( const Object *obj, const LocomotorSet& locomot
 				// Check to see if we can change layers in this cell.
 			checkChangeLayers(parentCell);
 			cellCount += examineNeighboringCells(parentCell, goalCell, locomotorSet, isHuman, centerInCell,
-				radius, startCellNdx, obj, attackDistance);
+				radius, startCellNdx, obj, attackDistance, FALSE, nullptr, &neighbors);
 		}
 
 	}

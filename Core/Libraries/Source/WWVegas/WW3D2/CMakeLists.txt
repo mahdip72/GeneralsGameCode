@@ -286,6 +286,7 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND WIN32 AND NOT IS_VS6_BUILD)
         nativew3dsorting.h
         nativew3dgameclient.cpp
         nativew3dgameclientcommands.cpp
+        nativew3dmeshcommands.cpp
         nativew3d2.cpp
         nativew3d2.h
     )

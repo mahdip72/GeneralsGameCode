@@ -5,6 +5,10 @@
 #include "WWLib/refcount.h"
 #include "WWDebug/wwdebug.h"
 #include "dx8fvf.h"
+#if defined(_WIN64)
+#include "Renderer/NativeVertexUpdate.h"
+#include "Renderer/NativeTerrainLightUpdate.h"
+#endif
 
 namespace rts { namespace render { class GpuHandle; class NativeW3DBufferOwner; } }
 
@@ -26,7 +30,9 @@ class Vector4;
 class StringClass;
 class SortingRendererClass;
 class VertexBufferClass;
+class SortingVertexBufferClass;
 class DX8VertexBufferClass;
+class DX8SkinFVFCategoryContainer;
 struct VertexFormatXYZNDUV2;
 
 const unsigned dynamic_fvf_type = DX8_FVF_XYZNDUV2;
@@ -67,6 +73,22 @@ public:
 	{
 	public:
 		WriteLockClass(VertexBufferClass *vertex_buffer, int flags = 0);
+#if defined(_WIN64)
+		template<class Select>
+		WriteLockClass(VertexBufferClass *buffer, unsigned stride, unsigned &first, const Select &select)
+			: VertexBufferLockClass(buffer)
+		{
+			first = 0;
+			rts::render::NativeVertexUpdate update = {stride, first, &select,
+				[](const void *context, rts::render::NativeVertexSpan &span) {
+					return (*static_cast<const Select *>(context))(span);
+				}};
+			Lock_Vertex_Update(update);
+		}
+	private:
+		void Lock_Vertex_Update(rts::render::NativeVertexUpdate &update);
+	public:
+#endif
 		~WriteLockClass();
 		bool Commit();
 	};
@@ -123,6 +145,23 @@ public:
 	// Adjacent sorted draws can share one reservation only when neither
 	// allocation would need to grow (and restart) the live vertex pool.
 	static bool Can_Append_Sorted_Vertices(unsigned int count);
+
+	// One callback-free write to an already allocated sorted pool. Hold the
+	// reservation (including its reference) until the synchronous UP returns.
+	class BillboardStream
+	{
+		SortingVertexBufferClass *Buffer = nullptr;
+		VertexFormatXYZNDUV2 *Write = nullptr;
+		unsigned short First = 0, Count = 0;
+	public:
+		explicit BillboardStream(unsigned int count);
+		~BillboardStream();
+		BillboardStream(const BillboardStream &) = delete;
+		BillboardStream &operator=(const BillboardStream &) = delete;
+		VertexFormatXYZNDUV2 *Data() const { return Write; }
+		void Commit();
+		const VertexFormatXYZNDUV2 *Committed_Data() const;
+	};
 #endif
 	static void _Deinit();
 	static void _Reset(bool frame_changed);
@@ -133,8 +172,19 @@ public:
 		DynamicVBAccessClass *DynamicVBAccess;
 		VertexFormatXYZNDUV2 *Vertices;
 		bool Locked;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		friend class DX8SkinFVFCategoryContainer;
+		bool SkinPage = false;
+		// Never expose an upload page through Get_Formatted_Vertex_Array.
+		VertexFormatXYZNDUV2 *Try_Begin_Skin_Page();
+#endif
 	public:
 		WriteLockClass(DynamicVBAccessClass *vb_access);
+#if defined(_WIN64)
+		// Pass true only when every byte in the reservation will be written
+		// before Commit (including any unused tail). Sorting is unchanged.
+		WriteLockClass(DynamicVBAccessClass *vb_access, bool full_overwrite);
+#endif
 		~WriteLockClass();
 		bool Is_Locked() const { return Locked; }
 		bool Commit();
@@ -159,6 +209,11 @@ class DX8VertexBufferClass : public VertexBufferClass
 	friend class VertexBufferClass::WriteLockClass;
 	friend class VertexBufferClass::AppendLockClass;
 	friend class DynamicVBAccessClass::WriteLockClass;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+private:
+	VertexFormatXYZNDUV2 *Try_Begin_Skin_Page(const void *staging, size_t offset, size_t bytes);
+	bool Commit_Skin_Page();
+#endif
 protected:
 	virtual ~DX8VertexBufferClass() override;
 public:
@@ -191,10 +246,16 @@ public:
 		unsigned char **data, unsigned long flags);
 	long Unlock();
 #if defined(_WIN64)
+	// Read-only on the producer until the next write or resource transition.
+	const unsigned char *Peek_Dynamic_Prefix(unsigned int stride, unsigned int count,
+		rts::render::GpuHandle *validated) const;
 	bool Lock_Buffer_For_Full_Overwrite(size_t byte_offset, size_t byte_count,
 		int flags, void **data);
 	bool Acquire_Native_Vertex_Buffer(
 		rts::render::GpuHandle *validated) const;
+	bool Can_Preserve_Default_Vertices(unsigned int stride, unsigned int count) const;
+	bool Update_Terrain_Light(const rts::render::NativeTerrainLightUpdate &update,
+		rts::render::NativeTerrainLightReceipt &receipt);
 	bool Acquire_Native_Vertex_Buffer(unsigned int stride, unsigned int offset,
 		unsigned int start_vertex, unsigned int vertex_count,
 		rts::render::GpuHandle *validated) const;
@@ -229,6 +290,9 @@ class SortingVertexBufferClass : public VertexBufferClass
 {
 	W3DMPO_CODE(SortingVertexBufferClass)
 	friend class DynamicVBAccessClass::WriteLockClass;
+#if defined(_WIN64)
+	friend class DynamicVBAccessClass::BillboardStream;
+#endif
 	friend class VertexBufferClass::WriteLockClass;
 	friend class VertexBufferClass::AppendLockClass;
 	VertexFormatXYZNDUV2 *VertexBuffer;

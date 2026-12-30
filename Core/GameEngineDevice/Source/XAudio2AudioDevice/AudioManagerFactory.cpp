@@ -12,4 +12,12 @@ namespace AudioManagerFactory
 		}
 		return NEW XAudio2AudioManager;
 	}
+#if defined(_WIN64)
+	AudioManager *createZeroHour(Bool dummy)
+	{
+		if (dummy) return create(dummy);
+		// The native audio library itself is shared between titles.
+		return NEW XAudio2AudioManager(nullptr, nullptr, true);
+	}
+#endif
 }

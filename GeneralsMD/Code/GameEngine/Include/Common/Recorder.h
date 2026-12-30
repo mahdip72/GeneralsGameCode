@@ -33,6 +33,8 @@
 #include "Lib/ReplayCommandContract.h"
 #include <array>
 #include <cstdint>
+#include <memory>
+struct NativeReplayRecording;
 #endif
 
 class File;
@@ -248,6 +250,9 @@ protected:
 	Bool m_replayWriteError;
 
 #if defined(_WIN64)
+	std::unique_ptr<NativeReplayRecording> m_nativeWriter;
+	void startNativeWriter();
+	void finishNativeWriter();
 	void failNativeReplayRead(rts::replay_command::ReplayCommandError error, Int offset);
 	Bool appendNativeReplayCommand();
 	Bool readNativeReplayArgument(rts::replay_command::ReplayArgumentType type,

@@ -4,6 +4,8 @@ namespace
 {
 unsigned int diagnosticClockCalls = 0;
 unsigned int diagnosticThreadIdCalls = 0;
+HANDLE releaseWriterAtClock = NULL;
+LONGLONG diagnosticClockOffset = 0;
 DWORD WINAPI CountDiagnosticThreadIdCalls()
 {
 	++diagnosticThreadIdCalls;
@@ -12,7 +14,10 @@ DWORD WINAPI CountDiagnosticThreadIdCalls()
 BOOL WINAPI CountDiagnosticClockCalls(LARGE_INTEGER *value)
 {
 	++diagnosticClockCalls;
-	return QueryPerformanceCounter(value);
+	if (releaseWriterAtClock) SetEvent(releaseWriterAtClock);
+	if (!QueryPerformanceCounter(value)) return FALSE;
+	value->QuadPart += diagnosticClockOffset;
+	return TRUE;
 }
 }
 
@@ -20,10 +25,15 @@ BOOL WINAPI CountDiagnosticClockCalls(LARGE_INTEGER *value)
 #define QueryPerformanceCounter CountDiagnosticClockCalls
 #define GetCurrentThreadId CountDiagnosticThreadIdCalls
 #include "Lib/FrameTimingDiagnostics.h"
+#include "Lib/ProducerCpuPhaseDiagnostics.h"
 #undef QueryPerformanceCounter
 #undef GetCurrentThreadId
+#include "Lib/NativeReplayWriter.h"
 
 #include <string>
+#if defined(_WIN64)
+#include <thread>
+#endif
 #include <vector>
 
 namespace
@@ -39,11 +49,11 @@ void check(bool condition, const char* message)
 	}
 }
 
-std::vector<std::string> files(const std::string& directory)
+std::vector<std::string> files(const std::string& directory, const char* pattern = "\\frame-timing-*.csv")
 {
 	std::vector<std::string> result;
 	WIN32_FIND_DATAA data;
-	HANDLE search = FindFirstFileA((directory + "\\frame-timing-*.csv").c_str(), &data);
+	HANDLE search = FindFirstFileA((directory + pattern).c_str(), &data);
 	if (search != INVALID_HANDLE_VALUE)
 	{
 		do { result.push_back(directory + "\\" + data.cFileName); }
@@ -52,6 +62,386 @@ std::vector<std::string> files(const std::string& directory)
 	}
 	return result;
 }
+
+#if defined(_WIN64)
+void producerOnly(const std::string& directory, const std::string& preferredDir, const std::string& fallback)
+{
+	namespace cpu = rts::producer_cpu;
+	const char* pattern = "\\producer-cpu-phases-*.csv";
+	const char* shadowPattern = "\\producer-shadows-*.csv";
+	cpu::ShadowRecord* active = nullptr;
+	const cpu::Phase preScene[] = {
+		cpu::ClientWaterTargets, cpu::ClientShadowTargets, cpu::ClientTextureUpdate, cpu::ClientResourceReset,
+		cpu::ClientDisplayIteration, cpu::ClientRenderBegin, cpu::ClientCameraSetup, cpu::ClientScenePrepare
+	};
+	const char* const preSceneNames[] = {
+		"client_water_targets", "client_shadow_targets", "client_texture_update", "client_resource_reset",
+		"client_display_iteration", "client_render_begin", "client_camera_setup", "client_scene_prepare"
+	};
+	static_assert(cpu::AudioPhaseStart == 79 && cpu::ModelParse == 88 && cpu::TexturePublish == 93 &&
+		cpu::ClientWaterTargets == 94 && cpu::ClientScenePrepare == 101 &&
+		sizeof(preScene) / sizeof(preScene[0]) == sizeof(preSceneNames) / sizeof(preSceneNames[0]),
+		"client detail appends to the producer CSV schema");
+	const auto recordPreScene = [&]() {
+		for (auto phase : preScene) {
+			cpu::Scope scope(phase);
+			scope.finish();
+		}
+	};
+	SetEnvironmentVariableA("RTS_CLIENT_DETAIL", "10");
+	SetEnvironmentVariableA("RTS_PRODUCER_HITCH_DIR", NULL);
+	SetEnvironmentVariableA("RTS_PRODUCER_SCENE_DETAIL", "1");
+	SetEnvironmentVariableA("RTS_FRAME_TIMING_DIR", NULL);
+	SetEnvironmentVariableA("RTS_PRODUCER_CPU_PHASE_DIR", NULL);
+	const unsigned before = diagnosticClockCalls;
+	{
+		cpu::Session off;
+		recordPreScene();
+		cpu::Scope disabled(cpu::RecorderUpdate);
+		cpu::Scope display(cpu::DisplayEnd);
+		cpu::Scope scene(cpu::SceneCustomized);
+		cpu::Scope visibility(cpu::SceneVisibility);
+		cpu::Scope growth(cpu::PoolGrowth);
+		cpu::AssetScope asset(cpu::ModelFileLoad, "disabled.w3d");
+		cpu::ShadowScope shadow(active);
+		cpu::ShadowFlushScope flush(active);
+		check(active == nullptr, "no shadow counters without a producer session");
+		check(off.status() == cpu::Disabled, "no implicit producer capture");
+	}
+	check(diagnosticClockCalls == before, "disabled producer scopes skip clock queries");
+	SetEnvironmentVariableA("RTS_PRODUCER_CPU_PHASE_DIR", directory.c_str());
+	{
+		cpu::Session session;
+		check(session.status() == cpu::Active, "independent producer capture starts");
+		cpu::BeginFrame(42);
+		const unsigned beforeWorker = diagnosticClockCalls;
+		recordPreScene();
+		check(diagnosticClockCalls == beforeWorker && cpu::Selected() && !cpu::Selected()->count,
+			"scene detail with invalid client opt-in skips all pre-scene clocks");
+		std::thread unbound([] {
+			cpu::AssetScope asset(cpu::TextureCacheMiss, "unbound.dds");
+			cpu::ShadowRecord* workerRecord = nullptr;
+			cpu::ShadowScope shadow(workerRecord);
+			cpu::ShadowFlushScope flush(workerRecord);
+			cpu::Scope growth(cpu::PoolGrowth);
+		});
+		unbound.join();
+		check(diagnosticClockCalls == beforeWorker && cpu::Selected() && cpu::Selected()->count == 0,
+			"worker asset and memory scopes never sample or publish to the producer");
+		// Keep the in-flight slot occupied until the full-queue scope reads
+		// its start clock. No sleeps or scheduling assumptions are needed.
+		struct Sink {
+			HANDLE gate;
+			size_t write(const void*, size_t bytes) const
+			{ return WaitForSingleObject(gate, 3000) == WAIT_OBJECT_0 ? bytes : 0; }
+			bool flush() const { return true; }
+			bool failed() const { return false; }
+		};
+		HANDLE gate = CreateEventA(NULL, TRUE, FALSE, NULL);
+		check(gate != NULL, "create fake writer gate");
+		if (gate) {
+			rts::replay::ReplayWriteQueue<Sink, 8, 1> queue(Sink{gate});
+			check(queue.start(0, 0) && queue.append("a", 1) && queue.flushTick(), "fill writer slot");
+			releaseWriterAtClock = gate;
+			check(queue.append("b", 1) && queue.flushTick(), "clock releases blocked writer");
+			releaseWriterAtClock = NULL;
+			check(queue.finish(), "drain both writes");
+			CloseHandle(gate);
+		}
+		check(cpu::Selected() && cpu::Selected()->count == 1 &&
+			cpu::Selected()->records[0].phase == cpu::RecorderQueueFullWait &&
+			cpu::Selected()->records[0].frame == 42, "only saturated publish records a wait");
+		{
+			cpu::Scope parent(cpu::SleepyUpdates);
+			char name[] = "miss,one.w3d";
+			{
+				cpu::AssetScope nested(cpu::ModelFileLoad, name);
+				if (cpu::Selected()) diagnosticClockOffset = cpu::Selected()->frequency;
+			}
+			name[0] = 'x';
+		}
+		diagnosticClockOffset = 0;
+		check(cpu::Selected() && cpu::Selected()->count == 3 &&
+			cpu::Selected()->records[1].phase == cpu::ModelFileLoad &&
+			cpu::Selected()->records[2].phase == cpu::SleepyUpdates &&
+			cpu::Selected()->records[2].beginQpc <= cpu::Selected()->records[1].beginQpc &&
+			cpu::Selected()->records[1].endQpc <= cpu::Selected()->records[2].endQpc,
+			"nested load samples finish once inside the update interval");
+		check(cpu::Selected() && cpu::Selected()->assetCount == 1 &&
+			cpu::Selected()->assets[0].sequence == 2 &&
+			std::string(cpu::Selected()->assets[0].name) == "miss,one.w3d", "asset names are copied into the ring");
+		{
+			cpu::ShadowScope shadow(active);
+			check(active != nullptr, "producer capture enables shadow counters");
+			cpu::Scope first(cpu::ShadowDynamicFirst);
+			if (active) {
+				active->values[cpu::ShadowRecord::Epoch] = 13;
+				active->VisibleDynamicVolume(true, true, 48);
+				active->VisibleDynamicVolume(true, false, 0);
+				active->VisibleDynamicVolume(true, false, 96);
+				active->CommittedUpload(false, 2, 144);
+				active->CommittedUpload(false, 1, 48);
+				active->CommittedUpload(true, 1, 96);
+				cpu::ShadowFlushScope flush(active);
+				diagnosticClockOffset = cpu::Selected()->frequency;
+			}
+			diagnosticClockOffset = 0;
+			first.finish();
+			cpu::Scope statics(cpu::ShadowStatic);
+			statics.finish();
+			cpu::Scope second(cpu::ShadowDynamicSecond);
+		}
+		const cpu::State* state = cpu::Selected();
+		check(!active && state && state->shadowCount == 1 && state->count == 7 &&
+			state->records[3].phase == cpu::ShadowDynamicFirst &&
+			state->records[4].phase == cpu::ShadowStatic &&
+			state->records[5].phase == cpu::ShadowDynamicSecond &&
+			state->records[6].phase == cpu::ShadowVolumes &&
+			state->shadows[0].sequence == state->records[6].sequence &&
+			state->shadows[0].frame == 42, "shadow counters join the enclosing scope without per-batch timing rows");
+		if (state) {
+			const auto& v = state->shadows[0].values;
+			using Row = cpu::ShadowRecord;
+			check(v[Row::VisibleDynamic] == 2 && v[Row::VisibleDynamicBytes] == 144 &&
+				v[Row::VisibleUnchanged] == 1 && v[Row::VisibleUnchangedBytes] == 48 &&
+				v[Row::FirstUploads] == 2 && v[Row::FirstBatches] == 1 &&
+				v[Row::FirstUploadedVolumes] == 3 && v[Row::FirstBytes] == 192 &&
+				v[Row::SecondUploads] == 1 && v[Row::SecondBytes] == 96 &&
+				v[Row::FirstFlushes] == 1 && v[Row::FirstFlushQpc] >= static_cast<unsigned __int64>(state->frequency) &&
+				!v[Row::InvalidFlushQpc] && v[Row::CleanVisibleRebuilds] == 1,
+				"shadow accounting distinguishes unchanged bytes, clean rebuilds, batches and second-pass uploads");
+		}
+		static_assert(cpu::SceneFlush == 8 && cpu::ShadowDynamicSecond == 51 &&
+			cpu::SceneCustomized == 52 && cpu::TriangleOrder == 65 && cpu::ClientUiUpdate == 74 &&
+			cpu::Capacity == 262144,
+			"append-only producer phase IDs and dense scene capacity");
+		const char* const sceneNames[] = {
+			"scene_customized", "scene_visibility", "scene_update", "scene_terrain", "scene_objects",
+			"scene_decals", "scene_primary_opaque", "scene_occluded", "scene_occluded_players",
+			"scene_trees", "scene_static_lists", "scene_translucent", "scene_projected_mesh_drain",
+			"triangle_order", "sort_dispatch", "sort_join", "scene_player_mesh_flush",
+			"world_publish", "hud_draw", "display_end", "renderer_close", "renderer_submit", "client_ui_update",
+			"client_sweep", "client_view_update", "particle_tick", "client_terrain_update"
+		};
+		for (unsigned i = 0; i < sizeof(sceneNames) / sizeof(sceneNames[0]); ++i)
+			check(std::string(cpu::PhaseName(cpu::SceneCustomized + i)) == sceneNames[i],
+				"scene phase has stable CSV name");
+		{
+			cpu::Scope scene(cpu::SceneCustomized);
+			cpu::Scope objects(cpu::SceneObjects);
+			objects.finish();
+			scene.finish();
+			cpu::Scope flush(cpu::SceneFlush);
+			cpu::Scope opaque(cpu::ScenePrimaryOpaque);
+			opaque.finish();
+			cpu::Scope occluded(cpu::SceneOccluded);
+			cpu::Scope players(cpu::SceneOccludedPlayers);
+		}
+		check(state && state->count == 13 && state->records[7].phase == cpu::SceneObjects &&
+			state->records[8].phase == cpu::SceneCustomized && state->records[9].phase == cpu::ScenePrimaryOpaque &&
+			state->records[10].phase == cpu::SceneOccludedPlayers && state->records[11].phase == cpu::SceneOccluded &&
+			state->records[12].phase == cpu::SceneFlush &&
+			state->records[8].endQpc <= state->records[12].beginQpc &&
+			state->records[9].endQpc <= state->records[11].beginQpc &&
+			state->records[11].beginQpc <= state->records[10].beginQpc &&
+			state->records[10].endQpc <= state->records[11].endQpc,
+			"scene setup precedes flush, opaque precedes occluded, and players nest once inside occluded");
+		check(files(directory, shadowPattern).empty() &&
+			files(directory, pattern).empty() && files(directory, "\\producer-assets-*.csv").empty(),
+			"producer ring performs no mid-session export");
+		{
+			cpu::Scope players(cpu::SceneOccludedPlayers);
+			cpu::Scope flush(cpu::ScenePlayerMeshFlush);
+		}
+		check(state && state->count == 15 && state->records[13].phase == cpu::ScenePlayerMeshFlush &&
+			state->records[14].phase == cpu::SceneOccludedPlayers &&
+			state->records[13].beginQpc >= state->records[14].beginQpc &&
+			state->records[13].endQpc <= state->records[14].endQpc,
+			"player mesh submissions stay within player traversal");
+		if (state) {
+			const auto ticks = state->slowTicks;
+			cpu::Selected()->slowTicks = 0x7fffffffffffffffLL;
+			{ cpu::Scope hud(cpu::HudDraw); }
+			check(state->count == 15 && state->sequence == 15, "short display scopes leave no ring entry");
+			cpu::Selected()->slowTicks = ticks;
+			{
+				cpu::Scope end(cpu::DisplayEnd);
+				cpu::Scope submit(cpu::RendererSubmit);
+				diagnosticClockOffset = state->frequency;
+				submit.finish();
+			}
+			diagnosticClockOffset = 0;
+			check(state->count == 17 && state->records[15].phase == cpu::RendererSubmit &&
+				state->records[16].phase == cpu::DisplayEnd &&
+				state->records[16].beginQpc <= state->records[15].beginQpc &&
+				state->records[15].endQpc <= state->records[16].endQpc,
+				"slow display and nested submission are retained exactly once");
+		}
+	}
+	SetEnvironmentVariableA("RTS_PRODUCER_SCENE_DETAIL", NULL);
+	const auto shadows = files(directory, shadowPattern);
+	check(shadows.size() == 1, "shadow sidecar exported once on session teardown");
+	for (const auto& path : shadows) {
+		FILE* file = fopen(path.c_str(), "r");
+		char line[1024];
+		check(file && fgets(line, sizeof(line), file) &&
+			std::string(line).find("# schema=producer-shadows.v1,") == 0 &&
+			fgets(line, sizeof(line), file) && std::string(line).find("sequence,frame,epoch,") == 0 &&
+			std::string(line).find("first_batches,first_uploaded_volumes,first_bytes,") != std::string::npos &&
+			fgets(line, sizeof(line), file) && std::string(line).find("7,42,13,") == 0 &&
+			std::string(line).find(",2,144,1,48,2,1,3,192,1,96,") != std::string::npos &&
+			fgets(line, sizeof(line), file) && std::string(line) == "# end,total=1,overwritten=0\n",
+			"shadow export has joined sequence, counts, bytes and completion marker");
+		if (file) fclose(file);
+		check(DeleteFileA(path.c_str()) != FALSE, "remove shadow capture");
+	}
+	const auto slow = files(directory, "\\producer-slow-*.csv");
+	check(slow.size() == 1, "long scopes retained separately from rolling detail");
+	for (const auto& path : slow) {
+		FILE* file = fopen(path.c_str(), "r");
+		char line[512];
+		bool asset = false, parent = false, complete = false;
+		while (file && fgets(line, sizeof(line), file)) {
+			asset |= std::string(line).find("2,") == 0;
+			parent |= std::string(line).find("3,") == 0;
+			complete |= std::string(line).find(",ring_overwrites=0,") != std::string::npos;
+		}
+		if (file) fclose(file);
+		check(asset && parent && complete, "slow scopes include nested join sequences and a complete footer");
+		check(DeleteFileA(path.c_str()) != FALSE, "remove slow scope capture");
+	}
+	const auto assets = files(directory, "\\producer-assets-*.csv");
+	check(assets.size() == 1, "slow asset export accompanies the producer CSV");
+	for (const auto& path : assets) {
+		FILE* file = fopen(path.c_str(), "r");
+		char line[512];
+		check(file && fgets(line, sizeof(line), file) && fgets(line, sizeof(line), file) &&
+			std::string(line) == "2,0,\"miss,one.w3d\"\n", "asset name joins to the timing sequence");
+		if (file) fclose(file);
+		check(DeleteFileA(path.c_str()) != FALSE, "remove slow asset capture");
+	}
+	check(files(directory).empty(), "independent capture does not enable frame buckets");
+	SetEnvironmentVariableA("RTS_FRAME_TIMING_DIR", fallback.c_str());
+	SetEnvironmentVariableA("RTS_PRODUCER_CPU_PHASE_DIR", preferredDir.c_str());
+	{
+		cpu::Session preferred;
+		const unsigned beforeDetail = diagnosticClockCalls;
+		{
+			cpu::Scope scene(cpu::SceneCustomized);
+			cpu::Scope drain(cpu::SceneProjectedMeshDrain);
+			cpu::Scope playerMeshes(cpu::ScenePlayerMeshFlush);
+			cpu::Scope submit(cpu::RendererSubmit);
+			cpu::Scope update(cpu::ClientUiUpdate);
+			cpu::Scope sweep(cpu::ClientSweep);
+			cpu::Scope views(cpu::ClientViewUpdate);
+			cpu::Scope tick(cpu::ParticleTick);
+			cpu::Scope terrain(cpu::ClientTerrainUpdate);
+			recordPreScene();
+		}
+		check(cpu::Selected() && !cpu::Selected()->count && diagnosticClockCalls == beforeDetail,
+			"ordinary producer capture reserves no scene detail rows and samples no extra clocks");
+		check(cpu::Selected() && preferredDir == cpu::Selected()->directory, "explicit directory wins");
+	}
+	SetEnvironmentVariableA("RTS_PRODUCER_CPU_PHASE_DIR", NULL);
+	SetEnvironmentVariableA("RTS_PRODUCER_HITCH_DIR", directory.c_str());
+	{
+		SetEnvironmentVariableA("RTS_CLIENT_DETAIL", "1");
+		cpu::Session detailed;
+		check(cpu::Selected() && !cpu::Selected()->hitchTrace && fallback == cpu::Selected()->directory,
+			"detailed capture takes precedence over hitch trace");
+		if (cpu::State* state = cpu::Selected()) {
+			state->slowTicks = 0x7fffffffffffffffLL;
+			check(!state->sceneDetail && state->clientDetail, "client opt-in is independent of scene rows");
+			{ cpu::Scope hidden(cpu::ScenePlayerMeshFlush); }
+			{ cpu::Scope hidden(cpu::ClientSweep); }
+			cpu::Scope display(cpu::DisplayEnd);
+			{ cpu::Scope hud(cpu::HudDraw); }
+			display.finish();
+			check(state->count == 2 && !state->slowCount && state->records[0].phase == cpu::HudDraw &&
+				state->records[1].phase == cpu::DisplayEnd, "client detail retains nested ordinary timings");
+			cpu::BeginFrame(183);
+			recordPreScene();
+			const unsigned phaseCount = sizeof(preScene) / sizeof(preScene[0]);
+			check(state->count == 2 + phaseCount && !state->slowCount,
+				"client-only sessions retain each short pre-scene timing exactly once");
+			for (unsigned i = 0; i < phaseCount; ++i) {
+				const auto& row = state->records[2 + i];
+				check(row.frame == 183 && row.phase == 94 + i && (row.flags & cpu::QpcOrdered) &&
+					std::string(cpu::PhaseName(row.phase)) == preSceneNames[i] &&
+					row.beginQpc >= state->records[1 + i].endQpc,
+					"pre-scene rows retain ordered boundaries, frame, stable IDs and CSV names");
+			}
+		}
+	}
+	// The export file is exclusive and sessions may end on the same tick.
+	const auto detailedRows = files(fallback, pattern);
+	check(detailedRows.size() == 1, "detailed capture exports one row set");
+	for (const auto& path : detailedRows)
+		check(DeleteFileA(path.c_str()) != FALSE, "remove detailed capture");
+	SetEnvironmentVariableA("RTS_FRAME_TIMING_DIR", NULL);
+	SetEnvironmentVariableA("RTS_PRODUCER_HITCH_DIR", fallback.c_str());
+	SetEnvironmentVariableA("RTS_PRODUCER_SCENE_DETAIL", "1");
+	{
+		cpu::Session trace;
+		check(cpu::Selected() && fallback == cpu::Selected()->directory, "dedicated hitch trace directory");
+		cpu::State* state = cpu::Selected();
+		if (state) {
+			check(state->hitchTrace && !state->clientDetail, "hitch capture suppresses dense client timings");
+			SetEnvironmentVariableA("RTS_CLIENT_DETAIL", NULL);
+			cpu::BeginFrame(117);
+			const auto clocks = diagnosticClockCalls;
+			{
+				recordPreScene();
+				cpu::Scope hidden(cpu::SceneVisibility);
+				cpu::ShadowScope shadow(active);
+				check(!active, "hitch trace skips shadow counters");
+			}
+			check(diagnosticClockCalls == clocks && !state->count && !state->shadowCount,
+				"hitch trace skips detailed scopes even with detail requested");
+			state->slowTicks = 0x7fffffffffffffffLL;
+			{
+				cpu::Scope frame(cpu::ProducerFrame);
+				cpu::AssetScope asset(cpu::ArchiveMemberRead, "late.dds");
+				diagnosticClockOffset = state->frequency;
+			}
+			diagnosticClockOffset = 0;
+			{ cpu::AssetScope ignored(cpu::SceneVisibility, "never.dds"); }
+			const unsigned qpcOnly = cpu::BeginQpcValid | cpu::EndQpcValid | cpu::QpcOrdered;
+			check(diagnosticClockCalls == clocks + 4 && state->count == 2 &&
+				state->records[0].phase == cpu::ArchiveMemberRead && state->records[0].frame == 117 &&
+				state->records[1].phase == cpu::ProducerFrame &&
+				state->records[0].flags == qpcOnly && state->records[1].flags == qpcOnly &&
+				state->assetCount == 1 && state->assets[0].sequence == 1 &&
+				std::string(state->assets[0].name) == "late.dds",
+				"hitch trace joins only recorded assets to QPC rows with no CPU flags");
+			for (cpu::Phase id : {cpu::AiPathfinding, cpu::ClientSweep, cpu::ClientViewUpdate,
+				cpu::ParticleTick, cpu::ClientTerrainUpdate, cpu::ModelParse,
+				cpu::TextureSource, cpu::TextureDecode, cpu::TextureCommit,
+				cpu::TextureConvert, cpu::TexturePublish}) {
+				const auto previous = state->count;
+				{ cpu::Scope sample(id); }
+				check(state->count == previous + 1 && state->records[previous].phase == id &&
+					state->records[previous].flags == qpcOnly,
+					"retain client, search and asset intervals for timing-only correlation");
+			}
+		}
+	}
+	SetEnvironmentVariableA("RTS_PRODUCER_HITCH_DIR", NULL);
+	SetEnvironmentVariableA("RTS_PRODUCER_SCENE_DETAIL", NULL);
+	const auto hitch = files(fallback, "\\producer-assets-*.csv");
+	check(hitch.size() == 1, "hitch trace exports one asset file");
+	for (const auto& path : hitch) check(DeleteFileA(path.c_str()) != FALSE, "remove hitch asset capture");
+	SetEnvironmentVariableA("RTS_FRAME_TIMING_DIR", NULL);
+	for (const auto& dir : {directory, preferredDir, fallback}) {
+		check(files(dir, "\\producer-slow-*.csv").empty(), "do not re-export long scopes from earlier sessions");
+		const auto outputs = files(dir, pattern);
+		check(outputs.size() == 1, "producer CSV exported once on teardown");
+		check(files(dir, shadowPattern).empty(), "empty sessions never re-export earlier shadow records");
+		for (const auto& file : outputs)
+			check(DeleteFileA(file.c_str()) != FALSE, "remove producer capture");
+	}
+}
+#endif
 
 struct Row
 {
@@ -102,7 +492,7 @@ void removeCase(const std::string& directory)
 
 void inactiveSingleton(const std::string& directory)
 {
-	// A valid opt-in directory alone must not let an unbound sampled scope or
+	// A valid opt-in directory alone must not let an unbound timing scope or
 	// display gate construct the singleton before the game-owned session begins.
 	SetEnvironmentVariableA("RTS_FRAME_TIMING_DIR", directory.c_str());
 	const unsigned int before = diagnosticClockCalls;
@@ -111,13 +501,16 @@ void inactiveSingleton(const std::string& directory)
 		rts::frame_timing::SampledScope coldScope(
 			rts::frame_timing::RendererReadinessCheckSampled64);
 		coldScope.finish();
+		rts::frame_timing::Scope regular(rts::frame_timing::RendererDrawSubmit);
+		regular.finish();
+		regular.finish();
 	}
 	check(diagnosticClockCalls == before,
-		"cold unbound sampled scope does not query the performance counter");
+		"cold unbound scopes do not query the performance counter");
 	check(diagnosticThreadIdCalls == threadIdsBefore,
-		"cold unbound sampled scope does not probe capture ownership");
+		"cold unbound scopes do not probe capture ownership");
 	check(files(directory).empty(),
-		"cold unbound sampled scope does not construct the capture or create a CSV");
+		"cold unbound scopes do not construct the capture or create a CSV");
 	check(!rts::frame_timing::IsActive(), "uninitialized singleton remains inactive");
 	check(diagnosticClockCalls == before, "inactive singleton gate does not query the clock");
 	check(files(directory).empty(), "inactive singleton gate does not create a CSV file");
@@ -660,6 +1053,9 @@ int main()
 	finalized(finalizedDir);
 	incomplete(incompleteDir);
 	SetEnvironmentVariableA("RTS_FRAME_TIMING_DIR", NULL);
+#if defined(_WIN64)
+	producerOnly(root, disabledDir, enabledDir);
+#endif
 	removeCase(disabledDir);
 	removeCase(enabledDir);
 	removeCase(boundedDir);

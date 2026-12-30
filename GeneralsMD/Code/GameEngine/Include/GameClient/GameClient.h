@@ -147,6 +147,9 @@ public:
 	virtual void allocateShadows(); ///< create shadow resources if not already present. Used by Options screen.
 
   virtual void preloadAssets( TimeOfDay timeOfDay );									///< preload assets
+#if defined(_WIN64)
+	virtual void preloadSkirmishStructures() {}
+#endif
 
 	virtual Drawable *getDrawableList() { return m_drawableList; }
 

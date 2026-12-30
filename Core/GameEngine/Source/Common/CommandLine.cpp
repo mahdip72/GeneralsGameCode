@@ -31,6 +31,7 @@
 #include "Common/LocalFileSystem.h"
 #include "Common/Recorder.h"
 #include "Common/SkirmishAITestRunner.h"
+#include "Lib/SkirmishCadence.h"
 #include "Common/Stage5PerformanceFixtureRunner.h"
 #include "GameNetwork/InstalledNet3Validation.h"
 #if defined(_WIN64)
@@ -1213,6 +1214,9 @@ Int parseFPSLimit(char *args[], int num)
 {
 	if (num > 1)
 	{
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+		rts::skirmish_cadence::ExplicitSpeed() = true;
+#endif
 		TheWritableGlobalData->m_framesPerSecondLimit = atoi(args[1]);
 	}
 	return 2;
@@ -1659,6 +1663,9 @@ Int parseIgnoreStackTrace(char *args[], int num)
 Int parseNoFPSLimit(char *args[], int num)
 {
 	TheWritableGlobalData->m_useFpsLimit = false;
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+	rts::skirmish_cadence::ExplicitSpeed() = true;
+#endif
 	TheWritableGlobalData->m_framesPerSecondLimit = 30000;
 
 	return 1;
@@ -2132,6 +2139,8 @@ static const char *validateBenchmarkArguments(int argc, char *const *argv, bool 
 	if (windows != 1 || renderers != 1 || widths != 1 || heights != 1)
 		return "requires_explicit_1920x1080_d3d11_windowed";
 	if (offscreen && logos != 1) return "requires_nologo";
+	if (offscreen && noAudio && rts::render::IsOffscreenBenchmarkFlagSet(L"GGC_BENCHMARK_OFFSCREEN_MIX"))
+		return "audio_mix_requires_audio";
 	if (logos > 1 || noAudio > 1 || simulationModes > 1 || workerPolicies > 1)
 		return "duplicate_option";
 

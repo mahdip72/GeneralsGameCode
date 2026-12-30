@@ -3,7 +3,9 @@
 #include "Utility/CppMacros.h"
 #include "nativew3dsorting.h"
 #include "Renderer/LegacyColorPacking.h"
+#include "Renderer/RigidInstancingPolicy.h"
 #include "Lib/JobSystem.h"
+#include "Lib/NativePerformance.h"
 #include "Lib/FrameTimingDiagnostics.h"
 #include <assert.h>
 #include <cmath>
@@ -13,6 +15,7 @@
 #include <cfloat>
 #include <vector>
 #include <algorithm>
+#include <optional>
 
 using namespace rts::render;
 static unsigned int failures = 0;
@@ -140,13 +143,23 @@ public:
         return failCall==calls?RENDER_RESULT_FAILED:RENDER_RESULT_OK;
     }
 };
+namespace rts { namespace render {
+// The fixture is the only owner. Expose the same private header lease to
+// its extracted method without widening the production queue interface.
+class NativeW3DRecoveryTestAccess : public NativeSortingRenderer {
+public:
+    using NativeSortingRenderer::CanPrepareParticlePacket;
+    using NativeSortingRenderer::PrepareParticlePacket;
+};
+} }
 class FixtureOwner : public IGameRenderClientNativeOwner {
 public:
     bool operational=true,correctThread=true;
     unsigned int commands=0,queued=0,failureCount=0;
     RenderResult lastFailure=RENDER_RESULT_OK,queueResult=RENDER_RESULT_OK;
     GpuHandle m_gameTextures[LEGACY_TEXTURE_STAGE_COUNT];
-    NativeSortingRenderer sorter;
+    NativeW3DRecoveryTestAccess sorter;
+    NativeW3DRecoveryTestAccess &m_nativeSortingRenderer = sorter;
     std::vector<Triangle> immediate;
     bool IsInitialized()const override{return true;}
     bool IsOperational()const override{return operational;}
@@ -155,6 +168,10 @@ public:
     // Extracted production cases pass diagnostic provenance without changing failure semantics.
     void RecordGameFailure(RenderResult r,const char *,unsigned int){RecordGameFailure(r);}
     RenderResult ExecuteSortedCase(const GameRenderCommand &command);
+    struct TypedCommandPin { bool eligible, pinned = false, direct = false; };
+    RenderResult QueueGameSortedIndexedUP(unsigned int triangles, unsigned int vertices,
+        unsigned int stride, unsigned int format, const GameSortedIndexedTrianglesUPData &data,
+        bool snapshotView, const TypedCommandPin *billboard = nullptr);
     RenderResult QueueGameSortedTriangles(const LegacyLogicalState &state,const NativeDrawPacket &packet,
         const void *vertices,size_t vertexBytes,const void *indices,size_t indexBytes,const GameBoundingSphere *sphere)override {
         CHECK(sphere==0);CHECK(!packet.vertexBuffer.isValid() && !packet.indexBuffer.isValid());
@@ -189,11 +206,10 @@ public:
     }
 };
 static FixtureOwner *currentOwner=0;
-static unsigned int scopeDepth=0;
+static thread_local unsigned int scopeDepth=0;
 namespace rts { namespace render {
-NativeGameRenderOwnerScope::NativeGameRenderOwnerScope():m_owner(currentOwner),m_locked(true){++scopeDepth;}
-NativeGameRenderOwnerScope::~NativeGameRenderOwnerScope(){--scopeDepth;}
-IGameRenderClientNativeOwner *NativeGameRenderOwnerScope::Get()const{return m_owner;}
+IGameRenderClientNativeOwner *NativeGameRenderOwnerScope::Acquire(){++scopeDepth;return currentOwner;}
+void NativeGameRenderOwnerScope::Release(){--scopeDepth;}
 void SetGameMaterial(const VertexMaterialClass *material){TrackLegacyMaterial(material->material);}
 void SetGameShader(const ShaderClass &shader){TrackLegacyShaderBits(shader.bits);}
 void SetGameTexture(unsigned int stage,TextureBaseClass *texture){
@@ -201,10 +217,15 @@ void SetGameTexture(unsigned int stage,TextureBaseClass *texture){
     TrackLegacyTexturePresence(stage,texture!=0);
 }
 } }
+// This facade submits ordinary commands only. It cannot acquire the
+// concrete D3D11 owner's typed pin. Cover that branch in NativeW3D2Test.
+#pragma push_macro("RTS_RENDERER_HAS_D3D11")
+#undef RTS_RENDERER_HAS_D3D11
 namespace {
 #include "command-helpers.inc"
 }
 #include "owner-sorted.inc"
+#pragma pop_macro("RTS_RENDERER_HAS_D3D11")
 namespace rts { namespace render {
 #include "command-facade.inc"
 } }

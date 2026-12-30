@@ -1,4 +1,8 @@
 #include "Lib/JobSystem.h"
+#if defined(RTS_BUILD_CORE_EXTRAS) && defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#include "Lib/NativePerformance.h"
+#define RTS_TEST_NATIVE_JOB_BATCH
+#endif
 
 #include <limits.h>
 #include <new>
@@ -35,7 +39,9 @@ enum JobSystemTestFault
 	JOB_SYSTEM_TEST_FAIL_PROMOTION_PUSH = 8,
 	JOB_SYSTEM_TEST_COMPETING_FINALIZER = 9,
 	JOB_SYSTEM_TEST_FAIL_AFTER_QUEUE_PUSH = 10,
-	JOB_SYSTEM_TEST_FAIL_GROUP_ASSIGNMENT_ALLOCATION = 11
+	JOB_SYSTEM_TEST_FAIL_GROUP_ASSIGNMENT_ALLOCATION = 11,
+	JOB_SYSTEM_TEST_FAIL_BATCH_READY_ALLOCATION = 12,
+	JOB_SYSTEM_TEST_FAIL_BATCH_HANDLE_ALLOCATION = 13
 };
 
 enum JobSystemTestPause
@@ -62,6 +68,11 @@ enum JobSystemTestPause
 
 #if defined(_WIN64)
 extern "C" void rts_job_system_set_test_owner_topology(bool enabled);
+extern "C" void rts_job_system_set_test_frame_options(unsigned cores,
+	bool interactive, bool hints, bool physicalWorkers);
+extern "C" void rts_job_system_set_test_ideal(unsigned number, bool reject);
+extern "C" unsigned rts_job_system_test_ideal();
+extern "C" unsigned rts_job_system_test_ideal_writes();
 extern "C" unsigned rts_job_system_test_thread_cpu_set();
 extern "C" void rts_job_system_set_test_inherited_cpu(unsigned id);
 extern "C" unsigned rts_job_system_test_cpu_set_writes();
@@ -1962,6 +1973,149 @@ int testGroupCompletionPublication()
 	return testCompletionPublicationCannotPassWaitingPredicate(false);
 }
 
+#if defined(RTS_TEST_NATIVE_JOB_BATCH)
+class LocalBatchPublisher : public rts::Job
+{
+public:
+	LocalBatchPublisher(const rts::JobGroup &group, std::atomic<unsigned> &sequence, unsigned *order)
+		: m_group(group), m_sequence(sequence), m_order(order) {}
+
+	void execute(rts::JobContext &context) override
+	{
+		rts::JobSystem &system = rts::JobSystem::instance();
+		rts::JobSubmission jobs[3];
+		rts::JobHandle results[3];
+		for (unsigned i = 0; i < 3; ++i)
+			jobs[i].job = new OrderedJob(&m_sequence, m_order + i);
+		rts_job_system_set_test_fault(JOB_SYSTEM_TEST_FAIL_QUEUE_PUSH, 2);
+		const bool accepted = system.trySubmitBatch(jobs, 3, m_group, results);
+		rts_job_system_set_test_fault(0, 0);
+		if (accepted)
+		{
+			context.fail();
+			return;
+		}
+		if (!context.isPhysicalWorkerExecution() || results[0].isValid() ||
+			results[1].isValid() || results[2].isValid() ||
+			!system.trySubmitBatch(jobs, 3, m_group, results))
+		{
+			for (auto &item : jobs) delete item.job;
+			context.fail();
+		}
+	}
+private:
+	const rts::JobGroup &m_group;
+	std::atomic<unsigned> &m_sequence;
+	unsigned *m_order;
+};
+
+int testBatchTemporaryStorage()
+{
+	rts::JobSystem &system = rts::JobSystem::instance();
+	rts::JobSystemConfig config;
+	config.workerCount = 1;
+	config.queueCapacity = 33;
+	config.scratchBytesPerWorker = 4096;
+	config.pinWorkers = false;
+	if (!system.start(config)) return check(false, "batch storage fixture starts");
+	unsigned completed = 0;
+	rts::JobGroup previous = system.createGroup();
+	auto *seed = new CountJob(&completed);
+	const rts::JobHandle prior = system.trySubmit(seed, rts::JOB_PRIORITY_NORMAL, previous);
+	if (!prior.isValid()) delete seed;
+	int result = check(prior.isValid() && system.wait(previous) && completed == 1,
+		"create a completed prerequisite and an existing output handle");
+	const char *value = std::getenv("RTS_JOB_BATCH");
+	const bool enabled = rts::performance::UseNativeDefaults() && value && !strcmp(value, "1");
+	// Faults at the two temporary allocations make a bypass observable.
+	// A completed prerequisite still requires the general dependency path.
+	const unsigned ready = JOB_SYSTEM_TEST_FAIL_BATCH_READY_ALLOCATION;
+	const unsigned handles = JOB_SYSTEM_TEST_FAIL_BATCH_HANDLE_ALLOCATION;
+	struct Case { unsigned count, fault; bool dependent, accept; };
+	const Case cases[] = {
+		{1, ready, false, enabled}, {32, handles, false, enabled},
+		{33, handles, false, false}, {33, ready, false, enabled},
+		{3, ready, true, false}, {3, handles, true, false}, {3, 0, true, true},
+		{32, JOB_SYSTEM_TEST_FAIL_JOB_ALLOCATION, false, false},
+		{33, JOB_SYSTEM_TEST_FAIL_JOB_ALLOCATION, false, false},
+		{32, JOB_SYSTEM_TEST_FAIL_QUEUE_PUSH, false, false},
+		{33, JOB_SYSTEM_TEST_FAIL_QUEUE_PUSH, false, false},
+		{34, 0, false, false}, // Over capacity after staging every handle.
+		{32, 0, false, true}, {33, 0, false, true}
+	};
+	for (const Case &test : cases)
+	{
+		std::atomic<unsigned> sequence(0);
+		unsigned order[34] = {};
+		rts::JobSubmission jobs[34];
+		rts::JobHandle results[34];
+		results[0] = prior;
+		rts::JobGroup group = system.createGroup();
+		CompletionRecord completion;
+		jobs[0].completion = new CompletionProbe(&completion);
+		for (unsigned i = 0; i < test.count; ++i)
+			jobs[i].job = new OrderedJob(&sequence, order + i);
+		if (test.dependent)
+		{
+			jobs[test.count - 1].dependencies = &prior;
+			jobs[test.count - 1].dependencyCount = 1;
+		}
+		const auto before = system.metrics();
+		rts_job_system_set_test_fault(test.fault, test.fault == ready || test.fault == handles ? 1 : test.count);
+		const bool admitted = system.trySubmitBatch(jobs, test.count, group, results);
+		rts_job_system_set_test_fault(0, 0);
+		result |= check(admitted == test.accept, "batch takes the expected storage path");
+		if (admitted)
+		{
+			if (!system.waitWithoutOwnerHelp(group, 5000))
+			{
+				result |= check(false, "single worker drains the injected batch");
+				system.wait(group);
+			}
+			for (unsigned i = 0; i < test.count; ++i)
+				result |= check(results[i].succeeded() && order[i] == i + 1,
+					"one worker observes injection order and all handles finish");
+			result |= check(system.pumpOwnerCompletions(1) == 1 && completion.calls == 1 &&
+				completion.succeeded, "accepted completion transferred to the owner once");
+		}
+		else
+		{
+			result |= check(results[0].succeeded() && !sequence.load() &&
+				!system.pumpOwnerCompletions(1), "rollback preserves old output and caller ownership");
+			for (unsigned i = 0; i < test.count; ++i)
+			{
+				if (i) result |= check(!results[i].isValid(), "no partial handles on rollback");
+				delete jobs[i].job;
+			}
+			delete jobs[0].completion;
+		}
+		const auto after = system.metrics();
+		const unsigned count = admitted ? test.count : 0;
+		result |= check(group.isComplete() && !system.outstandingJobCount() &&
+			after.submittedJobCount - before.submittedJobCount == count &&
+			after.executedJobCount - before.executedJobCount == count,
+			"batch pending, queue capacity, submissions and executions reconcile");
+	}
+	// A physical worker uses the other queue and consumes from its front.
+	std::atomic<unsigned> sequence(0);
+	unsigned order[3] = {};
+	rts::JobGroup local = system.createGroup();
+	auto *publisher = new LocalBatchPublisher(local, sequence, order);
+	const auto published = system.trySubmit(publisher, rts::JOB_PRIORITY_NORMAL, local);
+	if (!published.isValid()) delete publisher;
+	if (!system.waitWithoutOwnerHelp(local, 5000))
+	{
+		result |= check(false, "worker drains its own batch");
+		system.wait(local);
+	}
+	result |= check(published.succeeded() && sequence.load() == 3 &&
+		order[0] == 3 && order[1] == 2 && order[2] == 1 && !system.outstandingJobCount(),
+		"partial local push rolls back and the retry runs once in local order");
+	system.shutdown();
+	return result;
+}
+#endif
+
 int testBatchRecheckCannotRepublishRetiringExecution()
 {
 	int result = 0;
@@ -2642,6 +2796,112 @@ int testServiceOwnerLifetimeAndWorkerRoleRejection()
 }
 
 #if defined(_WIN64) && defined(RTS_BUILD_CORE_EXTRAS)
+int testFrameScheduling()
+{
+	int result = 0;
+	rts::JobSystem &system = rts::JobSystem::instance();
+	rts::JobSystemConfig config;
+	config.queueCapacity = 64;
+	config.scratchBytesPerWorker = 4096;
+	rts_job_system_set_test_owner_topology(true);
+	rts_job_system_set_test_inherited_cpu(0);
+	for (unsigned flags = 0; flags < 4; ++flags)
+	{
+		const bool hints = (flags & 1) != 0;
+		const bool physical = (flags & 2) != 0;
+		rts_job_system_set_test_frame_options(6, true, hints, physical);
+		rts_job_system_set_test_ideal(11, false);
+		if (!system.start(config))
+		{
+			result |= check(false, "simulated frame scheduling starts");
+			continue;
+		}
+		const unsigned expectedCount = physical ? 4 : 10;
+		unsigned gameId = 0, renderId = 0;
+		result |= check(system.workerCount() == expectedCount &&
+			system.selectedWorkerCpuSetCount() == expectedCount &&
+			system.ownerCpuSetCount() == 2 && system.ownerCpuSetIdAt(0, gameId) &&
+			system.ownerCpuSetIdAt(1, renderId) && gameId == 1 && renderId == 3 &&
+			system.metrics().selectedWorkerPhysicalCoreCount == (physical ? 4u : 6u),
+			"frame hints are independent of physical worker placement and counts");
+		const unsigned ordinary[] = { 2, 4, 5, 7, 9, 11, 6, 8, 10, 12 };
+		for (unsigned index = 0; index < expectedCount; ++index)
+		{
+			unsigned id = 0;
+			result |= check(system.selectedWorkerCpuSetIdAt(index, id) &&
+				id == ordinary[index + (physical ? 2 : 0)],
+				"physical workers exclude both reserved cores and retain selected order");
+		}
+		result |= check(system.registerInteractiveGameThread() &&
+			system.registerInteractiveGameThread() && rts_job_system_test_ideal() == (hints ? 0u : 11u) &&
+			rts_job_system_test_ideal_writes() == (hints ? 1u : 0u),
+			"GAME may apply one soft hint on the first reserved logical processor");
+		std::thread render([&]() {
+			auto checkRender = [&](unsigned ideal, unsigned inherited, bool reject, bool replace) {
+				rts_job_system_set_test_inherited_cpu(inherited);
+				rts_job_system_set_test_ideal(ideal, reject);
+				const bool applied = hints && !inherited && !reject && ideal != 2;
+				result |= check(system.registerParallelRenderThread() &&
+					rts_job_system_test_ideal() == (applied ? 2 : ideal) &&
+					rts_job_system_test_ideal_writes() == (applied ? 1u : 0u),
+					"RENDER uses the second reserved LP only on an unrestricted thread");
+				if (replace) rts_job_system_set_test_ideal(8, false);
+				result |= check(system.unregisterCurrentThread(rts::JOB_OWNER_RENDER) &&
+					rts_job_system_test_thread_cpu_set() == inherited &&
+					rts_job_system_test_cpu_set_writes() == 0 &&
+					rts_job_system_test_ideal() == (replace ? 8 : ideal) &&
+					rts_job_system_test_ideal_writes() == (applied && !replace ? 2u : 0u),
+					"RENDER restores only successful unchanged hints and preserves selections");
+			};
+			checkRender(9, 0, false, false);
+			checkRender(2, 0, false, false);
+			checkRender(9, 5, false, false);
+			checkRender(9, 0, true, false);
+			checkRender(9, 0, false, true);
+		});
+		render.join();
+		system.shutdown();
+		result |= check(system.unregisterCurrentThread(rts::JOB_OWNER_GAME) &&
+			rts_job_system_test_ideal() == 11 && rts_job_system_test_cpu_set_writes() == 0 &&
+			rts_job_system_test_ideal_writes() == (hints ? 2u : 0u) &&
+			system.metrics().affinityFailureCount == 0,
+			"GAME restores its hint after worker shutdown without changing affinity");
+	}
+
+	auto checkFallback = [&](unsigned cores, bool interactive, unsigned inherited, unsigned workers) {
+		rts_job_system_set_test_frame_options(cores, interactive, true, true);
+		rts_job_system_set_test_inherited_cpu(inherited);
+		rts_job_system_set_test_ideal(9, false);
+		const bool started = system.start(config);
+		result |= check(started && system.workerCount() == workers,
+			"ineligible startup keeps ordinary worker count");
+		if (!started) return;
+		result |= check(system.registerInteractiveGameThread() &&
+			system.unregisterCurrentThread(rts::JOB_OWNER_GAME) &&
+			rts_job_system_test_ideal_writes() == 0 &&
+			rts_job_system_test_thread_cpu_set() == inherited,
+			"ineligible startup keeps original placement and skips hints");
+		system.shutdown();
+	};
+	checkFallback(6, false, 0, 10); // ordinary startup
+	checkFallback(6, true, 5, 10);  // inherited selection
+	checkFallback(5, true, 0, 10);  // too few physical cores
+	checkFallback(0, true, 0, 6);   // original eight-LP fixture
+	config.pinWorkers = false;
+	checkFallback(6, true, 0, 10);
+	config.pinWorkers = true;
+	config.workerCount = 1;
+	checkFallback(6, true, 0, 1);
+	config.workerCount = 0;
+	config.workerPolicy = rts::JOB_WORKER_POLICY_ALL;
+	result |= check(system.start(config) && system.workerCount() == 12 &&
+		system.ownerCpuSetCount() == 0 && system.selectedWorkerCpuSetCount() == 12,
+		"explicit all policy retains the complete worker selection");
+	system.shutdown();
+	rts_job_system_set_test_owner_topology(false);
+	return result;
+}
+
 int testFrameOwnerCpuSelection()
 {
 	int result = 0;
@@ -2827,12 +3087,24 @@ int main(int argc, char **argv)
 	_CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
 	_CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
 #endif
+	if (argc == 2 && argv && argv[1] && !strcmp(argv[1], "--job-batch"))
+	{
+#if defined(RTS_TEST_NATIVE_JOB_BATCH)
+		rts::performance::SelectZeroHourDefaults();
+		int result = runTest("testBatchTemporaryStorage", testBatchTemporaryStorage);
+		result |= runTest("testBatchRecheckCannotRepublishRetiringExecution", testBatchRecheckCannotRepublishRetiringExecution);
+		result |= runTest("testBatchAdmissionAndWorkerWaitRejection", testBatchAdmissionAndWorkerWaitRejection);
+		return result;
+#else
+		return 77;
+#endif
+	}
 	JobSystemTestLane selectedLane = JOB_SYSTEM_TEST_LANE_LOCAL_CAPACITY;
 	const char *selector = argv != 0 && argc > 1 ? argv[1] : 0;
 	if (!parseJobSystemTestLane(argc, selector, &selectedLane))
 	{
 		fprintf(stderr, "Usage: %s "
-			"[--local-capacity|--external-qualification]\n",
+			"[--local-capacity|--external-qualification|--job-batch]\n",
 			argv != 0 && argc > 0 && argv[0] != 0 ? argv[0] :
 				"core_job_system_tests");
 		return 2;
@@ -2891,6 +3163,9 @@ int main(int argc, char **argv)
 	result |= runTest("testServiceOwnerLifetimeAndWorkerRoleRejection", testServiceOwnerLifetimeAndWorkerRoleRejection);
 #if defined(_WIN64) && defined(RTS_BUILD_CORE_EXTRAS)
 	result |= runTest("testFrameOwnerCpuSelection", testFrameOwnerCpuSelection);
+	result |= runTest("testFrameScheduling", testFrameScheduling);
+	result |= check(!rts::JobSystem::instance().ensureInteractiveZeroHourStarted(),
+		"interactive startup respects lazy startup suppression after shutdown");
 #endif
 	result |= runTest("testProcessAffinityLimitsTopology", testProcessAffinityLimitsTopology);
 	result |= runTest("testLifecycleOwnershipAndResourceLimits", testLifecycleOwnershipAndResourceLimits);

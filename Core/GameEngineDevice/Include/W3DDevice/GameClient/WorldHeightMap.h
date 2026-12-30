@@ -33,6 +33,9 @@
 #include "WWLib/refcount.h"
 #include "WWMath/vector3.h"
 #include "W3DDevice/GameClient/TileData.h"
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#include "W3DDevice/Common/ProjectedDecalTerrain.h"
+#endif
 #include "Common/MapObject.h"
 
 #include "Common/STLTypedefs.h"
@@ -288,6 +291,16 @@ public:  // tile and texture info.
 	/// UV mapping data for a cell to map into the terrain texture.  Returns true if the textures had to be stretched for cliffs.
 	Bool getUVData(Int xIndex, Int yIndex, float U[4], float V[4]);
 	Bool getFlipState(Int xIndex, Int yIndex) const;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	// Validate the entire decal once. Size-only maps may lack flip storage
+	// (and have no initialized pitch), so retain the checked getters there.
+	bool getProjectedDecalTerrain(Int x, Int y, Int width, Int height,
+		ProjectedDecalTerrain &terrain) const
+	{
+		return m_cellFlipState && terrain.select(x, y, width, height, m_data,
+			m_dataSize, m_width, m_height, m_cellFlipState, m_flipStateWidth);
+	}
+#endif
 	///Faster version of above function without all the safety checks - For people that do checks externally.
 	Bool getQuickFlipState(Int xIndex, Int yIndex) const
 	{
@@ -329,7 +342,7 @@ public:  // modify height value
 		if ((ndx>=0) && (ndx<m_dataSize) && m_data) m_data[ndx]=height;
 	};
 public: // Read tile utilities. jba [7/9/2003]
-	static Bool readTiles(InputStream *pStrm, TileData **tiles, Int numRows);
+	static Bool readTiles(InputStream *pStrm, TileData **tiles, Int numRows, Bool bulkBGRA = false);
 	static Int countTiles(InputStream *pStrm, Bool *halfTile=nullptr);
 
 protected:

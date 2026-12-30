@@ -149,7 +149,10 @@ enum GameRenderCommandType
 	GAME_RENDER_COMMAND_END_TEXTURE_RENDER_PASS,
 	GAME_RENDER_COMMAND_DRAW_SHADOW_VOLUME,
 	GAME_RENDER_COMMAND_SET_LIGHT_ENVIRONMENT,
-	GAME_RENDER_COMMAND_SET_TEXTURE_FILTERS
+	GAME_RENDER_COMMAND_SET_TEXTURE_FILTERS,
+	GAME_RENDER_COMMAND_DRAW_MESH_TRIANGLES,
+	GAME_RENDER_COMMAND_DRAW_SHADOW_BATCH,
+	GAME_RENDER_COMMAND_DRAW_IMMUTABLE_SHADOW_BATCH
 };
 
 // Exact synchronous byte views for sorted indexed UP submission. The native
@@ -206,10 +209,17 @@ struct GameSortedIndexedTrianglesUPData
 // input points to count*4 floats and inputBytes is the exact byte count.
 // DRAW_TRIANGLES: value0=start index, value1=polygon count,
 // value2=min vertex index, value3=vertex count.
+// DRAW_MESH_TRIANGLES: DRAW_TRIANGLES with value4 setting the retained
+// base vertex before draw validation, including paired CPU sorting buffers.
 // DRAW_SHADOW_VOLUME: DRAW_TRIANGLES with value2=0, signedValue0=base
 // vertex, resource0=XYZ vertex buffer, resource1=R16 index buffer, both at
 // byte offset zero, input=world RenderMatrix4, inputBytes=sizeof(RenderMatrix4).
+// DRAW_SHADOW_BATCH: same bindings and ranges as the final DRAW_SHADOW_VOLUME,
+// value4=count, input=ordered RenderShadowVolume[count], with exact byte count.
 // As with separate setters, a failed draw leaves prepared bindings active.
+// DRAW_IMMUTABLE_SHADOW_BATCH: value4=count, input=ImmutableShadowDraw[count].
+// output=bool, set true only on a no-admission rejection safe for fallback.
+// Uses temporary geometry bindings, retaining the previous VB and IB.
 // DRAW_STRIP: value0=start index, value1=index count, value2=min vertex index,
 // value3=vertex count.
 // DRAW_SORTED_TRIANGLES: value0=start index, value1=polygon count,
@@ -342,6 +352,80 @@ public:
 		(void)command;
 		return RENDER_RESULT_UNSUPPORTED;
 	}
+#ifdef _WIN64
+	// Pinned meshes still publish the world before reading the draw range.
+	// Alternate owners observe the original two command envelopes in order.
+	virtual RenderResult SetGameWorldMatrix(const RenderMatrix4 &world)
+	{
+		GameRenderCommand command = {};
+		command.type = GAME_RENDER_COMMAND_SET_TRANSFORM;
+		command.value0 = LEGACY_TRANSFORM_WORLD;
+		command.input = &world;
+		command.inputBytes = sizeof(world);
+		return ExecuteGameRenderCommand(command);
+	}
+	virtual RenderResult SubmitGameMesh(unsigned int baseVertex, unsigned short startIndex,
+		unsigned short triangles, unsigned short minVertex, unsigned short vertices)
+	{
+		GameRenderCommand command = {};
+		command.type = GAME_RENDER_COMMAND_DRAW_MESH_TRIANGLES;
+		command.value0 = startIndex;
+		command.value1 = triangles;
+		command.value2 = minVertex;
+		command.value3 = vertices;
+		command.value4 = baseVertex;
+		return ExecuteGameRenderCommand(command);
+	}
+	// These three synchronous operations bracket the common sorted sprite
+	// path. Keep the original envelopes for owners that observe commands.
+	virtual RenderResult ReadGameTransform(unsigned int slot, RenderMatrix4 &matrix)
+	{
+		GameRenderCommand command = {};
+		command.type = GAME_RENDER_COMMAND_GET_TRANSFORM;
+		command.value0 = slot;
+		command.output = &matrix;
+		command.outputBytes = sizeof(matrix);
+		return ExecuteGameRenderCommand(command);
+	}
+	virtual RenderResult BindGameTexture(unsigned int stage, GameRenderHandle handle)
+	{
+		GameRenderCommand command = {};
+		command.type = GAME_RENDER_COMMAND_SET_TEXTURE;
+		command.value0 = stage;
+		command.resource0 = handle;
+		return ExecuteGameRenderCommand(command);
+	}
+	virtual RenderResult DrawGameSortedIndexedUP(unsigned int triangles,
+		unsigned int vertices, unsigned int stride, unsigned int format,
+		const GameSortedIndexedTrianglesUPData &data, bool snapshotView)
+	{
+		GameRenderCommand command = {};
+		command.type = GAME_RENDER_COMMAND_DRAW_SORTED_INDEXED_TRIANGLES_UP;
+		command.value0 = triangles;
+		command.value1 = vertices;
+		command.value2 = stride;
+		command.value3 = format;
+		command.value4 = snapshotView ? 1U : 0U;
+		command.input = &data;
+		command.inputBytes = sizeof(data);
+		return ExecuteGameRenderCommand(command);
+	}
+	// This typed synchronous call has exactly the light command's payload.
+	// Other owners can continue observing the ordinary command envelope.
+	virtual RenderResult SetGameLightEnvironmentSnapshot(const RenderFloat4 &ambient,
+		const LegacyLightState (&lights)[LEGACY_LIGHT_COUNT])
+	{
+		GameRenderCommand command = {};
+		command.type = GAME_RENDER_COMMAND_SET_LIGHT_ENVIRONMENT;
+		command.float0 = ambient.x;
+		command.float1 = ambient.y;
+		command.float2 = ambient.z;
+		command.float3 = ambient.w;
+		command.input = lights;
+		command.inputBytes = sizeof(lights);
+		return ExecuteGameRenderCommand(command);
+	}
+#endif
 	virtual RenderResult SetGameViewport(const RenderViewport &viewport)
 	{
 		(void)viewport;
@@ -570,6 +654,10 @@ void ClearGameRendererStateForDestroyedOwner(
 // invoking callbacks. A same-thread command/lifecycle pin cannot be released
 // by a nested shutdown, even though queries may safely reenter the facade.
 bool IsNativeGameRenderOwnerPinnedByCurrentThread();
+#ifdef _WIN64
+// Check both the calling thread's pin and the live published owner.
+bool IsPinnedNativeGameRenderOwner(const IGameRenderClientNativeOwner *owner);
+#endif
 
 // The published owner is an aggregate whose lifetime includes its renderer,
 // resource registry, and backend context. A query must pin that aggregate for
@@ -580,14 +668,26 @@ class NativeGameRenderOwnerScope
 {
 public:
 	enum PinMode { WaitForOwner, TryOwner };
+#ifdef _WIN64
+	// The blocking pin always participates, even when no owner is published.
+	// Keep its result local to the caller. The gate and both depths live
+	// exclusively in the implementation that also performs publication.
+	NativeGameRenderOwnerScope() : m_owner(Acquire()), m_locked(true) {}
+	~NativeGameRenderOwnerScope() { if (m_locked) Release(); }
+	IGameRenderClientNativeOwner *Get() const { return m_owner; }
+#else
 	NativeGameRenderOwnerScope();
+	~NativeGameRenderOwnerScope();
+	IGameRenderClientNativeOwner *Get() const;
+#endif
 	// TryOwner leaves Get() null when a different thread holds the gate.
 	explicit NativeGameRenderOwnerScope(PinMode mode);
-	~NativeGameRenderOwnerScope();
-
-	IGameRenderClientNativeOwner *Get() const;
 
 private:
+#ifdef _WIN64
+	static IGameRenderClientNativeOwner *Acquire();
+	static void Release();
+#endif
 	NativeGameRenderOwnerScope(const NativeGameRenderOwnerScope &);
 	NativeGameRenderOwnerScope &operator=(
 		const NativeGameRenderOwnerScope &);

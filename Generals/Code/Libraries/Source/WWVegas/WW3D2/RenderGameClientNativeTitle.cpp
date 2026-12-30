@@ -13,6 +13,10 @@
 #include "Renderer/RenderGameClient.h"
 #include "Renderer/RenderGameClientNative.h"
 #include "Renderer/LegacyColorPacking.h"
+#ifdef _WIN64
+#include "Renderer/GameDirectionalLights.h"
+#include "Renderer/MeshLightEnvironment.h"
+#endif
 #include "dx8renderer.h"
 #include "camera.h"
 #include "lightenvironment.h"
@@ -160,11 +164,25 @@ void SetGameMaterial(const VertexMaterialClass *material)
 	}
 }
 
-void SetGameLightEnvironment(LightEnvironmentClass *lightEnvironment)
+#ifdef _WIN64
+static_assert(MeshLightEnvironment::Capacity == LEGACY_LIGHT_COUNT, "mesh light slots");
+static_assert(int(LightEnvironmentClass::MAX_LIGHTS) == MeshLightEnvironment::Capacity, "title light slots");
+
+// Both adapters share one reentrancy guard, even when completion processing
+// calls the other adapter while a light snapshot is being published.
+static GameDirectionalLights &TitleDirectionalLights()
+{
+	static thread_local GameDirectionalLights directional;
+	return directional;
+}
+#endif
+
+template<class LightInput>
+static void PublishGameLights(const LightInput *lightEnvironment)
 {
 	NativeGameRenderOwnerScope scope;
 	IGameRenderClientNativeOwner *owner = scope.Get();
-	if (!IsOperationalOwner(owner) || lightEnvironment == 0)
+	if (!owner || !owner->IsReadyForRendering() || lightEnvironment == 0)
 		return;
 
 	const int lightCount = lightEnvironment->Get_Light_Count();
@@ -177,11 +195,26 @@ void SetGameLightEnvironment(LightEnvironmentClass *lightEnvironment)
 	// The old path packed ambient through its ARGB state cache before
 	// publishing it.  Decode the packed value so native and compatibility
 	// paths see the same quantized channels and historical opaque alpha.
-	const Vector3 &equivalentAmbient =
+	const auto &equivalentAmbient =
 		lightEnvironment->Get_Equivalent_Ambient();
+#ifdef _WIN64
+	GameDirectionalLights &scratch = TitleDirectionalLights();
+	const RenderFloat4 ambient = scratch.QuantizeAmbient(equivalentAmbient.X,
+		equivalentAmbient.Y, equivalentAmbient.Z);
+#else
 	const unsigned int ambientColor = PackLegacyARGB(equivalentAmbient.X,
 		equivalentAmbient.Y, equivalentAmbient.Z, 0.0f);
 	const RenderFloat4 ambient = DecodeLegacyAmbientColor(ambientColor);
+#endif
+#ifdef _WIN64
+	RenderResult published;
+	if (scratch.TryPublish(*lightEnvironment, lightCount, ambient, *owner, published))
+	{
+		if (published != RENDER_RESULT_OK)
+			owner->RecordGameFailure(published);
+		return;
+	}
+#endif
 	// Default construction disables every unused slot, clearing lights
 	// retained from the previous mesh even for an empty environment.
 	LegacyLightState lights[LEGACY_LIGHT_COUNT];
@@ -190,10 +223,10 @@ void SetGameLightEnvironment(LightEnvironmentClass *lightEnvironment)
 		LegacyLightState &light = lights[index];
 		light.enabled = true;
 		light.type = RENDER_LIGHT_DIRECTIONAL;
-		const Vector3 &diffuse =
+		const auto &diffuse =
 			lightEnvironment->Get_Light_Diffuse(index);
 		light.diffuse = RenderFloat4(diffuse.X, diffuse.Y, diffuse.Z, 0.0f);
-		const Vector3 &direction =
+		const auto &direction =
 			lightEnvironment->Get_Light_Direction(index);
 		// WW3D's historical light setup negates the stored direction.
 		light.direction = RenderFloat4(-direction.X, -direction.Y,
@@ -206,11 +239,11 @@ void SetGameLightEnvironment(LightEnvironmentClass *lightEnvironment)
 		if (lightEnvironment->isPointLight(index))
 		{
 			light.type = RENDER_LIGHT_POINT;
-			const Vector3 &pointDiffuse =
+			const auto &pointDiffuse =
 				lightEnvironment->getPointDiffuse(index);
-			const Vector3 &pointAmbient =
+			const auto &pointAmbient =
 				lightEnvironment->getPointAmbient(index);
-			const Vector3 &pointCenter =
+			const auto &pointCenter =
 				lightEnvironment->getPointCenter(index);
 			light.diffuse = RenderFloat4(pointDiffuse.X, pointDiffuse.Y,
 				pointDiffuse.Z, 0.0f);
@@ -236,6 +269,11 @@ void SetGameLightEnvironment(LightEnvironmentClass *lightEnvironment)
 		}
 	}
 
+#ifdef _WIN64
+	const RenderResult result = owner->SetGameLightEnvironmentSnapshot(ambient, lights);
+	if (result != RENDER_RESULT_OK)
+		owner->RecordGameFailure(result);
+#else
 	GameRenderCommand command = {};
 	command.type = GAME_RENDER_COMMAND_SET_LIGHT_ENVIRONMENT;
 	command.float0 = ambient.x;
@@ -245,7 +283,20 @@ void SetGameLightEnvironment(LightEnvironmentClass *lightEnvironment)
 	command.input = lights;
 	command.inputBytes = sizeof(lights);
 	(void)SubmitCommand(owner, command);
+#endif
 }
+
+void SetGameLightEnvironment(LightEnvironmentClass *lightEnvironment)
+{
+	PublishGameLights(lightEnvironment);
+}
+
+#ifdef _WIN64
+void SetGameLightEnvironment(const MeshLightEnvironment *lightEnvironment)
+{
+	PublishGameLights(lightEnvironment);
+}
+#endif
 
 void SetGameRenderCamera(void *cameraOpaque)
 {

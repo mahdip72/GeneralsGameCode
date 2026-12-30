@@ -26,6 +26,18 @@ inline bool IsOffscreenBenchmarkCaptureRequested()
 	return IsOffscreenBenchmarkRequested() && IsOffscreenBenchmarkFlagSet(L"GGC_BENCHMARK_OFFSCREEN_CAPTURE");
 }
 
+// The launcher has no game performance settings. Check the raw selector
+// before a fixture request can fall through to interactive startup.
+inline int OffscreenSkirmishFixture()
+{
+	wchar_t value[2];
+	SetLastError(ERROR_SUCCESS);
+	const DWORD length = GetEnvironmentVariableW(L"RTS_SKIRMISH_CADENCE", value, 2);
+	if (!length && GetLastError() == ERROR_ENVVAR_NOT_FOUND) return 0;
+	if (length != 1 || value[0] < L'0' || value[0] > L'3') return -1;
+	return value[0] >= L'2' ? value[0] - L'0' : 0;
+}
+
 // Check selection before startup. A misspelled flag must not switch a hidden
 // run to a window, a visual capture to timing, or a logic tick to an ordinal.
 inline bool IsValidOffscreenBenchmarkFlag(const wchar_t *name)
@@ -39,12 +51,17 @@ inline bool IsValidOffscreenBenchmarkFlag(const wchar_t *name)
 
 inline bool IsValidOffscreenBenchmarkSelection()
 {
+	const int fixture = OffscreenSkirmishFixture();
+	if (fixture < 0 || (fixture && !IsOffscreenBenchmarkRequested())) return false;
 	if (!IsValidOffscreenBenchmarkFlag(L"GGC_BENCHMARK_OFFSCREEN") ||
 		!IsValidOffscreenBenchmarkFlag(L"GGC_BENCHMARK_OFFSCREEN_CAPTURE") ||
+		!IsValidOffscreenBenchmarkFlag(L"GGC_BENCHMARK_OFFSCREEN_MIX") ||
 		!IsValidOffscreenBenchmarkFlag(L"GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC")) return false;
 	// Check the raw capture flag so a missing master cannot turn a capture into a visible run.
 	const bool capture = IsOffscreenBenchmarkFlagSet(L"GGC_BENCHMARK_OFFSCREEN_CAPTURE");
-	if (capture && !IsOffscreenBenchmarkRequested()) return false;
+	const bool mix = IsOffscreenBenchmarkFlagSet(L"GGC_BENCHMARK_OFFSCREEN_MIX");
+	if ((capture || mix) && !IsOffscreenBenchmarkRequested()) return false;
+	if (capture && mix) return false;
 	if (!capture && IsOffscreenBenchmarkFlagSet(L"GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC")) return false;
 	// Full ordinal and overflow validation stays in OffscreenBenchmarkCapture.
 	SetLastError(ERROR_SUCCESS);

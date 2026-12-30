@@ -29,6 +29,9 @@ class ZTextureClass;
 class VertexBufferClass;
 class VertexMaterialClass;
 class Vector4;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+class DX8TextureCategoryClass;
+#endif
 
 namespace rts
 {
@@ -385,7 +388,49 @@ void SetGameShader(const ShaderClass &shader);
 RenderResult ApplyGameShaderBits(unsigned int shaderBits);
 RenderResult SetGameShaderCullInverted(bool inverted);
 void SetGameTexture(unsigned int stage, TextureBaseClass *texture);
+#if defined(_WIN64)
+// Ordered emitter commands. The caller can lend an existing pin only for
+// the duration of a synchronous texture application.
+bool IsEmitterBatchEnabled();
+class ThreadedRenderOwnerView;
+void SetGameTexturePinned(NativeGameRenderOwnerScope &scope, unsigned int stage,
+	TextureBaseClass *texture, const ThreadedRenderOwnerView **next = nullptr);
+void SetGameEmitterTransform(GameRenderTransformSlot slot, const Matrix4x4 &matrix);
+bool SetGameEmitterBuffers(const DynamicIBAccessClass &indices,
+	const DynamicVBAccessClass &vertices);
+void DrawGameEmitterStreak(const GameBoundingSphere &sphere,
+	unsigned short triangles, unsigned short vertices);
+#endif
 void SetGameMaterial(const VertexMaterialClass *material);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#define RTS_HAS_MAPPER_STREAM 1
+// Only SetGameMaterial may lend its existing synchronous command pin.
+// A mapper can run outside that scope, or reenter it with a new material.
+class GameMapperStream
+{
+public:
+	// Number of setters consumed, including a failed or serviced command.
+	// The mapper must read its live stage again for the remaining setters.
+	static unsigned int TryApply(unsigned int stage, unsigned int uv, const Matrix4x4 &matrix);
+	static bool TreadStreamEnabled();
+private:
+	friend void SetGameMaterial(const VertexMaterialClass *);
+	friend bool SetGameTreadMaterial(const VertexMaterialClass *, LegacyVertexMaterialState &);
+	friend void PublishVertexMaterial(const NativeGameRenderOwnerScope &,
+		const VertexMaterialClass *, const LegacyVertexMaterialState &);
+	friend class NativeW3DRecoveryTestAccess;
+	GameMapperStream() = default;
+	~GameMapperStream();
+	GameMapperStream(const GameMapperStream &) = delete;
+	GameMapperStream &operator=(const GameMapperStream &) = delete;
+	bool TryPublish(const NativeGameRenderOwnerScope &pin, const LegacyVertexMaterialState &state,
+		RenderResult &result, const ThreadedRenderOwnerView **continuation = nullptr);
+	static unsigned int ApplyMapper(unsigned int stage, unsigned int uv, const Matrix4x4 &matrix,
+		const ThreadedRenderOwnerView *continuation);
+	::NativeW3D2 *previous = nullptr;
+	bool active = false;
+};
+#endif
 void SetGameLightEnvironment(LightEnvironmentClass *lightEnvironment);
 RenderResult SetGameFogState(const LegacyFogConstants &fog);
 RenderResult SetGameLightState(unsigned int index,
@@ -399,8 +444,10 @@ void GetGameTransform(GameRenderTransformSlot slot, Matrix4x4 *matrix);
 #if defined(_WIN64)
 // Keep the usual GET_TRANSFORM boundary and report admission failure. On
 // success snapshot receives the original renderer-order matrix, if requested.
+// A caller already pinning the owner for this synchronous billboard draw can
+// lend that scope. Each command still polls and checks live admission.
 bool GetGameTransformChecked(GameRenderTransformSlot slot, Matrix4x4 *matrix,
-	RenderMatrix4 *snapshot);
+	RenderMatrix4 *snapshot, const NativeGameRenderOwnerScope *pin = nullptr);
 #endif
 void GetGameTransform(GameRenderTransformSlot slot, void *matrix);
 void SetGameViewport(unsigned int x, unsigned int y, unsigned int width,
@@ -446,8 +493,91 @@ bool DeleteGamePixelShader(unsigned int shader);
 unsigned int ConvertGameColorClamp(const Vector4 &color);
 
 #if defined(_WIN64)
+class MeshLightEnvironment;
+class ThreadedRenderOwnerView;
+// One synchronous pin for the normal rigid mesh sequence. The world and
+// draw remain separate commands so each services completions in order.
+class GameRigidMeshScope
+{
+public:
+	explicit GameRigidMeshScope(const Matrix3D &world);
+#if defined(_M_X64) || defined(__x86_64__)
+	// A lighting publication can succeed just before a pending completion
+	// forces ordinary world submission. Never send that light command twice.
+	GameRigidMeshScope() : m_native(nullptr) {}
+	bool TryLane(const MeshLightEnvironment *lights, const Matrix3D &world, bool &lightsApplied);
+#endif
+	void Draw(const void *geometry, const void *category, unsigned int baseVertex,
+		unsigned short startIndex, unsigned short polygonCount,
+		unsigned short minVertexIndex, unsigned short vertexCount);
+private:
+#if defined(_M_X64) || defined(__x86_64__)
+	friend class ::DX8TextureCategoryClass;
+	friend class NativeW3DRecoveryTestAccess;
+	// Only a callback-free append may carry this pin into another leaf.
+	// World means only the draw is outstanding. On Declined, lightsApplied
+	// identifies the first outstanding command on the ordinary path.
+	enum class LaneResult { Declined, World, Appended };
+	// Local to a single uninterrupted category consume. The caller must
+	// discard this before any callback, final release or change of pin.
+	struct CategoryRun
+	{
+		const ThreadedRenderOwnerView *view = nullptr;
+		const void *geometry = nullptr;
+		const void *category = nullptr;
+		unsigned int baseVertex = 0;
+		unsigned short startIndex = 0, triangles = 0, minVertex = 0, vertices = 0;
+		// Only a contiguous, callback-free task page can fold diagnostics.
+		// Count both layouts separately and settle before releasing its pin.
+		bool page = false;
+		unsigned int direct[2] = {};
+		unsigned int FinishPage(GameRigidMeshScope &scope);
+	};
+	LaneResult TryCategoryDraw(const MeshLightEnvironment *lights, const Matrix3D &world,
+		bool &lightsApplied, CategoryRun &run);
+#if !defined(_M_ARM64EC)
+	// Only the uninterrupted, non-final task-page loop may extend a run.
+	LaneResult TryRunDraw(const MeshLightEnvironment *lights, const Matrix3D &world,
+		bool &lightsApplied, CategoryRun &run);
+	// A skin is an ordinary indexed draw. Bypass leaves even the rigid
+	// barrier outstanding. Flushed may have published just the light.
+	// World allows the category to read the live polygon range and draw.
+	// Submitted includes failures and service callbacks. Only a direct
+	// writer success permits another non-final task under this pin.
+	enum class SkinResult { Bypass, Flushed, World, Submitted, Written };
+	SkinResult PrepareSkin(const MeshLightEnvironment *lights, bool &lightsApplied);
+	SkinResult SubmitSkin(unsigned int baseVertex, unsigned short startIndex, unsigned short triangles,
+		unsigned short minVertex, unsigned short vertices);
+#endif
+	LaneResult TryLaneDraw(const MeshLightEnvironment *lights, const Matrix3D &world,
+		bool &lightsApplied, const void *geometry, const void *category, unsigned int baseVertex,
+		unsigned short startIndex, unsigned short triangles, unsigned short minVertex,
+		unsigned short vertices);
+#endif
+	NativeGameRenderOwnerScope m_pin;
+	// Outside a callback-free run only the concrete type is stable across
+	// the pin. Each command still checks readiness and completion state.
+	::NativeW3D2 *m_native;
+	bool m_joinDraw = false;
+	bool m_meshLane = false;
+#if defined(_M_X64) || defined(__x86_64__)
+	bool m_laneContinues = false;
+#endif
+};
+
+void DrawGameMeshTriangles(unsigned int baseVertex, unsigned short startIndex,
+	unsigned short polygonCount, unsigned short minVertexIndex, unsigned short vertexCount);
 // False requests the ordinary sequence, before any command was sent.
 // True includes a failed submission, which must never be retried.
+struct GameShadowDraw
+{
+	const Matrix3D *transform;
+	unsigned int vertexStart, vertexCount, indexStart, indexCount;
+};
+struct ImmutableShadowDraw;
+bool TryDrawGameImmutableShadowBatch(const ImmutableShadowDraw *draws, unsigned int count);
+bool TryDrawGameShadowBatch(const IndexBufferClass *indices, const VertexBufferClass *vertices,
+	const GameShadowDraw *draws, unsigned int count);
 bool TryDrawGameShadowVolume(const IndexBufferClass *indices,
 	const VertexBufferClass *vertices, const Matrix3D &transform,
 	unsigned short baseVertex, unsigned short startIndex,
@@ -478,7 +608,8 @@ RenderResult DrawGameSortedIndexedTrianglesUP(unsigned int triangleCount,
 	const void *vertices, unsigned int vertexCount, unsigned int stride,
 	unsigned int vertexFormat, const unsigned short *indices,
 	size_t vertexBytes, size_t indexBytes,
-	const RenderMatrix4 *billboardView = nullptr);
+	const RenderMatrix4 *billboardView = nullptr,
+	const NativeGameRenderOwnerScope *pin = nullptr);
 #endif
 
 void SetGameRenderTarget(TextureClass *colorTexture,

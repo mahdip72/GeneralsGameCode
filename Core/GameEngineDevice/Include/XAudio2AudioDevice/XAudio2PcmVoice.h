@@ -117,6 +117,12 @@ public:
 	void STDMETHODCALLTYPE OnVoiceError(void *pBufferContext, HRESULT Error) override;
 
 private:
+	friend class XAudio2AudioService;
+	bool serviceAndMeasure(std::size_t &buffers, std::size_t &bytes, std::size_t *slotEnd) noexcept;
+	void serviceAfterReclaim(bool mayHavePending, bool readErrorFirst = false);
+	bool readyLocked() const noexcept;
+	void getBufferedStateLocked(std::size_t &buffers, std::size_t &bytes) const noexcept;
+
 	enum class SlotState : std::uint8_t
 	{
 		FREE,
@@ -152,7 +158,7 @@ private:
 	static std::uint64_t callbackIdentityState(std::uint64_t identity) noexcept;
 
 	void clearSlot(Slot &slot);
-	void reclaimCompletedSlots();
+	SlotState reclaimIfComplete(Slot &slot);
 	Slot *findFreeSlot();
 	Slot *findNextPendingSlot();
 	AudioPcmSubmitResult submitLocked(AudioPcmChunk &chunk, bool retainOnCapacity);
@@ -160,7 +166,7 @@ private:
 	bool consumeCallbackError(HRESULT &error);
 	void publishCallbackError(HRESULT error) noexcept;
 	void fail(HRESULT error);
-	bool checkExternalFailure();
+	bool checkExternalFailure(bool readErrorFirst = false);
 	void publishCompletion(const XAudio2PcmCompletionRecord &completion) noexcept;
 
 	IXAudio2PcmVoiceBackend &m_backend;

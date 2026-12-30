@@ -1,5 +1,6 @@
 #include <Utility/CppMacros.h>
 #include "Lib/BaseType.h"
+#include "Lib/NativePerformance.h"
 
 #include "Common/AudioAffect.h"
 #include "Common/AudioEventInfo.h"
@@ -17,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -48,6 +50,8 @@ struct Submission
 	unsigned matrixCalls = 0;
 };
 
+enum class BackendCall { Matrix, Gain, Submit, Stop, Flush, Destroy };
+
 struct VoiceSnapshot
 {
 	float gain = 1;
@@ -60,6 +64,7 @@ struct VoiceSnapshot
 	bool paused = false;
 	bool destroyed = false;
 	std::vector<Submission> submissions;
+	std::vector<BackendCall> calls;
 };
 
 struct VoiceProbe
@@ -71,6 +76,9 @@ struct VoiceProbe
 	IXAudio2VoiceCallback *callback = nullptr;
 	std::deque<void *> pending;
 	VoiceSnapshot state;
+	std::atomic<HRESULT> stopResult { S_OK };
+	std::atomic<HRESULT> flushResult { S_OK };
+	std::atomic<unsigned> flushCalls { 0 };
 	bool created = false;
 
 	VoiceSnapshot snapshot()
@@ -159,6 +167,7 @@ public:
 		m_engine->nativeCall();
 		std::lock_guard<std::mutex> lock(m_voice->mutex);
 		const VoiceSnapshot &state = m_voice->state;
+		m_voice->state.calls.push_back(BackendCall::Submit);
 		m_voice->pending.push_back(buffer.pContext);
 		m_voice->state.submissions.push_back({buffer.AudioBytes, state.gain, state.pitch,
 			state.pitchCalls, state.matrixCalls});
@@ -171,13 +180,33 @@ public:
 		m_voice->state.paused = false;
 		return S_OK;
 	}
-	HRESULT stop() noexcept override { m_engine->nativeCall(); return S_OK; }
-	HRESULT flush() noexcept override { m_engine->nativeCall(); return S_OK; }
+	HRESULT stop() noexcept override
+	{
+		m_engine->nativeCall();
+		std::lock_guard<std::mutex> lock(m_voice->mutex);
+		m_voice->state.calls.push_back(BackendCall::Stop);
+		return m_voice->stopResult.load();
+	}
+	HRESULT flush() noexcept override
+	{
+		m_engine->nativeCall();
+		std::lock_guard<std::mutex> lock(m_voice->mutex);
+		m_voice->state.calls.push_back(BackendCall::Flush);
+		++m_voice->flushCalls;
+		return m_voice->flushResult.load();
+	}
+	HRESULT destroyWithResult() noexcept override
+	{
+		const HRESULT result = flush();
+		destroy();
+		return result;
+	}
 	HRESULT getCriticalError() const noexcept override { m_engine->nativeCall(); return S_OK; }
 	HRESULT setVolume(float gain) noexcept override
 	{
 		m_engine->nativeCall();
 		std::lock_guard<std::mutex> lock(m_voice->mutex);
+		m_voice->state.calls.push_back(BackendCall::Gain);
 		m_voice->state.gain = gain;
 		return S_OK;
 	}
@@ -193,6 +222,7 @@ public:
 	{
 		m_engine->nativeCall();
 		std::lock_guard<std::mutex> lock(m_voice->mutex);
+		m_voice->state.calls.push_back(BackendCall::Matrix);
 		++m_voice->state.matrixCalls;
 		return S_OK;
 	}
@@ -223,6 +253,7 @@ public:
 			m_voice->pending.clear();
 			created = m_voice->created;
 			m_voice->created = false;
+			m_voice->state.calls.push_back(BackendCall::Destroy);
 			m_voice->state.destroyed = true;
 		}
 		std::lock_guard<std::mutex> lock(m_engine->mutex);
@@ -308,8 +339,9 @@ struct Fixture
 	XAudio2AudioManager manager;
 	std::vector<AudioEventInfo *> infos;
 
-	Fixture() : service(std::make_unique<FakeEngine>(engine), XAudio2AudioExecutionMode::SHARED_OWNER),
-		manager(&service, &source)
+	explicit Fixture(bool zeroHour = false) :
+		service(std::make_unique<FakeEngine>(engine), XAudio2AudioExecutionMode::SHARED_OWNER),
+		manager(&service, &source, zeroHour)
 	{
 		source.catalog.setDurationMS(AsciiString("attack.wav"), 100.0f);
 		source.catalog.setDurationMS(AsciiString("main.wav"), 400.0f);
@@ -384,6 +416,361 @@ VoiceSnapshot snapshot(const std::shared_ptr<VoiceProbe> &voice)
 {
 	return voice != nullptr ? voice->snapshot() : VoiceSnapshot {};
 }
+
+#if defined(_WIN64)
+void testSampleAdmission(bool zeroHour, bool enabled)
+{
+	Fixture f(zeroHour);
+	check(f.manager.usesAudioAdmissionForTest() == (zeroHour && enabled),
+		"sample admission requires Zero Hour and its enabled option");
+	FixtureEvent effect("limited-effect");
+	auto *limited = f.info(AT_SoundEffect);
+	limited->m_limit = 2;
+	limited->m_control = AC_INTERRUPT;
+	effect.setAudioEventInfo(limited);
+	const AudioHandle first = f.manager.addAudioEvent(&effect);
+	const AudioHandle second = f.manager.addAudioEvent(&effect);
+	const AudioHandle previous = effect.getHandleToKill();
+	check(first >= AHSV_FirstHandle && second >= AHSV_FirstHandle && first != second
+		&& f.manager.addAudioEvent(&effect) == AHSV_NoSound && effect.getHandleToKill() == previous,
+		"pending reservations alone block an interrupt without selecting a victim");
+	f.tick();
+	const AudioHandle third = f.manager.addAudioEvent(&effect);
+	check(third >= AHSV_FirstHandle && effect.getHandleToKill() == first,
+		"the earliest active matching sample is selected for interrupt");
+	f.tick();
+	check(!f.manager.isCurrentlyPlaying(first) && f.manager.isCurrentlyPlaying(second)
+		&& f.manager.isCurrentlyPlaying(third), "playback consumes the original victim handle");
+
+	f.manager.setChannelLimitsForTest(4, 1, 3);
+	auto *voice = f.info(AT_SoundEffect);
+	voice->m_type = ST_WORLD | ST_VOICE;
+	voice->m_limit = 1;
+	FixtureEvent forced("object-voice"), duplicate("other-voice"), other("object-voice");
+	forced.setAudioEventInfo(voice);
+	duplicate.setAudioEventInfo(voice);
+	other.setAudioEventInfo(voice);
+	forced.setObjectID(static_cast<ObjectID>(42U));
+	duplicate.setObjectID(static_cast<ObjectID>(42U));
+	other.setObjectID(static_cast<ObjectID>(43U));
+	f.manager.friend_forcePlayAudioEventRTS(&forced);
+	check(f.manager.addAudioEvent(&duplicate) == AHSV_NoSound,
+		"a pending forced voice still reserves its object across event names");
+	f.tick();
+	check(f.manager.isObjectPlayingVoice(42U) && f.manager.addAudioEvent(&duplicate) == AHSV_NoSound,
+		"an active forced voice still reserves its object");
+	const AudioHandle admitted = f.manager.addAudioEvent(&other);
+	f.tick();
+	check(admitted >= AHSV_FirstHandle && f.manager.isCurrentlyPlaying(admitted)
+		&& f.manager.isObjectPlayingVoice(42U), "forced voices consume neither channel nor event slots");
+}
+
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+void testPriorityRescan(bool zeroHour)
+{
+	Fixture f(zeroHour);
+	f.manager.setChannelLimitsForTest(4, 4, 3);
+	const auto admit = [&](const char *name, AudioEventInfo *info) {
+		FixtureEvent event(name);
+		event.setAudioEventInfo(info);
+		Coord3D position = { 10.0f, 0.0f, 0.0f };
+		event.setPosition(&position);
+		return f.manager.addAudioEvent(&event);
+	};
+	auto *ui = f.info(AT_SoundEffect, "main.wav");
+	ui->m_audioName = AsciiString("protected");
+	ui->m_type = ST_WORLD | ST_UI;
+	ui->m_priority = AP_LOWEST;
+	auto *other = f.info(AT_SoundEffect, "main.wav");
+	other->m_audioName = AsciiString("other");
+	other->m_priority = AP_LOW;
+	other->m_limit = 2;
+	auto *low = f.info(AT_SoundEffect, "main.wav");
+	low->m_audioName = AsciiString("paired");
+	low->m_priority = AP_LOW;
+	FixtureEvent stale("paired");
+	stale.setAudioEventInfo(other);
+	check(!stale.getAudioEventInfo(), "a mismatched name invalidates stale metadata");
+	other->m_audioName = AsciiString("paired");
+	check(!stale.getAudioEventInfo(), "correcting the name cannot revive a cleared binding");
+	other->m_audioName = AsciiString("other");
+	low->m_limit = 2;
+	const auto protectedVoice = admit("protected", ui);
+	const auto channelVictim = admit("other", other);
+	const auto first = admit("paired", low);
+	const auto second = admit("paired", low);
+	f.tick();
+	check(f.manager.getActiveAudioCount() == 4, "the last pending slot fits both limits");
+
+	// Channel pressure removes the earliest eligible low-priority effect.
+	// The name limit must then choose again from the shifted records.
+	auto *high = f.info(AT_SoundEffect, "main.wav");
+	high->m_audioName = AsciiString("paired");
+	high->m_priority = AP_HIGH;
+	high->m_limit = 2;
+	const auto incoming = admit("paired", high);
+	f.tick();
+	check(incoming >= AHSV_FirstHandle && f.manager.isCurrentlyPlaying(incoming)
+		&& f.manager.isCurrentlyPlaying(protectedVoice) && f.manager.isCurrentlyPlaying(second)
+		&& !f.manager.isCurrentlyPlaying(channelVictim) && !f.manager.isCurrentlyPlaying(first)
+		&& f.engine->activeVoices() == 3 && f.engine->peakVoices() == 4
+		&& f.service.ownerMetrics().streamedReplacements == (zeroHour ? 2U : 0U),
+		"two independent limits preserve protected voices and resolve equal priorities in order");
+	check(admit("paired", low) == AHSV_NoSound,
+		"a spare channel cannot bypass a full event limit without an eligible lower priority");
+}
+
+void testActivePoseGroups(bool zeroHour, bool enabled)
+{
+	Fixture f(zeroHour);
+	// One full group plus two pairs, split by a live object query.
+	constexpr unsigned full = XAudio2AudioService::SpatialUpdates::MAX_GROUP;
+	constexpr unsigned count = full + 5;
+	constexpr unsigned victim = full / 2;
+	AudioHandle handles[count] = {};
+	f.manager.setChannelLimitsForTest(4, count, 3);
+	f.manager.setVolume(1.0f, static_cast<AudioAffect>(AudioAffect_Sound3D | AudioAffect_SystemSetting));
+	auto *info = f.info(AT_SoundEffect, "main.wav");
+	auto *low = f.info(AT_SoundEffect, "main.wav");
+	low->m_priority = AP_LOW;
+	for (unsigned i = 0; i < count; ++i) {
+		FixtureEvent event(i == victim ? "group-victim" : "grouped-effects");
+		event.setAudioEventInfo(i == victim ? low : info);
+		Coord3D position = { 6.0f * static_cast<float>(i + 1), 0.0f, 0.0f };
+		if (i == full + 2) event.setObjectID(static_cast<ObjectID>(42));
+		else event.setPosition(&position);
+		handles[i] = f.manager.addAudioEvent(&event);
+		check(handles[i] >= AHSV_FirstHandle, "admit each independent effect");
+	}
+	f.tick();
+	std::vector<std::shared_ptr<VoiceProbe>> voices;
+	{
+		std::lock_guard<std::mutex> lock(f.engine->mutex);
+		voices = f.engine->voices;
+	}
+	const auto first = f.service.ownerMetrics();
+	check(voices.size() == count && !first.groupedSpatialUpdates, "initial controls keep their individual starts");
+	f.manager.setVolume(0.125f, AudioAffect_Sound3D); // (1/8)^(5/3) = 1/32 of each initial gain.
+	f.tick();
+	const auto next = f.service.ownerMetrics();
+	const bool active = zeroHour && enabled;
+	check(next.spatialGroups == (active ? 3U : 0U) && next.groupedSpatialUpdates == (active ? count - 1 : 0U)
+		&& next.streamedServiceRequests == first.streamedServiceRequests,
+		"capacity and a live object split the groups without extra service requests");
+	for (const auto &voice : voices) {
+		const auto state = snapshot(voice);
+		check(state.matrixCalls == 2 && state.submissions.size() == 1
+			&& state.submissions[0].gain > 0 && gainNear(state.gain, state.submissions[0].gain / 32.0f)
+			&& state.calls.size() >= 2
+			&& state.calls[state.calls.size() - 2] == BackendCall::Matrix && state.calls.back() == BackendCall::Gain,
+			"each active effect receives its matrix and updated gain without resubmitting PCM");
+	}
+	if (voices.size() != count) return;
+
+	// No test fence between a full active pass and replacement. The victim
+	// sits inside the first group, and erasing it shifts later records.
+	FixtureEvent incoming("group-replacement");
+	auto *high = f.info(AT_SoundEffect, "main.wav");
+	high->m_priority = AP_HIGH;
+	incoming.setAudioEventInfo(high);
+	Coord3D point = { 40.0f, 0.0f, 0.0f };
+	incoming.setPosition(&point);
+	f.manager.update();
+	f.manager.setVolume(1.0f, AudioAffect_Sound3D);
+	const auto replacement = f.manager.addAudioEvent(&incoming);
+	f.tick();
+	const auto after = f.service.ownerMetrics();
+	// The first pass still has three groups. After removal the first run
+	// has one full group and one singleton, followed by the final pair.
+	check(after.spatialGroups == next.spatialGroups + (active ? 5U : 0U)
+		&& after.replacementWaits == next.replacementWaits && f.manager.isOpen(),
+		"survivors regroup around the removed voice and CREATE joins its teardown");
+	const auto retired = snapshot(voices[victim]);
+	check(retired.destroyed && retired.matrixCalls == 3 && !voices[victim]->completeOldest()
+		&& !f.manager.isCurrentlyPlaying(handles[victim]) && f.engine->peakVoices() == count
+		&& f.engine->activeVoices() == count, "only the selected generation retires before the new CREATE");
+	const auto started = snapshot(f.lastVoice());
+	check(replacement >= AHSV_FirstHandle && f.manager.isCurrentlyPlaying(replacement)
+		&& after.streamedReplacements == next.streamedReplacements + (zeroHour ? 1U : 0U)
+		&& after.streamedServiceRequests == next.streamedServiceRequests + (zeroHour ? 1U : 0U)
+		&& started.matrixCalls == 1 && started.submissions.size() == 1
+		&& started.submissions.front().matrixCalls == 1 && gainNear(started.submissions.front().gain, 0.25f),
+		"only the replacement requests first service, with its own matrix and gain");
+	for (unsigned i = 0; i < count; ++i) {
+		if (i == victim) continue;
+		const auto state = snapshot(voices[i]);
+		check(f.manager.isCurrentlyPlaying(handles[i]) && !state.destroyed && state.matrixCalls == 4
+			&& state.submissions.size() == 1 && gainNear(state.gain, state.submissions.front().gain),
+			"each surviving handle keeps its original voice and receives the new gain");
+	}
+}
+#endif
+
+void testSpatialStream(bool zeroHour, bool enabled, bool transactions)
+{
+	Fixture f(zeroHour);
+	FixtureEvent effect("positional-effect");
+	f.manager.setVolume(0.25f, static_cast<AudioAffect>(AudioAffect_Sound3D | AudioAffect_SystemSetting));
+	effect.setAudioEventInfo(f.info(AT_SoundEffect, "main.wav"));
+	Coord3D position = { 1.0f, 0.0f, 0.0f };
+	effect.setPosition(&position);
+	const AudioHandle handle = f.manager.addAudioEvent(&effect);
+	f.tick();
+	auto voice = f.lastVoice();
+	if (!voice) return;
+	const auto first = snapshot(voice);
+	// The CREATE probe and initial PCM admission both set gain before the
+	// matrix. Require a subsequent gain before the first real submission.
+	const auto matrix = std::find(first.calls.begin(), first.calls.end(), BackendCall::Matrix);
+	const auto gain = std::find(matrix, first.calls.end(), BackendCall::Gain);
+	check(first.submissions.size() == 1 && first.submissions[0].matrixCalls == 1
+		&& std::find(gain, first.calls.end(), BackendCall::Submit) != first.calls.end()
+		&& gainNear(first.submissions[0].gain, 0.099212566f),
+		"first native buffer follows the matrix and its non-default gain");
+	f.manager.setVolume(0.5f, AudioAffect_Sound3D);
+	f.manager.update();
+	f.manager.killAudioEventImmediately(handle); // No service fence between update and cancellation.
+	const auto after = snapshot(voice);
+	const auto metrics = f.service.ownerMetrics();
+	const unsigned starts = transactions && zeroHour ? 1u : 0u;
+	check(metrics.transactionRequests == starts && metrics.transactionClaims == starts
+		&& metrics.transactionAppends == starts, "sample startup requires Zero Hour and its enabled transaction option");
+	check(after.matrixCalls == 2 && after.submissions.size() == 1
+		&& metrics.streamedSpatialUpdates == (zeroHour && enabled ? 2u : 0u)
+		&& metrics.streamedServiceRequests == (zeroHour && enabled ? 1u : 0u),
+		"both spatial updates reach the backend and only the first arms a new phase");
+	const BackendCall tail[] = { BackendCall::Matrix, BackendCall::Gain, BackendCall::Stop,
+		BackendCall::Flush, BackendCall::Destroy };
+	check(after.calls.size() == first.calls.size() + std::size(tail)
+		&& std::equal(std::begin(tail), std::end(tail), after.calls.begin() + first.calls.size())
+		&& gainNear(after.gain, 0.03125f) && after.destroyed && !voice->completeOldest()
+		&& !f.manager.isCurrentlyPlaying(handle) && f.engine->activeVoices() == 0,
+		"immediate cancellation joins the new matrix and changed gain before stop, flush and callback teardown");
+}
+
+enum class ReplacementCase { Normal, StopFailure, FlushFailure, Cancel, Partial, Missing };
+
+void testReplacement(bool zeroHour, bool enabled, ReplacementCase scenario)
+{
+	Fixture f(zeroHour);
+	f.manager.setChannelLimitsForTest(1, 1, 3);
+	const bool partial = scenario == ReplacementCase::Partial;
+	const bool missing = scenario == ReplacementCase::Missing;
+	const bool failure = scenario == ReplacementCase::StopFailure || scenario == ReplacementCase::FlushFailure;
+	FixtureEvent low("outgoing-effect"), high("incoming-effect"), next("following-speech");
+	auto outgoing = f.info(AT_SoundEffect, partial ? "long.wav" : "short.wav");
+	outgoing->m_priority = AP_LOW;
+	low.setAudioEventInfo(outgoing);
+	auto incoming = f.info(AT_SoundEffect, missing ? "missing.wav" : "main.wav");
+	incoming->m_priority = AP_HIGH;
+	high.setAudioEventInfo(incoming);
+	high.setPitch(1.25f);
+	next.setAudioEventInfo(f.info(AT_Streaming, "short.wav"));
+	const AudioHandle first = f.manager.addAudioEvent(&low);
+	f.tick();
+	auto oldVoice = f.lastVoice();
+	if (!oldVoice) return;
+	const auto flushes = oldVoice->flushCalls.load();
+	check(f.manager.isCurrentlyPlaying(first) && !snapshot(oldVoice).submissions.empty(),
+		"outgoing voice has live PCM before the replacement");
+	if (scenario == ReplacementCase::StopFailure) oldVoice->stopResult = E_ABORT;
+	if (scenario == ReplacementCase::FlushFailure) oldVoice->flushResult = E_ABORT;
+	const AudioHandle second = f.manager.addAudioEvent(&high);
+	check(second >= AHSV_FirstHandle, "higher priority replacement is admitted");
+	if (failure) check(f.manager.addAudioEvent(&next) >= AHSV_FirstHandle,
+		"independent request follows the replacement before teardown failure");
+	if (scenario == ReplacementCase::Cancel) {
+		f.manager.processRequestList();
+		f.manager.killAudioEventImmediately(second);
+	} else {
+		f.manager.update();
+	}
+	const auto metrics = f.service.ownerMetrics();
+	const bool streamed = zeroHour && enabled && !partial;
+	check(metrics.streamedReplacements == (streamed ? 1u : 0u)
+		&& metrics.replacementWaits <= (streamed && missing ? 1u : 0u)
+		&& metrics.retirementGroupFailures == (streamed && failure ? 1u : 0u),
+		"only opted-in fully submitted effects use the following CREATE as a retirement barrier");
+	check(snapshot(oldVoice).destroyed && oldVoice->flushCalls == flushes + 1 && !oldVoice->completeOldest()
+		&& f.engine->peakVoices() == 1, "destroy flush and callback barrier precede the replacement CREATE");
+	if (missing) {
+		check(f.manager.isOpen() && !f.manager.isCurrentlyPlaying(second) && f.lastVoice() == oldVoice
+			&& f.engine->activeVoices() == 0, "an aborted play joins retirement without any subsequent CREATE");
+		return;
+	}
+	f.fence();
+	auto newVoice = f.lastVoice();
+	if (!newVoice) return;
+	const auto state = snapshot(newVoice);
+	check(newVoice != oldVoice && !f.manager.isCurrentlyPlaying(first), "logical and native victims are retired");
+	if (scenario == ReplacementCase::Cancel) {
+		check(state.destroyed && state.submissions.empty() && !newVoice->completeOldest()
+			&& !f.manager.isCurrentlyPlaying(second) && f.engine->activeVoices() == 0,
+			"immediate cancellation before first service flushes the replacement without playback");
+		return;
+	}
+	check(state.submissions.size() == 1 && state.submissions[0].pitch == 1.25f
+		&& f.engine->activeVoices() == 1, "selected replacement receives its controls and first PCM this tick");
+	if (failure) {
+		check(!f.manager.isOpen() && f.service.getLastError() == E_ABORT
+			&& f.manager.getPendingAudioRequestCount() == 0 && f.manager.addAudioEvent(&next) == AHSV_NoSound,
+			"teardown failure closes admission before the following request");
+	} else {
+		check(f.manager.isOpen() && f.manager.isCurrentlyPlaying(second),
+			"only the replacement remains active after successful teardown");
+	}
+}
+
+void testTerminalEffects(bool enabled, bool failStop, bool zeroHour = false)
+{
+	Fixture f(zeroHour);
+	FixtureEvent completed("finished"), live("unrelated"), stopped("interrupted"), partial("partial");
+	completed.setAudioEventInfo(f.info(AT_SoundEffect));
+	live.setAudioEventInfo(f.info(AT_SoundEffect));
+	stopped.setAudioEventInfo(f.info(AT_SoundEffect));
+	Coord3D position = { 1.0f, 0.0f, 0.0f };
+	stopped.setPosition(&position);
+	partial.setAudioEventInfo(f.info(AT_SoundEffect, "long.wav"));
+	const auto start = [&](FixtureEvent &event) {
+		const auto handle = f.manager.addAudioEvent(&event);
+		f.tick();
+		check(handle >= AHSV_FirstHandle && f.manager.isCurrentlyPlaying(handle), "effect starts normally");
+		return handle;
+	};
+	const auto completedHandle = start(completed);
+	auto first = f.lastVoice();
+	const auto liveHandle = start(live);
+	auto survivor = f.lastVoice();
+	const auto stoppedHandle = start(stopped);
+	auto early = f.lastVoice();
+	const auto partialHandle = start(partial);
+	auto longVoice = f.lastVoice();
+	check(first && first->completeOldest(), "first effect finishes naturally");
+	f.fence();
+	if (failStop && early) early->stopResult = E_ABORT;
+	f.manager.removeAudioEvent(stoppedHandle);
+	f.manager.removeAudioEvent(partialHandle);
+	f.manager.update(); // No subsequent service fence may be required.
+	const auto metrics = f.service.ownerMetrics();
+	check(metrics.batchedRetirements == (enabled ? 2u : 0u)
+		&& metrics.retirementGroups == (enabled ? 1u : 0u)
+		&& metrics.retirementGroupFailures == (enabled && failStop ? 1u : 0u),
+		"natural and early stops share one reply before a partial sample takes synchronous fallback");
+	check(snapshot(first).destroyed && snapshot(early).destroyed && snapshot(longVoice).destroyed
+		&& !early->completeOldest() && !longVoice->completeOldest()
+		&& !snapshot(survivor).destroyed && f.engine->activeVoices() == 1,
+		"update quiesces all retired callbacks without touching an intervening live effect");
+	if (failStop) {
+		check(!f.manager.isOpen() && f.service.getLastError() == E_ABORT
+			&& f.manager.addAudioEvent(&completed) == AHSV_NoSound,
+			"early stop failure closes manager admission before update returns");
+	} else {
+		check(f.manager.isOpen() && f.manager.isCurrentlyPlaying(liveHandle)
+			&& !f.manager.isCurrentlyPlaying(completedHandle) && !f.manager.isCurrentlyPlaying(stoppedHandle)
+			&& !f.manager.isCurrentlyPlaying(partialHandle), "only the live effect remains in the manager");
+	}
+}
+#endif
 
 void testPitchAndCategoryControls()
 {
@@ -641,6 +1028,71 @@ int main()
 {
 #if defined(_MSC_VER)
 	_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
+#if defined(_WIN64)
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	// Run the complete production combination before testing each individual override.
+	for (const char *name : { "RTS_ZH_OPTIMIZATIONS", "RTS_AUDIO_FAST_QUEUE", "RTS_AUDIO_PACK",
+		"RTS_AUDIO_UPDATE", "RTS_VOICE_FENCE", "RTS_AUDIO_POOL", "RTS_VOICE_STREAM",
+		"RTS_VOICE_TRANSACTION", "RTS_AUDIO_ADMISSION", "RTS_AUDIO_STREAM", "RTS_SOUND_BATCH", "RTS_AUDIO_POSES" })
+		check(_putenv_s(name, "") == 0, "clear inherited audio options");
+	rts::performance::SelectZeroHourDefaults();
+	for (bool zeroHour : { false, true }) {
+		testSampleAdmission(zeroHour, true);
+		testPriorityRescan(zeroHour);
+		testSpatialStream(zeroHour, true, true);
+	}
+	testReplacement(true, true, ReplacementCase::StopFailure);
+	testTerminalEffects(true, true, true);
+	testActivePoseGroups(true, false);
+	check(SetEnvironmentVariableA("RTS_AUDIO_POSES", "1") != FALSE, "select grouped spatial controls");
+	testActivePoseGroups(false, true);
+	testActivePoseGroups(true, true);
+	check(SetEnvironmentVariableA("RTS_AUDIO_ADMISSION", "0") != FALSE, "disable position reuse");
+	testActivePoseGroups(true, false);
+	check(SetEnvironmentVariableA("RTS_AUDIO_POSES", nullptr) != FALSE, "restore spatial controls");
+#endif
+	check(SetEnvironmentVariableA("RTS_SOUND_BATCH", "0") != FALSE, "disable independent terminal batching");
+	for (const char *mode : { "0", "01", "10", "1" }) {
+		check(SetEnvironmentVariableA("RTS_AUDIO_STREAM", mode) != FALSE, "select replacement streaming mode");
+		const bool enabled = mode[0] == '1' && mode[1] == '\0';
+		check(SetEnvironmentVariableA("RTS_AUDIO_ADMISSION", mode) != FALSE, "select sample admission mode");
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+		check(SetEnvironmentVariableA("RTS_VOICE_TRANSACTION", mode) != FALSE, "select sample transaction mode");
+		const bool transactions = enabled;
+		testSampleAdmission(false, enabled);
+		testSampleAdmission(true, enabled);
+#else
+		const bool transactions = false;
+		testSampleAdmission(true, false);
+#endif
+		testSpatialStream(false, enabled, transactions);
+		testSpatialStream(true, enabled, transactions);
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+		// Check independent controls, including the synchronous replacement path.
+		if (!mode[1]) {
+			check(SetEnvironmentVariableA("RTS_AUDIO_ADMISSION", enabled ? "0" : "1") != FALSE,
+				"select opposite admission mode");
+			testSampleAdmission(true, !enabled);
+			check(SetEnvironmentVariableA("RTS_VOICE_TRANSACTION", enabled ? "0" : "1") != FALSE,
+				"select independent sample transaction mode");
+			testSpatialStream(true, enabled, !transactions);
+			check(SetEnvironmentVariableA("RTS_VOICE_TRANSACTION", mode) != FALSE,
+				"restore transaction mode for replacement");
+			check(SetEnvironmentVariableA("RTS_AUDIO_ADMISSION", mode) != FALSE,
+				"restore admission mode for replacement");
+		}
+#endif
+		testReplacement(false, enabled, ReplacementCase::Normal);
+		for (const auto scenario : { ReplacementCase::Normal, ReplacementCase::StopFailure,
+			ReplacementCase::FlushFailure, ReplacementCase::Cancel, ReplacementCase::Partial, ReplacementCase::Missing })
+			testReplacement(true, enabled, scenario);
+	}
+	for (const char *mode : { "0", "01", "1" }) {
+		check(SetEnvironmentVariableA("RTS_SOUND_BATCH", mode) != FALSE, "select effect retirement mode");
+		testTerminalEffects(*mode == '1', false);
+		testTerminalEffects(*mode == '1', true);
+	}
 #endif
 	testPitchAndCategoryControls();
 	testMusicLifecycle();

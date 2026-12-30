@@ -214,13 +214,16 @@ void ScaleTextureMapperClass::Apply(int uv_array_index)
 	// Set up the texture matrix
 	Matrix4x4 m;
 	Calculate_Texture_Matrix(m);
-	SetMapperTextureTransform(Stage,m);
-
-	// Disable Texgen
-	SetMapperTextureCoordinatePassthrough(Stage,uv_array_index);
-
-	// Tell rasterizer to expect 2D texture coordinates
-	SetMapperTextureTransformCount2(Stage);
+#ifdef RTS_HAS_MAPPER_STREAM
+	// Calculate can change the mapping or call out. A completion during
+	// any setter may also change Stage before the next command.
+	const unsigned int done = rts::render::GameMapperStream::TryApply(Stage, uv_array_index, m);
+#else
+	const unsigned int done = 0;
+#endif
+	if (done < 1) SetMapperTextureTransform(Stage,m);
+	if (done < 2) SetMapperTextureCoordinatePassthrough(Stage,uv_array_index);
+	if (done < 3) SetMapperTextureTransformCount2(Stage);
 }
 
 void ScaleTextureMapperClass::Calculate_Texture_Matrix(Matrix4x4 &tex_matrix)

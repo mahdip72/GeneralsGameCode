@@ -34,6 +34,8 @@ public:
 		static ShadowStreamReuseDiagnostics diagnostics;
 		return diagnostics;
 	}
+	// Capture stays enabled after the fixed row buffer is exhausted.
+	bool enabled() const { return m_enabled; }
 	ShadowStreamReuseRow *begin(unsigned int epoch, unsigned int vertices,
 		unsigned int indices, bool reuse)
 	{

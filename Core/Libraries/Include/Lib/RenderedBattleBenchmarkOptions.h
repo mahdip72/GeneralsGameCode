@@ -1,6 +1,8 @@
 #pragma once
 
+#include "Lib/SkirmishCadence.h"
 #include "Lib/ValidationProfileRoot.h"
+#include "Renderer/OffscreenBenchmark.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -150,11 +152,14 @@ struct TestOptions
 	bool visualCaptureOnly;
 	bool visualSamples;
 	bool benchmarkRequested;
+	int cadenceFixture;
+	bool cameraProbe;
+	bool localMotionTrace;
 	BenchmarkProfile benchmarkProfile;
 	char profileRoot[MAX_PATH];
 	TestOptions() : backgroundStartup(false), visualCaptureOnly(false),
-		visualSamples(false), benchmarkRequested(false),
-		benchmarkProfile(BENCHMARK_PROFILE_LEGACY_512) { profileRoot[0] = '\0'; }
+		visualSamples(false), benchmarkRequested(false), cadenceFixture(0), cameraProbe(false),
+		localMotionTrace(false), benchmarkProfile(BENCHMARK_PROFILE_LEGACY_512) { profileRoot[0] = '\0'; }
 
 	bool isIsolatedNamedBenchmark() const
 	{
@@ -249,6 +254,49 @@ inline bool ConfigureTestOptions(int argc, const char *const *argv,
 	int benchmarkOptions = 0;
 	for (int i = 1; argv && i < argc; ++i)
 		if (_stricmp(argv[i], "-runRenderedBattleBenchmark") == 0) ++benchmarkOptions;
+	requested.cadenceFixture = render::OffscreenSkirmishFixture();
+	if (!*reason && requested.cadenceFixture)
+	{
+		bool supported = false;
+#ifdef RTS_HAS_SKIRMISH_CADENCE
+		const skirmish_cadence::Mode selected = skirmish_cadence::Selected();
+		supported = (requested.cadenceFixture == 2 && selected == skirmish_cadence::Mode::VisualFixture) ||
+			(requested.cadenceFixture == 3 && selected == skirmish_cadence::Mode::ClockFixture);
+#endif
+		if (!supportedTitle || !nativeSupported || !supported || benchmarkOptions != 1 ||
+			!render::IsOffscreenBenchmarkRequested())
+			*reason = "cadence_requires_native_offscreen_battle";
+		else requested.benchmarkRequested = true;
+	}
+	if (!*reason && !render::IsValidOffscreenBenchmarkFlag(L"RTS_CAMERA_PROBE"))
+		*reason = "invalid_camera_probe";
+	if (!*reason && render::IsOffscreenBenchmarkFlagSet(L"RTS_CAMERA_PROBE"))
+	{
+		if (requested.cadenceFixture != 3 || !requested.benchmarkRequested ||
+			requested.backgroundStartup || requested.visualCaptureOnly || requested.visualSamples ||
+			render::IsOffscreenBenchmarkCaptureRequested() ||
+			!render::IsValidOffscreenBenchmarkFlag(L"RTS_CAMERA_EASE"))
+			*reason = "camera_probe_requires_offscreen_clock_battle";
+		else requested.cameraProbe = true;
+	}
+	if (!*reason && !render::IsValidOffscreenBenchmarkFlag(L"RTS_LOCAL_MOTION_TRACE"))
+		*reason = "invalid_local_motion_trace";
+	if (!*reason && render::IsOffscreenBenchmarkFlagSet(L"RTS_LOCAL_MOTION_TRACE"))
+	{
+#if !defined(RTS_HAS_SKIRMISH_CADENCE) || (!defined(_CPPRTTI) && !defined(__cpp_rtti))
+		*reason = "local_motion_trace_requires_native_rtti";
+#else
+		char dir[MAX_PATH];
+		const DWORD length = GetEnvironmentVariableA("RTS_PRODUCER_CPU_PHASE_DIR", dir, sizeof(dir));
+		if (requested.cadenceFixture != 3 || !requested.benchmarkRequested || requested.cameraProbe ||
+			requested.backgroundStartup || requested.visualCaptureOnly || requested.visualSamples ||
+			render::IsOffscreenBenchmarkCaptureRequested() ||
+			!render::IsValidOffscreenBenchmarkFlag(L"RTS_LOCAL_MOTION") ||
+			!length || length >= sizeof(dir) || !IsNonReparseDirectoryTree(dir))
+			*reason = "local_motion_trace_requires_fixed_clock_battle_and_output_directory";
+		else requested.localMotionTrace = true;
+#endif
+	}
 	if (!*reason && benchmarkOptions == 1 &&
 		!ReadBenchmarkProfileEnvironment(&requested.benchmarkProfile))
 		*reason = "invalid_rendered_battle_profile";

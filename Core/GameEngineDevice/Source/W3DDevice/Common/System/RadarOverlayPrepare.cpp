@@ -491,6 +491,40 @@ bool RunRadarObjectOverlayBatch(RadarObjectOverlayBatch &batch,
 	return lease.runRows(work, 0, batch.snapshot().height);
 }
 
+#if defined(_WIN64)
+bool PackPreparedRadarObjectRows(RadarObjectOverlayBatch &batch,
+	bool leaseEligible, bool preferOwner, const char **rowDispatch)
+{
+	if (!batch.isAllocated()) return false;
+	const unsigned count = batch.commandCount();
+	if (!count)
+	{
+		if (rowDispatch) *rowDispatch = "empty";
+		return true;
+	}
+
+	// Each stripe scans every emitted command. For modest lists the owner
+	// can do a single ordered pass without acquiring or joining a lease.
+	const unsigned ownerLimit = 1024;
+	const RadarObjectOverlaySnapshot &image = batch.snapshot();
+	if (leaseEligible && !(preferOwner && count <= ownerLimit))
+	{
+		RadarOverlayPrepareLease lease(GetRadarTerrainPrepareService(), 2);
+		const bool packed = RunRadarObjectOverlayBatch(batch, lease);
+		// A service lease can itself run serially. Report admission, not
+		// parallel execution, and distinguish the built-in owner fallback.
+		if (rowDispatch) *rowDispatch = packed && lease.isActive() ? "lease" : "lease_fallback";
+		if (packed) return true;
+		// All accepted workers have joined. Replay the captured commands
+		// without calling back into the live object lists again.
+		memset(batch.output(), 0, image.rowBytes * image.height);
+	}
+	else if (rowDispatch)
+		*rowDispatch = leaseEligible ? "owner_modest" : "owner";
+	return PackRadarObjectRows(image, 0, image.height);
+}
+#endif
+
 bool RunRadarShroudOverlayBatch(RadarShroudOverlayBatch &batch,
 	RadarOverlayPrepareLease &lease)
 {

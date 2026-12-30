@@ -13,6 +13,10 @@
 #include "Renderer/RenderGameClient.h"
 #include "Renderer/RenderGameClientNative.h"
 #include "Renderer/LegacyColorPacking.h"
+#ifdef _WIN64
+#include "Renderer/GameDirectionalLights.h"
+#include "Renderer/MeshLightEnvironment.h"
+#endif
 #include "dx8renderer.h"
 #include "camera.h"
 #include "lightenvironment.h"
@@ -26,6 +30,9 @@
 #include <cmath>
 #include <math.h>
 #include <string.h>
+#ifdef RTS_HAS_TREAD_MATERIAL
+#include <typeinfo>
+#endif
 
 namespace
 {
@@ -102,14 +109,8 @@ RenderResult SetGameShaderCullInverted(bool inverted)
 	return result;
 }
 
-void SetGameMaterial(const VertexMaterialClass *material)
+static void ReadVertexMaterial(const VertexMaterialClass *material, LegacyVertexMaterialState &state)
 {
-	NativeGameRenderOwnerScope scope;
-	IGameRenderClientNativeOwner *owner = scope.Get();
-	if (!IsOperationalOwner(owner))
-		return;
-
-	LegacyVertexMaterialState state;
 	if (material != 0)
 	{
 		// The historical color-source and UV accessors predate const-correctness;
@@ -137,14 +138,29 @@ void SetGameMaterial(const VertexMaterialClass *material)
 				state.textureStageResetMask |= 1U << stage;
 		}
 	}
+}
 
-	GameRenderCommand command;
-	memset(&command, 0, sizeof(command));
-	command.type = GAME_RENDER_COMMAND_SET_MATERIAL;
-	command.input = &state;
-	command.inputBytes = sizeof(state);
-	if (SubmitCommand(owner, command) != RENDER_RESULT_OK)
-		return;
+void PublishVertexMaterial(const NativeGameRenderOwnerScope &scope,
+	const VertexMaterialClass *material, const LegacyVertexMaterialState &state)
+{
+#ifdef RTS_HAS_MAPPER_STREAM
+	GameMapperStream stream;
+	RenderResult result;
+	if (stream.TryPublish(scope, state, result))
+	{
+		if (result != RENDER_RESULT_OK) return;
+	}
+	else
+#endif
+	{
+		GameRenderCommand command;
+		memset(&command, 0, sizeof(command));
+		command.type = GAME_RENDER_COMMAND_SET_MATERIAL;
+		command.input = &state;
+		command.inputBytes = sizeof(state);
+		if (SubmitCommand(scope.Get(), command) != RENDER_RESULT_OK)
+			return;
+	}
 	// Direct mesh submissions use this facade without VertexMaterial::Apply.
 	// Publish mapper state after the base material has reset unmapped stages.
 	if (material != 0)
@@ -160,11 +176,115 @@ void SetGameMaterial(const VertexMaterialClass *material)
 	}
 }
 
-void SetGameLightEnvironment(LightEnvironmentClass *lightEnvironment)
+void SetGameMaterial(const VertexMaterialClass *material)
+{
+	NativeGameRenderOwnerScope scope;
+	if (!IsOperationalOwner(scope.Get())) return;
+	LegacyVertexMaterialState state;
+	ReadVertexMaterial(material, state);
+	PublishVertexMaterial(scope, material, state);
+}
+
+#ifdef RTS_HAS_TREAD_MATERIAL
+bool SetGameTreadMaterial(const VertexMaterialClass *material, LegacyVertexMaterialState &base)
+{
+	NativeGameRenderOwnerScope scope;
+	if (!IsOperationalOwner(scope.Get())) return false;
+	if (!material)
+	{
+		// Apply_Null uses the default constructor, including its zero reset mask.
+		static const LegacyVertexMaterialState reset;
+		PublishVertexMaterial(scope, nullptr, reset);
+		return true;
+	}
+
+	// The preceding material, draw or reset may have serviced a callback.
+	// Prove the mapper layout again under this command's pin. Never retain a
+	// mapper across the poll: PublishVertexMaterial reads all stages afresh.
+	static_assert(int(MeshBuilderClass::MAX_STAGES) == int(LEGACY_TEXTURE_STAGE_COUNT));
+	const auto *mapper = material->Mapper[0];
+	bool single = mapper && typeid(*mapper) == typeid(LinearOffsetTextureMapperClass) &&
+		mapper->Get_Stage() == 0;
+	for (unsigned stage = 1; stage < LEGACY_TEXTURE_STAGE_COUNT; ++stage)
+		single &= material->Mapper[stage] == nullptr;
+	if (!single)
+	{
+		LegacyVertexMaterialState ordinary;
+		ReadVertexMaterial(material, ordinary);
+		PublishVertexMaterial(scope, material, ordinary);
+		return false;
+	}
+
+	// Only the layout is invariant. Refresh every mutable value directly,
+	// including unused UV slots and the live coloring toggle. Neither CRC nor
+	// object identity proves equality after a reentrant material assignment.
+	base.material = material->Material;
+	base.lightingEnable = !WW3D::Is_Coloring_Enabled() && material->UseLighting;
+	base.ambientMaterialSource = material->AmbientColorSource;
+	base.diffuseMaterialSource = material->DiffuseColorSource;
+	base.emissiveMaterialSource = material->EmissiveColorSource;
+	memcpy(base.textureCoordinateIndex, material->UVSource, sizeof(base.textureCoordinateIndex));
+	base.textureStageResetMask = (1U << LEGACY_TEXTURE_STAGE_COUNT) - 2U;
+	if (GameMapperStream::TreadStreamEnabled())
+	{
+		GameMapperStream stream;
+		const ThreadedRenderOwnerView *view;
+		RenderResult result;
+		if (stream.TryPublish(scope, base, result, &view))
+		{
+			if (result != RENDER_RESULT_OK) return true;
+			unsigned int first = 0;
+			if (view)
+			{
+				// The exact type and stage were checked before a callback-free
+				// publication. This concrete calculation only edits its offsets
+				// and timestamp. Keep its FP operations and live clock read.
+				auto *linear = static_cast<LinearOffsetTextureMapperClass *>(material->Mapper[0]);
+				const unsigned int uv = material->UVSource[0];
+				Matrix4x4 matrix;
+				linear->LinearOffsetTextureMapperClass::Calculate_Texture_Matrix(matrix);
+				const unsigned int done = GameMapperStream::ApplyMapper(0, uv, matrix, view);
+				// A service consumes that setter and can move the mapper.
+				// Resume exactly where ScaleTextureMapperClass::Apply would.
+				if (done < 1) SetGameTransform(GAME_TRANSFORM_TEXTURE0, matrix);
+				if (done < 2) SetGameTextureStageState(linear->Get_Stage(),
+					GAME_TEXTURE_STAGE_COORDINATE_INDEX, GAME_TEXTURE_COORDINATE_PASSTHROUGH | uv);
+				if (done < 3) SetGameTextureStageState(linear->Get_Stage(),
+					GAME_TEXTURE_STAGE_TRANSFORM_FLAGS, GAME_TEXTURE_TRANSFORM_COUNT2);
+				first = 1;
+			}
+			// Even the final mode poll can install a higher-stage mapper.
+			auto *live = const_cast<VertexMaterialClass *>(material);
+			for (unsigned int stage = first; stage < MeshBuilderClass::MAX_STAGES; ++stage)
+				if (auto *next = live->Peek_Mapper(stage))
+					next->Apply(live->Get_UV_Source(stage));
+			return true;
+		}
+	}
+	PublishVertexMaterial(scope, material, base);
+	return true;
+}
+#endif
+
+#ifdef _WIN64
+static_assert(MeshLightEnvironment::Capacity == LEGACY_LIGHT_COUNT, "mesh light slots");
+static_assert(int(LightEnvironmentClass::MAX_LIGHTS) == MeshLightEnvironment::Capacity, "title light slots");
+
+// Both adapters share one reentrancy guard, even when completion processing
+// calls the other adapter while a light snapshot is being published.
+static GameDirectionalLights &TitleDirectionalLights()
+{
+	static thread_local GameDirectionalLights directional;
+	return directional;
+}
+#endif
+
+template<class LightInput>
+static void PublishGameLights(const LightInput *lightEnvironment)
 {
 	NativeGameRenderOwnerScope scope;
 	IGameRenderClientNativeOwner *owner = scope.Get();
-	if (!IsOperationalOwner(owner) || lightEnvironment == 0)
+	if (!owner || !owner->IsReadyForRendering() || lightEnvironment == 0)
 		return;
 
 	const int lightCount = lightEnvironment->Get_Light_Count();
@@ -177,11 +297,26 @@ void SetGameLightEnvironment(LightEnvironmentClass *lightEnvironment)
 	// The old path packed ambient through its ARGB state cache before
 	// publishing it.  Decode the packed value so native and compatibility
 	// paths see the same quantized channels and historical opaque alpha.
-	const Vector3 &equivalentAmbient =
+	const auto &equivalentAmbient =
 		lightEnvironment->Get_Equivalent_Ambient();
+#ifdef _WIN64
+	GameDirectionalLights &scratch = TitleDirectionalLights();
+	const RenderFloat4 ambient = scratch.QuantizeAmbient(equivalentAmbient.X,
+		equivalentAmbient.Y, equivalentAmbient.Z);
+#else
 	const unsigned int ambientColor = PackLegacyARGB(equivalentAmbient.X,
 		equivalentAmbient.Y, equivalentAmbient.Z, 0.0f);
 	const RenderFloat4 ambient = DecodeLegacyAmbientColor(ambientColor);
+#endif
+#ifdef _WIN64
+	RenderResult published;
+	if (scratch.TryPublish(*lightEnvironment, lightCount, ambient, *owner, published))
+	{
+		if (published != RENDER_RESULT_OK)
+			owner->RecordGameFailure(published);
+		return;
+	}
+#endif
 	// Default construction disables every unused slot, clearing lights
 	// retained from the previous mesh even for an empty environment.
 	LegacyLightState lights[LEGACY_LIGHT_COUNT];
@@ -190,10 +325,10 @@ void SetGameLightEnvironment(LightEnvironmentClass *lightEnvironment)
 		LegacyLightState &light = lights[index];
 		light.enabled = true;
 		light.type = RENDER_LIGHT_DIRECTIONAL;
-		const Vector3 &diffuse =
+		const auto &diffuse =
 			lightEnvironment->Get_Light_Diffuse(index);
 		light.diffuse = RenderFloat4(diffuse.X, diffuse.Y, diffuse.Z, 0.0f);
-		const Vector3 &direction =
+		const auto &direction =
 			lightEnvironment->Get_Light_Direction(index);
 		// WW3D's historical light setup negates the stored direction.
 		light.direction = RenderFloat4(-direction.X, -direction.Y,
@@ -206,11 +341,11 @@ void SetGameLightEnvironment(LightEnvironmentClass *lightEnvironment)
 		if (lightEnvironment->isPointLight(index))
 		{
 			light.type = RENDER_LIGHT_POINT;
-			const Vector3 &pointDiffuse =
+			const auto &pointDiffuse =
 				lightEnvironment->getPointDiffuse(index);
-			const Vector3 &pointAmbient =
+			const auto &pointAmbient =
 				lightEnvironment->getPointAmbient(index);
-			const Vector3 &pointCenter =
+			const auto &pointCenter =
 				lightEnvironment->getPointCenter(index);
 			light.diffuse = RenderFloat4(pointDiffuse.X, pointDiffuse.Y,
 				pointDiffuse.Z, 0.0f);
@@ -236,6 +371,11 @@ void SetGameLightEnvironment(LightEnvironmentClass *lightEnvironment)
 		}
 	}
 
+#ifdef _WIN64
+	const RenderResult result = owner->SetGameLightEnvironmentSnapshot(ambient, lights);
+	if (result != RENDER_RESULT_OK)
+		owner->RecordGameFailure(result);
+#else
 	GameRenderCommand command = {};
 	command.type = GAME_RENDER_COMMAND_SET_LIGHT_ENVIRONMENT;
 	command.float0 = ambient.x;
@@ -245,7 +385,20 @@ void SetGameLightEnvironment(LightEnvironmentClass *lightEnvironment)
 	command.input = lights;
 	command.inputBytes = sizeof(lights);
 	(void)SubmitCommand(owner, command);
+#endif
 }
+
+void SetGameLightEnvironment(LightEnvironmentClass *lightEnvironment)
+{
+	PublishGameLights(lightEnvironment);
+}
+
+#ifdef _WIN64
+void SetGameLightEnvironment(const MeshLightEnvironment *lightEnvironment)
+{
+	PublishGameLights(lightEnvironment);
+}
+#endif
 
 void SetGameRenderCamera(void *cameraOpaque)
 {

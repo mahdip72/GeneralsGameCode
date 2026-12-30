@@ -37,22 +37,37 @@
 class W3DShadowGeometry;	//forward reference
 class W3DShadowGeometryManager;	//forward reference
 struct ShadowVolumeUploadBatch;
+namespace rts { struct ShadowPackStream; namespace render { class ShadowStripMask; } }
 struct Geometry;	//forward reference
 struct PolyNeighbor;	//forward reference
 class W3DVolumetricShadow;	//forward reference
 class Drawable;	//forward reference
 
+// One authoritative slot per mesh/light. Keep the frequently visited
+// state together, independent of the legacy page-upload proof below.
 struct W3DVolumetricShadowRenderTask : public W3DBufferManager::W3DRenderTask
 {
+	W3DVolumetricShadow *m_parentShadow;
+	Geometry *m_volume;
+	W3DBufferManager::W3DVertexBufferSlot *m_vertexSlot;
+	W3DBufferManager::W3DIndexBufferSlot *m_indexSlot;
+	Vector3 m_lightHistory;
 #if defined(_WIN64)
-	rts::render::ShadowSecondPassUploadReuseRecord m_secondPassUploadReuse;
-	unsigned int m_geometryRevision;
-	W3DVolumetricShadowRenderTask() : m_geometryRevision(1) {}
+	unsigned int m_geometryRevision = 1;
 #endif
-	W3DVolumetricShadow	*m_parentShadow;		///<main casting object to which this volume belongs.
-	UnsignedByte		m_meshIndex;		///<mesh index of volume within parent to render.
-	UnsignedByte		m_lightIndex;		///<light index of volume within parent to render.
+	UnsignedByte m_meshIndex;
+	UnsignedByte m_lightIndex;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	UnsignedShort m_streamVisit = 0; // A revocable slot hint, never a geometry pointer.
+#endif
+#if defined(_WIN64)
+	bool m_hasUpload = false;
+	rts::render::ShadowSecondPassUploadReuseRecord &uploadStorage() const;
+#endif
 };
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+static_assert(sizeof(W3DVolumetricShadowRenderTask) == 64, "One compact task per caster slot");
+#endif
 
 // ShadowManager -------------------------------------------------------------
 class W3DVolumetricShadowManager
@@ -69,10 +84,10 @@ public:
 	void removeShadow(W3DVolumetricShadow *shadow);	///< removed shadow from rendering system and frees its resources.
 	void removeAllShadows(); ///< Remove all shadows.
 	/// queues up a dynamic shadow caster for rendering - only used internally by shadow system.
-	void addDynamicShadowTask(W3DVolumetricShadowRenderTask *task)
-	{	W3DBufferManager::W3DRenderTask *oldTask=m_dynamicShadowVolumesToRender;
-		m_dynamicShadowVolumesToRender=task;
-		m_dynamicShadowVolumesToRender->m_nextTask=oldTask;
+	void addDynamicShadowTask(W3DVolumetricShadowRenderTask *task, bool link = true)
+	{
+		if (link) task->m_nextTask = m_dynamicShadowVolumesToRender;
+		m_dynamicShadowVolumesToRender = task;
 	}
 	void invalidateCachedLightPositions();	///<forces shadow volumes to update regardless of last lightposition
 	void loadTerrainShadows();
@@ -86,6 +101,9 @@ protected:
 
 		// to render the stencil buffer polygon to the screen
 		void renderStencilShadows();
+		void retireStaticSlots();
+		void retireActiveTasks();
+		unsigned int m_activeTaskEpoch;
 
 		W3DVolumetricShadow *m_shadowList;
 		W3DVolumetricShadowRenderTask *m_dynamicShadowVolumesToRender;
@@ -99,6 +117,7 @@ class W3DVolumetricShadow	: public Shadow
 {
 	friend class W3DVolumetricShadowManager;
 	friend struct ShadowVolumeUploadBatch;
+	friend struct W3DVolumetricShadowRenderTask;
 
 	enum
 	{
@@ -129,24 +148,34 @@ class W3DVolumetricShadow	: public Shadow
  		void setRenderObjExtent ( Real extent) { m_robjExtent = extent; }
 
 		// called once per frame, updates shadow volume when necessary
-		void Update();
-		void updateVolumes(Real zoffset);	///<update shadow volumes of all meshes in this model
-		void updateMeshVolume(Int meshIndex, Int lightIndex, const Matrix3D *meshXform, const AABoxClass &meshBox, float floorZ);///<update shadow volume of this mesh.
+		void Update(ShadowVolumeUploadBatch *batch);
+		void updateVolumes(Real zoffset, ShadowVolumeUploadBatch *batch);	///<update shadow volumes of all meshes in this model
+		void updateMeshVolume(Int meshIndex, Int lightIndex, const Matrix3D *meshXform, const AABoxClass &meshBox, const Vector3 &lightPosWorld, float floorZ);///<update shadow volume of this mesh.
+#if defined(_WIN64) && !defined(SV_DEBUG_BOUNDS) && !defined(SV_DEBUG) && (defined(_M_X64) || defined(__x86_64__)) && !defined(CNC3) && !defined(ASSUME_NEAR_LIGHTSOURCE)
+		void finishMeshVolume(Int meshIndex, Int lightIndex, const Matrix3D *meshXform,
+			const AABoxClass &meshBox, const Vector3 &lightPosWorld, float floorZ, bool checkUnbuilt,
+			bool projectionChanged);
+#endif
 
 		// rendering interface
+#if defined(_WIN64) && !defined(SV_DEBUG_BOUNDS) && !defined(SV_DEBUG) && (defined(_M_X64) || defined(__x86_64__))
+		static unsigned int TryRenderStaticRun(W3DBufferManager::W3DVertexBuffer *&vb,
+			W3DVolumetricShadowRenderTask *&first, bool &streaming);
+#endif
 		void RenderVolume(W3DVolumetricShadowRenderTask *task, Bool secondPass,
 			ShadowVolumeUploadBatch *batch = 0);	///<renders a specific volume from the model hierarchy
 		///render single mesh which could belong to a larger hierarchy (optimized for static meshes).
 		void RenderMeshVolume(Int meshIndex, Int lightIndex, const Matrix3D *meshXform);
 		///render single mesh which could belong to a larger hierarchy (optimized for animated meshes).
-		void RenderDynamicMeshVolume(W3DVolumetricShadowRenderTask *task, Int meshIndex, Int lightIndex, const Matrix3D *meshXform, Bool secondPass);
+		void RenderDynamicMeshVolume(W3DVolumetricShadowRenderTask *task, Int meshIndex, Int lightIndex, const Matrix3D *meshXform, Bool secondPass,
+			ShadowVolumeUploadBatch *batch = 0);
 		void RenderMeshVolumeBounds(Int meshIndex, Int lightIndex, const Matrix3D *meshXform);	///<render bounding volume around shadow volume - for debug use.
 
-		void setLightPosHistory(Int lightIndex, Int meshIndex, Vector3 &pos) {m_lightPosHistory[lightIndex][meshIndex]=pos;}	///<updates the last position of light
+		void setLightPosHistory(Int lightIndex, Int meshIndex, Vector3 &pos) {m_tasks[lightIndex][meshIndex].m_lightHistory=pos;}	///<updates the last position of light
 		W3DVolumetricShadow *m_next;	/// for the shadow manager list
 
 		// silhouette tools
-		void buildSilhouette(Int meshIndex, Vector3 *lightPosWorld);
+		void buildSilhouette(Int meshIndex, Vector3 *lightPosWorld, const rts::render::ShadowStripMask *classified);
 		void addSilhouetteEdge(Int meshIndex, PolyNeighbor *visible, PolyNeighbor *hidden );
 		void addNeighborlessEdges(Int meshIndex, PolyNeighbor *us );
 		void addSilhouetteIndices(Int meshIndex, Short edgeStart, Short edgeEnd );
@@ -156,9 +185,8 @@ class W3DVolumetricShadow	: public Shadow
 
 		// shadow volume access
 		void constructVolume( Vector3 *lightPos, Real shadowExtrudeDistance, Int volumeIndex, Int meshIndex );
-		void constructVolumeVB( Vector3 *lightPosObject,Real shadowExtrudeDistance, Int volumeIndex, Int meshIndex );
+		bool constructVolumeVB( Vector3 *lightPosObject,Real shadowExtrudeDistance, Int volumeIndex, Int meshIndex );
 		Bool allocateShadowVolume( Int volumeIndex, Int meshIndex );  // allocate mem
-		void deleteShadowVolume( Int volumeIndex );  // delete all volume data
 		void resetShadowVolume( Int volumeIndex, Int meshIndex );  // reset shadow volume
 
 		// this is our current geometry we will derive the shadow from
@@ -166,9 +194,15 @@ class W3DVolumetricShadow	: public Shadow
 
 		RenderObjClass	*m_robj;	///<render object belonging to model casting shadow
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		rts::ShadowPackStream *m_shadowPack = nullptr;
+#endif
 		Real	m_shadowLengthScale;	///<scale factor used to reduce/clamp shadow length
  		Real	m_robjExtent;			///<maximum possible horizontal reach of shadow from center of object.
 		Real	m_extraExtrusionPadding;	///<amount to extrude shadow beyond where it would normally stop (ground level below object).
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		unsigned m_expectedShadowDraws = 0; // Reverse placement hint only.
+#endif
 
 		//
 		// this geometry is our actual shadow volume data, we have an array
@@ -177,12 +211,8 @@ class W3DVolumetricShadow	: public Shadow
 		//
 
 		static Geometry m_tempShadowVolume;	//scratch buffer to use by all shadows during volume construction.
-		Geometry *m_shadowVolume[ MAX_SHADOW_LIGHTS ][MAX_SHADOW_CASTER_MESHES];
-		W3DBufferManager::W3DVertexBufferSlot *m_shadowVolumeVB[ MAX_SHADOW_LIGHTS ][MAX_SHADOW_CASTER_MESHES];
-		W3DBufferManager::W3DIndexBufferSlot *m_shadowVolumeIB[ MAX_SHADOW_LIGHTS ][MAX_SHADOW_CASTER_MESHES];
-		W3DVolumetricShadowRenderTask m_shadowVolumeRenderTask[ MAX_SHADOW_LIGHTS ][MAX_SHADOW_CASTER_MESHES];
-		Int m_shadowVolumeCount[MAX_SHADOW_CASTER_MESHES];  // how man shadows are valid in m_shadowVolume
-		Vector3 m_lightPosHistory[ MAX_SHADOW_LIGHTS ][MAX_SHADOW_CASTER_MESHES];
+		W3DVolumetricShadowRenderTask m_tasks[MAX_SHADOW_LIGHTS][MAX_SHADOW_CASTER_MESHES];
+		Int m_shadowVolumeCount[MAX_SHADOW_CASTER_MESHES];
 		Matrix4x4 m_objectXformHistory[ MAX_SHADOW_LIGHTS ][MAX_SHADOW_CASTER_MESHES];
 
 		// silhouette building space
@@ -195,5 +225,10 @@ class W3DVolumetricShadow	: public Shadow
 		Short m_maxSilhouetteEntries[MAX_SHADOW_CASTER_MESHES];  // how big the silhouette index can hold max
 
 		Int	  m_numIndicesPerMesh[MAX_SHADOW_CASTER_MESHES];	///<silhouette indices from each mesh.
+#if defined(_WIN64)
+		// Retain the original per-task ownership and lifetime, including
+		// callback recovery. Immutable draws need none of this storage.
+		rts::render::ShadowSecondPassUploadReuseRecord m_uploads[MAX_SHADOW_LIGHTS][MAX_SHADOW_CASTER_MESHES];
+#endif
 
 };

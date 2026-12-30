@@ -9,9 +9,11 @@
 #if defined(_WIN64)
 #include <atomic>
 #include <chrono>
+#include <optional>
 #include <thread>
 #include <stdexcept>
 #include <type_traits>
+namespace rts { namespace render { bool UsingInlineOwnerGate(); } }
 #endif
 
 #if __cplusplus >= 201103L
@@ -264,6 +266,46 @@ int TestNativeOwnerCallbackReentry()
 	return result;
 }
 
+#if defined(_WIN64)
+static bool ExpectedInlineOwnerGate()
+{
+#if defined(__cpp_lib_atomic_wait)
+	const char *value = getenv("RTS_OWNER_GATE");
+	return value && value[0] == '1' && !value[1];
+#else
+	return false;
+#endif
+}
+#endif
+
+int TestNativeOwnerGateFirstUse()
+{
+#if defined(_WIN64)
+	using namespace rts::render;
+	const bool expected = ExpectedInlineOwnerGate();
+	std::atomic<unsigned> arrived(0), inside(0), failures(0);
+	std::thread workers[4];
+	for (auto &worker : workers)
+	{
+		worker = std::thread([&] {
+			++arrived;
+			while (arrived.load() != 4) std::this_thread::yield();
+			NativeGameRenderOwnerScope first;
+			if (inside.fetch_add(1) || UsingInlineOwnerGate() != expected) ++failures;
+			NativeGameRenderOwnerScope again(NativeGameRenderOwnerScope::TryOwner);
+			if (again.Get() != first.Get() || !IsNativeGameRenderOwnerPinnedByCurrentThread())
+				++failures;
+			std::this_thread::yield();
+			if (inside.fetch_sub(1) != 1) ++failures;
+		});
+	}
+	for (auto &worker : workers) worker.join();
+	return Check(!failures.load(), "concurrent first pins select the same exclusive owner gate");
+#else
+	return 0;
+#endif
+}
+
 int TestNativeOwnerLifecycleExclusion()
 {
 	int result = 0;
@@ -273,10 +315,12 @@ int TestNativeOwnerLifecycleExclusion()
 	owner.initialized = true;
 	owner.operational = true;
 	SetGameRenderClientNativeOwner(&owner);
+	result |= Check(!IsPinnedNativeGameRenderOwner(&owner),
+		"publication alone does not pin a native owner");
 	{
 		NativeGameRenderOwnerLifecycleScope lifecycle;
 		result |= Check(lifecycle.IsAcquired() && lifecycle.Get() == &owner &&
-			IsNativeGameRenderOwnerPinnedByCurrentThread(),
+			IsNativeGameRenderOwnerPinnedByCurrentThread() && IsPinnedNativeGameRenderOwner(&owner),
 			"top-level lifecycle acquires and pins its owner");
 		NativeGameRenderOwnerLifecycleScope nested;
 		result |= Check(!nested.IsAcquired(),
@@ -290,7 +334,8 @@ int TestNativeOwnerLifecycleExclusion()
 				"even an acquired lifecycle cannot unpublish during a nested query");
 		}
 		lifecycle.Publish(0);
-		result |= Check(GetGameRenderClientNativeOwner() == 0,
+		result |= Check(GetGameRenderClientNativeOwner() == 0 &&
+			!IsPinnedNativeGameRenderOwner(&owner) && !IsPinnedNativeGameRenderOwner(0),
 			"lifecycle can unpublish after nested queries return");
 	}
 	result |= Check(!IsNativeGameRenderOwnerPinnedByCurrentThread(),
@@ -304,7 +349,8 @@ int TestNativeOwnerLifecycleExclusion()
 	{
 		NativeGameRenderOwnerScope command;
 		detach = std::thread([&]() {
-			workerSawPin.store(IsNativeGameRenderOwnerPinnedByCurrentThread());
+			workerSawPin.store(IsNativeGameRenderOwnerPinnedByCurrentThread() ||
+				IsPinnedNativeGameRenderOwner(&owner));
 			workerStarted.store(true);
 			SetGameRenderClientNativeOwner(0);
 			workerCompleted.store(true);
@@ -314,7 +360,7 @@ int TestNativeOwnerLifecycleExclusion()
 		while (!workerStarted.load() && std::chrono::steady_clock::now() < deadline)
 			std::this_thread::yield();
 		result |= Check(workerStarted.load() && !workerSawPin.load() &&
-			!workerCompleted.load() && command.Get() == &owner,
+			!workerCompleted.load() && command.Get() == &owner && IsPinnedNativeGameRenderOwner(&owner),
 			"other-thread lifecycle waits for the pin without inheriting its reentry state");
 	}
 	detach.join();
@@ -354,14 +400,19 @@ int TestNativeOwnerNonLifoPins()
 		"publication succeeds after the last non-LIFO pin ends");
 	SetGameRenderClientNativeOwner(0);
 	{
-		NativeGameRenderOwnerScope empty;
-		NativeGameRenderOwnerScope nestedEmpty;
-		result |= Check(empty.Get() == 0 && nestedEmpty.Get() == 0 &&
+		NativeGameRenderOwnerScope *empty = new NativeGameRenderOwnerScope;
+		NativeGameRenderOwnerScope nestedEmpty(NativeGameRenderOwnerScope::TryOwner);
+		result |= Check(empty->Get() == 0 && nestedEmpty.Get() == 0 &&
 			IsNativeGameRenderOwnerPinnedByCurrentThread() && !IsNativeGameRendererActive(),
 			"null owner still participates in nested lifetime pinning");
+		delete empty;
 		SetGameRenderClientNativeOwner(&owner);
-		result |= Check(GetGameRenderClientNativeOwner() == 0,
-			"null nested pins reject same-thread publication too");
+		result |= Check(IsNativeGameRenderOwnerPinnedByCurrentThread() &&
+			GetGameRenderClientNativeOwner() == 0,
+			"successful null try-pin survives early destruction of the blocking pin");
+		NativeGameRenderOwnerScope blocking(NativeGameRenderOwnerScope::WaitForOwner);
+		result |= Check(blocking.Get() == 0 && IsNativeGameRenderOwnerPinnedByCurrentThread(),
+			"explicit blocking pin can nest inside a successful null try-pin");
 	}
 	result |= Check(!IsNativeGameRenderOwnerPinnedByCurrentThread(),
 		"null owner pins release normally");
@@ -381,7 +432,7 @@ int TestNativeOwnerLifecycleBeforePins()
 	NativeGameRenderOwnerScope *first = new NativeGameRenderOwnerScope;
 	NativeGameRenderOwnerScope *last = new NativeGameRenderOwnerScope;
 	result |= Check(lifecycle->IsAcquired() && first->Get() == &owner && last->Get() == &owner,
-		"lifecycle-before-command admits two command pins under its separate gate");
+		"lifecycle-before-command admits two nested command pins");
 	lifecycle->Publish(0);
 	result |= Check(GetGameRenderClientNativeOwner() == &owner,
 		"lifecycle-before-command cannot publish while either command pin lives");
@@ -397,17 +448,26 @@ int TestNativeOwnerLifecycleBeforePins()
 	SetGameRenderClientNativeOwner(0);
 	result |= Check(!IsNativeGameRenderOwnerPinnedByCurrentThread() &&
 		GetGameRenderClientNativeOwner() == 0,
-		"last command releases its own gate after early lifecycle destruction");
+		"last command releases the gate after early lifecycle destruction");
 	{
 		NativeGameRenderOwnerLifecycleScope remaining;
 		{
-			NativeGameRenderOwnerScope firstQuery, nestedQuery;
+			std::optional<NativeGameRenderOwnerScope> empty(
+				std::in_place, NativeGameRenderOwnerScope::TryOwner);
+			NativeGameRenderOwnerScope nestedQuery;
+			empty.reset();
+			remaining.Publish(&owner);
+			result |= Check(!remaining.Get() && !nestedQuery.Get(),
+				"surviving null command blocks publication under its own lifecycle");
 		}
 		result |= Check(remaining.IsAcquired() && IsNativeGameRenderOwnerPinnedByCurrentThread(),
 			"last nested pin release does not release the surviving lifecycle gate");
 		remaining.Publish(&owner);
 		result |= Check(remaining.Get() == &owner,
 			"surviving lifecycle publishes after all its command pins return");
+		NativeGameRenderOwnerScope fresh(NativeGameRenderOwnerScope::TryOwner);
+		result |= Check(fresh.Get() == &owner && IsPinnedNativeGameRenderOwner(&owner),
+			"fresh command observes publication after the last null pin returns");
 	}
 	SetGameRenderClientNativeOwner(0);
 #endif
@@ -495,6 +555,86 @@ int TestNativeOwnerValidationAndUnwind()
 	return result;
 }
 
+int TestNativeOwnerWaiters()
+{
+	int result = 0;
+#if defined(_WIN64)
+	using namespace rts::render;
+	FakeNativeOwner owner;
+	owner.initialized = owner.operational = true;
+	SetGameRenderClientNativeOwner(&owner);
+	const bool expectedInline = ExpectedInlineOwnerGate();
+	result |= Check(UsingInlineOwnerGate() == expectedInline,
+		"owner gate uses the requested native implementation");
+	std::atomic<unsigned> tested(0), inGate(0), failures(0), acquired(0);
+	std::thread waiters[4];
+	NativeGameRenderOwnerLifecycleScope *lifecycle = new NativeGameRenderOwnerLifecycleScope;
+	NativeGameRenderOwnerScope *nested = new NativeGameRenderOwnerScope(NativeGameRenderOwnerScope::TryOwner);
+	result |= Check(lifecycle->IsAcquired() && nested->Get() == &owner,
+		"same-thread try pin enters under lifecycle");
+	delete lifecycle;
+	for (auto &worker : waiters)
+	{
+		worker = std::thread([&] {
+			{
+				NativeGameRenderOwnerScope fast(NativeGameRenderOwnerScope::TryOwner);
+				if (fast.Get() || IsNativeGameRenderOwnerPinnedByCurrentThread()) ++failures;
+			}
+			++tested;
+			for (unsigned i = 0; i < 512; ++i)
+			{
+				NativeGameRenderOwnerScope command;
+				if (inGate.fetch_add(1) || command.Get() != &owner) ++failures;
+				NativeGameRenderOwnerScope again(NativeGameRenderOwnerScope::TryOwner);
+				if (again.Get() != &owner) ++failures;
+				++acquired;
+				if ((i & 63) == 0) std::this_thread::yield();
+				if (inGate.fetch_sub(1) != 1) ++failures;
+			}
+		});
+	}
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (tested.load() != 4 && std::chrono::steady_clock::now() < deadline)
+		std::this_thread::yield();
+	result |= Check(tested.load() == 4 && !failures.load() && !acquired.load(),
+		"all foreign try pins return without crossing a surviving command");
+	delete nested;
+	for (auto &worker : waiters) worker.join();
+	result |= Check(acquired.load() == 4 * 512 && !failures.load() && !inGate.load(),
+		"contending pins make progress without overlap or lost wakeups");
+
+	// No signal from the writer after updating the payload. Readers can
+	// observe the new value only by entering the released aggregate gate.
+	tested.store(0);
+	{
+		NativeGameRenderOwnerLifecycleScope writer;
+		for (auto &worker : waiters)
+		{
+			worker = std::thread([&] {
+				std::optional<NativeGameRenderOwnerScope> failed(
+					std::in_place, NativeGameRenderOwnerScope::TryOwner);
+				if (failed->Get() || IsNativeGameRenderOwnerPinnedByCurrentThread()) ++failures;
+				++tested;
+				NativeGameRenderOwnerScope command;
+				// Destroying a stale failed try must leave the new pin intact.
+				failed.reset();
+				if (command.Get() != &owner || !IsPinnedNativeGameRenderOwner(&owner) ||
+					command.Get()->IsOperational()) ++failures;
+			});
+		}
+		const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		while (tested.load() != 4 && std::chrono::steady_clock::now() < limit)
+			std::this_thread::yield();
+		result |= Check(writer.IsAcquired() && tested.load() == 4, "all readers tried a live writer");
+		owner.operational = false;
+	}
+	for (auto &worker : waiters) worker.join();
+	result |= Check(!failures.load(), "waiting commands observe same-owner lifecycle changes");
+	SetGameRenderClientNativeOwner(0);
+#endif
+	return result;
+}
+
 int TestNativeOwnerForeignNonLifoExclusion()
 {
 	int result = 0;
@@ -532,6 +672,7 @@ int main()
 {
 	emitOwnerTrace = getenv("RTS_OWNER_PIN_TRACE") != 0;
 	int result = 0;
+	result |= TestNativeOwnerGateFirstUse();
 	result |= TestNativeRenderTargetCapability();
 	result |= TestProjectionSeamDeclaration();
 	result |= TestNeutralValueDefaults();
@@ -542,5 +683,6 @@ int main()
 	result |= TestNativeOwnerLifecycleBeforePins();
 	result |= TestNativeOwnerValidationAndUnwind();
 	result |= TestNativeOwnerForeignNonLifoExclusion();
+	result |= TestNativeOwnerWaiters();
 	return result;
 }

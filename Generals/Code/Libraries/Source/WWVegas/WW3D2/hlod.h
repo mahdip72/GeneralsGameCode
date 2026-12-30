@@ -126,6 +126,22 @@ public:
 
 	virtual int						Get_Num_Sub_Objects_On_Bone(int boneindex) const override;
 	virtual RenderObjClass *	Get_Sub_Object_On_Bone(int index,int boneindex) const override;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	// Called only for a concrete HLod on the client thread. Every visit
+	// returns the same caller-owned reference as Get_Sub_Object_On_Bone.
+	RenderObjClass *Acquire_Client_Muzzle(int bone)
+	{
+		return FirstChild.AcquireClient(bone, LodCount, Lod, AdditionalModels);
+	}
+	void Prefetch_Client_Bones(int angle, int pitch) const
+	{
+		FirstChild.Prefetch();
+		if (HTree) {
+			HTree->Prefetch_Client_Control(angle);
+			HTree->Prefetch_Client_Control(pitch);
+		}
+	}
+#endif
 	virtual int						Get_Sub_Object_Bone_Index(RenderObjClass * subobj) const override;
 	virtual int						Get_Sub_Object_Bone_Index(int LodIndex, int ModelIndex)	const override;
 	virtual int						Add_Sub_Object_To_Bone(RenderObjClass * subobj,int bone_index) override;
@@ -257,6 +273,37 @@ protected:
 
 	// Current LOD Bias (affects recalculation of the Value array)
 	float								LODBias;
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	rts::animation::ClientBoneVisits<RenderObjClass> FirstChild;
+	rts::animation::PoseVisits<RenderObjClass *> PoseChildren;
+#endif
+	bool Add_Model_Node(ModelArrayClass &models, const ModelNodeClass &node)
+	{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		const bool added = FirstChild.Add(models, node);
+		PoseChildren.Invalidate();
+		return added;
+#else
+		return models.Add(node);
+#endif
+	}
+	void Remove_Model_Node(ModelArrayClass &models, int index)
+	{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		FirstChild.Remove(models, index);
+		PoseChildren.Invalidate();
+#else
+		models.Delete(index);
+#endif
+	}
+	void Invalidate_Bone_Lookup()
+	{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		FirstChild.Invalidate();
+		PoseChildren.Invalidate();
+#endif
+	}
 };
 
 

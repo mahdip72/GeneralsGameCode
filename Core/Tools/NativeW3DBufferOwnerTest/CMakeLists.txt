@@ -34,3 +34,10 @@ add_test(NAME core_native_w3d_buffer_owner_tests
     COMMAND core_native_w3d_buffer_owner_tests
 )
 set_tests_properties(core_native_w3d_buffer_owner_tests PROPERTIES TIMEOUT 30)
+
+foreach(direct IN ITEMS 0 1)
+    add_test(NAME core_native_w3d_vertex_update_${direct}
+        COMMAND core_native_w3d_buffer_owner_tests --vertex-update ${direct})
+    set_tests_properties(core_native_w3d_vertex_update_${direct}
+        PROPERTIES TIMEOUT 30 ENVIRONMENT "RTS_BUFFER_DIRECT=${direct}")
+endforeach()

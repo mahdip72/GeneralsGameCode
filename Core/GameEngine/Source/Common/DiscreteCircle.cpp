@@ -45,6 +45,49 @@
 #include "PreRTS.h"
 #include "Common/DiscreteCircle.h"
 
+#if RTS_ZEROHOUR && defined(_WIN64) && defined(_M_X64)
+#include "GameLogic/LogicPack.h"
+
+namespace {
+struct CircleWidths
+{
+	enum { MaxRadius = 64 };
+	struct Shape
+	{
+		unsigned char width[MaxRadius + 1];
+		int rawRows;
+	};
+	Shape shapes[MaxRadius + 1] = {};
+
+	CircleWidths()
+	{
+		for (int r = 1; r <= MaxRadius; ++r)
+		{
+			// Same Bresenham decisions as generateEdgePairs. Its erase
+			// pass keeps the last (widest) entry at each height.
+			int x = 0, y = r, d = (1 - r) * 2;
+			Shape &shape = shapes[r];
+			while (y >= 0)
+			{
+				shape.width[y] = static_cast<unsigned char>(x);
+				++shape.rawRows;
+				if (d + y > 0)
+				{
+					--y;
+					d -= y * 2 - 1;
+				}
+				if (x > d)
+				{
+					++x;
+					d += x * 2 + 1;
+				}
+			}
+		}
+	}
+};
+}
+#endif
+
 //-------------------------------------------------------------------------------------------------
 DiscreteCircle::DiscreteCircle(Int xCenter, Int yCenter, Int radius)
 {
@@ -52,6 +95,36 @@ DiscreteCircle::DiscreteCircle(Int xCenter, Int yCenter, Int radius)
 	m_yPosDoubled = (yCenter << 1);
 	m_edges.reserve(radius << 1);	// largest that it should ever be.
 
+#if RTS_ZEROHOUR && defined(_WIN64) && defined(_M_X64)
+	if (zh_logic::Pack *pack = zh_logic::pack())
+	{
+		if (radius > 0 && radius <= CircleWidths::MaxRadius)
+		{
+			static const CircleWidths table;
+			const CircleWidths::Shape &shape = table.shapes[radius];
+			// Only bypass the fill if the original does not reallocate.
+			if (shape.rawRows <= radius * 2)
+			{
+				for (Int y = radius; y >= 0; --y)
+				{
+					const Int dx = shape.width[y];
+					HorzLine hl;
+					hl.xStart = xCenter - dx;
+					hl.xEnd = xCenter + dx;
+					hl.yPos = yCenter + y;
+					m_edges.push_back(hl);
+				}
+				if (pack->counts)
+				{
+					++pack->counts->circles;
+					pack->counts->duplicateRows += shape.rawRows - (radius + 1);
+				}
+				return;
+			}
+		}
+		if (pack->counts) ++pack->counts->circleFallbacks;
+	}
+#endif
 	generateEdgePairs(xCenter, yCenter, radius);
 	removeDuplicates();
 }

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -31,6 +32,41 @@ struct AudioPcmChunk
 	std::uint64_t sequence = 0;
 	bool discontinuity = false;
 	std::vector<std::uint8_t> data;
+#if defined(_WIN64)
+	// Immutable, separately owned storage for one complete cached sample
+	// block. No reference to the producer's stream, cache or budget crosses
+	// to the playback owner.
+	class Block
+	{
+	public:
+		Block() = default;
+		explicit Block(std::vector<std::uint8_t> &&bytes) :
+			m_bytes(std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes))) {}
+		explicit operator bool() const noexcept { return m_bytes != nullptr; }
+		const std::uint8_t *bytes() const noexcept { return m_bytes ? m_bytes->data() : nullptr; }
+		std::size_t size() const noexcept { return m_bytes ? m_bytes->size() : 0; }
+		std::size_t capacity() const noexcept { return m_bytes ? m_bytes->capacity() : 0; }
+	private:
+		std::shared_ptr<const std::vector<std::uint8_t>> m_bytes;
+	};
+	Block cached;
+#endif
+
+	std::size_t byteSize() const noexcept
+	{
+#if defined(_WIN64)
+		// Reject ambiguous payloads and storage exceeding its queue charge.
+		if (cached) return !data.capacity() && cached.capacity() == cached.size() ? cached.size() : 0;
+#endif
+		return data.size();
+	}
+	const std::uint8_t *bytes() const noexcept
+	{
+#if defined(_WIN64)
+		if (cached) return cached.bytes();
+#endif
+		return data.data();
+	}
 };
 
 class AudioPcmSink

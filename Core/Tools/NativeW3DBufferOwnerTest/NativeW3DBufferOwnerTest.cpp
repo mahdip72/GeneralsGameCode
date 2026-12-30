@@ -1,4 +1,5 @@
 #include "nativew3dbufferowner.h"
+#include "Lib/HeightMapDynamicLightKernel.h"
 #include "nativew3dbuffercompat.h"
 #include "dx8indexbuffer.h"
 #include "dx8vertexbuffer.h"
@@ -6,7 +7,23 @@
 #include "Renderer/NativeW3DRenderer.h"
 #include "Renderer/RenderGameClientNative.h"
 #include "nativew3dline.h"
+#if defined(_WIN64)
+#include "WW3D2/ParticleSlots.h"
+#include "WW3D2/NativeQuadPack.h"
+#include "WWLib/hashtemplate.h"
+#include <thread>
+#endif
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11)
+#include "Renderer/ThreadedRenderDevice.h"
+#include <memory>
+#include "Renderer/NativeBufferUpload.h"
+#include "Lib/JobSystem.h"
+#if defined(_M_X64) || defined(__x86_64__)
+#include "WW3D2/NativeSkinPacking.h"
+#endif
+#endif
 
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <limits.h>
@@ -33,7 +50,20 @@ struct NativeW3DBufferOwnerTestAccess
 	}
 	static const unsigned char *AuthoritativeData(const NativeW3DBufferOwner &owner)
 	{
-		return owner.m_authoritative;
+		return owner.AuthoritativeData();
+	}
+	static NativeBufferUpload *ActiveUpload(const NativeW3DBufferOwner &owner)
+	{
+		return owner.m_activeUpload;
+	}
+	static unsigned char *BeginSkin(NativeW3DBufferOwner &owner,
+		const void *staging, size_t offset, size_t bytes)
+	{
+		return owner.TryBeginSkinPage(staging, offset, bytes);
+	}
+	static RenderResult FinishSkin(NativeW3DBufferOwner &owner)
+	{
+		return owner.UnlockImpl(true);
 	}
 };
 }
@@ -401,6 +431,494 @@ void Fill(void *data, size_t byteCount, unsigned char value)
 	std::memset(data, value, byteCount);
 }
 
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11)
+struct StreamReceipt
+{
+	std::vector<std::vector<unsigned char>> writes;
+	std::vector<const void *> addresses;
+	bool fail = false;
+};
+
+class StreamBackend : public FakeRenderDevice
+{
+public:
+	explicit StreamBackend(StreamReceipt &receipt) : m_receipt(receipt) {}
+	RenderResult initialize(const RenderDeviceParameters &) override { return RENDER_RESULT_OK; }
+	RenderResult updateBufferResource(GpuHandle handle, const void *source,
+		size_t count, size_t offset, RenderBufferUpdateMode mode) override
+	{
+		const unsigned char *bytes = static_cast<const unsigned char *>(source);
+		m_receipt.addresses.push_back(source);
+		m_receipt.writes.emplace_back(bytes, bytes + count);
+		if (m_receipt.fail) return RENDER_RESULT_FAILED;
+		return Update(handle, source, count, offset, mode);
+	}
+private:
+	StreamReceipt &m_receipt;
+};
+
+int RunUploadStreamCase(bool enabled, int pageTrial = -1, bool serial = false)
+{
+	StreamReceipt receipt;
+	ThreadedRenderOptions options;
+	options.uploadStream = enabled;
+	options.streamPages = pageTrial == 1;
+	options.serial = serial;
+	if (pageTrial >= 0)
+	{
+		options.packetCopy = serial;
+		options.packetAppend = serial;
+	}
+	options.resourceCapacity = 16;
+	options.maxPacketBytes = 256 * 1024;
+	std::unique_ptr<IRenderDevice> queue(CreateThreadedRenderDevice([](void *context) -> IRenderDevice * {
+		return new StreamBackend(*static_cast<StreamReceipt *>(context));
+	}, &receipt, options));
+	IRenderDevice *device = queue.get();
+	RenderDeviceParameters parameters;
+	parameters.backend = RENDER_BACKEND_D3D11;
+	if (!device || device->initialize(parameters) != RENDER_RESULT_OK)
+	{
+		return Check(false, "stream fixture starts the real threaded queue");
+	}
+	IRenderContext *context = device->immediateContext();
+	NativeW3DResourceHost host(8);
+	NativeW3DResources resources(16);
+	NativeW3DBufferOwner owner;
+	constexpr size_t block = 16 * 1024;
+	BufferDescriptor descriptor;
+	descriptor.byteCount = 3 * block;
+	descriptor.stride = 4;
+	descriptor.binding = RENDER_BUFFER_VERTEX;
+	descriptor.usage = RENDER_USAGE_DYNAMIC;
+	int result = Check(context && host.Attach(device, context) == RENDER_RESULT_OK &&
+		resources.BindHost(&host) == RENDER_RESULT_OK &&
+		BindNativeW3DBufferResources(&resources) == RENDER_RESULT_OK &&
+		owner.Create(descriptor) == RENDER_RESULT_OK, "stream owner initialized");
+	auto writeRange = [&](size_t offset, size_t bytes, RenderBufferUpdateMode mode, unsigned char value) {
+		void *out = nullptr;
+		if (owner.LockForFullOverwrite(offset, bytes, mode, &out) != RENDER_RESULT_OK || !out)
+			return false;
+		Fill(out, bytes, value);
+		const RenderResult accepted = owner.Unlock();
+		Fill(out, bytes, 0xEE); // stale mutable view must not alias a queue or mirror
+		return accepted == RENDER_RESULT_OK;
+	};
+	auto write = [&](size_t offset, RenderBufferUpdateMode mode, unsigned char value) {
+		return writeRange(offset, block, mode, value);
+	};
+	auto finish = [&](RenderResult expected) {
+		ThreadedRenderFrameCompletion completion;
+		return context->endFrame() == RENDER_RESULT_OK &&
+			SubmitThreadedRenderFrame(device, false) == RENDER_RESULT_OK &&
+			DrainThreadedRenderDevice(device) == expected &&
+			PollThreadedRenderCompletion(device, &completion) &&
+			completion.result == expected && completion.resourceFailure == (expected != RENDER_RESULT_OK) &&
+			resources.PublishThreadedCompletion(completion.sequence, completion.resourceFailure) == RENDER_RESULT_OK;
+	};
+	if (!result && pageTrial >= 0)
+	{
+		const bool pages = options.streamPages;
+		GpuHandle handle;
+		result |= Check(context->beginFrame() == RENDER_RESULT_OK &&
+			writeRange(0, 16, RENDER_BUFFER_UPDATE_DISCARD, 21) &&
+			!NativeW3DBufferOwnerTestAccess::ActiveUpload(owner) &&
+			write(16, RENDER_BUFFER_UPDATE_NO_OVERWRITE, 22),
+			"small discard followed by a substantial contiguous vertex append");
+		const auto *first = NativeW3DBufferOwnerTestAccess::ActiveUpload(owner);
+		const auto *prefix = owner.PeekDynamicPrefix(4, (block + 16) / 4, &handle);
+		result |= Check(prefix && prefix[0] == 21 && prefix[15] == 21 &&
+			prefix[16] == 22 && prefix[15 + block] == 22 &&
+			(pages ? first && first->Data() == prefix && first->References() == 2 : !first),
+			"promotion retains both the old prefix and a nonaliased appended range");
+
+		void *view = nullptr;
+		result |= Check(owner.Lock(0, 2 * block, RENDER_BUFFER_UPDATE_PRESERVE, &view) == RENDER_RESULT_OK &&
+			view && static_cast<unsigned char *>(view)[0] == 21 &&
+			static_cast<unsigned char *>(view)[block] == 22 &&
+			static_cast<unsigned char *>(view)[block + 16] == 0,
+			"replacement preserve seeds the exact image and logically zero suffix");
+		if (view) Fill(view, 2 * block, 23);
+		result |= Check(owner.Unlock() == RENDER_RESULT_OK, "covering preserve admitted");
+		if (view) Fill(view, 2 * block, 0xEE);
+		const auto *second = NativeW3DBufferOwnerTestAccess::ActiveUpload(owner);
+		result |= Check(pages ? second && second != first && second->References() == 2 : !second,
+			"covering preserve keeps the earlier pending image immutable");
+		result |= Check(write(0, RENDER_BUFFER_UPDATE_PRESERVE, 24) &&
+			!NativeW3DBufferOwnerTestAccess::ActiveUpload(owner), "short overlap still detaches");
+		prefix = owner.PeekDynamicPrefix(4, 2 * block / 4, &handle);
+		result |= Check(prefix && prefix[0] == 24 && prefix[block] == 23,
+			"unmodified suffix survives stale-view writes and overlapping preserve");
+		for (unsigned char value = 25; value <= 27; ++value)
+			result |= Check(write(0, RENDER_BUFFER_UPDATE_DISCARD, value) &&
+				NativeW3DBufferOwnerTestAccess::ActiveUpload(owner), "busy vertex ring advances");
+		result |= Check(write(0, RENDER_BUFFER_UPDATE_DISCARD, 28) &&
+			!NativeW3DBufferOwnerTestAccess::ActiveUpload(owner) &&
+			NativeBufferUpload::BytesInUse() == (pages ? 5U : 3U) *
+				(descriptor.byteCount + sizeof(NativeBufferUpload)) &&
+			finish(RENDER_RESULT_OK) && receipt.writes.size() == 8,
+			"the 256 KiB packet pin budget rejects a sixth 48 KiB page");
+		for (unsigned i = 0; i < receipt.writes.size(); ++i)
+			result |= Check(receipt.writes[i] == std::vector<unsigned char>(
+				i == 0 ? 16 : (i == 2 ? 2 * block : block), static_cast<unsigned char>(21 + i)),
+				"all admitted and copied bytes arrive in original order");
+		ThreadedRenderMetrics metrics;
+		result |= Check(GetThreadedRenderMetrics(device, &metrics) &&
+			metrics.dynamicVertexBytes == 8 * block + 16 &&
+			metrics.pagedVertexBytes == (pages ? 6U : 3U) * block &&
+			metrics.pagedPreserveBytes == (pages ? 2 * block : 0),
+			"page admission changes the measured copied fraction without changing logical bytes");
+
+		// Cross a physical packet boundary without changing the logical
+		// frame. Neither early retirement nor a page miss can reorder bytes.
+		result |= Check(context->beginFrame() == RENDER_RESULT_OK, "split frame begins");
+		for (unsigned char value = 29; value <= 46; ++value)
+			result |= Check(write(0, RENDER_BUFFER_UPDATE_DISCARD, value), "split frame discard");
+		result |= Check(finish(RENDER_RESULT_OK) && receipt.writes.size() == 26,
+			"split frame completes once");
+		for (unsigned i = 8; i < receipt.writes.size(); ++i)
+			result |= Check(receipt.writes[i] == std::vector<unsigned char>(block,
+				static_cast<unsigned char>(21 + i)), "no split packet sees another generation");
+		if (!serial)
+		{
+			receipt.fail = true;
+			result |= Check(context->beginFrame() == RENDER_RESULT_OK &&
+				write(0, RENDER_BUFFER_UPDATE_PRESERVE, 47) &&
+				owner.Lock(block, 4, RENDER_BUFFER_UPDATE_NO_OVERWRITE, &view) == RENDER_RESULT_OK &&
+				finish(RENDER_RESULT_FAILED) && owner.Unlock() == RENDER_RESULT_FAILED &&
+				owner.HasFailedMutation() && !owner.PeekDynamicPrefix(4, 1, &handle),
+				"failed preserve revokes even a subsequent open lock");
+			receipt.fail = false;
+			result |= Check(context->beginFrame() == RENDER_RESULT_OK &&
+				write(0, RENDER_BUFFER_UPDATE_DISCARD, 48) && finish(RENDER_RESULT_OK) &&
+				receipt.writes.size() == 28 && receipt.writes.back() == std::vector<unsigned char>(block, 48),
+				"discard recreates authority after failed preserve without replay");
+		}
+		// Two simultaneous page pins cost 48 + 144 KiB. Charging those
+		// again on every alternation would force the fourth upload to copy.
+		NativeW3DBufferOwner indices;
+		BufferDescriptor ib = descriptor;
+		ib.binding = RENDER_BUFFER_INDEX;
+		ib.stride = 2;
+		ib.byteCount = 9 * block;
+		auto indexWrite = [&](size_t offset, unsigned char value) {
+			void *data = nullptr;
+			if (indices.LockForFullOverwrite(offset, block, offset ?
+				RENDER_BUFFER_UPDATE_NO_OVERWRITE : RENDER_BUFFER_UPDATE_DISCARD,
+				&data) != RENDER_RESULT_OK || !data) return false;
+			Fill(data, block, value);
+			const RenderResult accepted = indices.Unlock();
+			Fill(data, block, 0xEE);
+			return accepted == RENDER_RESULT_OK;
+		};
+		const size_t start = receipt.writes.size();
+		result |= Check(indices.Create(ib) == RENDER_RESULT_OK &&
+			context->beginFrame() == RENDER_RESULT_OK &&
+			write(0, RENDER_BUFFER_UPDATE_DISCARD, 49) && indexWrite(0, 50) &&
+			write(block, RENDER_BUFFER_UPDATE_NO_OVERWRITE, 51) && indexWrite(block, 52),
+			"interleaved vertex and index streams are admitted in order");
+		const auto *indexPage = NativeW3DBufferOwnerTestAccess::ActiveUpload(indices);
+		result |= Check(indexPage && indexPage->References() == (pages ? 3U : 2U) &&
+			indexPage->WrittenEnd() == 2 * block, "only live packet pins receive capacity credit");
+		result |= Check(finish(RENDER_RESULT_OK) && receipt.writes.size() == start + 4 &&
+			indices.Reset() == RENDER_RESULT_OK, "interleaved packet retires");
+		for (size_t i = start; i < receipt.writes.size(); ++i)
+			result |= Check(receipt.writes[i] == std::vector<unsigned char>(block,
+				static_cast<unsigned char>(49 + i - start)), "interleaved payloads remain immutable");
+	}
+	else if (!result)
+	{
+		result |= Check(context->beginFrame() == RENDER_RESULT_OK &&
+			write(0, RENDER_BUFFER_UPDATE_DISCARD, 1) &&
+			write(block, RENDER_BUFFER_UPDATE_NO_OVERWRITE, 2), "stream exact contiguous writes");
+		NativeBufferUpload *page = NativeW3DBufferOwnerTestAccess::ActiveUpload(owner);
+		GpuHandle handle;
+		const unsigned char *prefix = owner.PeekDynamicPrefix(4, 2 * block / 4, &handle);
+		result |= Check(prefix && prefix[0] == 1 && prefix[block] == 2 &&
+			(enabled ? page && page->References() == 3 && prefix == page->Data() : !page),
+			"contiguous packet and prefix share only the immutable image when enabled");
+		void *out = nullptr;
+		result |= Check(owner.Lock(0, block, RENDER_BUFFER_UPDATE_PRESERVE, &out) == RENDER_RESULT_OK &&
+			out && static_cast<unsigned char *>(out)[0] == 1, "preserve seeds from current page");
+		if (out) Fill(out, block, 3);
+		result |= Check(owner.Unlock() == RENDER_RESULT_OK &&
+			!NativeW3DBufferOwnerTestAccess::ActiveUpload(owner), "overlap detaches before writing");
+		const unsigned char *detached = owner.PeekDynamicPrefix(4, 2 * block / 4, &handle);
+		result |= Check(detached && detached[0] == 3 && detached[block] == 2,
+			"partial overlap preserves the unmodified suffix");
+		for (unsigned char value = 4; value <= 6; ++value)
+			result |= Check(write(0, RENDER_BUFFER_UPDATE_DISCARD, value),
+				"repeated discards keep pending snapshots and fall back on pool exhaustion");
+		result |= Check(!NativeW3DBufferOwnerTestAccess::ActiveUpload(owner) &&
+			finish(RENDER_RESULT_OK) && receipt.writes.size() == 6,
+			"all three busy pages fall back without a barrier");
+		for (unsigned int j = 0; j < receipt.writes.size(); ++j)
+			result |= Check(receipt.writes[j] == std::vector<unsigned char>(block, j + 1),
+				"owner consumes exact independent byte values in order");
+		if (enabled)
+			result |= Check(page && page->References() == 1 && receipt.addresses.size() == 6 &&
+				receipt.addresses[0] == page->Data() && receipt.addresses[1] == page->Data() + block,
+				"backend reads retained slices directly and drain returns all packet references");
+
+		receipt.fail = true;
+		result |= Check(context->beginFrame() == RENDER_RESULT_OK &&
+			write(0, RENDER_BUFFER_UPDATE_DISCARD, 7) &&
+			owner.Lock(block, 4, RENDER_BUFFER_UPDATE_NO_OVERWRITE, &out) == RENDER_RESULT_OK &&
+			finish(RENDER_RESULT_FAILED) && owner.Unlock() == RENDER_RESULT_FAILED &&
+			owner.HasFailedMutation() && !owner.PeekDynamicPrefix(4, 1, &handle) &&
+			receipt.writes.size() == 7, "late failure poisons open lock and removes prefix without replay");
+		receipt.fail = false;
+		result |= Check(context->beginFrame() == RENDER_RESULT_OK &&
+			write(0, RENDER_BUFFER_UPDATE_DISCARD, 8) &&
+			write(2 * block, RENDER_BUFFER_UPDATE_NO_OVERWRITE, 9) &&
+			!owner.PeekDynamicPrefix(4, 3 * block / 4, &handle) &&
+			!NativeW3DBufferOwnerTestAccess::ActiveUpload(owner) &&
+			finish(RENDER_RESULT_OK), "recovery discard starts fresh and sparse fallback preserves holes");
+
+		// Isolate the packet lifetime from the facade: drop the producer's
+		// last reference before cancellation. Uploads must still execute.
+		const size_t previousCharge = NativeBufferUpload::BytesInUse();
+		NativeBufferUpload *orphan = NativeBufferUpload::Create(descriptor.byteCount);
+		std::vector<unsigned char> source(block, 10);
+		result |= Check(orphan && owner.AcquireVertexBinding(&handle) == RENDER_RESULT_OK &&
+			context->beginFrame() == RENDER_RESULT_OK &&
+			SubmitThreadedBufferUpload(device, handle, source.data(), block, 0,
+				RENDER_BUFFER_UPDATE_DISCARD, orphan) == RENDER_RESULT_OK &&
+			orphan->References() == (enabled ? 2U : 1U), "queue retains only enabled streams");
+		if (orphan) orphan->Release();
+		result |= Check(NativeBufferUpload::BytesInUse() == previousCharge +
+			(enabled ? descriptor.byteCount + sizeof(NativeBufferUpload) : 0),
+			"packet-only pages remain charged until the last reader retires");
+		Fill(source.data(), block, 0xEE);
+		ThreadedRenderFrameCompletion canceled;
+		result |= Check(CancelThreadedRenderFrame(device, RENDER_RESULT_FAILED) == RENDER_RESULT_OK &&
+			DrainThreadedRenderDevice(device) == RENDER_RESULT_FAILED &&
+			PollThreadedRenderCompletion(device, &canceled) && canceled.result == RENDER_RESULT_FAILED &&
+			!canceled.presented && NativeBufferUpload::BytesInUse() == previousCharge &&
+			receipt.writes.size() == 10 &&
+			receipt.writes.back() == std::vector<unsigned char>(block, 10),
+			"canceled packet completes a mandatory upload after the producer releases its page");
+	}
+	result |= Check(owner.Reset() == RENDER_RESULT_OK && !NativeBufferUpload::BytesInUse(),
+		"drain and reset release idle and orphaned upload pages");
+	if (enabled && !result && pageTrial < 0)
+	{
+		// A large index image fits once in this packet's pin budget, but
+		// several short logical writes fit without forcing a packet split.
+		descriptor.binding = RENDER_BUFFER_INDEX;
+		descriptor.stride = 2;
+		descriptor.byteCount = 9 * block;
+		result |= Check(owner.Create(descriptor) == RENDER_RESULT_OK, "create stream index owner");
+		constexpr size_t pageCount = NativeBufferUpload::Budget / NativeBufferUpload::MaxCapacity;
+		NativeBufferUpload *held[pageCount] = {};
+		for (auto &page : held)
+			page = NativeBufferUpload::Create(NativeBufferUpload::MaxCapacity - sizeof(NativeBufferUpload));
+		NativeBufferUpload *excess = NativeBufferUpload::Create(1);
+		result |= Check(!excess && NativeBufferUpload::BytesInUse() == NativeBufferUpload::Budget,
+			"header and data both count against the shared budget");
+		if (excess) excess->Release();
+		result |= Check(context->beginFrame() == RENDER_RESULT_OK &&
+			write(0, RENDER_BUFFER_UPDATE_DISCARD, 11) &&
+			!NativeW3DBufferOwnerTestAccess::ActiveUpload(owner) &&
+			finish(RENDER_RESULT_OK) && receipt.writes.size() == 11 &&
+			receipt.writes.back() == std::vector<unsigned char>(block, 11),
+			"budget exhaustion uses ordinary admission and exact bytes");
+		for (auto *page : held) if (page) page->Release();
+
+		result |= Check(!NativeBufferUpload::BytesInUse() &&
+			context->beginFrame() == RENDER_RESULT_OK &&
+			write(0, RENDER_BUFFER_UPDATE_DISCARD, 12), "retired pages restore admission");
+		NativeBufferUpload *page = NativeW3DBufferOwnerTestAccess::ActiveUpload(owner);
+		const size_t charge = NativeBufferUpload::BytesInUse();
+		result |= Check(page && page->References() == 2 && !page->Restart() &&
+			writeRange(block, 2, RENDER_BUFFER_UPDATE_NO_OVERWRITE, 13) &&
+			NativeW3DBufferOwnerTestAccess::ActiveUpload(owner) == page &&
+			page->References() == 2 && page->WrittenEnd() == block + 2 &&
+			write(block + 2, RENDER_BUFFER_UPDATE_NO_OVERWRITE, 14) &&
+			page->References() == 3, "a copied R16 append keeps the prefix and can resume streaming");
+		GpuHandle validated;
+		const unsigned char *prefix = owner.PeekDynamicPrefix(2, block + 1, &validated);
+		result |= Check(prefix && page && prefix == page->Data() &&
+			prefix[block - 1] == 12 && prefix[block] == 13 && prefix[block + 1] == 13 &&
+			prefix[block + 2] == 14 && prefix[2 * block + 1] == 14,
+			"index prefix covers all contiguous writes including the copied suffix");
+		result |= Check(write(0, RENDER_BUFFER_UPDATE_DISCARD, 15) &&
+			!NativeW3DBufferOwnerTestAccess::ActiveUpload(owner) &&
+			NativeBufferUpload::BytesInUse() == charge &&
+			finish(RENDER_RESULT_OK) && receipt.writes.size() == 15 &&
+			receipt.writes[11] == std::vector<unsigned char>(block, 12) &&
+			receipt.writes[12] == std::vector<unsigned char>(2, 13) &&
+			receipt.writes[13] == std::vector<unsigned char>(block, 14) &&
+			receipt.writes[14] == std::vector<unsigned char>(block, 15),
+			"packet pin rejection avoids an idle allocation and preserves every queued slice");
+		result |= Check(owner.Reset() == RENDER_RESULT_OK && !NativeBufferUpload::BytesInUse(),
+			"index stream reset returns the entire page budget");
+	}
+#if defined(_M_X64) || defined(__x86_64__)
+	if (!result)
+	{
+		using Access = NativeW3DBufferOwnerTestAccess;
+		constexpr unsigned count = 512;
+		constexpr size_t bytes = count * sizeof(VertexFormatXYZNDUV2);
+		descriptor.binding = RENDER_BUFFER_VERTEX;
+		descriptor.stride = sizeof(VertexFormatXYZNDUV2);
+		descriptor.byteCount = 3 * bytes;
+		struct Palette {
+			Matrix3D bones[2];
+			const Matrix3D &Get_Transform(int index) const { return bones[index]; }
+		} tree;
+		for (auto &bone : tree.bones) {
+			bone[0].Set(1, 0, 0, -0.0f);
+			bone[1].Set(0, 1, 0, 8);
+			bone[2].Set(0, 0, 1, 0);
+		}
+		Vector3 positions[count], normals[count];
+		unsigned short links[count] = {};
+		Vector2 uv[count];
+		unsigned colors[count];
+		for (unsigned i = 0; i < count; ++i) {
+			positions[i].Set(float(i), -0.0f, 0.25f);
+			normals[i].Set(0, -1, 0);
+			uv[i] = Vector2(0.125f, float(i));
+			colors[i] = 0x803412FFu + i;
+		}
+		SkinInputs inputs = {positions, normals, links, uv, nullptr, nullptr};
+		std::vector<VertexFormatXYZNDUV2> expected(2 * count);
+		const size_t first = receipt.writes.size();
+		const unsigned char *pages[2] = {};
+		auto pack = [&](unsigned part, unsigned written) {
+			const size_t offset = part * bytes;
+			void *staging = nullptr;
+			if ((part ? owner.Lock(offset, bytes, RENDER_BUFFER_UPDATE_NO_OVERWRITE, &staging) :
+				owner.LockForFullOverwrite(0, bytes, RENDER_BUFFER_UPDATE_DISCARD, &staging)) !=
+				RENDER_RESULT_OK || !staging) return false;
+			if (Access::BeginSkin(owner, nullptr, offset, bytes) ||
+				Access::BeginSkin(owner, staging, offset + 1, bytes) ||
+				Access::BeginSkin(owner, staging, offset, bytes - 1)) return false;
+			auto *page = Access::BeginSkin(owner, staging, offset, bytes);
+			if ((page != nullptr) != enabled || page == staging ||
+				Access::BeginSkin(owner, staging, offset, bytes) ||
+				(page ? owner.Unlock() : Access::FinishSkin(owner)) != RENDER_RESULT_INVALID_ARGUMENT ||
+				!owner.IsLocked()) return false;
+			pages[part] = page;
+			auto *out = static_cast<VertexFormatXYZNDUV2 *>(page ? static_cast<void *>(page) : staging);
+			Fill(out, bytes, 0xCD);
+			PackValidatedSkin(tree, inputs, written, expected.data() + part * count);
+			{
+				SkinDiscardTail tail(out, count, written);
+				PackValidatedSkin(tree, inputs, written, out);
+			}
+			if ((page ? Access::FinishSkin(owner) : owner.Unlock()) != RENDER_RESULT_OK) return false;
+			Fill(staging, bytes, 0xEE);
+			return Access::WrittenEnd(owner) == offset + bytes &&
+				!std::memcmp(Access::AuthoritativeData(owner), expected.data(), offset + bytes);
+		};
+		result |= Check(owner.Create(descriptor) == RENDER_RESULT_OK &&
+			context->beginFrame() == RENDER_RESULT_OK && pack(0, count),
+			"skin discard publishes only through the scoped writer or ordinary staging fallback");
+		tree.bones[1][1].W = -12.25f;
+		links[0] = 1;
+		positions[1].X = 0.5f;
+		uv[2].Y = -0.0f;
+		inputs.Diffuse = colors;
+		GpuHandle previous;
+		result |= Check(!result && pack(1, count - 3) &&
+			owner.PeekDynamicPrefix(descriptor.stride, 2 * count, &previous) &&
+			finish(RENDER_RESULT_OK) && receipt.writes.size() == first + 2,
+			"contiguous skin append preserves the earlier mesh and clears unused vertices");
+		for (unsigned i = 0; i < 2 && !result; ++i)
+			result |= Check(receipt.writes[first + i].size() == bytes &&
+				!std::memcmp(receipt.writes[first + i].data(), expected.data() + i * count, bytes) &&
+				(!enabled || receipt.addresses[first + i] == pages[i]),
+				"backend reads the exact packed skin bytes directly when streaming");
+
+		if (!result && enabled && !serial)
+		{
+			void *view = nullptr;
+			receipt.fail = true;
+			result |= Check(context->beginFrame() == RENDER_RESULT_OK &&
+				writeRange(0, bytes, RENDER_BUFFER_UPDATE_DISCARD, 16) &&
+				owner.Lock(bytes, bytes, RENDER_BUFFER_UPDATE_NO_OVERWRITE, &view) == RENDER_RESULT_OK &&
+				Access::BeginSkin(owner, view, bytes, bytes) && finish(RENDER_RESULT_FAILED) &&
+				Access::FinishSkin(owner) == RENDER_RESULT_FAILED && owner.HasFailedMutation() &&
+				receipt.writes.size() == first + 3, "late upload failure revokes an open page without replay");
+			receipt.fail = false;
+			GpuHandle next;
+			result |= Check(!result && context->beginFrame() == RENDER_RESULT_OK && pack(0, count) &&
+				owner.PeekDynamicPrefix(descriptor.stride, count, &next) && next != previous &&
+				!resources.IsValid(previous) && finish(RENDER_RESULT_OK),
+				"recovery discard publishes a fresh skin generation");
+		}
+		auto staged = [&](size_t offset, RenderBufferUpdateMode mode) {
+			void *view = nullptr;
+			return owner.Lock(offset, bytes / 2, mode, &view) == RENDER_RESULT_OK && view &&
+				!Access::BeginSkin(owner, view, offset, bytes / 2) &&
+				(offset || !std::memcmp(view, expected.data(), bytes / 2)) &&
+				owner.Unlock() == RENDER_RESULT_OK;
+		};
+		result |= Check(!result && context->beginFrame() == RENDER_RESULT_OK &&
+			staged(0, RENDER_BUFFER_UPDATE_NO_OVERWRITE) &&
+			staged(0, RENDER_BUFFER_UPDATE_PRESERVE) &&
+			staged(5 * bytes / 2, RENDER_BUFFER_UPDATE_NO_OVERWRITE) &&
+			finish(RENDER_RESULT_OK), "overlap, preserve and sparse writes keep seeded staging");
+		result |= Check(owner.Reset() == RENDER_RESULT_OK && !NativeBufferUpload::BytesInUse(),
+			"skin locks retain no upload pages after reset");
+	}
+#endif
+	if (!result && !serial)
+	{
+		descriptor.usage = RENDER_USAGE_DEFAULT;
+		descriptor.binding = RENDER_BUFFER_VERTEX;
+		descriptor.stride = sizeof(VertexFormatXYZDUV2);
+		descriptor.byteCount = 4 * descriptor.stride;
+		HeightMapDynamicLightVertex input = {};
+		input.applyLighting = 1;
+		input.diffuse = 0x30303030;
+		NativeTerrainLightUpdate patch = {&input, 1, 2, 4, 1, descriptor.stride,
+			offsetof(VertexFormatXYZDUV2, diffuse)};
+		NativeTerrainLightReceipt transfer;
+		const size_t first = receipt.writes.size();
+		result |= Check(owner.Create(descriptor) == RENDER_RESULT_OK &&
+			context->beginFrame() == RENDER_RESULT_OK &&
+			writeRange(0, descriptor.byteCount, RENDER_BUFFER_UPDATE_PRESERVE, 0x30) &&
+			owner.UpdateTerrainLight(patch, transfer) == RENDER_RESULT_OK &&
+			!transfer.stable && transfer.changed == 0 && transfer.submitted == 4,
+			"an unchanged tile with pending writes still publishes a complete image");
+		input.diffuse = 0xa1b2c3d4;
+		result |= Check(!result && owner.UpdateTerrainLight(patch, transfer) == RENDER_RESULT_OK &&
+			!transfer.stable && transfer.submitted == 4 && finish(RENDER_RESULT_OK) &&
+			receipt.writes.size() == first + 3 &&
+			receipt.writes[first + 1] == std::vector<unsigned char>(descriptor.byteCount, 0x30) &&
+			receipt.writes.back().size() == descriptor.byteCount &&
+			!std::memcmp(receipt.writes.back().data(), NativeW3DBufferOwnerTestAccess::AuthoritativeData(owner),
+				descriptor.byteCount), "later tile edits never modify queued images");
+		result |= Check(owner.Reset() == RENDER_RESULT_OK, "retire the streamed tile");
+	}
+	result |= Check(UnbindNativeW3DBufferResources(&resources) == RENDER_RESULT_OK &&
+		resources.Shutdown() == RENDER_RESULT_OK && host.Detach() == RENDER_RESULT_OK,
+		"stream owner retires its pages and backend handle");
+	return result;
+}
+
+int RunUploadStreamContract()
+{
+	if (!rts::JobSystem::instance().registerCurrentThread(rts::JOB_OWNER_GAME))
+		return Check(false, "register stream test producer");
+	int result = RunUploadStreamCase(false);
+	result |= RunUploadStreamCase(true);
+#if defined(_M_X64) || defined(__x86_64__)
+	for (bool serial : {false, true})
+	{
+		result |= RunUploadStreamCase(true, 0, serial);
+		result |= RunUploadStreamCase(true, 1, serial);
+	}
+#endif
+	result |= Check(rts::JobSystem::instance().unregisterCurrentThread(rts::JOB_OWNER_GAME),
+		"unregister stream test producer");
+	return result;
+}
+#endif
+
 int RunNativeLine3DDestroyFailureContract()
 {
 	using namespace rts::render;
@@ -510,6 +1028,67 @@ int RunNativeLine3DDestroyFailureContract()
 	return result;
 }
 
+int RunDynamicFullOverwriteContract(FakeRenderDevice &device)
+{
+	int result = 0;
+	DynamicVBAccessClass::_Deinit();
+	GpuHandle first;
+	for (unsigned int i = 0; i < 2; ++i)
+	{
+		DynamicVBAccessClass vb(BUFFER_TYPE_DYNAMIC_DX8, dynamic_fvf_type, 3);
+		const size_t bytes = 3 * vb.Get_Vertex_Stride();
+		DynamicVBAccessClass::WriteLockClass lock(&vb, true);
+		void *vertices = lock.Get_Formatted_Vertex_Array();
+		GpuHandle handle;
+		result |= Check(bytes && vertices && lock.Is_Locked() &&
+			!vb.Acquire_Native_Vertex_Buffer(&handle) && !handle.isValid(),
+			"dynamic full overwrite hides uncommitted bytes");
+		if (!vertices || !bytes) break;
+		if (i)
+		{
+			// Equal-sized appends reuse the first lock's initialized allocation.
+			// Normal prefill here would replace that pattern with zeroes.
+			const std::vector<unsigned char> prior(bytes, 0x54);
+			result |= Check(std::memcmp(vertices, prior.data(), bytes) == 0,
+				"dynamic full overwrite skips prefill on the append path");
+		}
+		Fill(vertices, bytes, i ? 0x79 : 0x54);
+		result |= Check(lock.Commit() && !lock.Is_Locked() &&
+			!lock.Get_Formatted_Vertex_Array() && !lock.Commit() &&
+			device.LastOffset() == i * bytes && device.LastBytes() == bytes &&
+			device.LastMode() == (i ? RENDER_BUFFER_UPDATE_NO_OVERWRITE :
+				RENDER_BUFFER_UPDATE_DISCARD) && vb.Acquire_Native_Vertex_Buffer(&handle),
+			"dynamic full overwrite commits the exact discard or append reservation once");
+		if (!i) first = handle;
+		else
+		{
+			result |= Check(handle == first, "append shares the original dynamic pool");
+			DynamicVBAccessClass::WriteLockClass seeded(&vb);
+			void *view = seeded.Get_Formatted_Vertex_Array();
+			const std::vector<unsigned char> expected(bytes, 0x79);
+			result |= Check(view && std::memcmp(view, expected.data(), bytes) == 0 &&
+				seeded.Commit(), "ordinary dynamic lock reloads the exact overwritten range");
+		}
+	}
+	DynamicVBAccessClass::_Reset(true);
+	{
+		DynamicVBAccessClass vb(BUFFER_TYPE_DYNAMIC_DX8, dynamic_fvf_type, 3);
+		DynamicVBAccessClass::WriteLockClass lock(&vb, true);
+		void *vertices = lock.Get_Formatted_Vertex_Array();
+		if (vertices) Fill(vertices, 3 * vb.Get_Vertex_Stride(), 0x93);
+		device.FailUpdate(true);
+		const bool committed = lock.Commit();
+		device.FailUpdate(false);
+		GpuHandle rejected;
+		result |= Check(vertices && !committed && !lock.Is_Locked() &&
+			!lock.Get_Formatted_Vertex_Array() && !vb.Is_Valid() &&
+			!vb.Acquire_Native_Vertex_Buffer(&rejected) && !rejected.isValid(),
+			"failed full overwrite consumes the view and revokes the prior image");
+	}
+	DynamicVBAccessClass::_Deinit();
+	return result;
+}
+
 int RunDynamicBufferResetContract(FakeRenderDevice &device)
 {
 	int result = 0;
@@ -577,6 +1156,32 @@ int RunDynamicBufferPoolWrapContract(FakeRenderDevice &device)
 		result |= Check(seed.Is_Valid() &&
 			!DynamicVBAccessClass::Can_Append_Sorted_Vertices(4),
 			"no merge while a sorted reservation is active");
+		const FVFInfoClass &layout = seed.FVF_Info();
+		result |= Check(layout.Get_FVF_Size() == sizeof(VertexFormatXYZNDUV2) &&
+			layout.Get_Location_Offset() == offsetof(VertexFormatXYZNDUV2, x) &&
+			layout.Get_Normal_Offset() == offsetof(VertexFormatXYZNDUV2, nx) &&
+			layout.Get_Diffuse_Offset() == offsetof(VertexFormatXYZNDUV2, diffuse) &&
+			layout.Get_Tex_Offset(0) == offsetof(VertexFormatXYZNDUV2, u1) &&
+			layout.Get_Tex_Offset(1) == offsetof(VertexFormatXYZNDUV2, u2),
+			"native particle vertices match every sorted stream attribute");
+		const VertexFormatXYZNDUV2 particle =
+			{ 0.0f, -89.25f, 0.125f, 0.0f, 0.0f, 1.0f, 0x7643ff00U, 1.0f, 0.0f, 0.0f, 0.0f };
+		{
+			DynamicVBAccessClass::WriteLockClass lock(&seed);
+			VertexFormatXYZNDUV2 *vertices = lock.Get_Formatted_Vertex_Array();
+			result |= Check(vertices != nullptr, "sorted emitter gives a writable range");
+			if (vertices) {
+				vertices[0] = particle;
+				vertices[4095] = particle;
+			}
+			result |= Check(lock.Commit() && !lock.Commit(),
+				"explicit commit consumes the sorted emitter lock exactly once");
+		}
+		const VertexFormatXYZNDUV2 *stored =
+			static_cast<const VertexFormatXYZNDUV2 *>(seed.Get_Sorted_Vertex_Data());
+		result |= Check(stored && !std::memcmp(stored, &particle, sizeof(particle)) &&
+			!std::memcmp(stored + 4095, &particle, sizeof(particle)),
+			"committed particle bytes survive lock destruction at both ends of the range");
 	}
 	result |= Check(DynamicVBAccessClass::Can_Append_Sorted_Vertices(904) &&
 		!DynamicVBAccessClass::Can_Append_Sorted_Vertices(908) &&
@@ -742,6 +1347,89 @@ int RunDynamicBufferPoolWrapContract(FakeRenderDevice &device)
 	return result;
 }
 
+int RunLostAuthorityWhileLocked(FakeRenderDevice &device, NativeW3DResources &resources)
+{
+	int result = 0;
+	const unsigned int initialLive = device.LiveCount();
+	// A failed publication sets the same authorityFailure bit as a failed
+	// synchronous update. Use the latter to control its timing exactly.
+	auto revoke = [&](GpuHandle handle) {
+		const unsigned int word = 0;
+		device.FailUpdate(true);
+		const RenderResult failure = resources.UpdateBuffer(handle, &word, sizeof(word), 0);
+		device.FailUpdate(false);
+		result |= Check(failure == RENDER_RESULT_FAILED && resources.IsValid(handle),
+			"invalidate content without retiring the locked allocation");
+	};
+	for (unsigned int implicit = 0; implicit < 2; ++implicit)
+	{
+		// Start each reservation at zero to exercise DISCARD recovery.
+		DynamicVBAccessClass::_Reset(true);
+		DynamicIBAccessClass::_Reset(true);
+		DynamicVBAccessClass vb(BUFFER_TYPE_DYNAMIC_DX8, dynamic_fvf_type, 3);
+		DynamicIBAccessClass ib(BUFFER_TYPE_DYNAMIC_DX8, 3);
+		GpuHandle vertex, index;
+		{
+			DynamicVBAccessClass::WriteLockClass v(&vb);
+			DynamicIBAccessClass::WriteLockClass i(&ib);
+			result |= Check(v.Commit() && i.Commit() && vb.Acquire_Native_Vertex_Buffer(&vertex) &&
+				ib.Acquire_Native_Index_Buffer(&index), "seed both dynamic reservations");
+		}
+		unsigned int attempts;
+		{
+			DynamicVBAccessClass::WriteLockClass v(&vb);
+			DynamicIBAccessClass::WriteLockClass i(&ib);
+			result |= Check(v.Is_Locked() && i.Is_Locked(), "lock both streams before revocation");
+			revoke(vertex);
+			revoke(index);
+			attempts = device.UpdateAttemptCount();
+			if (!implicit)
+			{
+				result |= Check(!v.Commit() && !i.Commit() && !v.Is_Locked() && !i.Is_Locked() &&
+					!v.Get_Formatted_Vertex_Array() && !i.Get_Index_Array() && !v.Commit() && !i.Commit(),
+					"failed commits consume both views exactly once");
+			}
+		}
+		result |= Check(device.UpdateAttemptCount() == attempts && !vb.Is_Valid() && !ib.Is_Valid(),
+			"neither explicit nor destructor commit uploads revoked staging");
+		{
+			DynamicVBAccessClass::WriteLockClass v(&vb);
+			DynamicIBAccessClass::WriteLockClass i(&ib);
+			GpuHandle recoveredV, recoveredI;
+			result |= Check(v.Commit() && i.Commit() && vb.Acquire_Native_Vertex_Buffer(&recoveredV) &&
+				ib.Acquire_Native_Index_Buffer(&recoveredI) && recoveredV != vertex && recoveredI != index,
+				"both cancelled locks allow a fresh discard on the same reservation");
+		}
+	}
+	DynamicVBAccessClass::_Deinit();
+	DynamicIBAccessClass::_Deinit();
+	// The overwrite path must also fail when no intervening validity
+	// query has yet latched the resource table's failure in the owner.
+	NativeW3DBufferOwner owner;
+	BufferDescriptor desc;
+	desc.binding = RENDER_BUFFER_VERTEX;
+	desc.usage = RENDER_USAGE_DYNAMIC;
+	desc.byteCount = 16;
+	desc.stride = 4;
+	GpuHandle original;
+	void *bytes = nullptr;
+	result |= Check(owner.Create(desc) == RENDER_RESULT_OK &&
+		owner.AcquireVertexBinding(&original) == RENDER_RESULT_OK &&
+		owner.LockForFullOverwrite(4, 4, RENDER_BUFFER_UPDATE_NO_OVERWRITE, &bytes) == RENDER_RESULT_OK &&
+		bytes, "open an unseeded append before revocation");
+	if (bytes) Fill(bytes, 4, 0x67);
+	revoke(original);
+	const unsigned int attempts = device.UpdateAttemptCount();
+	result |= Check(owner.Unlock() == RENDER_RESULT_FAILED && !owner.IsLocked() &&
+		owner.HasFailedMutation() && device.UpdateAttemptCount() == attempts &&
+		NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 0 &&
+		owner.Lock(0, 0, RENDER_BUFFER_UPDATE_PRESERVE, &bytes) == RENDER_RESULT_FAILED &&
+		!bytes && owner.Reset() == RENDER_RESULT_OK,
+		"lost authority cancels an overwrite without staging publication or preserve retry");
+	result |= Check(device.LiveCount() == initialLive, "cancelled streams retain no backend allocation");
+	return result;
+}
+
 int RunFullOverwriteLockContract(FakeRenderDevice &device,
 	NativeW3DResources &resources)
 {
@@ -776,6 +1464,15 @@ int RunFullOverwriteLockContract(FakeRenderDevice &device,
 			resources.DescribeBuffer(handle, &description) == RENDER_RESULT_OK &&
 			description.authority == NATIVE_W3D_CONTENT_INVALID,
 			"full-overwrite partial discard retains exact-range-only authority");
+		GpuHandle observed;
+		const unsigned int prefix = 4 / descriptor.stride;
+		const unsigned char *data = owner.PeekDynamicPrefix(descriptor.stride, prefix, &observed);
+		result |= Check(data && observed == handle && data[0] == 0x09 && data[3] == 0x09 &&
+			!owner.PeekDynamicPrefix(descriptor.stride, prefix + 1, &observed) && !observed.isValid() &&
+			!owner.PeekDynamicPrefix(1, prefix, &observed) &&
+			!owner.PeekDynamicPrefix(descriptor.stride, 0, &observed) &&
+			!owner.PeekDynamicPrefix(descriptor.stride, prefix, nullptr),
+			"resident prefix requires exact stride and initialized submission range");
 		GpuHandle rejected(1, 1);
 		result |= Check((binding == RENDER_BUFFER_VERTEX ?
 			owner.AcquireVertexRange(4, 0, 1, 1, &rejected) :
@@ -784,15 +1481,20 @@ int RunFullOverwriteLockContract(FakeRenderDevice &device,
 			"full-overwrite first discard cannot authorize untouched bytes");
 
 		// Write a disjoint range, then a lower one. A later discard must
-		// clear through the highest write, even if the last write is shorter.
+		// invalidate both, even if the last write is shorter.
 		result |= Check(owner.Lock(8, 4, RENDER_BUFFER_UPDATE_NO_OVERWRITE,
 			&bytes) == RENDER_RESULT_OK && bytes && std::memcmp(bytes, zero, 4) == 0 &&
 			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 4,
 			"append into a known zero suffix clears reused staging");
+		result |= Check(!owner.PeekDynamicPrefix(descriptor.stride, prefix, &observed) &&
+			!observed.isValid(), "a locked buffer cannot supply a resident prefix");
 		if (bytes) Fill(bytes, 4, 0xA3);
 		result |= Check(owner.Unlock() == RENDER_RESULT_OK &&
 			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 12,
 			"a disjoint append extends the written prefix bound");
+		result |= Check(!owner.PeekDynamicPrefix(descriptor.stride, 3 * prefix, &observed) &&
+			!observed.isValid() && owner.PeekDynamicPrefix(descriptor.stride, prefix, &observed) &&
+			observed == handle, "written end cannot promote a hole to a resident prefix");
 		result |= Check(owner.Lock(0, 4, RENDER_BUFFER_UPDATE_PRESERVE,
 			&bytes) == RENDER_RESULT_OK && bytes &&
 			static_cast<unsigned char *>(bytes)[0] == 0x09,
@@ -804,13 +1506,26 @@ int RunFullOverwriteLockContract(FakeRenderDevice &device,
 		result |= Check(owner.Lock(0, 4, RENDER_BUFFER_UPDATE_DISCARD,
 			&bytes) == RENDER_RESULT_OK && bytes && std::memcmp(bytes, zero, 4) == 0 &&
 			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 0 &&
-			std::memcmp(NativeW3DBufferOwnerTestAccess::AuthoritativeData(owner),
-				zero, sizeof(zero)) == 0,
-			"partial discard clears both the prefix and distant writes");
+			NativeW3DBufferOwnerTestAccess::AuthoritativeData(owner)[0] == 0x46 &&
+			NativeW3DBufferOwnerTestAccess::AuthoritativeData(owner)[8] == 0xA3,
+			"partial discard invalidates both writes without clearing old storage");
 		if (bytes) Fill(bytes, 4, 0x31);
 		result |= Check(owner.Unlock() == RENDER_RESULT_OK &&
 			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 4,
 			"discard publication starts a fresh prefix bound");
+		unsigned char fresh[16] = {};
+		std::memset(fresh, 0x31, 4);
+		result |= Check(owner.Lock(2, 8, RENDER_BUFFER_UPDATE_NO_OVERWRITE, &bytes) ==
+			RENDER_RESULT_OK && bytes && std::memcmp(bytes, fresh + 2, 8) == 0,
+			"nonzero offset copies just the preserved overlap before zeroing");
+		result |= Check(owner.Unlock() == RENDER_RESULT_OK,
+			"partial overlap publishes its exact byte interval");
+		result |= Check(owner.Lock(0, 0, RENDER_BUFFER_UPDATE_PRESERVE, &bytes) ==
+			RENDER_RESULT_OK && bytes && std::memcmp(bytes, fresh, sizeof(fresh)) == 0,
+			"preserve across the discard boundary zeroes the old suffix on demand");
+		result |= Check(owner.Unlock() == RENDER_RESULT_OK &&
+			device.BufferEquals(handle, fresh, sizeof(fresh)),
+			"whole-buffer update after discard cannot revive old bytes");
 
 		result |= Check(owner.LockForFullOverwrite(0, 0,
 			RENDER_BUFFER_UPDATE_PRESERVE, &bytes) == RENDER_RESULT_OK,
@@ -898,9 +1613,10 @@ int RunFullOverwriteLockContract(FakeRenderDevice &device,
 		result |= Check(owner.LockForFullOverwrite(0, 4,
 			RENDER_BUFFER_UPDATE_DISCARD, &bytes) == RENDER_RESULT_OK &&
 			std::memcmp(staging, poison, sizeof(poison)) == 0 &&
+			NativeW3DBufferOwnerTestAccess::WrittenEnd(owner) == 0 &&
 			std::memcmp(NativeW3DBufferOwnerTestAccess::AuthoritativeData(owner),
-				zero, sizeof(zero)) == 0,
-			"full-overwrite discard skips staging clear but clears whole authoritative image");
+				expected, sizeof(expected)) == 0,
+			"full-overwrite discard invalidates without clearing staging or private image");
 		Fill(bytes, 4, 0x44);
 		result |= Check(owner.Unlock() == RENDER_RESULT_OK &&
 			(binding == RENDER_BUFFER_VERTEX ?
@@ -912,9 +1628,26 @@ int RunFullOverwriteLockContract(FakeRenderDevice &device,
 			&bytes) == RENDER_RESULT_OK && bytes != nullptr &&
 			std::memcmp(bytes, zero, 4) == 0,
 			"default tail prefill observes full-overwrite discard authority clearing");
-		Fill(bytes, 4, 0);
+		Fill(bytes, 4, 0xA6);
+		result |= Check(owner.Unlock() == RENDER_RESULT_OK &&
+			!owner.PeekDynamicPrefix(descriptor.stride, 3 * prefix, &observed) &&
+			!observed.isValid(),
+			"materializing a gap does not grant submission authority");
+		// Poison the retained lock allocation. Neither it nor the old physical
+		// tail may leak into a later lock crossing the newly materialized gap.
+		Fill(staging, sizeof(poison), 0xB7);
+		std::memset(fresh, 0x44, 4);
+		std::memset(fresh + 8, 0xA6, 4);
+		result |= Check(owner.Lock(0, 12, RENDER_BUFFER_UPDATE_PRESERVE, &bytes) ==
+			RENDER_RESULT_OK && bytes && std::memcmp(bytes, fresh, 12) == 0,
+			"disjoint write after discard keeps the intervening hole logically zero");
 		result |= Check(owner.Unlock() == RENDER_RESULT_OK,
-			"default tail lock remains publishable after opt-in discard");
+			"explicitly filling a gap restores contiguous authority");
+		data = owner.PeekDynamicPrefix(descriptor.stride, 3 * prefix, &observed);
+		result |= Check(data && data != staging && observed == handle &&
+			std::memcmp(data, fresh, 12) == 0 &&
+			!owner.PeekDynamicPrefix(descriptor.stride, 4 * prefix, &observed),
+			"only the explicitly filled prefix becomes readable after closing a gap");
 
 		device.FailUpdate(true);
 		result |= Check(owner.LockForFullOverwrite(12, 4,
@@ -932,6 +1665,8 @@ int RunFullOverwriteLockContract(FakeRenderDevice &device,
 			owner.LockForFullOverwrite(0, 16, RENDER_BUFFER_UPDATE_PRESERVE,
 				&rejectedBytes) == RENDER_RESULT_FAILED && rejectedBytes == nullptr,
 			"full-overwrite publication failure revokes binding and forbids stale retry");
+		result |= Check(!owner.PeekDynamicPrefix(descriptor.stride, prefix, &observed) &&
+			!observed.isValid(), "failed mutation revokes the earlier resident prefix");
 		device.FailUpdate(false);
 		device.FailCreate(true);
 		result |= Check(owner.LockForFullOverwrite(0, 16,
@@ -1061,16 +1796,509 @@ int RunRigidFailureDestructorRetirement()
 	return result;
 }
 
+static int RunTerrainLightContract(FakeRenderDevice &device)
+{
+	using namespace rts::render;
+	using Vertex = VertexFormatXYZDUV2;
+	Vertex expected[12];
+	std::memset(expected, 0x52, sizeof(expected));
+	HeightMapDynamicLightVertex input[6] = {};
+	for (unsigned i = 0; i < 6; ++i) input[i].diffuse = 0xff294300 + i;
+	input[1].applyLighting = input[3].applyLighting = 1;
+	expected[2].diffuse = input[1].diffuse;
+	expected[7].diffuse = input[3].diffuse;
+	NativeTerrainLightUpdate patch = {input, 6, 1, 6, 3, sizeof(Vertex), offsetof(Vertex, diffuse)};
+	NativeTerrainLightReceipt transfer;
+	auto *tile = NEW_REF(DX8VertexBufferClass,(DX8_FVF_XYZDUV2, 12));
+	GpuHandle handle;
+	void *view = nullptr;
+	int result = Check(tile && tile->Lock_Buffer(0, 0, 0, &view) && view, "lock terrain baseline");
+	if (!result)
+	{
+		Fill(view, sizeof(expected), 0x52);
+		result |= Check(tile->Unlock_Buffer() && tile->Acquire_Native_Vertex_Buffer(&handle),
+			"initialize complete terrain image");
+		Fill(view, sizeof(expected), 0xEE);
+		const unsigned generation = tile->Get_Generation();
+		result |= Check(tile->Update_Terrain_Light(patch, transfer) && transfer.stable &&
+			transfer.submitted == 6 && transfer.changed == 2 && generation != tile->Get_Generation() &&
+			device.LastOffset() == 2 * sizeof(Vertex) && device.LastBytes() == 6 * sizeof(Vertex) &&
+			device.BufferEquals(handle, expected, sizeof(expected)),
+			"only the first through last changed vertex transfer, preserving gaps and masked colors");
+		const unsigned after = tile->Get_Generation(), writes = device.UpdateAttemptCount();
+		result |= Check(tile->Update_Terrain_Light(patch, transfer) && transfer.stable &&
+			!transfer.submitted && !transfer.changed && device.UpdateAttemptCount() == writes &&
+			after == tile->Get_Generation(), "stable unchanged tile keeps its generation and skips the backend");
+		patch.rowStride = UINT_MAX;
+		result |= Check(!tile->Update_Terrain_Light(patch, transfer) && device.UpdateAttemptCount() == writes &&
+			after == tile->Get_Generation(), "an overflowing final row cannot reach the backend");
+		patch.rowStride = 6;
+	}
+	if (tile) tile->Release_Ref();
+
+	NativeW3DBufferOwner owner;
+	BufferDescriptor descriptor;
+	descriptor.usage = RENDER_USAGE_DEFAULT;
+	descriptor.binding = RENDER_BUFFER_VERTEX;
+	descriptor.byteCount = sizeof(expected);
+	descriptor.stride = sizeof(Vertex);
+	result |= Check(owner.Create(descriptor) == RENDER_RESULT_OK &&
+		owner.UpdateTerrainLight(patch, transfer) == RENDER_RESULT_OK && !transfer.stable &&
+		transfer.submitted == 12, "unmaterialized suffix requires the complete zero-seeded image");
+	if (!result)
+	{
+		const auto *bytes = NativeW3DBufferOwnerTestAccess::AuthoritativeData(owner);
+		std::memcpy(expected, bytes, sizeof(expected));
+		input[1].diffuse ^= 0xff;
+		input[3].diffuse ^= 0xaa;
+		device.FailUpdate(true);
+		result |= Check(owner.UpdateTerrainLight(patch, transfer) == RENDER_RESULT_FAILED &&
+			!owner.IsLocked() && owner.HasFailedMutation() && !transfer.submitted &&
+			!std::memcmp(bytes, expected, sizeof(expected)),
+			"rejected update restores every edited byte and latches failure");
+		device.FailUpdate(false);
+	}
+	result |= Check(owner.Reset() == RENDER_RESULT_OK, "release the terrain test owner");
+	return result;
+}
+
+static int RunVertexUpdateContract(bool enabled)
+{
+	using namespace rts::render;
+	FakeRenderDevice device;
+	NativeW3DResourceHost host(8);
+	NativeW3DResources resources(16);
+	int result = Check(host.Attach(&device, device.immediateContext()) == RENDER_RESULT_OK &&
+		resources.BindHost(&host) == RENDER_RESULT_OK &&
+		BindNativeW3DBufferResources(&resources) == RENDER_RESULT_OK,
+		"vertex update fixture binds a fresh resource table");
+	constexpr unsigned stride = 3 * sizeof(float);
+	for (bool dynamic : {false, true})
+	{
+		auto *buffer = NEW_REF(DX8VertexBufferClass,(DX8_FVF_XYZ, 8,
+			dynamic ? DX8VertexBufferClass::USAGE_DYNAMIC : DX8VertexBufferClass::USAGE_DEFAULT));
+		unsigned char expected[8 * stride];
+		std::memset(expected, 0x52, sizeof(expected));
+		GpuHandle handle;
+		unsigned first = UINT_MAX;
+		{
+			DX8VertexBufferClass::WriteLockClass initial(buffer);
+			void *view = initial.Get_Vertex_Array();
+			if (view) std::memcpy(view, expected, sizeof(expected));
+			result |= Check(view && initial.Commit() &&
+				buffer->Acquire_Native_Vertex_Buffer(stride, 0, 0, 8, &handle),
+				"complete initial upload enables a later bounded update");
+			if (view) std::memset(view, 0xEF, sizeof(expected));
+		}
+		const unsigned oldGeneration = buffer->Get_Generation();
+		const unsigned before = device.UpdateCount();
+		bool selected = false;
+		{
+			DX8VertexBufferClass::WriteLockClass edit(buffer, stride, first, [&](NativeVertexSpan &span) {
+				void *nested = nullptr;
+				selected = true;
+				result |= Check(!buffer->Lock_Buffer(0, 0, 0, &nested) && !nested &&
+					!buffer->Unlock_Buffer(), "selection rejects reentrant lock and unlock");
+				return dynamic ? span.AppendPairs(2) : span.Include(5, 1) && span.Include(2, 1);
+			});
+			auto *view = static_cast<unsigned char *>(edit.Get_Vertex_Array());
+			result |= Check(view && selected == enabled && first == (enabled && !dynamic ? 2 : 0),
+				"only enabled updates resolve the affected vertex interval");
+			if (view && dynamic)
+			{
+				std::memset(view, 0x37, 4 * stride);
+				std::memset(expected, 0x37, 4 * stride);
+			}
+			else if (view && first <= 2)
+			{
+				view[(2 - first) * stride] = expected[2 * stride] = 0x28;
+				view[(5 - first) * stride] = expected[5 * stride] = 0x58;
+			}
+			result |= Check(edit.Commit() && device.UpdateCount() == before + 1 &&
+				device.LastMode() == RENDER_BUFFER_UPDATE_PRESERVE &&
+				device.LastOffset() == first * stride && device.LastBytes() == (enabled ? 4 : 8) * stride &&
+				device.BufferEquals(handle, expected, sizeof(expected)) &&
+				buffer->Get_Generation() != oldGeneration,
+				"one upload preserves untouched fields, interior gaps and the stale tail");
+		}
+		if (enabled)
+		{
+			DX8VertexBufferClass::WriteLockClass rejected(buffer, stride, first,
+				[dynamic](NativeVertexSpan &span) {
+					return dynamic ? span.AppendPairs(UINT_MAX) : span.Include(7, 2);
+				});
+			result |= Check(!rejected.Is_Locked() && !rejected.Commit() && device.UpdateCount() == before + 1,
+				"invalid spans fail before publication");
+		}
+		{
+			DX8VertexBufferClass::WriteLockClass empty(buffer, stride, first,
+				[](NativeVertexSpan &) { return true; });
+			result |= Check(empty.Commit() && device.LastBytes() == (enabled ? stride : sizeof(expected)) &&
+				device.BufferEquals(handle, expected, sizeof(expected)),
+				"empty passes retain an ordered publication without changing bytes");
+		}
+		{
+			DX8VertexBufferClass::WriteLockClass held(buffer, stride, first,
+				[](NativeVertexSpan &span) { return span.Include(3, 1); });
+			result |= Check(held.Is_Locked() && device.recoverDevice() == RENDER_RESULT_OK &&
+				host.ReplaceContext(device.immediateContext()) == RENDER_RESULT_OK &&
+				resources.RestoreStaticBuffersAfterRecovery() == RENDER_RESULT_OK,
+				"recover while a range is staged");
+			if (dynamic)
+				result |= Check(!held.Commit() && !buffer->Is_Valid(),
+					"lost dynamic authority rejects staged publication");
+			else
+				result |= Check(held.Commit() && device.BufferEquals(handle, expected, sizeof(expected)),
+					"static recovery restores the full image including previous edits");
+		}
+		if (dynamic)
+		{
+			DX8VertexBufferClass::WriteLockClass retry(buffer, NATIVE_BUFFER_LOCK_DISCARD);
+			if (retry.Is_Locked()) std::memcpy(retry.Get_Vertex_Array(), expected, sizeof(expected));
+			result |= Check(retry.Commit() && buffer->Is_Valid(), "fresh discard recovers dynamic storage");
+		}
+		{
+			DX8VertexBufferClass::WriteLockClass failed(buffer, stride, first,
+				[](NativeVertexSpan &span) { return span.Include(2, 1); });
+			device.FailUpdate(true);
+			result |= Check(failed.Is_Locked() && !failed.Commit() && !buffer->Is_Valid(),
+				"failed range publication poisons the owner");
+			device.FailUpdate(false);
+		}
+		buffer->Release_Ref();
+	}
+	result |= Check(UnbindNativeW3DBufferResources(&resources) == RENDER_RESULT_OK &&
+		resources.Shutdown() == RENDER_RESULT_OK && host.Detach() == RENDER_RESULT_OK &&
+		device.LiveCount() == 0, "vertex update locks release every pin");
+	return result;
+}
+
+#if defined(_WIN64)
+// Exercise the actual fallback after a nested warm probe misses. Try reset
+// both before and after destroying each rejected generic access.
+static int CheckNestedVertexReservations(unsigned short type)
+{
+	using namespace rts::render;
+	int result = 0;
+	const unsigned short counts[] = {0, 4, 65535};
+	for (unsigned short count : counts)
+	{
+		{
+			DynamicVBAccessClass nested(type, dynamic_fvf_type, count);
+			DynamicVBAccessClass::WriteLockClass lock(&nested);
+			result |= Check(!nested.Is_Valid() && !nested.Get_Sorted_Vertex_Data() &&
+				!lock.Is_Locked() && !lock.Get_Formatted_Vertex_Array() && !lock.Commit() &&
+				Reset_Native_W3D_Buffer_Allocators(false) == RENDER_RESULT_INVALID_ARGUMENT,
+				"nested generic vertex request cannot acquire or reset an occupied pool");
+		}
+		result |= Check(Reset_Native_W3D_Buffer_Allocators(true) == RENDER_RESULT_INVALID_ARGUMENT,
+			"rejected vertex destruction leaves the outer reservation busy");
+	}
+	return result;
+}
+
+static int RunNestedBufferContract()
+{
+	using namespace rts::render;
+	int result = 0;
+	DynamicVBAccessClass::_Deinit();
+	DynamicIBAccessClass::_Deinit();
+#if defined(_M_X64) || defined(__x86_64__)
+	result |= Check(!CanPackSortedStreak(4, 6), "cold pair cannot lend a write pin");
+#endif
+	const unsigned short types[] = {BUFFER_TYPE_DYNAMIC_SORTING, BUFFER_TYPE_DYNAMIC_DX8};
+	for (unsigned short type : types)
+	{
+		{
+			DynamicVBAccessClass outer(type, dynamic_fvf_type, 8);
+			DynamicVBAccessClass::WriteLockClass lock(&outer);
+			auto *vertices = lock.Get_Formatted_Vertex_Array();
+			if (vertices) Fill(vertices, 8 * sizeof(*vertices), 0x2b);
+			result |= CheckNestedVertexReservations(type);
+			result |= Check(vertices && *reinterpret_cast<unsigned char *>(vertices) == 0x2b &&
+				lock.Commit() && outer.Is_Valid(), "outer vertex writer survives nested probes");
+			result |= CheckNestedVertexReservations(type);
+		}
+		{
+			DynamicVBAccessClass next(type, dynamic_fvf_type, 4);
+			result |= Check(next.Is_Valid() &&
+				next.Get_Vertex_Buffer_Offset() == 8 * sizeof(VertexFormatXYZNDUV2),
+				"only the outer vertex writer advances the cursor");
+		}
+		{
+			DynamicIBAccessClass outer(type, 6);
+			DynamicIBAccessClass::WriteLockClass lock(&outer);
+			auto *indices = lock.Get_Index_Array();
+			if (indices) Fill(indices, 6 * sizeof(*indices), 0x13);
+			const unsigned short counts[] = {0, 6, 65535};
+			for (unsigned short count : counts)
+			{
+				{
+					DynamicIBAccessClass nested(type, count);
+					DynamicIBAccessClass::WriteLockClass rejected(&nested);
+					result |= Check(!nested.Is_Valid() && !nested.Get_Sorted_Index_Data() &&
+						!rejected.Is_Locked() && !rejected.Get_Index_Array() && !rejected.Commit() &&
+						Reset_Native_W3D_Buffer_Allocators(false) == RENDER_RESULT_INVALID_ARGUMENT,
+						"nested index request cannot acquire or reset an occupied pool");
+				}
+				result |= Check(Reset_Native_W3D_Buffer_Allocators(true) == RENDER_RESULT_INVALID_ARGUMENT,
+					"rejected index destruction leaves the outer reservation busy");
+			}
+			result |= Check(indices && indices[5] == 0x1313 && lock.Commit() && outer.Is_Valid(),
+				"outer index writer survives nested probes");
+		}
+		{
+			DynamicIBAccessClass next(type, 3);
+			result |= Check(next.Is_Valid() && next.Get_Index_Buffer_Offset() == 6 * sizeof(unsigned short),
+				"only the outer index writer advances the cursor");
+		}
+	}
+#if defined(_M_X64) || defined(__x86_64__)
+	// The sorted writer has consumed 8+4 vertices and 6+3 indices in
+	// independent 5000-entry pools. Either growth must keep ordinary scopes.
+	result |= Check(CanPackSortedStreak(4988, 4991) &&
+		!CanPackSortedStreak(4989, 6) && !CanPackSortedStreak(4, 4992) &&
+		!CanPackSortedStreak(4, 0) && !CanPackSortedStreak(0, 6),
+		"warm streak pair checks both live remaining capacities");
+	{
+		DynamicIBAccessClass held(BUFFER_TYPE_DYNAMIC_SORTING, 3);
+		result |= Check(held.Is_Valid() && !CanPackSortedStreak(4, 6), "busy index excludes paired writes");
+	}
+	{
+		DynamicVBAccessClass held(BUFFER_TYPE_DYNAMIC_SORTING, dynamic_fvf_type, 4);
+		result |= Check(held.Is_Valid() && !CanPackSortedStreak(4, 6), "busy vertex excludes paired writes");
+	}
+	result |= Check(CanPackSortedStreak(4, 6), "failed probes never claim either stream");
+#endif
+	DynamicVBAccessClass::_Deinit();
+	DynamicIBAccessClass::_Deinit();
+	return result;
+}
+
+static int RunBillboardStreamContract(rts::render::NativeW3DResources &resources)
+{
+	using namespace rts::render;
+	using Stream = DynamicVBAccessClass::BillboardStream;
+	int result = 0;
+	DynamicVBAccessClass::_Deinit();
+	result |= Check(!Stream(4).Data(), "cold billboard stream defers pool creation");
+	const VertexFormatXYZNDUV2 *base = nullptr;
+	const FVFInfoClass *format = nullptr;
+	{
+		DynamicVBAccessClass vb(BUFFER_TYPE_DYNAMIC_SORTING, dynamic_fvf_type, 3);
+		DynamicVBAccessClass::WriteLockClass lock(&vb);
+		auto *vertices = lock.Get_Formatted_Vertex_Array();
+		if (vertices) Fill(vertices, 3 * sizeof(*vertices), 0x25);
+		result |= Check(vertices && lock.Commit() && !Stream(4).Data(),
+			"billboard cannot overlap an active generic writer");
+		base = static_cast<const VertexFormatXYZNDUV2 *>(vb.Get_Sorted_Vertex_Data());
+		format = &vb.FVF_Info();
+	}
+	if (!base) return result | Check(false, "ordinary sorted pool initialized");
+	bool rejected = false;
+	std::thread foreign([&] { rejected = !Stream(4).Data(); });
+	foreign.join();
+	result |= Check(rejected && !Stream(0).Data() && !Stream(5).Data() &&
+		!Stream(65536).Data() && !Stream(65532).Data(),
+		"reject foreign, empty, non-quad, overflow and growth before moving the cursor");
+	NativeGameRenderOwnerScope pin;
+	format->Set_FVF_Size(1);
+	result |= Check(!Stream(4).Data(), "reject nonstandard sorted stride");
+	format->Set_FVF_Size(sizeof(VertexFormatXYZNDUV2));
+	{
+		Stream draw(16);
+		auto *vertices = draw.Data();
+		result |= Check(vertices == base + 3 && !draw.Committed_Data(),
+			"borrow exactly the next range, hiding bytes until commit");
+		if (vertices) Fill(vertices, 16 * sizeof(*vertices), 0x37);
+		draw.Commit();
+		result |= Check(!draw.Data() && draw.Committed_Data() == base + 3 &&
+			!Stream(4).Data() &&
+			Reset_Native_W3D_Buffer_Allocators(true) == RENDER_RESULT_INVALID_ARGUMENT,
+			"committed billboard blocks allocation and reset until submission");
+		result |= CheckNestedVertexReservations(BUFFER_TYPE_DYNAMIC_SORTING);
+		result |= Check(!Stream(4).Data() && draw.Committed_Data() == base + 3 &&
+			*reinterpret_cast<const unsigned char *>(base + 3) == 0x37,
+			"failed generic fallback preserves committed bytes and excludes another warm draw");
+		format->Set_FVF(DX8_FVF_XYZ);
+		result |= Check(!draw.Committed_Data(), "recheck shared FVF after readiness callbacks");
+		format->Set_FVF(dynamic_fvf_type);
+		result |= Check(UnbindNativeW3DBufferResources(&resources) == RENDER_RESULT_OK &&
+			!draw.Committed_Data(), "lost owner invalidates committed access even under pin");
+		result |= Check(BindNativeW3DBufferResources(&resources) == RENDER_RESULT_OK &&
+			draw.Committed_Data() == base + 3, "revalidate live owner");
+	}
+	{
+		DynamicVBAccessClass vb(BUFFER_TYPE_DYNAMIC_SORTING, dynamic_fvf_type, 1);
+		result |= Check(vb.Get_Sorted_Vertex_Data() == base + 19 &&
+			*reinterpret_cast<const unsigned char *>(base + 2) == 0x25 &&
+			*reinterpret_cast<const unsigned char *>(base + 18) == 0x37,
+			"ordinary writer sees the exact next offset with prior bytes intact");
+	}
+	{
+		Stream draw(4);
+		result |= Check(draw.Data() == base + 20, "ordered generic and billboard reservations");
+		if (draw.Data()) Fill(draw.Data(), 4 * sizeof(*base), 0x5b);
+		draw.Commit();
+		DynamicVBAccessClass::_Reset(false);
+		result |= Check(draw.Committed_Data() == base + 20, "cursor reset preserves submitted range");
+	}
+	{
+		DynamicVBAccessClass vb(BUFFER_TYPE_DYNAMIC_SORTING, dynamic_fvf_type, 1);
+		result |= Check(vb.Get_Sorted_Vertex_Data() == base + 4,
+			"advance from the live cursor after a submission reset");
+	}
+	DynamicVBAccessClass::_Deinit();
+	return result;
+}
+
+static int RunParticleTextureLookupContract()
+{
+	using namespace rts::render;
+	HashTemplateClass<StringClass, int *> table;
+	int result = 0;
+	int first, second;
+	const auto check = [&](const char *name) {
+		StringClass owned(name, true);
+		_strlwr(owned.Peek_Buffer());
+		const size_t length = std::strlen(name);
+		int mismatch = Check(FindParticleTexture(table, name, length) == table.Get(owned),
+			"borrowed texture lookup must resolve the live WW string key");
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+		mismatch |= Check(FindPointTexture(table, name, length) == (length >= 8 ? table.Get(owned) : nullptr),
+			"predicted bucket must never override live texture order");
+		mismatch |= Check(FindPointTexture<true>(table, name, length) == (length >= 8 ? table.Get(owned) : nullptr),
+			"C-locale SIMD lookup must use the live bucket and full key");
+#endif
+		return mismatch;
+	};
+	char name[] = "A-SmOkE.TgA";
+	result |= check(name);
+	table.Insert("a-smoke.tga", &first);
+	table.Insert("b-smoke.tga", &second); // Same four bytes before the extension.
+	result |= check(name);
+	name[0] = 'B';
+	result |= check(name);
+	name[0] = 'A';
+	table.Insert("a-smoke.tga", &second);
+	result |= check(name);
+	table.Remove("a-smoke.tga");
+	result |= check(name);
+	table.Set_Value("a-smoke.tga", &second);
+	result |= check(name);
+	// Exercise both hash forms, unaligned offsets and several table resizes.
+	char key[65] = {};
+	for (unsigned int i = 1; i <= 63; ++i)
+	{
+		key[i - 1] = 'a';
+		table.Insert(key, &first);
+		key[i - 1] = 'A';
+		result |= check(key);
+		key[i - 1] = 'a';
+	}
+	result |= check(name);
+	key[63] = 'z';
+	table.Insert(key, &first);
+	result |= Check(!FindParticleTexture(table, key, 64) &&
+		!FindParticleTexture(table, nullptr, 0) && !FindParticleTexture(table, "", 0),
+		"long and empty names fall back to the ordinary asset manager");
+	const char nonAscii[] = "x\xc3\xa9.tga";
+	table.Insert(nonAscii, &second);
+	result |= Check(!FindParticleTexture(table, nonAscii, sizeof(nonAscii) - 1),
+		"multibyte filenames keep the original string conversion");
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	result |= Check(!FindPointTexture(table, nonAscii, sizeof(nonAscii) - 1) &&
+		!FindPointTexture(table, key, 64) && !FindPointTexture(table, nullptr, 0),
+		"point stream rejects multibyte, oversized and absent names");
+	for (int i = 0; i < 63; ++i)
+	{
+		char high[64];
+		std::memset(high, 'x', 63);
+		high[i] = static_cast<char>(0xe9);
+		high[63] = 0;
+		table.Insert(high, &first);
+		result |= Check(!FindPointTexture(table, high, 63), "high bit at any byte forces fallback");
+		result |= Check(!FindPointTexture<true>(table, high, 63), "batch rejects non-ASCII in every lane");
+	}
+#if defined(_CPPRTTI) || defined(__cpp_rtti)
+	struct ProbeTexture {
+		int refs = 0;
+		void Add_Ref() { ++refs; }
+	} a, b;
+	struct ProbeManager {
+		HashTemplateClass<StringClass, ProbeTexture *> textures;
+		auto &Texture_Hash() { return textures; }
+		virtual ProbeTexture *Get_Texture(const char *) { return nullptr; }
+	};
+	struct Derived final : ProbeManager {
+		ProbeTexture *Get_Texture(const char *) override { return nullptr; }
+	} derived;
+	ProbeManager manager;
+	manager.textures.Insert("zhc-smoke.tga", &a);
+	derived.textures.Insert("zhc-smoke.tga", &b);
+	result |= Check(TryPointTexture(&manager, "ZHC-SmOkE.TgA") == &a && a.refs == 1 &&
+		!TryPointTexture(&manager, "unknown.tga") && !TryPointTexture(&manager, nullptr) &&
+		!TryPointTexture(static_cast<ProbeManager *>(&derived), "ZHC-SmOkE.TgA") && b.refs == 0,
+		"only an exact title hit returns a single owned reference");
+	manager.textures.Set_Value("zhc-smoke.tga", &b);
+	result |= Check(TryPointTexture(&manager, "ZHC-SmOkE.TgA") == &b && a.refs == 1 && b.refs == 1,
+		"replacement texture must be acquired instead of a stale reference");
+	unsigned long long folded = 0;
+	result |= Check(PeekBatchPointTexture(&manager, "ZHC-SmOkE.TgA", nullptr) == &b &&
+		!PeekBatchPointTexture(static_cast<ProbeManager *>(&derived), "ZHC-SmOkE.TgA", nullptr) &&
+		!PeekBatchPointTexture(&manager, "unknown.tga", nullptr) && b.refs == 1,
+		"borrowed particle probe observes the current binding without a temporary reference");
+	result |= Check(TryBatchPointTexture(&manager, "ZHC-SmOkE.TgA", &folded) == &b &&
+		!TryBatchPointTexture(static_cast<ProbeManager *>(&derived), "ZHC-SmOkE.TgA", &folded) &&
+		!TryBatchPointTexture(&manager, "unknown.tga", &folded) && b.refs == 2,
+		"only a batch hit takes a lookup reference");
+	manager.textures.Set_Value("zhc-smoke.tga", &a);
+	result |= Check(PeekBatchPointTexture(&manager, "ZHC-SmOkE.TgA", nullptr) == &a &&
+		a.refs == 1 && b.refs == 2, "borrowed probe must observe the replacement before reference transfer");
+	result |= Check(TryBatchPointTexture(&manager, "ZHC-SmOkE.TgA", nullptr) == &a && a.refs == 2,
+		"batch lookup observes replacement with counters disabled");
+#if defined(_MSC_VER) && defined(_M_X64)
+	result |= Check(folded == 1, "count the C-locale batch hit only");
+	// Exercise a locale change on a dedicated thread with private CRT state.
+	std::thread localized([&] {
+		if (_configthreadlocale(_ENABLE_PER_THREAD_LOCALE) != -1 && setlocale(LC_CTYPE, "en-US"))
+			result |= Check(TryBatchPointTexture(&manager, "ZHC-SmOkE.TgA", &folded) == &a &&
+				folded == 1 && a.refs == 3, "a locale change must restore the ordinary CRT lookup");
+	});
+	localized.join();
+#endif
+#endif
+#endif
+	table.Remove_All();
+	result |= check(name);
+	table.Insert("a-smoke.tga", &first);
+	result |= check(name);
+	return result;
+}
+#endif
+
 int main(int argc, char **argv)
 {
+	if (argc == 3 && std::strcmp(argv[1], "--vertex-update") == 0)
+		return RunVertexUpdateContract(std::strcmp(argv[2], "1") == 0);
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11)
+	if (argc == 2 && std::strcmp(argv[1], "--upload-stream") == 0)
+		return RunUploadStreamContract();
+#endif
 	if (argc == 2 && std::strcmp(argv[1], "--rigid-failure-retirement-cpu") == 0)
 		return RunRigidFailureDestructorRetirement();
 	using namespace rts::render;
 	int result = 0;
 	const bool baselineSafeAppendMode = argc == 2 &&
 		std::strcmp(argv[1], "--baseline-safe-append") == 0;
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11)
+	if (argc == 1) result |= RunUploadStreamContract();
+#endif
 	result |= RunStaticMeshIndexCountContract();
 	result |= RunNativeBufferPublicationContract();
+#if defined(_WIN64)
+	result |= RunParticleTextureLookupContract();
+#endif
 
 	BufferDescriptor staticDescriptor;
 	staticDescriptor.byteCount = 16;
@@ -1121,6 +2349,80 @@ int main(int argc, char **argv)
 	DynamicIBAccessClass::_Deinit();
 	DynamicVBAccessClass::_Deinit();
 
+#if defined(_WIN64)
+	{
+		struct BindingDevice final : FakeRenderDevice
+		{
+			mutable unsigned probes = 0;
+			mutable bool pinned = true;
+			mutable NativeW3DResources *cycle = nullptr;
+			mutable NativeW3DBufferOwner *reset = nullptr;
+			mutable bool changed = false;
+			bool reject = false;
+			bool isOperational() const override
+			{
+				++probes;
+				if (!IsNativeGameRenderOwnerPinnedByCurrentThread()) pinned = false;
+				if (auto *table = cycle)
+				{
+					cycle = nullptr;
+					changed = UnbindNativeW3DBufferResources(table) == RENDER_RESULT_OK &&
+						BindNativeW3DBufferResources(table) == RENDER_RESULT_OK;
+				}
+				if (auto *owner = reset)
+				{
+					reset = nullptr;
+					changed = owner->Reset() == RENDER_RESULT_OK;
+				}
+				return !reject && FakeRenderDevice::isOperational();
+			}
+		} backend;
+		NativeW3DResourceHost bindingHost(8);
+		NativeW3DResources table(8);
+		NativeW3DBufferOwner vertex;
+		result |= Check(bindingHost.Attach(&backend, backend.immediateContext()) == RENDER_RESULT_OK &&
+			table.BindHost(&bindingHost) == RENDER_RESULT_OK &&
+			BindNativeW3DBufferResources(&table) == RENDER_RESULT_OK &&
+			vertex.Create(staticDescriptor) == RENDER_RESULT_OK, "create the binding probe fixture");
+		backend.probes = 0;
+		backend.pinned = true;
+		GpuHandle live;
+		result |= Check(!vertex.HasFailedMutation() && vertex.AcquireVertexBinding(&live) == RENDER_RESULT_OK &&
+			live.isValid() && backend.probes == 2 && backend.pinned,
+			"authority and binding each probe the current device under an owner pin");
+		bool rejected = false;
+		std::thread outsider([&] {
+			NativeGameRenderOwnerScope pin;
+			GpuHandle handle = live;
+			rejected = !vertex.HasFailedMutation() &&
+				vertex.AcquireVertexBinding(&handle) == RENDER_RESULT_FAILED && !handle.isValid();
+		});
+		outsider.join();
+		result |= Check(rejected && backend.probes == 2, "foreign pins cannot probe owner-only slots");
+		backend.reject = true;
+		result |= Check(vertex.AcquireVertexBinding(&live) == RENDER_RESULT_FAILED && !live.isValid() &&
+			!vertex.HasFailedMutation() && backend.probes == 4, "device loss does not latch a mutation");
+		backend.reject = false;
+		result |= Check(vertex.AcquireVertexBinding(&live) == RENDER_RESULT_OK && backend.probes == 5,
+			"the original buffer is usable after device recovery");
+		backend.cycle = &table;
+		result |= Check(vertex.AcquireVertexBinding(&live) == RENDER_RESULT_FAILED && !live.isValid() &&
+			backend.changed && !backend.cycle && !vertex.HasFailedMutation() && backend.probes == 6,
+			"same-table republication inside the probe invalidates the in-progress binding");
+		result |= Check(vertex.Reset() == RENDER_RESULT_OK && backend.LiveCount() == 0,
+			"a stale binding can still release its exact cleanup ticket");
+		result |= Check(vertex.Create(staticDescriptor) == RENDER_RESULT_OK &&
+			vertex.AcquireVertexBinding(&live) == RENDER_RESULT_OK, "prime the replacement buffer");
+		backend.changed = false;
+		backend.reset = &vertex;
+		result |= Check(vertex.AcquireVertexBinding(&live) == RENDER_RESULT_FAILED && !live.isValid() &&
+			backend.changed && !backend.reset && !vertex.HasFailedMutation() && backend.LiveCount() == 0,
+			"a successful virtual probe cannot resurrect a reset buffer owner");
+		result |= Check(UnbindNativeW3DBufferResources(&table) == RENDER_RESULT_OK &&
+			table.Shutdown() == RENDER_RESULT_OK && bindingHost.Detach() == RENDER_RESULT_OK,
+			"release the binding probe fixture");
+	}
+#endif
 	FakeRenderDevice device;
 	NativeW3DResourceHost host(8);
 	NativeW3DResources resources(16);
@@ -1131,7 +2433,29 @@ int main(int argc, char **argv)
 		BindNativeW3DBufferResources(&differentResources) ==
 			RENDER_RESULT_INVALID_ARGUMENT,
 		"the native buffer boundary borrows exactly one resource registry");
+#if defined(_WIN64)
+	{
+		NativeGameRenderOwnerScope pin;
+		result |= Check(IsNativeW3DBufferOwnerThread() &&
+			UnbindNativeW3DBufferResources(&resources) == RENDER_RESULT_OK &&
+			!IsNativeW3DBufferOwnerThread() &&
+			BindNativeW3DBufferResources(&resources) == RENDER_RESULT_OK &&
+			IsNativeW3DBufferOwnerThread(),
+			"a command pin protects lifetime but never caches the buffer owner");
+	}
+	bool foreignOwner = true;
+	std::thread foreign([&] {
+		NativeGameRenderOwnerScope pin;
+		foreignOwner = IsNativeW3DBufferOwnerThread();
+	});
+	foreign.join();
+	result |= RunBillboardStreamContract(resources);
+	result |= Check(!foreignOwner && IsNativeW3DBufferOwnerThread(),
+		"holding the command pin never grants buffer access on another thread");
+#endif
 	result |= RunFullOverwriteLockContract(device, resources);
+	result |= RunTerrainLightContract(device);
+	result |= RunLostAuthorityWhileLocked(device, resources);
 	SortingIndexBufferClass *sortingAppendBuffer =
 		NEW_REF(SortingIndexBufferClass,(static_cast<unsigned short>(65535U)));
 	result |= Check(sortingAppendBuffer != nullptr &&
@@ -1201,6 +2525,8 @@ int main(int argc, char **argv)
 		result |= Check(!failedDynamicIndex.Is_Valid() &&
 			!failedDynamicVertex.Is_Valid(),
 			"failed dynamic creation is rejected by both native buffer boundaries");
+		result |= Check(Reset_Native_W3D_Buffer_Allocators(true) == RENDER_RESULT_OK,
+			"failed creation returns both pools before the invalid accesses die");
 		result |= Check(device.DrawCount() == 0,
 			"a failed-create dynamic draw stops before backend submission");
 	}
@@ -1259,6 +2585,10 @@ int main(int argc, char **argv)
 	}
 	DynamicIBAccessClass::_Deinit();
 	DynamicVBAccessClass::_Deinit();
+#if defined(_WIN64)
+	result |= RunNestedBufferContract();
+#endif
+	result |= RunDynamicFullOverwriteContract(device);
 	result |= RunDynamicBufferResetContract(device);
 	result |= RunDynamicBufferPoolWrapContract(device);
 	DX8IndexBufferClass *nativeIndex = NEW_REF(DX8IndexBufferClass,(3));
@@ -1305,6 +2635,28 @@ int main(int argc, char **argv)
 	Fill(lockedVertexBytes, sizeof(vertexBytes), 0);
 	result |= Check(nativeIndex->Unlock_Buffer() && nativeVertex->Unlock_Buffer(),
 		"full-overwrite native wrappers retain original unlock publication");
+	{
+		const unsigned stride = 3 * sizeof(float);
+		const unsigned generation = nativeVertex->Get_Generation();
+		result |= Check(nativeVertex->Can_Preserve_Default_Vertices(stride, 3) &&
+			!nativeVertex->Can_Preserve_Default_Vertices(stride, 2) &&
+			!nativeVertex->Can_Preserve_Default_Vertices(4, 9),
+			"only the exact active vertex image permits range-limited writes");
+		DX8VertexBufferClass::AppendLockClass tileLock(nativeVertex, 1, 1);
+		void *tile = tileLock.Get_Vertex_Array();
+		result |= Check(tile != nullptr && !nativeVertex->Can_Preserve_Default_Vertices(stride, 3),
+			"range admission rejects a second writer");
+		if (tile) Fill(tile, stride, 0x42);
+		GpuHandle handle;
+		std::memset(vertexBytes + stride, 0x42, stride);
+		result |= Check(tileLock.Commit() && nativeVertex->Get_Generation() != generation &&
+			device.LastOffset() == stride && device.LastBytes() == stride &&
+			device.LastMode() == RENDER_BUFFER_UPDATE_PRESERVE &&
+			nativeVertex->Can_Preserve_Default_Vertices(stride, 3) &&
+			nativeVertex->Acquire_Native_Vertex_Buffer(stride, 0, 0, 3, &handle) &&
+			device.BufferEquals(handle, vertexBytes, sizeof(vertexBytes)),
+			"one interior range lock preserves its neighbors and full vertex authority");
+	}
 	nativeIndex->Release_Ref();
 	nativeVertex->Release_Ref();
 	result |= Check(device.LiveCount() == 0,
@@ -1722,6 +3074,8 @@ int main(int argc, char **argv)
 		staticBuffer.AcquireVertexRange(4, 0, 0, 4, &rejectedHandle) ==
 			RENDER_RESULT_OK && rejectedHandle == staticHandle,
 		"forced recovery republishes persistent static geometry before acquisition");
+	result |= Check(staticBuffer.CanPreserveDefaultVertices(4, 4),
+		"restored terrain image admits a partial preserve");
 	device.FailUpdate(true);
 	rejectedHandle = GpuHandle(1, 1);
 	result |= Check(device.recoverDevice() == RENDER_RESULT_OK &&
@@ -1730,6 +3084,8 @@ int main(int argc, char **argv)
 		staticBuffer.AcquireVertexRange(4, 0, 0, 4, &rejectedHandle) ==
 			RENDER_RESULT_FAILED && !rejectedHandle.isValid(),
 		"failed static recovery clears the draw handle instead of exposing stale geometry");
+	result |= Check(!staticBuffer.CanPreserveDefaultVertices(4, 4),
+		"failed recovery rejects a partial preserve");
 	device.FailUpdate(false);
 
 	device.FailCreate(true);

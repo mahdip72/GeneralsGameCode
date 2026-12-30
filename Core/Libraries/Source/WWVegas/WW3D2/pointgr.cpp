@@ -71,6 +71,7 @@
  *   PointGroupClass::Peek_Texture -- Peeks texture                        *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 #include "pointgr.h"
+#include "NativeQuadPack.h"
 #include "vertmaterial.h"
 #include "ww3d.h"
 #include "WWMath/aabox.h"
@@ -85,15 +86,33 @@
 #include "Renderer/RenderGameClient.h"
 #include "Renderer/LegacyColorPacking.h"
 #include "Renderer/PointGroupColorPacking.h"
+#include <stddef.h>
 #include <string.h>
 #if defined(_WIN64)
+#include <cstring>
 #include <cfloat>
 #include <optional>
 #include <typeinfo>
+#if defined(RTS_RENDERER_HAS_D3D11) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+#include "nativew3d2.h"
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#define RTS_TYPED_POINT_OWNER
+using ParticleCommandOwner = NativeW3D2;
+#endif
+#endif
+#if defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 #endif
 #include "rinfo.h"
 #include "camera.h"
 #include "Lib/FrameTimingDiagnostics.h"
+#ifdef RTS_TYPED_POINT_OWNER
+#include "nativew3d2ready.h"
+#include "Renderer/RenderTexturePublication.h"
+#endif
+#include "NativePointAhead.h"
+#include "NativeEffectHold.h"
 
 // Upgraded to DX8 2/2/01 HY
 
@@ -142,13 +161,151 @@ DX8IndexBufferClass			*Tris, *Quads;						// Index buffers.
 SortingIndexBufferClass		*SortingTris, *SortingQuads;	// Sorting index buffers.
 
 #if defined(_WIN64)
+// A single Render_Internal call owns this packet. Only the camera survives
+// from GET_VIEW to the synchronous draw. The native pointer identifies the
+// exact owner of the original pin and never certifies readiness.
+struct PackedQuadCommand
+{
+	rts::render::GameSortedIndexedTrianglesUPData packet;
+
+#ifdef RTS_TYPED_POINT_OWNER
+	ParticleCommandOwner *native = nullptr;
+	bool warm = false;
+	// Each interval ends at its first possible callout. The view only
+	// proves admission and affinity, never current backend readiness.
+	const rts::render::ThreadedRenderOwnerView *continuation = nullptr;
+
+	const rts::render::ThreadedRenderOwnerView *take()
+	{
+		const auto *current = continuation;
+		continuation = nullptr;
+		return current;
+	}
+
+	void identify(const rts::render::NativeGameRenderOwnerScope &pin)
+	{
+		auto *owner = pin.Get();
+		// A distinct RTTI object across DLLs conservatively uses the facade.
+		native = owner && &typeid(*owner) == &typeid(ParticleCommandOwner) ?
+			static_cast<ParticleCommandOwner *>(owner) : nullptr;
+		warm = warm && native && native->CanWarmBillboards();
+		continuation = nullptr;
+	}
+
+	// The caller proves a bounded quad count and the pin's exact native
+	// owner. The committed pointer and initialized index range are live.
+	bool submit(const void *vertices, unsigned int count, const unsigned short *indices,
+		unsigned int initialized)
+	{
+		using namespace rts::render;
+		const auto *previous = take();
+		const unsigned indexCount = (count / 4U) * 6U;
+		if (!vertices || !indices || initialized < indexCount || initialized > MAX_QUAD_IB_SIZE) {
+			RecordGameRenderFailure(RENDER_RESULT_INVALID_ARGUMENT);
+			return false;
+		}
+		packet.vertices = vertices;
+		packet.vertexBytes = static_cast<size_t>(count) * sizeof(VertexFormatXYZNDUV2);
+		packet.indices = indices;
+		packet.indexBytes = static_cast<size_t>(indexCount) * sizeof(unsigned short);
+		const RenderResult result = native->SubmitWarmBillboard(count / 2U, count,
+			sizeof(VertexFormatXYZNDUV2), dynamic_fvf_type, packet, previous);
+		if (result != RENDER_RESULT_OK) native->RecordGameFailure(result);
+		return result == RENDER_RESULT_OK;
+	}
+
+	// GET_VIEW identified the exact owner under this still-live pin. Skip
+	// the generic stage/RTTI dispatch for stage zero only. Neither the
+	// camera's admission nor the requested texture survives virtual Apply.
+	template<class TextureType, class Published>
+	bool tryTexture(rts::render::NativeGameRenderOwnerScope &pin, TextureType &texture,
+		Published &&published)
+	{
+		using namespace rts::render;
+		if (!native || native != pin.Get()) return false;
+		typename TextureType::ScopedBillboardHint hint(&texture);
+		const auto *previous = take();
+		if (!(previous ? native->ReadyFromView(*previous) : native->IsReadyForPinnedRendering()))
+		{
+			native->RecordGameFailure(RENDER_RESULT_INVALID_ARGUMENT);
+			return true;
+		}
+		texture.Apply(0);
+		GameRenderHandle handle = {};
+		if (auto *sampled = published())
+		{
+			NativeW3DTextureHandle live;
+			if (!sampled->Acquire_Native_Texture_Pinned(pin, &live) || !live.isValid())
+			{
+				native->RecordGameFailure(RENDER_RESULT_INVALID_ARGUMENT);
+				return true;
+			}
+			handle = {live.resource.index(), live.resource.generation()};
+			if (!handle.index && !handle.generation)
+			{
+				native->RecordGameFailure(RENDER_RESULT_INVALID_ARGUMENT);
+				return true;
+			}
+		}
+		const auto result = native->BindPinnedTexture(0, handle, true, warm ? &continuation : nullptr);
+		if (result != RENDER_RESULT_OK) native->RecordGameFailure(result);
+		return true;
+	}
+
+	// The title's SetGameShader copies the bits before calling Apply.
+	// Keep both live admissions under the GET_VIEW pin. In particular,
+	// setting cull inversion can flush work and invalidate the second call.
+	// Only a different owner is a miss. A failure consumes the command.
+	template<class ShaderState>
+	bool tryShader(const rts::render::NativeGameRenderOwnerScope &pin, const ShaderState &shader)
+	{
+		using namespace rts::render;
+		auto *owner = native;
+		if (!owner || pin.Get() != owner) return false;
+		const auto bits = shader.Get_Bits();
+		const bool inverted = ShaderState::Is_Backface_Culling_Inverted();
+		const auto accepted = [&](RenderResult result) {
+			if (result == RENDER_RESULT_OK) return true;
+			owner->RecordGameFailure(result);
+			return false;
+		};
+		bool published = false;
+		if (!owner->TryApplyWarmShader(bits, inverted, published, take()))
+			published = owner->ParticleCommandOwner::IsInitialized() &&
+				owner->ParticleCommandOwner::IsOperational() &&
+				accepted(owner->ParticleCommandOwner::SetGameShaderCullInverted(inverted)) &&
+				owner->IsReadyForPinnedRendering() &&
+				accepted(owner->ParticleCommandOwner::ApplyGameShaderBits(bits));
+		if (!published) {
+			MarkLegacyStatePublicationFailure();
+			return true;
+		}
+		ShaderState::CurrentShader = bits;
+		ShaderState::ShaderDirty = false;
+		return true;
+	}
+#endif
+
+	bool ready(const rts::render::NativeGameRenderOwnerScope &pin) const
+	{
+		auto *owner = pin.Get();
+#ifdef RTS_TYPED_POINT_OWNER
+		if (native && owner == native) return continuation ?
+			native->ReadyFromView(*continuation) : native->IsReadyForPinnedRendering();
+#endif
+		return owner && owner->IsReadyForRendering();
+	}
+};
+
 // Both point renderers use the same committed vertex stream and static quad
 // indices as the buffered path. The UP command copies only the used ranges
 // into the sorting queue and does not retain either pointer.
 static bool Submit_Native_Sorted_Quads(const void *vertices,
 	unsigned int vertex_count, unsigned int stride, unsigned int fvf,
 	const unsigned short *indices, unsigned int initialized_index_count,
-	const rts::render::RenderMatrix4 *billboardView = nullptr)
+	const rts::render::RenderMatrix4 *billboardView = nullptr,
+	const rts::render::NativeGameRenderOwnerScope *pin = nullptr,
+	bool stream = false, PackedQuadCommand *command = nullptr)
 {
 	const unsigned int index_count = (vertex_count / 4U) * 6U;
 	if (vertices == nullptr || indices == nullptr || vertex_count == 0U ||
@@ -159,10 +316,36 @@ static bool Submit_Native_Sorted_Quads(const void *vertices,
 		rts::render::RecordGameRenderFailure(rts::render::RENDER_RESULT_INVALID_ARGUMENT);
 		return false;
 	}
+	if (stream && billboardView && pin) {
+		// The bounded, quad-aligned count above proves both byte products
+		// and the 16-bit vertex range. Preserve the facade's live readiness
+		// probe, failure notification and synchronous typed draw.
+		using namespace rts::render;
+		static_assert(MAX_VB_SIZE <= 65535 && MAX_VB_SIZE % 4 == 0, "invalid quad range");
+#ifdef RTS_TYPED_POINT_OWNER
+		// No second camera copy for this pin's concrete command. Recheck
+		// readiness after commit, just as the typed facade does below.
+		if (command && command->native && billboardView == &command->packet.billboardView &&
+			command->native == pin->Get()) {
+			return command->submit(vertices, vertex_count, indices, initialized_index_count);
+		}
+#else
+		(void)command;
+#endif
+		GameSortedIndexedTrianglesUPData data = {vertices,
+			static_cast<size_t>(vertex_count) * sizeof(VertexFormatXYZNDUV2), indices,
+			static_cast<size_t>(index_count) * sizeof(unsigned short), *billboardView};
+		IGameRenderClientNativeOwner *owner = pin->Get();
+		const RenderResult result = owner && owner->IsReadyForRendering() ?
+			owner->DrawGameSortedIndexedUP(vertex_count / 2U, vertex_count, stride, fvf,
+				data, true) : RENDER_RESULT_INVALID_ARGUMENT;
+		if (result != RENDER_RESULT_OK && owner) owner->RecordGameFailure(result);
+		return result == RENDER_RESULT_OK;
+	}
 	return rts::render::DrawGameSortedIndexedTrianglesUP(vertex_count / 2U,
 		vertices, vertex_count, stride, fvf, indices,
 		static_cast<size_t>(vertex_count) * stride,
-		static_cast<size_t>(index_count) * sizeof(unsigned short), billboardView) ==
+		static_cast<size_t>(index_count) * sizeof(unsigned short), billboardView, pin) ==
 		rts::render::RENDER_RESULT_OK;
 }
 #endif
@@ -315,12 +498,14 @@ void PointGroupClass::Set_Arrays(
 	WWASSERT(!orientations || locs->Get_Count() == orientations->Get_Count());
 	WWASSERT(!frames || locs->Get_Count() == frames->Get_Count());
 
-	REF_PTR_SET(PointLoc,locs);
-	REF_PTR_SET(PointDiffuse,diffuse);
-	REF_PTR_SET(APT,apt);
-	REF_PTR_SET(PointSize,sizes);
-	REF_PTR_SET(PointOrientation,orientations);
-	REF_PTR_SET(PointFrame,frames);
+	// Consecutive emitters usually overwrite the same point arrays. Retain
+	// their existing references while still updating the active range below.
+	if (PointLoc != locs) REF_PTR_SET(PointLoc,locs);
+	if (PointDiffuse != diffuse) REF_PTR_SET(PointDiffuse,diffuse);
+	if (APT != apt) REF_PTR_SET(APT,apt);
+	if (PointSize != sizes) REF_PTR_SET(PointSize,sizes);
+	if (PointOrientation != orientations) REF_PTR_SET(PointOrientation,orientations);
+	if (PointFrame != frames) REF_PTR_SET(PointFrame,frames);
 
 	if (APT) {
 		PointCount = active_point_count;
@@ -607,6 +792,20 @@ void PointGroupClass::Set_Texture(TextureClass* texture)
 	REF_PTR_SET(Texture,texture);
 }
 
+#if defined(_WIN64)
+void PointGroupClass::Set_Particle_Quads(TextureClass *texture, const ShaderClass *shader, bool billboard)
+{
+	if (Texture != texture)
+		Set_Texture(texture);
+	Set_Flag(TRANSFORM, true);
+	if (shader)
+		Set_Shader(*shader);
+	Set_Point_Mode(QUADS);
+	Set_Billboard(billboard);
+	Set_Point_Frame(0);
+}
+#endif
+
 /**************************************************************************
  * PointGroupClass::Get_Texture -- Get texture used.                      *
  *                                                                        *
@@ -842,9 +1041,258 @@ void PointGroupClass::Pack_Vertex_Chunk(unsigned char *vertices,
 	}
 }
 
+#if defined(_WIN64)
+// Expand the four offsets once from the original orientation table. The
+// fourth lane is the vertex's normal.x, not a homogeneous coordinate.
+alignas(16) static Vector4 packedParticleOffsets[256][4];
+
+static inline unsigned int Pack_Particle_Color(const Vector4 &color)
+{
+#if defined(_M_X64) || defined(__x86_64__)
+	// BGRA in little-endian memory. MAXPS returns its second operand for
+	// unordered inputs, matching ClampLegacyColorUnit's NaN policy. Exactly
+	// as in LegacyColorByteFromUnit, promote before multiplying by 255.
+	const __m128 channels = _mm_set_ps(color.W, color.X, color.Y, color.Z);
+	const __m128 clamped = _mm_min_ps(_mm_max_ps(channels, _mm_setzero_ps()), _mm_set1_ps(1.0f));
+	const __m128d scale = _mm_set1_pd(255.0);
+	const __m128i bg = _mm_cvttpd_epi32(_mm_mul_pd(_mm_cvtps_pd(clamped), scale));
+	const __m128i ra = _mm_cvttpd_epi32(_mm_mul_pd(
+		_mm_cvtps_pd(_mm_movehl_ps(clamped, clamped)), scale));
+	const __m128i words = _mm_packs_epi32(_mm_unpacklo_epi64(bg, ra), _mm_setzero_si128());
+	return static_cast<unsigned int>(_mm_cvtsi128_si32(_mm_packus_epi16(words, _mm_setzero_si128())));
+#else
+	return rts::render::PackLegacyARGB(color.X, color.Y, color.Z, color.W);
+#endif
+}
+
+#if defined(_M_X64) || defined(__x86_64__)
+// Same synchronous GET_VIEW admission as GetGameTransformChecked. Keep
+// renderer order for both the SIMD writer and the UP packet.
+static bool Read_Packed_Quad_View(const rts::render::NativeGameRenderOwnerScope &pin,
+	rts::render::RenderMatrix4 &view, PackedQuadCommand *command = nullptr)
+{
+	using namespace rts::render;
+#ifdef RTS_TYPED_POINT_OWNER
+	if (command && &view == &command->packet.billboardView) {
+		command->identify(pin);
+		if (auto *owner = command->native) {
+			const RenderResult result = owner->ReadPinnedBillboardView(view,
+				command->warm ? &command->continuation : nullptr);
+			if (result != RENDER_RESULT_OK) owner->RecordGameFailure(result);
+			return result == RENDER_RESULT_OK;
+		}
+	}
+#else
+	(void)command;
+#endif
+	auto *owner = pin.Get();
+	const RenderResult result = owner && owner->IsReadyForRendering() ?
+		owner->ReadGameTransform(static_cast<unsigned>(GAME_TRANSFORM_VIEW), view) : RENDER_RESULT_INVALID_ARGUMENT;
+	if (result != RENDER_RESULT_OK && owner) owner->RecordGameFailure(result);
+	return result == RENDER_RESULT_OK;
+}
+#endif
+
+template<bool direct = false, bool contiguous = false, bool standard = false, class Offset = Vector4, class TexCoord = Vector2>
+static void Pack_Particle_Quad_Vertices(unsigned char *vertices, int count,
+	const Matrix4x4 &view, const Vector3 *locations, const Vector4 *diffuse,
+	const float *sizes, const unsigned char *orientations,
+	const Offset offsets[][4], const TexCoord *uv, const float *streamView = nullptr)
+{
+	// Retain the original view multiply and separate billboard offset.
+	// The packed destination may be byte-aligned.
+#if defined(_M_X64) || defined(__x86_64__)
+	static_assert(sizeof(Vector4) == 16 && sizeof(VertexFormatXYZNDUV2) == 44 &&
+		offsetof(VertexFormatXYZNDUV2, ny) == 16 && offsetof(VertexFormatXYZNDUV2, diffuse) == 24 &&
+		offsetof(VertexFormatXYZNDUV2, u1) == 28, "Unexpected particle vertex layout");
+	__m128 texture[4], columns[4];
+	// Load one exact pair, including signed zero, without touching the
+	// next corner. Both the live and worker tables have this layout.
+	static_assert(sizeof(TexCoord) == 8 && offsetof(TexCoord, X) == 0 &&
+		offsetof(TexCoord, Y) == 4, "unexpected particle UV layout");
+	if constexpr (standard) {
+		// Only the verified frame-zero table. Keep these as constants so
+		// zero lanes disappear from the hot writer's shifts and merges.
+		static_assert(direct && contiguous);
+		texture[0] = _mm_setzero_ps();
+		texture[1] = _mm_set_ps(0.f, 0.f, 1.f, 0.f);
+		texture[2] = _mm_set_ps(0.f, 0.f, 1.f, 1.f);
+		texture[3] = _mm_set_ps(0.f, 0.f, 0.f, 1.f);
+	} else {
+		for (int i = 0; i < 4; ++i) {
+			texture[i] = _mm_setzero_ps();
+			memcpy(&texture[i], uv + i, sizeof(TexCoord));
+		}
+	}
+	if (direct)
+		for (int i = 0; i < 4; ++i) columns[i] = _mm_loadu_ps(streamView + i * 4);
+#endif
+	for (int point = 0; point < count; ++point) {
+#if defined(_M_X64) || defined(__x86_64__)
+		const __m128i packedColor = direct ? rts::quad::PackColorLanes(diffuse[point]) :
+			_mm_cvtsi32_si128(static_cast<int>(Pack_Particle_Color(diffuse[point])));
+#else
+		const unsigned int color = Pack_Particle_Color(diffuse[point]);
+#endif
+		const Offset *quad = offsets[orientations[point]];
+		const float size = sizes[point];
+#if defined(_M_X64) || defined(__x86_64__)
+		__m128 center;
+		if (direct || streamView) {
+			// GET_VIEW already returned contiguous columns. Process the three
+			// axes together in Matrix4x4::operator* order, then clear normal.x.
+			const Vector3 &v = locations[point];
+			const auto column = [&](int i) {
+				return direct ? columns[i] : _mm_loadu_ps(streamView + 4 * i);
+			};
+			__m128 xyz = _mm_mul_ps(column(0), _mm_set1_ps(v.X));
+			xyz = _mm_add_ps(xyz, _mm_mul_ps(column(1), _mm_set1_ps(v.Y)));
+			xyz = _mm_add_ps(xyz, _mm_mul_ps(column(2), _mm_set1_ps(v.Z)));
+			xyz = _mm_add_ps(xyz, column(3));
+			center = _mm_and_ps(xyz, _mm_castsi128_ps(_mm_set_epi32(0, -1, -1, -1)));
+		} else {
+			const Vector4 result = view * locations[point];
+			center = _mm_set_ps(0.0f, result.Z, result.Y, result.X);
+		}
+		const __m128 scale = _mm_set_ps(0.0f, size, size, size);
+		const __m128i attributes = _mm_unpacklo_epi64(_mm_set_epi32(0, 0, 0x3f800000, 0), packedColor);
+		if constexpr (contiguous) {
+			// The synchronous sorter consumes these bytes immediately. Write
+			// each lane exactly once, even where a 44-byte vertex crosses a
+			// 16-byte boundary. All arithmetic is identical to the writer below.
+			static_assert(direct, "requires a pinned nearest-mode stream");
+			const auto position = [&](int corner) {
+				__m128 offset;
+				memcpy(&offset, quad + corner, sizeof(offset));
+				return _mm_add_ps(center, _mm_mul_ps(offset, scale));
+			};
+			const __m128 p0 = position(0), p1 = position(1), p2 = position(2), p3 = position(3);
+			const auto store = [&](int index, __m128 lanes) {
+				memcpy(vertices + 16 * index, &lanes, sizeof(lanes));
+			};
+			const __m128 a = _mm_castsi128_ps(attributes); // normal.yz, color, 0
+			const __m128i t0 = _mm_castps_si128(texture[0]);
+			const __m128i t2 = _mm_castps_si128(texture[2]);
+			store(0, p0);
+			store(1, _mm_castsi128_ps(_mm_or_si128(attributes, _mm_slli_si128(t0, 12))));
+			store(2, _mm_castsi128_ps(_mm_or_si128(_mm_srli_si128(t0, 4),
+				_mm_slli_si128(_mm_castps_si128(p1), 12)))); // v0, 0, 0, x1
+			store(3, _mm_castsi128_ps(_mm_srli_si128(_mm_castps_si128(p1), 4)));
+			store(4, _mm_shuffle_ps(a, texture[1], _MM_SHUFFLE(1,0,2,1)));
+			store(5, _mm_movelh_ps(_mm_setzero_ps(), p2));
+			store(6, _mm_shuffle_ps(p2, a, _MM_SHUFFLE(1,0,3,2)));
+			store(7, _mm_castsi128_ps(_mm_or_si128(packedColor,
+				_mm_slli_si128(t2, 4)))); // color, u2, v2, 0
+			store(8, _mm_castsi128_ps(_mm_slli_si128(_mm_castps_si128(p3), 4)));
+			store(9, _mm_castsi128_ps(_mm_or_si128(_mm_slli_si128(attributes, 4),
+				_mm_srli_si128(_mm_castps_si128(p3), 12))));
+			store(10, texture[3]);
+			vertices += 4 * sizeof(VertexFormatXYZNDUV2);
+			continue;
+		}
+		for (int corner = 0; corner < 4; ++corner) {
+			__m128 offset;
+			memcpy(&offset, quad + corner, sizeof(offset));
+			const __m128 position = _mm_add_ps(center, _mm_mul_ps(offset, scale));
+			// Three bounded stores. The UV pair overwrites only the unused
+			// last lane of the normal.yz + packed color store.
+			memcpy(vertices, &position, sizeof(position));
+			memcpy(vertices + 16, &attributes, sizeof(attributes));
+			memcpy(vertices + 28, texture + corner, sizeof(texture[corner]));
+			vertices += sizeof(VertexFormatXYZNDUV2);
+		}
+#else
+		const Vector4 result = view * locations[point];
+		const Vector3 center(result.X, result.Y, result.Z);
+		for (int corner = 0; corner < 4; ++corner) {
+			const Vector4 &offset = quad[corner];
+			const Vector3 position = center + Vector3(offset.X, offset.Y, offset.Z) * size;
+			const VertexFormatXYZNDUV2 vertex = { position.X, position.Y, position.Z, 0.0f, 0.0f, 1.0f,
+				color, uv[corner].X, uv[corner].Y, 0.0f, 0.0f };
+			memcpy(vertices, &vertex, sizeof(vertex));
+			vertices += sizeof(vertex);
+		}
+#endif
+	}
+}
+#endif
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+// The only writers of the packed offset and UV tables are _Init and
+// _Shutdown. Never accept a table snapshot across either boundary.
+static unsigned long long pointTableSerial = 1;
+static bool pointTablesReady = false;
+static bool standardParticleUV = false;
+
+static bool Standard_Particle_UV(const Vector2 *uv)
+{
+	// A signed zero also changes the committed bytes. Check the table the
+	// title actually produced, after its scale and offset arithmetic.
+	static constexpr float corners[] = {0.f, 0.f, 0.f, 1.f, 1.f, 1.f, 1.f, 0.f};
+	static_assert(sizeof(corners) == 4 * sizeof(Vector2));
+	return uv && std::memcmp(uv, corners, sizeof(corners)) == 0;
+}
+
+unsigned long long PointGroupClass::Particle_Table_Generation()
+{
+	return pointTablesReady ? pointTableSerial : 0;
+}
+
+bool PointGroupClass::Capture_Particle_Tables(rts::point::AheadPage &page)
+{
+	const auto generation = Particle_Table_Generation();
+	if (!generation || !_QuadVertexUVFrameTable[0]) return false;
+	if (page.tables == generation) return true;
+	for (unsigned i = 0; i < 256; ++i)
+		for (unsigned j = 0; j < 4; ++j) {
+			const auto &v = packedParticleOffsets[i][j];
+			page.offsets[i][j] = {v.X, v.Y, v.Z, v.W};
+		}
+	for (unsigned i = 0; i < 4; ++i) {
+		const auto &t = _QuadVertexUVFrameTable[0][i];
+		page.uv[i] = {t.X, t.Y};
+	}
+	page.tables = generation;
+	return true;
+}
+
+bool rts::point::AheadPage::build(unsigned first, unsigned count)
+{
+	static_assert(sizeof(Offset) == 16 && sizeof(VertexFormatXYZNDUV2) * 4 == QuadBytes);
+	if (!count || count > Block || first % Block || first >= used || count > used - first) return false;
+	Vector3 positions[Block];
+	Vector4 colors[Block];
+	float sizes[Block];
+	for (unsigned i = 0; i < count; ++i) {
+		const auto &p = inputs[first + i];
+		// Leave extreme coordinates and nonfinite values to the original
+		// owner path. Never cast a speculative angle outside int range.
+		const float scaled = p.angle * 255.0f / (2.0f * PI);
+		if (!(scaled >= -2147483648.0f && scaled < 2147483648.0f &&
+			fabsf(p.x) <= 1.0e15f && fabsf(p.y) <= 1.0e15f &&
+			fabsf(p.z) <= 1.0e15f && fabsf(p.size) <= 1.0e15f)) return false;
+		positions[i] = Vector3(p.x, p.y, p.z);
+		colors[i] = Vector4(p.red, p.green, p.blue, p.alpha);
+		sizes[i] = p.size;
+		// The actual angle bytes from live compaction are checked on GAME.
+		angles[first + i] = static_cast<unsigned char>(static_cast<int>(scaled));
+	}
+	Matrix4x4 unused(true);
+	auto *out = vertices + first * QuadBytes;
+	// Isolate just the quad arithmetic. The outer job restores the
+	// worker's original MXCSR on success, failure and cancellation.
+	_mm_setcsr(fp);
+	Pack_Particle_Quad_Vertices<true>(out, count, unused, positions, colors,
+		sizes, angles + first, offsets, uv, camera);
+	sticky[first / Block] = _mm_getcsr() & _MM_EXCEPT_MASK;
+	if (keysEnabled) BuildKeys(out, count, keys + first);
+	return true;
+}
+#endif
+
 bool PointGroupClass::Pack_Billboard_Quad_Chunk(unsigned char *vertices,
 	const FVFInfoClass &fvfinfo, const Matrix4x4 &view,
-	int first_vertex, int vertex_count) const
+	int first_vertex, int vertex_count, bool particleBatch, const float *streamView) const
 {
 	// Reject before writing; the caller must not publish a partially packed VB.
 	if (!Can_Pack_Billboard_Quads(fvfinfo.Get_FVF(), fvfinfo.Get_FVF_Size()) ||
@@ -861,7 +1309,23 @@ bool PointGroupClass::Pack_Billboard_Quad_Chunk(unsigned char *vertices,
 	const unsigned int defaultColor = diffuse ? 0 :
 		rts::render::PackLegacyARGB(DefaultPointColor[0],
 			DefaultPointColor[1], DefaultPointColor[2], DefaultPointAlpha);
+	// The native dynamic vertex type has a fixed stride. Check its complete
+	// layout once before writing a chunk, then use constant offsets.
+	const bool packed = fvfinfo.Get_Location_Offset() == offsetof(VertexFormatXYZNDUV2, x) &&
+		fvfinfo.Get_Normal_Offset() == offsetof(VertexFormatXYZNDUV2, nx) &&
+		fvfinfo.Get_Diffuse_Offset() == offsetof(VertexFormatXYZNDUV2, diffuse) &&
+		fvfinfo.Get_Tex_Offset(0) == offsetof(VertexFormatXYZNDUV2, u1) &&
+		fvfinfo.Get_Tex_Offset(1) == offsetof(VertexFormatXYZNDUV2, u2);
 	const Vector2 *uv = _QuadVertexUVFrameTable[0];
+#if defined(_WIN64)
+	if (particleBatch && packed && diffuse) {
+		const int start = first_vertex / 4;
+		Pack_Particle_Quad_Vertices(vertices,
+			vertex_count / 4, view, locations + start, diffuse + start, sizes + start,
+			orientations + start, packedParticleOffsets, uv, streamView);
+		return true;
+	}
+#endif
 	for (int point = first_vertex / 4;
 		point < first_vertex / 4 + vertex_count / 4; ++point) {
 		// Match the generic path's Vector4 result and Vector3 float stores before
@@ -878,6 +1342,15 @@ bool PointGroupClass::Pack_Billboard_Quad_Chunk(unsigned char *vertices,
 		for (int corner = 0; corner < 4; ++corner) {
 			const Vector3 position = center +
 				_QuadVertexLocationOrientationTable[orientations[point]][corner] * sizes[point];
+			if (packed) {
+				const VertexFormatXYZNDUV2 vertex = {
+					position.X, position.Y, position.Z, 0.0f, 0.0f, 1.0f,
+					color, uv[corner].X, uv[corner].Y, 0.0f, 0.0f
+				};
+				memcpy(vertices, &vertex, sizeof(vertex));
+				vertices += sizeof(vertex);
+				continue;
+			}
 			*(Vector3*)(vertices+fvfinfo.Get_Location_Offset()) = position;
 			*(Vector3*)(vertices+fvfinfo.Get_Normal_Offset()) = Vector3(0.0f,0.0f,1.0f);
 			*(unsigned int*)(vertices+fvfinfo.Get_Diffuse_Offset()) = color;
@@ -910,23 +1383,28 @@ void PointGroupClass::Prepare_Vertex_Arrays(const Matrix4x4 &view,
 }
 
 #if defined(_WIN64)
-// Compare the live owner state, not just the title's shader cache. Device
-// recovery may have reset it during the view commands. A conservative
-// byte mismatch (including any padding) simply takes the full setup path.
+// Recovery can reset the pipeline during a view command. Only inspect a
+// matching revision here, without issuing commands while reading it.
 static bool Matches_Sorted_Billboard_State(
 	const PointGroupClass::SortedBillboardRun &run, VertexMaterialClass *material)
 {
 	using namespace rts::render;
-	if (!run.ready || !material || HasLegacyStatePublicationFailure() ||
-		run.pipeline.rasterizer.frontCounterClockwise == ShaderClass::Is_Backface_Culling_Inverted() ||
-		run.pipeline.lightingEnable != (!WW3D::Is_Coloring_Enabled() && material->Get_Lighting()) ||
-		run.pipeline.ambientMaterialSource != static_cast<RenderMaterialSource>(material->Get_Ambient_Color_Source()) ||
-		run.pipeline.diffuseMaterialSource != static_cast<RenderMaterialSource>(material->Get_Diffuse_Color_Source()) ||
-		run.pipeline.emissiveMaterialSource != static_cast<RenderMaterialSource>(material->Get_Emissive_Color_Source())) {
+	if (!run.ready || !material)
+		return false;
+	const LegacyPipelineState *pipeline = run.pipeline.Current(material->Get_Renderer_Material_State());
+	if (!pipeline ||
+		pipeline->rasterizer.frontCounterClockwise == ShaderClass::Is_Backface_Culling_Inverted() ||
+		pipeline->lightingEnable != (!WW3D::Is_Coloring_Enabled() && material->Get_Lighting()) ||
+		pipeline->ambientMaterialSource != static_cast<RenderMaterialSource>(material->Get_Ambient_Color_Source()) ||
+		pipeline->diffuseMaterialSource != static_cast<RenderMaterialSource>(material->Get_Diffuse_Color_Source()) ||
+		pipeline->emissiveMaterialSource != static_cast<RenderMaterialSource>(material->Get_Emissive_Color_Source())) {
 		return false;
 	}
+#if defined(RTS_ZEROHOUR) && RTS_ZEROHOUR && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	return rts::quad::MatchesBillboardStages(*material, pipeline->textureStages, material->Particle_UV_Sources());
+#else
 	for (unsigned int i = 0; i < MeshBuilderClass::MAX_STAGES; ++i) {
-		const LegacyTextureStageState &stage = run.pipeline.textureStages[i];
+		const LegacyTextureStageState &stage = pipeline->textureStages[i];
 		if (material->Peek_Mapper(i) || stage.cameraSpacePosition ||
 			stage.cameraSpaceNormal || stage.cameraSpaceReflectionVector ||
 			stage.textureTransformEnable || stage.projectedCoordinates ||
@@ -935,17 +1413,127 @@ static bool Matches_Sorted_Billboard_State(
 			return false;
 		}
 	}
-	return MatchesTrackedLegacyBillboardState(run.pipeline,
-		material->Get_Renderer_Material_State());
+	return true;
+#endif
+}
+
+#if defined(RTS_RENDERER_HAS_D3D11) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+static unsigned long long Active_Particle_Frame(rts::render::IGameRenderClientNativeOwner *owner)
+{
+	if (!owner || typeid(*owner) != typeid(NativeW3D2)) return 0;
+	NativeW3D2 *native = static_cast<NativeW3D2 *>(owner);
+	if (!native->Resources().IsOwnerThread() || native->IsAttachedToBorrowedBackend() ||
+		native->ActiveRenderTargetKind() != rts::render::GAME_RENDER_TARGET_BACK_BUFFER ||
+		!native->Renderer().IsFrameOpen())
+		return 0;
+	return native->Renderer().CurrentThreadedFrameSequence();
+}
+
+// A tracker entry can predate a failed material command. Keep every value
+// check made by the ordinary owner before suppressing a repeated publication.
+static bool Valid_Particle_Material(VertexMaterialClass *material)
+{
+	using namespace rts::render;
+	const auto finiteValue = [](float value) {
+		return value >= -FLT_MAX && value <= FLT_MAX;
+	};
+	const auto finiteColor = [&](const RenderFloat4 &c) {
+		return finiteValue(c.x) && finiteValue(c.y) && finiteValue(c.z) && finiteValue(c.w);
+	};
+	const LegacyMaterialState &state = material->Get_Renderer_Material_State();
+	if (!finiteColor(state.diffuse) || !finiteColor(state.ambient) ||
+		!finiteColor(state.specular) || !finiteColor(state.emissive) ||
+		!finiteValue(state.specularPower) ||
+		static_cast<unsigned>(material->Get_Ambient_Color_Source()) > RENDER_MATERIAL_SOURCE_COLOR2 ||
+		static_cast<unsigned>(material->Get_Diffuse_Color_Source()) > RENDER_MATERIAL_SOURCE_COLOR2 ||
+		static_cast<unsigned>(material->Get_Emissive_Color_Source()) > RENDER_MATERIAL_SOURCE_COLOR2)
+		return false;
+	for (unsigned int i = 0; i < MeshBuilderClass::MAX_STAGES; ++i)
+		if (static_cast<unsigned>(material->Get_UV_Source(i)) >= LEGACY_TEXTURE_STAGE_COUNT)
+			return false;
+	return true;
+}
+
+bool ParticlePublicationLane::CanHintSampler(rts::render::IGameRenderClientNativeOwner *owner) const
+{
+	return quadStream && Active_Particle_Frame(owner) &&
+		static_cast<NativeW3D2 *>(owner)->CanReuseParticlePublication() &&
+		!rts::render::HasLegacyStatePublicationFailure();
+}
+
+bool ParticlePublicationLane::ReuseMaterial(rts::render::IGameRenderClientNativeOwner *owner,
+	VertexMaterialClass *material) const
+{
+	if (!Active_Particle_Frame(owner) ||
+		!static_cast<NativeW3D2 *>(owner)->CanReuseParticlePublication() ||
+		!material || typeid(*material) != typeid(VertexMaterialClass))
+		return false;
+	PointGroupClass::SortedBillboardRun live;
+	live.ready = live.pipeline.Capture();
+	return Matches_Sorted_Billboard_State(live, material) && Valid_Particle_Material(material);
+}
+
+bool ParticlePublicationLane::ReuseShader(rts::render::IGameRenderClientNativeOwner *owner,
+	unsigned bits, const rts::render::LegacyMaterialState &material) const
+{
+	if (!frame || shader.ShaderBits() != bits || frame != Active_Particle_Frame(owner) ||
+		!static_cast<NativeW3D2 *>(owner)->CanReuseParticlePublication())
+		return false;
+	// A setter can preserve the decoded bits but replace a combiner. Only
+	// accept the exact revision captured immediately after a shader Apply.
+	const auto *live = shader.Current(material);
+	return live && live->rasterizer.frontCounterClockwise != ShaderClass::Is_Backface_Culling_Inverted();
+}
+
+void ParticlePublicationLane::PublishShader(rts::render::IGameRenderClientNativeOwner *owner,
+	unsigned bits)
+{
+	frame = Active_Particle_Frame(owner);
+	if (frame && (!shader.Capture() || shader.ShaderBits() != bits))
+		frame = 0;
+}
+
+// A streak normally leaves PRELIT_DIFFUSE and identity world in the
+// tracker, but may have failed or pumped arbitrary commands. Re-establish
+// those facts after GET_VIEW. Never infer shader state from the streak.
+static bool Resume_After_Streak(PointGroupClass::SortedBillboardRun &run,
+	rts::render::IGameRenderClientNativeOwner *owner, VertexMaterialClass *material,
+	TextureClass *texture, const rts::render::RenderMatrix4 &view, unsigned long long frame)
+{
+	using namespace rts::render;
+	if (!frame || frame != Active_Particle_Frame(owner) ||
+		!material || typeid(*material) != typeid(VertexMaterialClass) ||
+		!texture || typeid(*texture) != typeid(TextureClass) ||
+		!texture->Is_Initialized() || texture->Is_Procedural())
+		return false;
+	if (!MatchesTrackedBillboardView(view))
+		return false;
+
+	for (float value : view.values)
+		if (!(value >= -FLT_MAX && value <= FLT_MAX)) return false;
+	if (!Valid_Particle_Material(material)) return false;
+
+	PointGroupClass::SortedBillboardRun candidate;
+	candidate.ready = candidate.pipeline.Capture();
+	if (!Matches_Sorted_Billboard_State(candidate, material)) return false;
+	run.pipeline = candidate.pipeline;
+	run.ready = true;
+	++run.resumeAttempts;
+	return true;
 }
 #endif
-
-void PointGroupClass::Render(RenderInfoClass &rinfo
-#if defined(_WIN64)
-	, SortedBillboardRun *run
 #endif
-	)
+
+#if defined(_WIN64)
+template<bool particleBatch, bool compact>
+void PointGroupClass::Render_Internal(RenderInfoClass &rinfo, SortedBillboardRun *run)
+#else
+void PointGroupClass::Render(RenderInfoClass &rinfo)
+#endif
 {
+#if !defined(_WIN64)
+	const bool particleBatch = false;
+#endif
 	/// @todo lorenzen asks: is particle culling in the shader perhaps faster than in DoParticles? Fix winding and find out...
 	// NB: the winding for pointgroups is wrong, but we
 	// are disabling culling for particles anyway
@@ -980,14 +1568,14 @@ void PointGroupClass::Render(RenderInfoClass &rinfo
 
 	// The reason we check for lack of texture here is that SR seems to render black triangles
 	// rather than white triangles as would be expected) when there is no texture AND no gradient.
-	if (PointDiffuse || !default_white_opaque || !Texture) {
+	if (particleBatch || PointDiffuse || !default_white_opaque || !Texture) {
 		Shader.Set_Primary_Gradient(ShaderClass::GRADIENT_MODULATE);
 	} else {
 		Shader.Set_Primary_Gradient(ShaderClass::GRADIENT_DISABLE);
 	}
 
 	// If Texture is non-null enable texturing in shader - otherwise disable.
-	if (Texture) {
+	if (particleBatch || Texture) {
 		Shader.Set_Texturing(ShaderClass::TEXTURING_ENABLE);
 	} else {
 		Shader.Set_Texturing(ShaderClass::TEXTURING_DISABLE);
@@ -995,7 +1583,7 @@ void PointGroupClass::Render(RenderInfoClass &rinfo
 
 	// If there is an active point table, use it to compress the point
 	// locations/colors/alphas/sizes/orientations/frames.
-	if (APT) {
+	if (!particleBatch && APT) {
 		// Resize compressed result arrays if needed (2x guardband to prevent
 		// frequent reallocations):
 
@@ -1039,7 +1627,7 @@ void PointGroupClass::Render(RenderInfoClass &rinfo
 				PointFrame->Get_Array(), APT->Get_Array(), PointCount);
 			current_frame = &compressed_frame[0];
 		}
-	} else {
+	} else if (!particleBatch) {
 		current_loc = PointLoc->Get_Array();
 		if (PointDiffuse) {
 			current_diffuse = PointDiffuse->Get_Array();
@@ -1057,7 +1645,7 @@ void PointGroupClass::Render(RenderInfoClass &rinfo
 
 	// Get the world and view matrices
 	Matrix4x4 view;
-	const bool fused_billboards = Can_Pack_Billboard_Quads(
+	const bool fused_billboards = particleBatch || Can_Pack_Billboard_Quads(
 		dynamic_fvf_type, sizeof(VertexFormatXYZNDUV2));
 #if defined(_WIN64)
 	// Keep GET_VIEW as the rigid flush and completion boundary. An initialized
@@ -1065,14 +1653,39 @@ void PointGroupClass::Render(RenderInfoClass &rinfo
 	// does not inspect the view. Derived Apply implementations may do so.
 	std::optional<rts::render::NativeGameRenderOwnerScope> billboardOwner;
 #if defined(RTS_RENDERER_HAS_D3D11) && (defined(_CPPRTTI) || defined(__cpp_rtti))
-	if (run && run->ready && fused_billboards && PointDiffuse && Texture &&
+	const bool interrupted = !compact && particleBatch && run && run->afterStreak && !run->ready;
+	if (run) run->afterStreak = false;
+	// Compact entry has just checked the live group. Nothing through the
+	// shader bit setters above can replace the texture or the arrays.
+	if constexpr (compact)
+		billboardOwner.emplace();
+	else if (run && (run->ready || interrupted) && fused_billboards && PointDiffuse && Texture &&
 		Texture->Is_Initialized() && !Texture->Is_Procedural() &&
 		typeid(*Texture) == typeid(TextureClass))
 		billboardOwner.emplace();
+	const unsigned long long resumeFrame = interrupted && billboardOwner ?
+		Active_Particle_Frame(billboardOwner->Get()) : 0;
+	if (interrupted && !resumeFrame) billboardOwner.reset();
 #endif
-	rts::render::RenderMatrix4 capturedView;
+	PackedQuadCommand command;
+	auto &capturedView = command.packet.billboardView;
+#ifdef RTS_TYPED_POINT_OWNER
+	command.warm = compact;
+#endif
+#if defined(_M_X64) || defined(__x86_64__)
+	bool deferredView = compact || (particleBatch && run && run->quadPack && billboardOwner);
+	if (deferredView) {
+		if (!Read_Packed_Quad_View(*billboardOwner, capturedView,
+			compact || (run->directBillboards && run->pointStream) ? &command : nullptr)) {
+			run->ready = false;
+			return;
+		}
+		if (run->rawViews) ++*run->rawViews;
+	} else
+#endif
 	if (!rts::render::GetGameTransformChecked(rts::render::GAME_TRANSFORM_VIEW,
-		&view, billboardOwner ? &capturedView : nullptr)) {
+		&view, billboardOwner ? &capturedView : nullptr,
+		billboardOwner ? &*billboardOwner : nullptr)) {
 		if (run) run->ready = false;
 		return;
 	}
@@ -1094,28 +1707,75 @@ void PointGroupClass::Render(RenderInfoClass &rinfo
 	// the locations are now in view space
 	// so set world and view matrices to identity and render
 
-	Matrix4x4 identity(true);
 #if defined(_WIN64)
+	// A warm snapshot issues neither identity command. The setter only
+	// reads this matrix, including during a reentrant transition fallback.
+	static const Matrix4x4 identity(true);
+#else
+	Matrix4x4 identity(true);
+#endif
+#if defined(_WIN64)
+	// Keep every live readiness check. A callback can invalidate the
+	// renderer even while the aggregate's lifetime remains pinned.
+	const auto rendererActive = [&]() {
+		if (!billboardOwner)
+			return rts::render::IsNativeGameRendererActive();
+		return command.ready(*billboardOwner);
+	};
 	const bool runEligible = run && fused_billboards && PointDiffuse &&
 		Texture && Texture->Is_Initialized() &&
 		Shader.Get_Dst_Blend_Func() != ShaderClass::DSTBLEND_ZERO &&
 		Shader.Get_Alpha_Test() == ShaderClass::ALPHATEST_DISABLE &&
-		WW3D::Is_Sorting_Enabled() && rts::render::IsNativeGameRendererActive();
+		WW3D::Is_Sorting_Enabled() && rendererActive();
+	bool resumed = false;
+#if defined(RTS_RENDERER_HAS_D3D11) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	if (interrupted && runEligible && billboardOwner)
+		resumed = Resume_After_Streak(*run, billboardOwner->Get(), PointMaterial, Texture, capturedView, resumeFrame);
+#endif
 	const bool checkRun = runEligible && run->ready;
-	const bool snapshotView = checkRun && billboardOwner && billboardOwner->Get() &&
-		run->pipeline.shaderBits == Shader.Get_Bits() &&
-		Matches_Sorted_Billboard_State(*run, PointMaterial);
-	if (snapshotView) {
+	// Resuming normally requires a fresh shader, even if the bits match.
+	bool changeShader = checkRun && (resumed || run->pipeline.ShaderBits() != Shader.Get_Bits());
+#if defined(RTS_RENDERER_HAS_D3D11) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	if (resumed && run->lane && run->lane->ReuseShader(billboardOwner->Get(), Shader.Get_Bits(),
+		PointMaterial->Get_Renderer_Material_State())) {
+		changeShader = false;
+		++run->lane->pointShaderHits;
+	}
+#endif
+	// The native shader publishes only culling and shader-owned fields. It
+	// does not consume the view. Validate the previous pipeline before a
+	// transition, then let the new shader publish all of its own combiners.
+	bool snapshotView = resumed || (checkRun && billboardOwner && billboardOwner->Get() &&
+		Matches_Sorted_Billboard_State(*run, PointMaterial));
+	bool finiteSnapshot = false;
+#if defined(_M_X64) || defined(__x86_64__)
+	finiteSnapshot = snapshotView && deferredView && rts::quad::FiniteView(capturedView.values);
+#endif
+	if (snapshotView && !finiteSnapshot) {
+#ifdef RTS_TYPED_POINT_OWNER
+		// Scalar comparisons may trap and reenter the renderer.
+		command.continuation = nullptr;
+#endif
 		// The ordinary restore command rejects nonfinite transforms, even
 		// when VB admission fails. Check before skipping that command.
 		for (float value : capturedView.values) {
 			if (!(value >= -FLT_MAX && value <= FLT_MAX)) {
+				if (changeShader) {
+					// Preserve the full transition and its restore failure.
+					snapshotView = false;
+					break;
+				}
 				run->ready = false;
 				rts::render::RecordGameRenderFailure(rts::render::RENDER_RESULT_INVALID_ARGUMENT);
 				return;
 			}
 		}
-	} else {
+	}
+	if (!snapshotView)
+	{
+#ifdef RTS_TYPED_POINT_OWNER
+		command.continuation = nullptr;
+#endif
 		billboardOwner.reset();
 	}
 	if (!checkRun)
@@ -1130,14 +1790,9 @@ void PointGroupClass::Render(RenderInfoClass &rinfo
 #if defined(_WIN64)
 	// Mapped materials and nonstandard textures retain the full view scope.
 	// Recheck after SET_VIEW, which can service another owner completion.
-	// A shader transition keeps the ordinary identity-view scope. Only
-	// reuse the world and unmapped material when the *previous* pipeline
-	// is still live. The new shader owns its combiners and must be applied.
-	const bool changeShader = checkRun && !snapshotView &&
-		run->pipeline.shaderBits != Shader.Get_Bits();
 	bool allowTransition = false;
 #if defined(RTS_RENDERER_HAS_D3D11) && (defined(_CPPRTTI) || defined(__cpp_rtti))
-	if (changeShader && Texture && Texture->Is_Initialized() &&
+	if (!snapshotView && changeShader && Texture && Texture->Is_Initialized() &&
 		!Texture->Is_Procedural() && typeid(*Texture) == typeid(TextureClass))
 		allowTransition = true;
 #endif
@@ -1146,15 +1801,78 @@ void PointGroupClass::Render(RenderInfoClass &rinfo
 	if (run) run->ready = false; // A failed VB, lock or submission breaks the run.
 	if (checkRun && !reuse)
 		rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_WORLD, identity);
+#ifdef RTS_TYPED_POINT_OWNER
+	// Sample the same warm shader/texture interval in the control and pilot.
+	// A calibration pair lets the report subtract one clock-read interval.
+	auto *profile = snapshotView && command.native ? run->billboardCounters : nullptr;
+	const bool sample = profile && profile->profileFusion && ++profile->stateCalls % 61U == 1U;
+	const auto calibration = sample ? rts::frame_timing::Capture::clock() : 0;
+	const auto start = sample ? rts::frame_timing::Capture::clock() : 0;
+	// An unchanged shader issues no command. The first readiness check
+	// may still use the view, but Apply must never inherit it.
+	if (!run || !run->pointShader || (!changeShader && !run->directDispatch))
+		command.continuation = nullptr;
+#endif
 	if (reuse) {
-		if (changeShader)
-			rts::render::SetGameShader(Shader);
+		if (changeShader) {
+#ifdef RTS_TYPED_POINT_OWNER
+			if (snapshotView && run->pointShader && command.tryShader(*billboardOwner, Shader)) {
+				if (run->billboardCounters) ++run->billboardCounters->pinnedShaderAttempts;
+			} else
+#endif
+				rts::render::SetGameShader(Shader);
+#if defined(RTS_RENDERER_HAS_D3D11) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+			if (snapshotView && run->lane)
+				run->lane->PublishShader(billboardOwner->Get(), Shader.Get_Bits());
+#endif
+		}
+		// A readiness, view or shader callback can reset the particle
+		// manager and remove the texture that admitted this run.
+		if (!Texture) {
+			billboardOwner.reset();
+#if defined(_M_X64) || defined(__x86_64__)
+			if (deferredView) rts::quad::UnpackView(capturedView.values, view);
+#endif
+			rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_VIEW, view);
+			return;
+		}
 		// Preserve the ordinary texture path on shader failure. A successful
 		// transition still performs virtual Apply and reacquires the handle.
-		if (changeShader && rts::render::HasLegacyStatePublicationFailure())
+		if (changeShader && rts::render::HasLegacyStatePublicationFailure()) {
+			if (snapshotView) {
+				snapshotView = false;
+				billboardOwner.reset();
+				rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_VIEW, identity);
+			}
 			rts::render::SetGameTexture(0, Texture);
-		else
+		} else if (snapshotView && run->emitterBatch) {
+			// Reuse the GET_VIEW pin. Apply still publishes the effective
+			// texture and checks its current sampling authority.
+#ifdef RTS_TYPED_POINT_OWNER
+			// Apply and handle resolution may service arbitrary callbacks.
+			// Only a subsequent clean bind starts a new interval.
+			if (run->directDispatch && command.tryTexture(*billboardOwner, *Texture,
+				[] { return rts::render::GetPublishedTextureStage(0); }))
+			{
+				if (run->billboardCounters) ++run->billboardCounters->directBinds;
+			}
+			else if (command.warm)
+				Texture->Bind_Repeated_Billboard(*billboardOwner, &command.continuation);
+			else
+#endif
+				Texture->Bind_Repeated_Billboard(*billboardOwner);
+		} else
 			Texture->Bind_Repeated_Billboard();
+#ifdef RTS_TYPED_POINT_OWNER
+		if (sample) {
+			const auto end = rts::frame_timing::Capture::clock();
+			if (calibration && start >= calibration && end >= start) {
+				++profile->stateSamples;
+				profile->stateTicks += end - start;
+				profile->clockTicks += start - calibration;
+			}
+		}
+#endif
 	} else
 #endif
 	{
@@ -1163,8 +1881,7 @@ void PointGroupClass::Render(RenderInfoClass &rinfo
 		rts::render::SetGameTexture(0, Texture);
 	}
 #if defined(_WIN64)
-	const bool preparedRun = runEligible && !rts::render::HasLegacyStatePublicationFailure() &&
-		rts::render::GetTrackedLegacyPipelineState(&run->pipeline);
+	const bool preparedRun = runEligible && run->pipeline.Capture();
 #endif
 
 	// Enable sorting if the primitives are translucent and alpha testing is not enabled.
@@ -1189,10 +1906,132 @@ void PointGroupClass::Render(RenderInfoClass &rinfo
 		indexbuffer = sort ? static_cast <IndexBufferClass*> (SortingTris) : static_cast <IndexBufferClass*> (Tris);
 	}
 
+	const float *streamView = nullptr;
+#if defined(_WIN64)
+	if (particleBatch && snapshotView && sort && (compact || (run && run->stream)) &&
+		PointMode == QUADS && vnum <= MAX_VB_SIZE)
+		streamView = capturedView.values;
+#endif
 	current = 0;
 	while (current<vnum)
 	{
 		delta=MIN(vnum-current,MAX_VB_SIZE);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+		// Only a pinned, one-chunk particle run can use the typed pool.
+		// Re-read all inputs after GET_VIEW, shader publication and Apply.
+		if (streamView && (compact || run->directBillboards) && delta % 4 == 0 && PointCount == delta / 4 &&
+			PointDiffuse && PointDiffuse->Get_Array() &&
+			Can_Pack_Billboard_Quads(dynamic_fvf_type, sizeof(VertexFormatXYZNDUV2)) &&
+			rts::quad::NearestMode()) {
+			auto *stats = run->billboardCounters;
+			if (stats) ++stats->eligible;
+			DynamicVBAccessClass::BillboardStream reservation(delta);
+			if (auto *out = reservation.Data()) {
+				if (stats) ++stats->reserved;
+				// This is the original reservation, after all callback boundaries.
+				// An unsuccessful probe writes nothing and retains the live packer.
+				const bool prepared = !compact && run->ahead && run->ahead->copy(out, PointCount,
+					streamView, Particle_Table_Generation(), PointLoc->Get_Array(),
+					PointDiffuse->Get_Array(), PointSize->Get_Array(), PointOrientation->Get_Array());
+				if (!prepared && (compact || run->pointStream)) {
+					const auto writeQuads = [&] {
+						Pack_Particle_Quad_Vertices<true, true>(reinterpret_cast<unsigned char *>(out),
+							PointCount, view, PointLoc->Get_Array(), PointDiffuse->Get_Array(),
+							PointSize->Get_Array(), PointOrientation->Get_Array(),
+							packedParticleOffsets, _QuadVertexUVFrameTable[0], streamView);
+					};
+					if (!compact && run->held && !run->billboardRun)
+						run->held->pack(out, PointCount, streamView, Particle_Table_Generation(),
+							PointLoc->Get_Array(), PointDiffuse->Get_Array(), PointSize->Get_Array(),
+							PointOrientation->Get_Array(), writeQuads);
+					else if ((compact || run->microQuads) && standardParticleUV) {
+						// Only cache the verified frame-zero compact writer. A
+						// miss writes into this reservation exactly once, after Apply.
+						const auto writeStandard = [&] {
+							Pack_Particle_Quad_Vertices<true, true, true>(reinterpret_cast<unsigned char *>(out),
+								PointCount, view, PointLoc->Get_Array(), PointDiffuse->Get_Array(),
+								PointSize->Get_Array(), PointOrientation->Get_Array(),
+								packedParticleOffsets, _QuadVertexUVFrameTable[0], streamView);
+						};
+						if (compact && run->held)
+							run->held->pack(out, PointCount, streamView, Particle_Table_Generation(),
+								PointLoc->Get_Array(), PointDiffuse->Get_Array(), PointSize->Get_Array(),
+								PointOrientation->Get_Array(), writeStandard);
+						else writeStandard();
+						if (run->microQuads && run->pointCounters) {
+							++run->pointCounters->microGroups;
+							run->pointCounters->microPoints += PointCount;
+						}
+					} else writeQuads();
+					if (run->pointCounters) {
+						++run->pointCounters->groups;
+						run->pointCounters->points += PointCount;
+					}
+				} else if (!prepared)
+					Pack_Particle_Quad_Vertices<true>(reinterpret_cast<unsigned char *>(out),
+						PointCount, view, PointLoc->Get_Array(), PointDiffuse->Get_Array(),
+						PointSize->Get_Array(), PointOrientation->Get_Array(),
+						packedParticleOffsets, _QuadVertexUVFrameTable[0], streamView);
+				reservation.Commit();
+				if (!rendererActive()) {
+					rts::render::RecordGameRenderFailure(rts::render::RENDER_RESULT_FAILED);
+					break;
+				}
+				const auto *committed = reservation.Committed_Data();
+				std::optional<rts::point::KeyScope> keys;
+				if (prepared && committed && run->ahead->page->keysEnabled)
+					keys.emplace(committed, run->ahead->packed(), run->ahead->count,
+						run->ahead->depths(), run->ahead->page->fp);
+#ifdef RTS_TYPED_POINT_OWNER
+				// streamView implies exactly one nonempty, bounded chunk. Read
+				// the live index buffer only after the post-Commit owner probe.
+				if (compact && command.native && command.native == billboardOwner->Get()) {
+					if (!command.submit(committed, static_cast<unsigned>(delta),
+						SortingQuads ? SortingQuads->Get_Index_Data() : nullptr,
+						SortingQuads ? SortingQuads->Get_Initialized_Index_Count() : 0U))
+						break;
+					if (stats) {
+						++stats->compactDraws;
+						stats->compactPoints += delta / 4;
+					}
+				} else
+#endif
+				if (!Submit_Native_Sorted_Quads(committed,
+					static_cast<unsigned int>(delta), sizeof(VertexFormatXYZNDUV2), dynamic_fvf_type,
+					SortingQuads ? SortingQuads->Get_Index_Data() : nullptr,
+					SortingQuads ? SortingQuads->Get_Initialized_Index_Count() : 0U,
+					&capturedView, &*billboardOwner, true, &command))
+					break;
+				if (stats) {
+					++stats->submitted;
+					stats->quads += delta / 4;
+					if (changeShader) {
+						++stats->shaderChanges;
+						if (preparedRun && run->pipeline.ReusedShaderPublication())
+							++stats->shaderReturns;
+					}
+#ifdef RTS_TYPED_POINT_OWNER
+					if (command.native) ++stats->typed;
+#endif
+				}
+				++run->streamAccepted;
+				current += delta;
+				if constexpr (compact) break;
+				continue;
+			}
+		}
+#endif
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+#ifdef RTS_TYPED_POINT_OWNER
+		// A declined reservation leaves growth and release to the ordinary
+		// allocator, which may call out even before a new lock is obtained.
+		command.continuation = nullptr;
+#endif
+		if (deferredView) {
+			rts::quad::UnpackView(capturedView.values, view);
+			deferredView = false;
+		}
+#endif
 		DynamicVBAccessClass PointVerts(
 			sort ? rts::render::GAME_BUFFER_TYPE_DYNAMIC_SORTED :
 			rts::render::GAME_BUFFER_TYPE_DYNAMIC_IMMEDIATE,
@@ -1210,7 +2049,7 @@ void PointGroupClass::Render(RenderInfoClass &rinfo
 			}
 			const FVFInfoClass& fvfinfo=PointVerts.FVF_Info();
 			if (fused_billboards) {
-				if (!Pack_Billboard_Quad_Chunk(vb, fvfinfo, view, current, delta)) {
+				if (!Pack_Billboard_Quad_Chunk(vb, fvfinfo, view, current, delta, particleBatch && sort, streamView)) {
 					break;
 				}
 			} else {
@@ -1222,15 +2061,17 @@ void PointGroupClass::Render(RenderInfoClass &rinfo
 		}
 
 #if defined(_WIN64)
-		if (sort && PointMode == QUADS && rts::render::IsNativeGameRendererActive()) {
+		if (sort && PointMode == QUADS && rendererActive()) {
 			if (!Submit_Native_Sorted_Quads(PointVerts.Get_Sorted_Vertex_Data(),
 				static_cast<unsigned int>(delta), PointVerts.FVF_Info().Get_FVF_Size(),
 				PointVerts.FVF_Info().Get_FVF(),
 				SortingQuads ? SortingQuads->Get_Index_Data() : nullptr,
 				SortingQuads ? SortingQuads->Get_Initialized_Index_Count() : 0U,
-				snapshotView ? &capturedView : nullptr)) {
+				snapshotView ? &capturedView : nullptr,
+				snapshotView ? &*billboardOwner : nullptr, streamView != nullptr)) {
 				break;
 			}
+			if (streamView) ++run->streamAccepted;
 			current += delta;
 			continue;
 		}
@@ -1261,23 +2102,119 @@ void PointGroupClass::Render(RenderInfoClass &rinfo
 	}
 
 #if defined(_WIN64)
-	if (preparedRun && sort && current == vnum && rts::render::IsNativeGameRendererActive())
+	if (preparedRun && sort && current == vnum && rendererActive())
 		run->ready = true;
 	if (snapshotView) {
-		rts::render::RenderMatrix4 liveView;
-		if (rts::render::GetTrackedLegacyTransform(rts::render::LEGACY_TRANSFORM_VIEW,
-			&liveView) && !memcmp(liveView.values, capturedView.values,
-				sizeof(capturedView.values)))
+		if (rts::render::MatchesTrackedBillboardView(capturedView))
 			return;
 		// A completion reset the tracker. Preserve the ordinary restore path.
 		run->ready = false;
 	}
+#if defined(_M_X64) || defined(__x86_64__)
+	if (deferredView) rts::quad::UnpackView(capturedView.values, view);
+#endif
 #endif
 	// restore the matrices
 	rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_VIEW, view);
 }
 
+#if defined(_WIN64)
+void PointGroupClass::Render(RenderInfoClass &rinfo, SortedBillboardRun *run)
+{
+	Render_Internal<false>(rinfo, run);
+}
 
+bool PointGroupClass::Try_Render_Particle_Emitter(RenderInfoClass &rinfo, SortedBillboardRun &run,
+	const ParticleEmitter &emitter)
+{
+#ifdef RTS_TYPED_POINT_OWNER
+	// Keep the ordinary setters whenever releasing the old binding can
+	// destroy it and reenter the manager, or arrays need a reference change.
+	if (!run.compactEmitters || !run.ready || run.afterStreak ||
+		!run.stream || !run.emitterBatch || !run.directBillboards || !run.pointStream ||
+		!run.quadPack || run.ahead || (run.held && !run.billboardRun) || emitter.count <= 0 ||
+		emitter.count > (run.billboardRun ? MAX_QUAD_POINTS : 32) ||
+		!emitter.shader || !emitter.texture || !emitter.texture->Is_Initialized() ||
+		emitter.texture->Is_Procedural() || &typeid(*emitter.texture) != &typeid(TextureClass) ||
+		!PointLoc || !PointDiffuse || !PointSize || !PointOrientation ||
+		PointLoc != emitter.locations || PointDiffuse != emitter.colors ||
+		PointSize != emitter.sizes || PointOrientation != emitter.orientations ||
+		APT || PointFrame || FrameRowColumnCountLog2 || !Texture || Texture->Num_Refs() <= 1)
+		return false;
+
+	// Transfer the owned lookup reference, including on same-texture hits.
+	// No release or pointer below this point may require a retry.
+	Texture->Release_Ref();
+	Texture = emitter.texture;
+	Shader = *emitter.shader;
+	Flags |= 1 << TRANSFORM;
+	Billboard = true;
+	PointMode = QUADS;
+	DefaultPointFrame = 0;
+	PointCount = emitter.count;
+	VPXMin = VPYMin = VPXMax = VPYMax = 0.0f;
+	if (run.billboardCounters) ++run.billboardCounters->compactBindings;
+	Render_Internal<true, true>(rinfo, &run);
+	return true;
+#else
+	(void)rinfo;
+	(void)run;
+	(void)emitter;
+	return false;
+#endif
+}
+
+#ifdef RTS_TYPED_POINT_OWNER
+// The group already owns this binding, including a pending batch assembled
+// from several emitters. This check never takes or transfers a lookup ref.
+static bool Can_Render_Billboard_Run(const PointGroupClass::SortedBillboardRun &run,
+	TextureClass *texture, int count)
+{
+	return run.billboardRun && run.ready && !run.afterStreak && run.stream && run.emitterBatch &&
+		run.pointStream && run.directBillboards && run.quadPack && !run.ahead &&
+		count > 0 && count <= MAX_QUAD_POINTS && texture && texture->Is_Initialized() &&
+		!texture->Is_Procedural() && &typeid(*texture) == &typeid(TextureClass);
+}
+#endif
+
+void PointGroupClass::Render_Particle_Batch(RenderInfoClass &rinfo, SortedBillboardRun &run,
+	ShareBufferClass<Vector3> *locations, ShareBufferClass<Vector4> *colors,
+	ShareBufferClass<float> *sizes, ShareBufferClass<unsigned char> *orientations, int count)
+{
+	// Keep the same references and residual state as Set_Arrays, including
+	// the first batch after a generic emitter changed the active arrays.
+	if (PointLoc == locations && PointDiffuse == colors && PointSize == sizes &&
+		PointOrientation == orientations && !APT && !PointFrame && count >= 0) {
+		PointCount = count;
+		VPXMin = VPYMin = VPXMax = VPYMax = 0.0f;
+	} else {
+		Set_Arrays(locations, colors, nullptr, sizes, orientations, nullptr, count);
+	}
+	// Decide before GET_VIEW can pump a completion. Both instantiations
+	// still revalidate the actual layout and live buffers before writing.
+	if (count > 0 && count <= MAX_QUAD_POINTS && PointDiffuse && Texture &&
+		Can_Pack_Billboard_Quads(dynamic_fvf_type, sizeof(VertexFormatXYZNDUV2))) {
+#ifdef RTS_TYPED_POINT_OWNER
+		if (run.billboardRun) {
+			auto *stats = run.billboardCounters;
+			if (stats) ++stats->runBatchProbes;
+			if (PointCount == count && Can_Render_Billboard_Run(run, Texture, count)) {
+				if (stats) {
+					++stats->runBatches;
+					stats->runBatchPoints += count;
+				}
+				// Like a single compact emitter, consume any post-admission
+				// failure here. A second render could duplicate committed work.
+				Render_Internal<true, true>(rinfo, &run);
+				return;
+			}
+		}
+#endif
+		Render_Internal<true>(rinfo, &run);
+	} else
+		Render_Internal<false>(rinfo, &run);
+}
+#endif
 
 
 
@@ -1710,6 +2647,11 @@ void PointGroupClass::Update_Arrays(
  *========================================================================*/
 bool PointGroupClass::_Init()
 {
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	pointTablesReady = false;
+	standardParticleUV = false;
+	if (pointTableSerial) ++pointTableSerial;
+#endif
 	int i, j;
 
 	/*
@@ -1745,6 +2687,10 @@ bool PointGroupClass::_Init()
 			_QuadVertexLocationOrientationTable[i][j].X = quad_locs[j].X * c - quad_locs[j].Y * s;
 			_QuadVertexLocationOrientationTable[i][j].Y = quad_locs[j].X * s + quad_locs[j].Y * c;
 			_QuadVertexLocationOrientationTable[i][j].Z = quad_locs[j].Z;
+#if defined(_WIN64)
+			const Vector3 &offset = _QuadVertexLocationOrientationTable[i][j];
+			packedParticleOffsets[i][j] = Vector4(offset.X, offset.Y, offset.Z, 0.0f);
+#endif
 		}
 		angle += angle_step;
 	}
@@ -1902,6 +2848,10 @@ bool PointGroupClass::_Init()
 		_Shutdown();
 		return false;
 	}
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	standardParticleUV = Standard_Particle_UV(_QuadVertexUVFrameTable[0]);
+	pointTablesReady = true;
+#endif
 	return true;
 }
 
@@ -1920,6 +2870,10 @@ bool PointGroupClass::_Init()
  *========================================================================*/
 void PointGroupClass::_Shutdown()
 {
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	pointTablesReady = false;
+	standardParticleUV = false;
+#endif
 	for (int i = 0; i < 5; i++) {
 		delete [] _TriVertexUVFrameTable[i];
 		delete [] _QuadVertexUVFrameTable[i];

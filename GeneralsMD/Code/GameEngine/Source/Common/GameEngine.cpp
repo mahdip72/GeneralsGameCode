@@ -33,8 +33,25 @@
 #include "Common/BuildAssistant.h"
 #include "Common/CRCDebug.h"
 #include "Common/FramePacer.h"
+#include "Lib/SkirmishCadence.h"
+#include "Lib/LocalMotion.h"
+#ifdef RTS_HAS_SKIRMISH_CADENCE
+#include "Common/GameUtility.h"
+#include "Common/Player.h"
+#include "Lib/RenderedBattleBenchmarkOptions.h"
+#include "GameClient/WindowLayout.h"
+#include "GameLogic/TerrainLogic.h"
+#include "Renderer/RenderGameClient.h"
+#endif
+#include "Lib/CameraEase.h"
 #include "Lib/FrameTimingDiagnostics.h"
 #include "Lib/ProducerCpuPhaseDiagnostics.h"
+#include "Lib/PresentCadence.h"
+#ifdef RTS_HAS_PRESENT_CADENCE
+#include "Lib/RenderedBattleBenchmarkOptions.h"
+#include "Renderer/BenchmarkFrameIntegrity.h"
+#include "Renderer/OffscreenBenchmark.h"
+#endif
 #include "Common/AnimatedMenuBenchmark.h"
 #include "Common/GameThreadOwnership.h"
 #include "Common/Radar.h"
@@ -144,7 +161,11 @@ unsigned s_headlessSimulationWorkerCount = 0;
 
 bool ensureSimulationJobsStarted(void *context)
 {
+#if defined(_WIN64)
+	return static_cast<rts::JobSystem *>(context)->ensureInteractiveZeroHourStarted();
+#else
 	return static_cast<rts::JobSystem *>(context)->ensureStarted();
+#endif
 }
 
 const char *headlessSimulationModeName(rts::SimulationExecutionMode mode)
@@ -1153,9 +1174,28 @@ void GameEngine::resetSubsystems()
 {
 	// TheSuperHackers @fix xezon 09/06/2025 Reset GameLogic first to purge all world objects early.
 	// This avoids potentially catastrophic issues when objects and subsystems have cross dependencies.
+#ifdef RTS_HAS_LOCAL_MOTION
+	rts::local_motion::Reset();
+#endif
 	TheGameLogic->reset();
 
 	TheSubsystemList->resetAll();
+#ifdef RTS_HAS_SKIRMISH_CADENCE
+	// GameMain deletes the pacer before the engine destructor calls reset().
+	auto &session = rts::skirmish_cadence::Current();
+	if (!TheFramePacer || !TheWritableGlobalData)
+	{
+		session = rts::skirmish_cadence::Session();
+		return;
+	}
+	// The script cap and map overrides are restored by resetAll. Never carry
+	// the prior world's partial tick or its repeat decision into the shell.
+	if (session.finish(*TheFramePacer, TheWritableGlobalData->m_useFpsLimit))
+	{
+		m_logicTimeAccumulator = 0.0f;
+		TheFramePacer->reset();
+	}
+#endif
 }
 
 /// -----------------------------------------------------------------------------------------------
@@ -1220,6 +1260,12 @@ Bool GameEngine::canUpdateRegularGameLogic(UnsignedInt logicTimeQueryFlags)
 	{
 		// TheSuperHackers @tweak xezon 06/08/2025
 		// The logic time step is now decoupled from the render update.
+#ifdef RTS_HAS_SKIRMISH_CADENCE
+		const auto &session = rts::skirmish_cadence::Current();
+		if (session.started || session.useMenuRate())
+			return rts::skirmish_cadence::TimeForTick(m_logicTimeAccumulator,
+				session.tickDelta(TheFramePacer->getUpdateTime(), logicTimeScaleFps), logicTimeScaleFps);
+#endif
 		const Real targetFrameTime = 1.0f / logicTimeScaleFps;
 		m_logicTimeAccumulator += min(TheFramePacer->getUpdateTime(), targetFrameTime);
 
@@ -1236,12 +1282,105 @@ Bool GameEngine::canUpdateRegularGameLogic(UnsignedInt logicTimeQueryFlags)
 /// -----------------------------------------------------------------------------------------------
 DECLARE_PERF_TIMER(GameEngine_update)
 
+#ifdef RTS_HAS_PRESENT_CADENCE
+static rts::cadence::Gate PresentCadenceGate(GameEngine &engine)
+{
+	using Gate = rts::cadence::Gate;
+	if (!TheGlobalData || TheGlobalData->m_headless || !TheGameLogic || !TheGameLogic->isInSkirmishGame() ||
+		TheNetwork || !TheFramePacer || !TheScriptEngine || TheGlobalData->m_TiVOFastMode) return Gate::Other;
+	// Use the necessary cap conditions directly. Querying the effective cap
+	// again could invoke ScriptEngine::isTimeFast and its debug DLL callbacks.
+	const Bool armed = IsSkirmishAITestRunnerArmed();
+	if (TheGlobalData->m_useFpsLimit && TheFramePacer->isFramesPerSecondLimitEnabled() &&
+		!ShouldBypassFramePacingForSkirmishAITest(armed)) return Gate::Capped;
+	if (TheGameLogic->isGamePaused() || TheFramePacer->isTimeFrozen() || TheFramePacer->isGameHalted() ||
+		TheFramePacer->getActualLogicTimeScaleFps() != LOGICFRAMES_PER_SECOND) return Gate::Paused;
+	const auto &battle = rts::render::BenchmarkFrames();
+	if (!armed) {
+		if (battle.active) return Gate::Other;
+		return engine.isActive() ? Gate::Active : Gate::Inactive;
+	}
+
+	// The only background exception is the windowed rendered battle during
+	// its warmup/measurement interval. expectDisplay is producer-only.
+	static const bool isolated = [] {
+		char path[MAX_PATH];
+		return GetEnvironmentVariableW(L"RTS_PRESENT_FRAME_TIMING_DIR", nullptr, 0) > 1 &&
+			rts::validation::ReadProcessLocalProfileRoot(path, sizeof(path)) ==
+				rts::validation::PROCESS_LOCAL_PROFILE_ROOT_VALID;
+	}();
+	const auto &test = rts::rendered_battle::ProcessTestOptions();
+	return isolated && TheGlobalData->m_windowed && test.benchmarkRequested && !test.visualCaptureOnly &&
+		battle.active && battle.expectDisplay ? Gate::Fixture : Gate::Other;
+}
+#endif
+
 /** -----------------------------------------------------------------------------------------------
  * Update the game engine by updating the GameClient and GameLogic singletons.
  */
 void GameEngine::update()
 {
 	ASSERT_GAME_THREAD("GameEngine::update");
+#ifdef RTS_HAS_SKIRMISH_CADENCE
+	{
+		using namespace rts::skirmish_cadence;
+		auto &session = Current();
+		static const bool visualTest = Selected() == Mode::VisualFixture &&
+			rts::render::IsOffscreenBenchmarkRequested();
+		if (visualTest)
+		{
+			const auto &battle = rts::render::BenchmarkFrames();
+			session.fixture = IsSkirmishAITestRunnerArmed() && battle.active && battle.expectDisplay;
+		}
+		if (session.started || visualTest)
+		{
+			const bool synthetic = session.fixture || session.clockFixture;
+			const bool regular = !m_quitting && TheGameLogic && TheGameLogic->isInSkirmishGame() &&
+				TheGlobalData && !TheGlobalData->m_headless && !TheGlobalData->m_TiVOFastMode &&
+				!TheNetwork && TheFramePacer && TheFramePacer->isLogicTimeScaleEnabled() &&
+				TheGameState && !TheGameState->isInLoadGame() && !TheGameLogic->isLoadingMap() &&
+				!TheGameLogic->isLoadingSave() && !TheGameLogic->isClearingGameData() &&
+				TheRecorder && !TheRecorder->isPlaybackMode() && !isGameHalted() && !isTimeFrozen() &&
+				TheTacticalView && TheTacticalView->getTimeMultiplier() == 1 &&
+				(synthetic ? IsSkirmishAITestRunnerArmed() : !IsSkirmishAITestRunnerArmed());
+			// hasUpdated is consumed by the client before preUpdate clears
+			// it. Frame IDs alone conflate repeats, resets and paused draws.
+			session.client(regular, regular && TheGameLogic->hasUpdated(),
+				regular && !synthetic && !isActive() ? TheFramePacer->getLogicTimeScaleFps() : 0);
+			if (session.consumeReset())
+				m_logicTimeAccumulator = 0.0f;
+		}
+		else if (session.menuRequested)
+		{
+			const bool eligible = !m_quitting && isActive() && !ExplicitSpeed() &&
+				!rts::animated_menu::ProcessOptions().requested && !rts::render::BenchmarkFrames().active &&
+				!IsSkirmishAITestRunnerArmed() && !IsStage5PerformanceFixtureRequested() &&
+				!TheNetwork && TheGlobalData && TheGlobalData->m_shellMapOn && !TheGlobalData->m_headless &&
+#if defined(RTS_DEBUG)
+				TheGlobalData->m_benchmarkTimer <= 0 &&
+#endif
+				!TheGlobalData->m_TiVOFastMode && TheGlobalData->m_useFpsLimit &&
+				TheGlobalData->m_framesPerSecondLimit == LOGICFRAMES_PER_SECOND &&
+				TheGameLogic && TheGameLogic->isInShellGame() && !TheGameLogic->isLoadingMap() &&
+				!TheGameLogic->isLoadingSave() && !TheGameLogic->isClearingGameData() &&
+				TheGameState && !TheGameState->isInLoadGame() && TheRecorder && !TheRecorder->isPlaybackMode() &&
+				TheShell && TheShell->isShellActive() && TheShell->top() && !TheShell->top()->isHidden() &&
+				TheTerrainLogic && TheGlobalData->m_shellMapName.isNotEmpty() &&
+				TheGlobalData->m_mapName.compareNoCase(TheGlobalData->m_shellMapName) == 0 &&
+				TheTerrainLogic->getSourceFilename().compareNoCase(TheGlobalData->m_shellMapName) == 0 &&
+				TheTacticalView && TheTacticalView->getTimeMultiplier() == 1 &&
+				!isGameHalted() && !isTimeFrozen() && rts::render::IsNativeGameRendererActive();
+			session.menuClient(TheFramePacer, LOGICFRAMES_PER_SECOND, eligible, eligible && TheGameLogic->hasUpdated());
+			if (session.consumeReset())
+				m_logicTimeAccumulator = 0.0f;
+		}
+	}
+#endif
+#ifdef RTS_HAS_PRESENT_CADENCE
+	static const bool cadence = rts::cadence::Selected() != rts::cadence::Off &&
+		!rts::render::IsOffscreenBenchmarkRequested();
+	rts::cadence::ProducerFrame display(cadence ? PresentCadenceGate(*this) : rts::cadence::NoFrame);
+#endif
 	PROFILER_SECTION_NAME("Engine.Update");
 	USE_PERF_TIMER(GameEngine_update)
 	{
@@ -1268,6 +1407,34 @@ void GameEngine::update()
 				PROFILER_SECTION_NAME("Engine.Update.Client");
 				rts::frame_timing::Scope frameTiming(rts::frame_timing::Client);
 				rts::producer_cpu::Scope producerCpuDetail(rts::producer_cpu::Client);
+#ifdef RTS_HAS_SKIRMISH_CADENCE
+				// Client precedes the next logic update. The accumulator still
+				// contains the remainder from the last completed pacer interval.
+				// LookAtXlat records the same view and direction used for picking.
+				rts::camera_ease::BeginFrame(m_logicTimeAccumulator,
+					rts::skirmish_cadence::Active() && !TheGlobalData->m_saveCameraInReplay ?
+						TheFramePacer->getLogicTimeScaleFps() : 0);
+#ifdef RTS_HAS_LOCAL_MOTION
+				{
+					namespace motion = rts::local_motion;
+					const auto &session = rts::skirmish_cadence::Current();
+					const auto &options = rts::rendered_battle::ProcessTestOptions();
+					const bool enabled = motion::Enabled();
+					if ((enabled || options.localMotionTrace) && session.started && session.active &&
+						!session.renderOverride && !session.fixture && !options.cameraProbe &&
+						(!session.clockFixture || options.localMotionTrace) &&
+						!TheGameLogic->isGamePaused() && !TheGlobalData->m_loadScreenRender &&
+						ThePlayerList && ThePlayerList->getLocalPlayer() &&
+						ThePlayerList->getLocalPlayer()->isPlayerActive() &&
+						rts::getObservedOrLocalPlayer_Safe() == ThePlayerList->getLocalPlayer() &&
+						rts::render::IsNativeGameRendererActive())
+						motion::BeginFrame(true, enabled, TheGameLogic->getFrame(),
+							TheFramePacer->getLogicTimeScaleFps(), m_logicTimeAccumulator,
+							ThePlayerList->getLocalPlayer()->getPlayerIndex(), session.step);
+					else if (motion::live) motion::Reset();
+				}
+#endif
+#endif
 				TheGameClient->UPDATE();
 				UpdateSkirmishAILegacySaveTest();
 			}
@@ -1275,6 +1442,9 @@ void GameEngine::update()
 				PROFILER_SECTION_NAME("Engine.Update.MessageStream");
 				rts::frame_timing::Scope frameTiming(rts::frame_timing::Messages);
 				rts::producer_cpu::Scope producerCpuDetail(rts::producer_cpu::Messages);
+#ifdef RTS_HAS_SKIRMISH_CADENCE
+				rts::camera_ease::CommandScope command;
+#endif
 				TheMessageStream->propagateMessages();
 			}
 
@@ -1283,6 +1453,7 @@ void GameEngine::update()
 				rts::frame_timing::Scope frameTiming(rts::frame_timing::Network);
 				if (TheNetwork != nullptr)
 				{
+					rts::producer_cpu::Scope producerCpuNetwork(rts::producer_cpu::Network);
 					TheNetwork->UPDATE();
 				}
 			}
@@ -1291,6 +1462,9 @@ void GameEngine::update()
 		// TheSuperHackers @info Ignores frozen time because the script engine needs updating in the logic update regardless.
 		if (canUpdateGameLogic(FramePacer::IgnoreFrozenTime))
 		{
+#ifdef RTS_HAS_PRESENT_CADENCE
+			if (cadence && !m_quitting) display.beginTick(PresentCadenceGate(*this));
+#endif
 			{
 				PROFILER_SECTION_NAME("Engine.Update.GameLogic");
 				rts::frame_timing::Scope frameTiming(rts::frame_timing::Logic);
@@ -1377,6 +1551,7 @@ void GameEngine::execute()
 				{
 					// compute a frame
 					update();
+					rts::producer_cpu::Scope producerCpuRunners(rts::producer_cpu::FixtureRunners);
 					UpdateSkirmishAITestRunner();
 #if defined(_WIN64)
 					UpdateStage5PerformanceFixtureRunner();
@@ -1412,6 +1587,7 @@ void GameEngine::execute()
 				TheFramePacer->update();
 			}
 		}
+		rts::producer_cpu::Scope producerCpuTail(rts::producer_cpu::FrameTail);
 		rts::frame_timing::EndFrame(TheGameLogic->getFrame());
 		rts::animated_menu::ObserveCompletedFrame();
 #if defined(_WIN64)

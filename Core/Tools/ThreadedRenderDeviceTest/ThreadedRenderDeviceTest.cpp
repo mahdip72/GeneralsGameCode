@@ -1,4 +1,9 @@
 #include "Renderer/ThreadedRenderDevice.h"
+#include "Renderer/DeferredSortedSprites.h"
+#if defined(_WIN64)
+#include "Renderer/ImmutableShadowBatch.h"
+#endif
+#include <limits>
 #if defined(RTS_RENDERER_HAS_D3D11)
 #include "Renderer/NativeW3DRenderer.h"
 #include "Renderer/NativeW3DResources.h"
@@ -19,17 +24,82 @@ public:
 		state->Release();
 		return result;
 	}
+	static void RecordFrameFailure(NativeW3DRenderer &renderer, RenderResult failure)
+	{
+		renderer.RecordFrameFailure(failure);
+	}
+#if defined(_WIN64)
+	static bool Ready(const NativeW3DRenderer &renderer, bool rigid = false)
+	{
+		return renderer.ReadyWithoutThreadedService(rigid);
+	}
+	static bool HasOwnerView(const NativeW3DRenderer &renderer)
+	{
+		return renderer.m_state && renderer.m_state->m_ownerView.operational;
+	}
+	static bool CommandOwner(const NativeW3DRenderer &renderer,
+		const NativeW3DResources &resources, bool owns, bool shared, bool ready = true)
+	{
+		const ThreadedRenderOwnerView *view = nullptr;
+		if (NativeW3DRenderer::CheckCommandOwner(resources, view) != owns) return false;
+		if (!owns) return !view;
+		if (renderer.SharesCommandOwner(view) != shared) return false;
+		return !shared || NativeW3DRenderer::PollOwnerView(*view, false) == ready;
+	}
+	static bool HasDrawPages(const NativeW3DRenderer &renderer)
+	{
+		return renderer.m_state && renderer.m_state->m_ownerView.drawPages;
+	}
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	static bool HasInstanceWriter(const NativeW3DRenderer &renderer)
+	{
+		return renderer.m_state && renderer.m_state->m_ownerView.instanceWriter;
+	}
+#endif
+	static NativeW3DRenderState *State(NativeW3DRenderer &renderer) { return renderer.m_state; }
+	static IRenderDevice *SwapSubmissionDevice(NativeW3DRenderer &renderer, IRenderDevice *replacement)
+	{
+		auto *old = renderer.m_state->m_device;
+		renderer.m_state->m_device = replacement;
+		return old;
+	}
+	static RenderResult Replace(NativeW3DRenderer &renderer, IRenderContext *context)
+	{
+		return renderer.m_state->ReplaceContext(context);
+	}
+#endif
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	static RenderResult Deferred(NativeW3DRenderer &renderer, NativeW3DResources &resources,
+		const NativeW3DSortedUpload &upload, const DeferredSortedSprites &sprites, bool &accepted)
+	{
+		accepted = false;
+		ThreadedDeferredSprites transaction(sprites);
+		if (!renderer.PrepareDeferredSprites(resources, upload, transaction)) return RENDER_RESULT_OK;
+		const auto result = renderer.SubmitPreparedSprites(resources, transaction);
+		accepted = result == RENDER_RESULT_OK;
+		return result;
+	}
+#endif
+	static RenderResult SortedRuns(NativeW3DRenderer &renderer,
+		const NativeW3DResources &resources, const NativeW3DSortedUpload &upload,
+		const NativeW3DSortedRunView *runs, unsigned int count, NativeW3DTextureBindingCache &textures,
+		NativeW3DSortedBatchBindingCache &bindings, ThreadedSortedDrawBatch &batch, unsigned int &accepted)
+	{
+		return renderer.TrySubmitSortedRuns(resources, upload, runs, count, textures, bindings, batch, accepted);
+	}
 	static RenderResult SortedSubmit(NativeW3DRenderer &renderer,
 		const NativeW3DResources &resources, const LegacyLogicalState &state,
 		const NativeDrawPacket &packet, NativeW3DTextureBindingCache &textures,
-		NativeW3DSortedBatchBindingCache &bindings, ThreadedSortedDrawBatch *batch = 0)
+		NativeW3DSortedBatchBindingCache &bindings, ThreadedSortedDrawBatch *batch = 0,
+		const NativeW3DSortedUpload *upload = 0)
 	{
-		return renderer.SubmitInternal(resources, state, packet, true, &textures, &bindings, batch);
+		return renderer.SubmitInternal(resources, state, packet, true, &textures, &bindings, batch, upload);
 	}
 };
 } }
 #endif
 #include "Lib/JobSystem.h"
+#include "Lib/NativePerformance.h"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -37,11 +107,18 @@ public:
 #include <windows.h>
 #endif
 #include "Lib/FrameTimingDiagnostics.h"
+#include "Lib/PresentCadence.h"
+#ifdef RTS_HAS_PRESENT_CADENCE
+#include <functional>
+#endif
 #include "RenderPipelineStallTrace.h"
+#include "ThreadedDrawBytes.h"
+#include "ThreadedDrawPadding.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -68,7 +145,8 @@ enum Event
 	VERTEX, INDEX, BIND_TEXTURE, TOPOLOGY, DRAW, DRAW_INDEXED, END, PRESENT,
 	CAPTURE, INFO, FILTER_CAPS, RESIZE, RECOVER, DEBUG_COUNT, REPORT, SWAP_SET, SWAP_GET,
 	GAMMA_SET, GAMMA_GET, FAULT_CONFIG, RESOURCE_STATS, SHUTDOWN, DELETED,
-	INSTANCING_CAPS, DRAW_INDEXED_INSTANCED
+	INSTANCING_CAPS, DRAW_INDEXED_INSTANCED, DRAW_SHADOW_BATCH, DRAW_RIGID_RANGES,
+	DRAW_LIT_RIGID_RANGES
 };
 
 struct IndexedExecution
@@ -109,7 +187,7 @@ struct Fixture
 	std::mutex mutex;
 	std::condition_variable changed;
 	std::thread::id owner;
-	// CPU-only benchmark context, inactive in ordinary contract tests.
+	// Hold a draw independently of the event gate.
 	bool busyDraw;
 	int failEvent;
 	unsigned int failEventOccurrence, failEventSeen;
@@ -118,6 +196,8 @@ struct Fixture
 	IndexedExecution currentIndexed;
 	std::vector<IndexedExecution> indexedExecutions;
 	std::vector<LegacyLogicalState> submittedLayoutStates;
+	bool captureLayoutBytes = false;
+	std::vector<unsigned char> layoutBytes;
 	std::vector<LegacyVertexLayout> submittedLayouts;
 	std::vector<unsigned int> submittedLayoutMasks;
 	std::vector<bool> submittedLayoutInstanced;
@@ -127,10 +207,22 @@ struct Fixture
 	bool gateEntered, gateReleased, gateTimedOut, wrongThread;
 	bool rigidInstancing;
 	unsigned int instancingCapabilityCalls;
+	bool rigidRanges = true;
+	unsigned int rigidRangeCapabilityCalls = 0;
+	bool litRigidRanges = false;
+	unsigned int litRangeCapabilityCalls = 0;
+	std::vector<std::vector<RenderRigidLightRun>> submittedLights;
+	std::vector<std::vector<RenderRigidRange>> submittedRanges;
+	std::vector<std::vector<RenderMatrix4>> rangeWorlds;
 	RenderResult recoverResult, resizeResult;
 	bool resizeReplacesDevice;
 	std::vector<std::vector<RenderMatrix4> > instancedWorlds;
 	std::vector<IndexedExecution> instancedExecutions;
+	std::vector<std::vector<RenderShadowVolume> > shadowBatches;
+#if defined(_WIN64)
+	bool immutableShadows = true;
+	std::vector<float> immutablePositions, immutableTranslations;
+#endif
 	bool failCreate, failDraw, failEnd, failPresent, failCapture, failInitialize,
 		failUpdate, failTopology;
 	RenderResult createFailureResult, updateFailureResult;
@@ -150,8 +242,15 @@ struct Fixture
 	RenderTargetBinding targets;
 	void *window;
 	IRenderDevice *proxy;
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11)
+	NativeW3DRenderer *waitingRenderer = nullptr;
+	unsigned int waitingProbes = 0;
+#endif
 	unsigned int sentMessages, postedMessages;
 	bool reentrantRejected;
+#ifdef RTS_HAS_PRESENT_CADENCE
+	std::function<void()> probePresent;
+#endif
 	std::vector<int> events;
 	std::vector<unsigned char> bufferBytes, updateBytes, textureBytes, refreshBytes;
 	std::vector<RenderPrimitiveTopology> topologies;
@@ -244,7 +343,33 @@ public:
 	}
 	~FakeBackend() override { f.event(DELETED); ++f.destroys; }
 	RenderBackend backend() const override { return RENDER_BACKEND_D3D11; }
+#if defined(_WIN64)
+	ThreadedRenderDevice *forwardedQueue = nullptr;
+	int *changeBaseOnQueueQuery = nullptr;
+	ThreadedRenderDevice *threadedDevice() override
+	{
+		if (changeBaseOnQueueQuery) *changeBaseOnQueueQuery = 1000000;
+		return forwardedQueue;
+	}
+#endif
 	bool isOperational() const override { return operational; }
+	bool supportsShadowBatch() const override { return true; }
+#if defined(_WIN64)
+	bool supportsImmutableShadowBatch() const override
+	{ CHECK(f.owner == std::this_thread::get_id()); return f.immutableShadows; }
+#endif
+	bool supportsRigidRanges() const override
+	{
+		CHECK(f.owner == std::this_thread::get_id());
+		++f.rigidRangeCapabilityCalls;
+		return f.rigidRanges;
+	}
+	bool supportsLitRigidRanges() const override
+	{
+		CHECK(f.owner == std::this_thread::get_id());
+		++f.litRangeCapabilityCalls;
+		return f.litRigidRanges;
+	}
 	bool supportsRigidInstancing() const override
 	{ f.event(INSTANCING_CAPS); ++f.instancingCapabilityCalls; return f.rigidInstancing; }
 	RenderResult initialize(const RenderDeviceParameters &parameters) override
@@ -308,6 +433,9 @@ public:
 	RenderResult present() override
 	{
 		f.event(PRESENT); f.sendWindowMessage(); CHECK(!open);
+#ifdef RTS_HAS_PRESENT_CADENCE
+		if (f.probePresent) f.probePresent();
+#endif
 		if (f.failPresent) return RENDER_RESULT_DEVICE_REMOVED;
 		++f.presents; return RENDER_RESULT_OK;
 	}
@@ -404,6 +532,8 @@ public:
 	{
 		f.event(UPDATE); CHECK(open && handles.isLive(handle));
 		if (f.failUpdate) return f.updateFailureResult;
+		const auto failure = f.returnedFailure(UPDATE);
+		if (failure != RENDER_RESULT_OK) return failure;
 		f.updateBytes.assign(static_cast<const unsigned char *>(data), static_cast<const unsigned char *>(data) + bytes);
 		return RENDER_RESULT_OK;
 	}
@@ -428,6 +558,11 @@ public:
 	RenderResult setLegacyStateForLayout(const LegacyLogicalState &state, const LegacyVertexLayout &layout, unsigned int mask) override
 	{
 		f.event(LAYOUT); f.stateValue = state.constants.world.values[0];
+		if (f.captureLayoutBytes)
+		{
+			const auto *bytes = reinterpret_cast<const unsigned char *>(&state);
+			f.layoutBytes.insert(f.layoutBytes.end(), bytes, bytes + sizeof(state));
+		}
 		f.layoutState = state; f.layoutValue = layout;
 		f.submittedLayoutStates.push_back(state); f.submittedLayouts.push_back(layout);
 		f.submittedLayoutMasks.push_back(mask);
@@ -448,10 +583,10 @@ public:
 	RenderResult setIndexBuffer(GpuHandle handle, RenderFormat format, unsigned int offset) override
 	{ f.event(INDEX); CHECK(!handle.isValid() || handles.isLive(handle));
 		f.currentIndexed.index = handle; f.currentIndexed.format = format; f.currentIndexed.indexOffset = offset;
-		return RENDER_RESULT_OK; }
+		return f.returnedFailure(INDEX); }
 	RenderResult setTexture(unsigned int stage, GpuHandle handle) override
 	{ f.event(BIND_TEXTURE); CHECK(!handle.isValid() || handles.isLive(handle));
-		f.textureBindings.push_back({stage, handle}); return RENDER_RESULT_OK; }
+		f.textureBindings.push_back({stage, handle}); return f.returnedFailure(BIND_TEXTURE); }
 	RenderResult setPrimitiveTopology(RenderPrimitiveTopology topology) override
 	{
 		f.event(TOPOLOGY);
@@ -485,6 +620,46 @@ public:
 		f.currentIndexed.count = count; f.currentIndexed.first = first; f.currentIndexed.base = base;
 		f.indexedExecutions.push_back(f.currentIndexed);
 		return f.returnedFailure(DRAW_INDEXED); }
+#if defined(_WIN64)
+	RenderResult drawImmutableShadowBatch(const ImmutableShadowDraw *draws, unsigned int count) override
+	{
+		f.event(DRAW_SHADOW_BATCH);
+		CHECK(open && ValidImmutableShadowBatch(draws, count));
+		for (unsigned int i = 0; i < count; ++i)
+		{
+			CHECK(draws[i].geometry->IndexData()[2] == 2);
+			f.immutablePositions.push_back(draws[i].geometry->VertexData()[0]);
+			f.immutableTranslations.push_back(draws[i].transform[3]);
+		}
+		return f.returnedFailure(DRAW_SHADOW_BATCH);
+	}
+#endif
+	RenderResult drawShadowBatch(const RenderShadowVolume *volumes, unsigned int count) override
+	{
+		f.event(DRAW_SHADOW_BATCH);
+		CHECK(open && volumes && count >= 2 && count <= RENDER_SHADOW_VOLUME_MAX);
+		f.shadowBatches.emplace_back(volumes, volumes + count);
+		return f.returnedFailure(DRAW_SHADOW_BATCH);
+	}
+	RenderResult drawRigidRanges(const RenderMatrix4 *worlds,
+		const RenderRigidRange *ranges, unsigned int count) override
+	{
+		f.event(DRAW_RIGID_RANGES);
+		CHECK(open && worlds && ranges && count >= 2 && count <= RENDER_RIGID_INSTANCE_MAX);
+		f.submittedRanges.emplace_back(ranges, ranges + count);
+		f.rangeWorlds.emplace_back(worlds, worlds + count);
+		return f.returnedFailure(DRAW_RIGID_RANGES);
+	}
+	RenderResult drawLitRigidRanges(const RenderMatrix4 *worlds, const RenderRigidRange *ranges,
+		unsigned int count, const RenderRigidLightRun *runs, unsigned int runCount) override
+	{
+		f.event(DRAW_LIT_RIGID_RANGES);
+		CHECK(open && worlds && ranges && ValidRigidLightRuns(runs, runCount, count));
+		f.submittedRanges.emplace_back(ranges, ranges + count);
+		f.rangeWorlds.emplace_back(worlds, worlds + count);
+		f.submittedLights.emplace_back(runs, runs + runCount);
+		return f.returnedFailure(DRAW_LIT_RIGID_RANGES);
+	}
 	RenderResult drawIndexedInstanced(unsigned int count, unsigned int first,
 		int base, const RenderMatrix4 *worlds, unsigned int instanceCount) override
 	{
@@ -546,8 +721,10 @@ ThreadedRenderFrameCompletion CompleteAt(const char *source, unsigned int line,
 	}
 	CHECK(actual == expected);
 	ThreadedRenderFrameCompletion completion;
+	CHECK(!ThreadedCompletionQueueEmpty(device));
 	CHECK(PollThreadedRenderCompletion(device, &completion));
 	CHECK(completion.result == expected);
+	CHECK(ThreadedCompletionQueueEmpty(device));
 	CHECK(!PollThreadedRenderCompletion(device, &completion));
 	return completion;
 }
@@ -559,6 +736,150 @@ void EmptyFrame(IRenderDevice *device, bool visible = true)
 	CHECK(context->endFrame() == RENDER_RESULT_OK);
 	CHECK(SubmitThreadedRenderFrame(device, visible) == RENDER_RESULT_OK);
 }
+
+#ifdef RTS_HAS_PRESENT_CADENCE
+namespace cd = rts::cadence;
+void PresentCadenceTransport()
+{
+	const char *name = "RTS_PRESENT_CADENCE";
+	const char *previous = std::getenv(name);
+	const std::string saved = previous ? previous : "";
+	const bool native = rts::performance::UseNativeDefaults();
+	ThreadedRenderOptions options;
+	options.serial = false;
+	rts::performance::UseNativeDefaults() = false;
+	CHECK(_putenv_s(name, "2") == 0 && cd::Selected() == cd::Off);
+	CHECK(_putenv_s(name, "3") == 0 && cd::Selected() == cd::Off);
+	rts::performance::UseNativeDefaults() = true;
+	CHECK(_putenv_s(name, "") == 0 && cd::Selected() == cd::Off);
+	CHECK(_putenv_s(name, "20") == 0 && cd::Selected() == cd::Off);
+	CHECK(_putenv_s(name, "30") == 0 && cd::Selected() == cd::Off);
+	CHECK(_putenv_s(name, "3") == 0 && cd::Selected() == cd::Paired);
+	const wchar_t *offscreen = L"GGC_BENCHMARK_OFFSCREEN";
+	wchar_t prior[MAX_PATH]{};
+	const DWORD length = GetEnvironmentVariableW(offscreen, prior, MAX_PATH);
+	CHECK(length < MAX_PATH);
+	for (const char *option : {"0", "2", "3"}) {
+		CHECK(SetEnvironmentVariableW(offscreen, option[0] == '0' ? L"0" : L"1"));
+		CHECK(_putenv_s(name, option) == 0);
+		Fixture f;
+		f.probePresent = [] { CHECK(!cd::Owner::Current()); };
+		auto device = Device(f, options);
+		EmptyFrame(device.get());
+		CHECK(Complete(device.get()).presented);
+	}
+	CHECK(SetEnvironmentVariableW(offscreen, L"0"));
+	// Stop just inside the synchronous backend call, then let the producer
+	// authorize the tick (or queue another frame) before probing the queue.
+	enum Scenario { Observe, NoTick, Busy, Debt, Trial, Race, Removed, Serial };
+	const auto exercise = [&](cd::Mode requested, Scenario scenario) {
+		const char *setting = requested == cd::Paired ? "3" : "2";
+		CHECK(_putenv_s(name, scenario == Observe ? "1" : setting) == 0);
+		options.serial = scenario == Serial;
+		Fixture f;
+		f.failPresent = scenario == Removed;
+		if (!options.serial) f.gateEvent = PRESENT;
+		uint64_t sequence = 0, token = 0;
+		bool starting = false, done = false;
+		auto gate = cd::NoFrame;
+		auto outcome = cd::NoWait;
+		f.probePresent = [&] {
+			const auto *owner = cd::Owner::Current();
+			CHECK(owner && owner->wait);
+			token = owner->token.id;
+			gate = owner->token.gate;
+			sequence = owner->sequence;
+			LARGE_INTEGER frequency{}, now{};
+			CHECK(QueryPerformanceFrequency(&frequency));
+			const auto frequencyHz = static_cast<uint64_t>(frequency.QuadPart);
+			if (scenario == Observe || scenario == Trial) {
+				CHECK(owner->wait(owner->queue, token, 0, frequencyHz, requested) == cd::Expired);
+				CHECK(owner->wait(owner->queue, token + 1, UINT64_MAX, frequencyHz, requested) == cd::Expired);
+				// A policy from a different device session cannot authorize a hold.
+				CHECK(QueryPerformanceCounter(&now));
+				const auto other = requested == cd::Paired ? cd::Trial : cd::Paired;
+				const auto deadline = static_cast<uint64_t>(now.QuadPart) + frequencyHz / 500;
+				const auto mismatch = owner->wait(owner->queue, token, deadline, frequencyHz, other);
+				CHECK(mismatch == cd::Diagnostic || mismatch == cd::Expired);
+			}
+			if (scenario == Race) {
+				std::lock_guard<std::mutex> lock(f.mutex);
+				starting = true;
+				f.changed.notify_all();
+			}
+			for (unsigned i = 0; i < 4; ++i) {
+				CHECK(QueryPerformanceCounter(&now));
+				const auto deadline = static_cast<uint64_t>(now.QuadPart) +
+					(requested == cd::Paired ? frequencyHz / 500 : frequencyHz * 16 / 10000);
+				// Even a caller requesting trial cannot enable waits in observe mode.
+				outcome = owner->wait(owner->queue, token, deadline, frequencyHz, requested);
+				if (outcome != cd::Expired || scenario == NoTick) break;
+			}
+			std::lock_guard<std::mutex> lock(f.mutex);
+			done = true;
+			f.changed.notify_all();
+		};
+		auto device = Device(f, options);
+		ReleaseGate release(f);
+		if (scenario == Debt) {
+			EmptyFrame(device.get(), false);
+			CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+			CHECK(!ThreadedCompletionQueueEmpty(device.get()));
+		}
+		cd::ProducerFrame frame(cd::Active);
+		EmptyFrame(device.get());
+		if (scenario != Serial) {
+			f.waitForGate();
+			if (scenario != NoTick) frame.beginTick(cd::Active);
+			if (scenario == Busy) EmptyFrame(device.get(), false);
+			f.release();
+			if (scenario == Race) {
+				std::unique_lock<std::mutex> lock(f.mutex);
+				CHECK(f.changed.wait_for(lock, std::chrono::seconds(5), [&] { return starting; }));
+				lock.unlock();
+				EmptyFrame(device.get(), false);
+			}
+		}
+		{
+			std::unique_lock<std::mutex> lock(f.mutex);
+			CHECK(f.changed.wait_for(lock, std::chrono::seconds(5), [&] { return done; }));
+		}
+		CHECK(sequence == (scenario == Debt ? 2u : 1u) && !cd::Owner::Current());
+		if (scenario == Serial) CHECK(!token && gate == cd::Serial);
+		else CHECK(token && gate == cd::Active && (scenario == NoTick || token == cd::Tick().load()));
+		if (scenario == Observe) CHECK(outcome == cd::Diagnostic);
+		if (scenario == NoTick) CHECK(outcome == cd::Expired);
+		if (scenario == Trial) CHECK(outcome == cd::Held || outcome == cd::NoTimer || outcome == cd::TimedOut);
+		if (scenario == Busy || scenario == Debt || scenario == Serial) CHECK(outcome == cd::Pressure);
+		// Demand may arrive before the timer arms, during the hold, or after
+		// wake. Require exact FIFO results without assuming scheduler latency.
+		if (scenario == Race) CHECK(outcome == cd::Pressure || outcome == cd::Interrupted ||
+			outcome == cd::Held || outcome == cd::NoTimer || outcome == cd::TimedOut);
+		if (scenario == Busy || scenario == Debt || scenario == Race) {
+			CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+			ThreadedRenderFrameCompletion completion;
+			CHECK(PollThreadedRenderCompletion(device.get(), &completion) && completion.sequence == 1 &&
+				completion.presented == (scenario != Debt));
+			CHECK(PollThreadedRenderCompletion(device.get(), &completion) && completion.sequence == 2 &&
+				completion.presented == (scenario == Debt));
+			CHECK(ThreadedCompletionQueueEmpty(device.get()));
+		} else if (scenario == Removed) {
+			const auto completion = Complete(device.get(), RENDER_RESULT_DEVICE_REMOVED);
+			CHECK(completion.outcome.hasDeviceRemoval() &&
+				completion.outcome.presentationResult() == RENDER_RESULT_DEVICE_REMOVED);
+		} else CHECK(Complete(device.get()).presented);
+		CHECK(f.presents == (scenario == Removed ? 0u : 1u) && !f.wrongThread);
+	};
+	for (auto requested : {cd::Trial, cd::Paired}) {
+		for (auto scenario : {Observe, NoTick, Busy, Debt, Trial, Race, Removed, Serial})
+			exercise(requested, scenario);
+	}
+	CHECK(!cd::Tick().load());
+	CHECK(SetEnvironmentVariableW(offscreen, length ? prior : nullptr));
+	rts::performance::UseNativeDefaults() = native;
+	CHECK(_putenv_s(name, saved.c_str()) == 0);
+}
+#endif
 
 #if defined(_WIN64)
 typedef rts::render::detail::RenderPipelineStallTrace PipelineTrace;
@@ -935,13 +1256,16 @@ void ShadowSnapshotLifetimeAndInvalidation()
 	ResetTrackedLegacyState();
 	CHECK(!LegacyShadowSnapshot().TryAcquire());
 	SeedTrackedLegacyPipelineState();
-	unsigned long long identity = 0;
-	auto refresh = [&]() {
+	unsigned long long identity = 0, base = 0;
+	auto refresh = [&](bool sameBase = false) {
 		LegacyShadowSnapshot lease;
 		const LegacyLogicalState *state = lease.TryAcquire();
 		CHECK(state);
 		const auto next = LegacyShadowSnapshot::NonWorldIdentity(*state);
 		CHECK(next && next != identity);
+		const auto proof = LegacyShadowSnapshot::Proof(*state);
+		CHECK(proof.nonWorld == next && proof.base && (proof.base == base) == sameBase);
+		base = proof.base;
 		identity = next;
 		return *state;
 	};
@@ -960,6 +1284,8 @@ void ShadowSnapshotLifetimeAndInvalidation()
 		CHECK(held->constants.world.values[12] == 19.0f);
 		const LegacyLogicalState copy = *held;
 		CHECK(!LegacyShadowSnapshot::NonWorldIdentity(copy));
+		CHECK(LegacyShadowSnapshot::Proof(*held).base == base);
+		CHECK(!LegacyShadowSnapshot::Proof(copy).base);
 
 		world.values[12] = 37.0f;
 		CHECK(TrackLegacyTransform(LEGACY_TRANSFORM_WORLD, world.values));
@@ -969,6 +1295,8 @@ void ShadowSnapshotLifetimeAndInvalidation()
 		const LegacyLogicalState nested = CaptureTrackedLegacyLogicalState(valid);
 		CHECK(valid && nested.constants.world.values[12] == 37.0f && nested.texturePresenceMask == 4);
 		CHECK(held->constants.world.values[12] == 19.0f && held->texturePresenceMask == 0);
+		CHECK(LegacyShadowSnapshot::Proof(*held).base == base);
+		CHECK(!LegacyShadowSnapshot::Proof(nested).base);
 		MarkLegacyStatePublicationFailure();
 		CHECK(LegacyShadowSnapshot::NonWorldIdentity(*held) == identity);
 		ResetTrackedLegacyState();
@@ -992,7 +1320,7 @@ void ShadowSnapshotLifetimeAndInvalidation()
 	LegacyLightState light;
 	light.enabled = true;
 	CHECK(TrackLegacyLight(3, light));
-	CHECK(refresh().constants.lights[3].enabled);
+	CHECK(refresh(true).constants.lights[3].enabled);
 	const float values[] = { 2, 3, 4, 5 };
 	CHECK(TrackLegacyClipPlane(1, values));
 	CHECK(refresh().constants.clipPlanes[1].w == 5);
@@ -1009,7 +1337,7 @@ void ShadowSnapshotLifetimeAndInvalidation()
 	LegacyMaterialState material;
 	material.specularPower = 7;
 	TrackLegacyMaterial(material);
-	CHECK(refresh().constants.material.specularPower == 7);
+	CHECK(refresh(true).constants.material.specularPower == 7);
 	LegacyVertexMaterialState vertexMaterial;
 	vertexMaterial.lightingEnable = true;
 	TrackValidatedLegacyVertexMaterial(vertexMaterial);
@@ -1017,9 +1345,14 @@ void ShadowSnapshotLifetimeAndInvalidation()
 	LegacyFogConstants fog;
 	fog.enabled = true;
 	TrackLegacyFog(fog);
-	CHECK(refresh().constants.fog.enabled);
+	CHECK(refresh(true).constants.fog.enabled);
 	TrackLegacyGlobalAmbient(RenderFloat4(1, 2, 3, 4));
-	CHECK(refresh().constants.globalAmbient.z == 3);
+	CHECK(refresh(true).constants.globalAmbient.z == 3);
+	LegacyLightState lights[LEGACY_LIGHT_COUNT];
+	lights[2].position.y = 6;
+	TrackValidatedLegacyLightEnvironment(RenderFloat4(4, 3, 2, 1), lights);
+	const auto environment = refresh(true);
+	CHECK(environment.constants.lights[2].position.y == 6 && environment.constants.globalAmbient.x == 4);
 	TrackLegacyPixelProgram(RENDER_LEGACY_PIXEL_WATER_FLAT);
 	CHECK(refresh().pipeline.pixelProgram == RENDER_LEGACY_PIXEL_WATER_FLAT);
 	TrackLegacyVertexProgram(RENDER_LEGACY_VERTEX_TREES);
@@ -1360,6 +1693,444 @@ ThreadedIndexedInstancedDraw InstancedRecord(IRenderDevice *device,
 	return draw;
 }
 
+#if defined(_WIN64)
+const ImmutableShadowGeometry *ShadowTriangle(float x)
+{
+	const float points[9] = {x,0,0, 1,0,0, 0,1,0};
+	const unsigned short indices[3] = {0,1,2};
+	const ImmutableShadowGeometry *geometry = ImmutableShadowGeometry::Create(points, 3, indices, 3);
+	CHECK(geometry);
+	return geometry;
+}
+
+void ImmutableShadowPacketLifetime(bool pins = false)
+{
+	{
+		Fixture f;
+		auto device = Device(f);
+		CHECK(device->supportsImmutableShadowBatch());
+		f.immutableShadows = false; // Replacement may have only a smaller scratch stream.
+		f.resizeReplacesDevice = true;
+		bool recovered = false;
+		CHECK(device->resizeWithRecovery(8, 8, &recovered) == RENDER_RESULT_OK && recovered);
+		CHECK(!device->supportsImmutableShadowBatch());
+		f.immutableShadows = true;
+		CHECK(device->recoverDevice() == RENDER_RESULT_OK && device->supportsImmutableShadowBatch());
+		f.recoverResult = RENDER_RESULT_FAILED;
+		CHECK(device->recoverDevice() == RENDER_RESULT_FAILED && !device->supportsImmutableShadowBatch());
+	}
+	const ImmutableShadowGeometry *live = ShadowTriangle(7);
+	for (unsigned int serial = 0; serial < 2; ++serial)
+	{
+		Fixture f;
+		ThreadedRenderOptions options;
+		options.serial = serial != 0;
+		auto device = Device(f, options);
+		IRenderContext *ctx = device->immediateContext();
+		CHECK(device->supportsImmutableShadowBatch());
+		const ImmutableShadowGeometry *retired = ShadowTriangle(-3);
+		ImmutableShadowDraw draws[32] = {};
+		CHECK(ctx->beginFrame() == RENDER_RESULT_OK);
+		// Force payload arena growth with multiple outstanding batches.
+		for (unsigned int run = 0; run < 3; ++run)
+		{
+			for (unsigned int j = 0; j < 32; ++j)
+			{
+				draws[j].geometry = j % 2 ? live : retired;
+				draws[j].transform[3] = float(run * 32 + j);
+			}
+			CHECK(ctx->drawImmutableShadowBatch(draws, 32) == RENDER_RESULT_OK);
+		}
+		const unsigned expectedReferences = pins ? 2 : 49;
+		CHECK(retired->ReferenceCount() == expectedReferences && live->ReferenceCount() == expectedReferences);
+		retired->Release(); // Only the packet owns this geometry now.
+		for (auto &draw : draws) draw = {};
+		device->PublishPendingDraws();
+		CHECK(ctx->endFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedRenderFrame(device.get(), false) == RENDER_RESULT_OK);
+		CHECK(!Complete(device.get()).presented && !f.wrongThread);
+		CHECK(live->ReferenceCount() == 1 && f.immutablePositions.size() == 96);
+		for (unsigned int j = 0; j < 96; ++j)
+		{
+			CHECK(f.immutablePositions[j] == (j % 2 ? 7.f : -3.f));
+			CHECK(f.immutableTranslations[j] == float(j));
+		}
+		if (serial) continue;
+		draws[0].geometry = live;
+		CHECK(ctx->beginFrame() == RENDER_RESULT_OK);
+		CHECK(ctx->drawImmutableShadowBatch(draws, 1) == RENDER_RESULT_OK);
+		CHECK(CancelThreadedRenderFrame(device.get(), RENDER_RESULT_FAILED) == RENDER_RESULT_OK);
+		CHECK(!Complete(device.get(), RENDER_RESULT_FAILED).presented);
+		CHECK(live->ReferenceCount() == 1);
+
+		// A late failure must release even the skipped suffix, with no replay.
+		f.returnedFailureEvent = DRAW_SHADOW_BATCH;
+		f.returnedFailureOccurrence = 1;
+		const size_t previous = f.immutablePositions.size();
+		CHECK(ctx->beginFrame() == RENDER_RESULT_OK);
+		CHECK(ctx->drawImmutableShadowBatch(draws, 1) == RENDER_RESULT_OK);
+		CHECK(ctx->drawImmutableShadowBatch(draws, 1) == RENDER_RESULT_OK);
+		CHECK(ctx->endFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedRenderFrame(device.get(), true) == RENDER_RESULT_OK);
+		CHECK(!Complete(device.get(), RENDER_RESULT_UNSUPPORTED).presented);
+		CHECK(live->ReferenceCount() == 1 && f.immutablePositions.size() == previous + 1);
+	}
+	{
+		std::vector<float> vertices(3 * ImmutableShadowGeometry::MaxVertices);
+		std::vector<unsigned short> indices(ImmutableShadowGeometry::MaxIndices);
+		const auto block = ImmutableShadowGeometry::Create(vertices.data(), ImmutableShadowGeometry::MaxVertices,
+			indices.data(), ImmutableShadowGeometry::MaxIndices);
+		CHECK(block);
+		const ImmutableShadowDraw draws[2] = {{block, {}}, {live, {}}};
+		unsigned int v = 0, i = 0;
+		CHECK(ValidImmutableShadowBatch(draws, 1, &v, &i) &&
+			v == ImmutableShadowGeometry::MaxVertices && i == ImmutableShadowGeometry::MaxIndices);
+		CHECK(!ValidImmutableShadowBatch(draws, 2) && !ValidImmutableShadowBatch(draws, 33));
+		CHECK(!ValidImmutableShadowBatch(nullptr, 1) && !ValidImmutableShadowBatch(draws, 0));
+		block->Release();
+	}
+	for (int mode = 0; mode < 3; ++mode)
+	{
+		Fixture f;
+		f.immutableShadows = mode != 0;
+		ThreadedRenderOptions options;
+		if (mode == 2) options.maxPacketBytes = sizeof(ImmutableShadowDraw) - 1;
+		auto device = Device(f, options);
+		IRenderContext *ctx = device->immediateContext();
+		CHECK(ctx->beginFrame() == RENDER_RESULT_OK);
+		ImmutableShadowDraw draw = {};
+		draw.geometry = live;
+		if (mode == 1) draw.transform[10] = std::numeric_limits<float>::infinity();
+		const RenderResult expected = mode == 0 ? RENDER_RESULT_UNSUPPORTED :
+			mode == 1 ? RENDER_RESULT_INVALID_ARGUMENT : RENDER_RESULT_OUT_OF_MEMORY;
+		CHECK(ctx->drawImmutableShadowBatch(&draw, 1) == expected);
+		CHECK(live->ReferenceCount() == 1);
+		CHECK(CancelThreadedRenderFrame(device.get(), expected) == RENDER_RESULT_OK);
+		CHECK(!Complete(device.get(), expected).presented && f.immutablePositions.empty());
+	}
+	live->Release();
+}
+
+#if defined(RTS_RENDERER_HAS_D3D11)
+void ImmutableShadowSubmission()
+{
+	Fixture f;
+	auto device = Device(f);
+	NativeW3DRenderer renderer;
+	CHECK(NativeW3DRecoveryTestAccess::Attach(renderer, device.get()) == RENDER_RESULT_OK);
+	NativeW3DResources resources;
+	CHECK(resources.Bind(&renderer) == RENDER_RESULT_OK);
+	const ImmutableShadowGeometry *geometry = ShadowTriangle(7);
+	ImmutableShadowDraw draw = {geometry, {1,2,3,4, 5,6,7,8, 9,10,11,12}};
+	const float expected[16] = {1,5,9,0, 2,6,10,0, 3,7,11,0, 4,8,12,1};
+	LegacyLogicalState state;
+	state.pipeline.depthStencil.stencilEnable = true;
+	state.pipeline.depthStencil.depthWrite = false;
+	state.pipeline.blend.colorWriteMask = 0;
+	GpuHandle textures[LEGACY_TEXTURE_STAGE_COUNT];
+	CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+	auto submit = [&] { return renderer.SubmitImmutableShadowVolumes(resources, state, textures, &draw, 1); };
+	CHECK(submit() == RENDER_RESULT_INVALID_ARGUMENT); // final world does not match
+	state.constants.world = ImmutableShadowWorld(draw);
+	state.pipeline.alphaTestEnable = true;
+	CHECK(submit() == RENDER_RESULT_UNSUPPORTED);
+	state.pipeline.alphaTestEnable = false;
+	CHECK(geometry->ReferenceCount() == 1);
+	CHECK(submit() == RENDER_RESULT_OK);
+	draw.transform[3] = 123.f;
+	CHECK(renderer.EndFrame(true) == RENDER_RESULT_OK);
+	const auto done = Complete(device.get());
+	CHECK(done.presented && !done.resourceFailure && !f.wrongThread);
+	CHECK(resources.PublishThreadedCompletion(done.sequence, false) == RENDER_RESULT_OK);
+	CHECK(f.submittedLayouts.size() == 1 && f.layoutValue.stride == 12 &&
+		f.layoutValue.elementCount == 1 && !f.layoutValue.preTransformed &&
+		f.layoutValue.elements[0].semantic == RENDER_VERTEX_SEMANTIC_POSITION &&
+		f.layoutValue.elements[0].format == RENDER_VERTEX_DATA_FLOAT3);
+	CHECK(std::memcmp(f.layoutState.constants.world.values, expected, sizeof(expected)) == 0);
+	CHECK(f.topologies.size() == 1 && f.topologies[0] == RENDER_PRIMITIVE_TRIANGLE_LIST);
+	CHECK(f.immutableTranslations.size() == 1 && f.immutableTranslations[0] == 4.f);
+	CHECK(geometry->ReferenceCount() == 1);
+	geometry->Release();
+	CHECK(resources.Shutdown() == RENDER_RESULT_OK && renderer.Shutdown() == RENDER_RESULT_OK);
+}
+
+#if defined(_M_X64) || defined(__x86_64__)
+void ImmutableShadowPacketPairs(bool pins = false)
+{
+	enum Case { Normal, Serial, ChangedTopology, CommandSplit, ByteSplit, Latched, Cancel, LayoutFailure, DrawFailure };
+	for (Case scenario : { Normal, Serial, ChangedTopology, CommandSplit, ByteSplit, Latched, Cancel,
+		LayoutFailure, DrawFailure })
+	{
+		std::vector<int> control;
+		size_t controlBytes = 0;
+		for (int mode : { 0, 1, 2 })
+		{
+			Fixture f;
+			ThreadedRenderOptions options;
+			const bool direct = mode != 0;
+			options.shadowPacket = direct;
+			options.shadowLayout = mode == 2;
+			options.resourceCapacity = 64;
+			options.packetAppend = options.serial = scenario == Serial;
+			if (scenario == CommandSplit) options.maxPacketCommands = 1;
+			if (scenario == ByteSplit) options.maxPacketBytes = sizeof(LegacyLogicalState) + sizeof(LegacyVertexLayout);
+			// Fail on a world-only change after both arenas have grown.
+			if (scenario == LayoutFailure) { f.failEvent = LAYOUT; f.failEventOccurrence = 10; }
+			if (scenario == DrawFailure) { f.returnedFailureEvent = DRAW_SHADOW_BATCH; f.returnedFailureOccurrence = 10; }
+			auto device = Device(f, options);
+			NativeW3DRenderer renderer;
+			CHECK(NativeW3DRecoveryTestAccess::Attach(renderer, device.get()) == RENDER_RESULT_OK);
+			NativeW3DResources resources;
+			CHECK(resources.Bind(&renderer) == RENDER_RESULT_OK);
+
+			const unsigned int last = LEGACY_TEXTURE_STAGE_COUNT - 1;
+			GpuHandle textures[LEGACY_TEXTURE_STAGE_COUNT];
+			TextureDescriptor texture; texture.width = texture.height = 1; texture.format = RENDER_FORMAT_R8G8B8A8_UNORM;
+			unsigned int pixel = 0xffffffff; TextureSubresourceData data;
+			data.data = &pixel; data.rowPitch = data.slicePitch = sizeof(pixel);
+			CHECK(resources.CreateTexture(texture, &data, 1, &textures[last]) == RENDER_RESULT_OK);
+			CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+			LegacyLogicalState state;
+			state.pipeline.depthStencil.stencilEnable = true;
+			state.pipeline.depthStencil.depthWrite = false;
+			state.pipeline.blend.colorWriteMask = 0;
+			state.texturePresenceMask = 1U << last;
+			const auto *geometry = ShadowTriangle(7);
+			ImmutableShadowDraw draws[32] = {};
+			CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+			if (scenario == Latched)
+				CHECK(device->immediateContext()->setTexture(LEGACY_TEXTURE_STAGE_COUNT, GpuHandle()) ==
+					RENDER_RESULT_INVALID_ARGUMENT);
+			const auto submit = [&] { return renderer.SubmitImmutableShadowVolumes(resources, state, textures, draws, 32); };
+			for (unsigned int run = 0; run < 12; ++run)
+			{
+				if (scenario == ChangedTopology)
+					CHECK(device->immediateContext()->setPrimitiveTopology(RENDER_PRIMITIVE_LINE_LIST) == RENDER_RESULT_OK);
+				for (unsigned int i = 0; i < 32; ++i)
+				{
+					draws[i].geometry = geometry;
+					draws[i].transform[3] = float(32 * run + i);
+				}
+				state.constants.world = ImmutableShadowWorld(draws[31]);
+				state.constants.material.specularPower = float(run < 8 ? run : 8);
+				if (run == 5)
+				{
+					draws[30].transform[11] = std::numeric_limits<float>::infinity();
+					CHECK(submit() == RENDER_RESULT_INVALID_ARGUMENT);
+					draws[30].transform[11] = 0;
+					textures[last] = GpuHandle();
+					CHECK(submit() == RENDER_RESULT_INVALID_ARGUMENT);
+					state.texturePresenceMask = 0;
+				}
+				CHECK(submit() == RENDER_RESULT_OK);
+			}
+			if (scenario != CommandSplit && scenario != ByteSplit)
+				CHECK(geometry->ReferenceCount() == (pins ? 2u : 1u + 12 * 32));
+			for (auto &draw : draws) draw = {};
+			if (scenario == Cancel) CHECK(renderer.CancelThreadedFrame(RENDER_RESULT_FAILED) == RENDER_RESULT_OK);
+			else if (scenario == Latched) CHECK(renderer.EndFrame(true) == RENDER_RESULT_INVALID_ARGUMENT);
+			else CHECK(renderer.EndFrame(true) == RENDER_RESULT_OK);
+			const RenderResult expected = scenario == Latched ? RENDER_RESULT_INVALID_ARGUMENT :
+				scenario == DrawFailure ? RENDER_RESULT_UNSUPPORTED :
+				(scenario == LayoutFailure || scenario == Cancel) ? RENDER_RESULT_FAILED : RENDER_RESULT_OK;
+			const auto done = Complete(device.get(), expected);
+			CHECK(done.presented == (expected == RENDER_RESULT_OK) && !done.resourceFailure && !f.wrongThread);
+			CHECK(resources.PublishThreadedCompletion(done.sequence, false) == RENDER_RESULT_OK);
+			CHECK(geometry->ReferenceCount() == 1);
+			geometry->Release();
+
+			const unsigned int executed = scenario == Cancel || scenario == Latched ? 0 : scenario == LayoutFailure ? 9 :
+				scenario == DrawFailure ? 10 : 12;
+			CHECK(f.immutableTranslations.size() == 32 * executed && f.submittedLayoutStates.size() == executed);
+			for (unsigned int run = 0; run < executed; ++run)
+			{
+				CHECK(f.submittedLayoutStates[run].constants.world.values[12] == float(32 * run + 31));
+				CHECK(f.submittedLayoutStates[run].constants.material.specularPower == float(run < 8 ? run : 8));
+				CHECK(f.submittedLayoutMasks[run] == (run < 5 ? 1U << last : 0));
+				for (unsigned int i = 0; i < 32; ++i)
+					CHECK(f.immutableTranslations[32 * run + i] == float(32 * run + i));
+			}
+			ThreadedRenderMetrics metrics;
+			CHECK(GetThreadedRenderMetrics(device.get(), &metrics));
+			const bool hit = direct && scenario != Latched && scenario != ChangedTopology &&
+				scenario != CommandSplit && scenario != ByteSplit;
+			CHECK((metrics.directShadowBatches > 0) == hit);
+			CHECK(metrics.shadowLayoutPatches == (hit && options.shadowLayout ? 3 : 0));
+			CHECK(metrics.directShadowBatches <= 10); // First bindings and texture removal need real setters.
+			CHECK(std::count(f.events.begin(), f.events.end(), VERTEX) == 0 &&
+				std::count(f.events.begin(), f.events.end(), INDEX) == 0);
+			if (!direct) { control = f.events; controlBytes = metrics.peakPacketBytes; }
+			else CHECK(control == f.events && controlBytes == metrics.peakPacketBytes);
+			CHECK(resources.Shutdown() == RENDER_RESULT_OK && renderer.Shutdown() == RENDER_RESULT_OK);
+		}
+	}
+}
+
+size_t ImmutableShadowLayoutSplits(bool patches)
+{
+	Fixture f;
+	f.captureLayoutBytes = true;
+	ThreadedRenderOptions options;
+	options.shadowPacket = options.packetAppend = true;
+	options.shadowLayout = patches;
+	options.resourceCapacity = 16;
+	options.maxFramesInFlight = 2;
+	constexpr size_t layoutBytes = sizeof(LegacyLogicalState) + sizeof(LegacyVertexLayout);
+	constexpr unsigned int pairs = 20;
+	options.maxPacketBytes = pairs * (layoutBytes + sizeof(ImmutableShadowDraw)) + layoutBytes;
+	auto device = Device(f, options);
+	NativeW3DRenderer renderer;
+	CHECK(NativeW3DRecoveryTestAccess::Attach(renderer, device.get()) == RENDER_RESULT_OK);
+	NativeW3DResources resources;
+	CHECK(resources.Bind(&renderer) == RENDER_RESULT_OK);
+	const auto *geometry = ShadowTriangle(7);
+	ImmutableShadowDraw draw = {geometry, {}};
+	GpuHandle textures[LEGACY_TEXTURE_STAGE_COUNT];
+	LegacyLogicalState state;
+	state.pipeline.depthStencil.stencilEnable = true;
+	state.pipeline.depthStencil.depthWrite = false;
+	state.pipeline.blend.colorWriteMask = 0;
+	std::vector<unsigned char> expected;
+	auto remember = [&](const LegacyLogicalState &value) {
+		const auto *bytes = reinterpret_cast<const unsigned char *>(&value);
+		expected.insert(expected.end(), bytes, bytes + sizeof(value));
+	};
+	// Each group exactly fills one packet. Recycle the two slots within a
+	// frame and again across frames, including an intervening ordinary layout.
+	for (unsigned int frame = 0; frame < 2; ++frame)
+	{
+		if (frame) CHECK(device->recoverDevice() == RENDER_RESULT_OK && device->supportsImmutableShadowBatch());
+		CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+		for (unsigned int group = 0; group < 4; ++group)
+		{
+			for (unsigned int i = 0; i < pairs; ++i)
+			{
+				draw.transform[3] = float(frame * 1000 + group * 100 + i);
+				draw.transform[7] = i % 2 ? -0.f : 0.f;
+				state.constants.world = ImmutableShadowWorld(draw);
+				if (i == 5) state.pipeline.textureFactor ^= 1;
+				if (i == 7) state.constants.view.values[1] = group % 2 ? 0.f : -0.f;
+				if (i == 10) state.constants.material.specularPower += 1.f;
+				if (i == 12) state.constants.pixelShaderConstants[LEGACY_PIXEL_CONSTANT_COUNT - 1].w += 1.f;
+				if (i == 14)
+				{
+					LegacyLogicalState other;
+					other.constants.world.values[12] = -9.f;
+					LegacyVertexLayout layout;
+					layout.stride = 24;
+					layout.elementCount = 2;
+					layout.elements[1].byteOffset = 12;
+					remember(other);
+					CHECK(device->immediateContext()->setLegacyStateForLayout(other, layout, 3) == RENDER_RESULT_OK);
+				}
+				remember(state);
+				CHECK(renderer.SubmitImmutableShadowVolumes(resources, state, textures, &draw, 1) == RENDER_RESULT_OK);
+			}
+		}
+		state.constants.world.values[0] = 99.f;
+		CHECK(renderer.EndFrame(true) == RENDER_RESULT_OK);
+		const auto done = Complete(device.get());
+		CHECK(done.presented && !done.resourceFailure && !f.wrongThread);
+		CHECK(resources.PublishThreadedCompletion(done.sequence, false) == RENDER_RESULT_OK);
+		CHECK(geometry->ReferenceCount() == 1 && f.layoutBytes == expected);
+	}
+	CHECK(f.submittedLayouts.size() == 8 * (pairs + 1));
+	for (size_t i = 0; i < f.submittedLayouts.size(); ++i)
+	{
+		const auto &layout = f.submittedLayouts[i];
+		const bool other = i % (pairs + 1) == 14;
+		CHECK(layout.stride == (other ? 24 : 12) && layout.elementCount == (other ? 2 : 1));
+		CHECK(f.submittedLayoutMasks[i] == (other ? 3 : 0));
+	}
+	ThreadedRenderMetrics metrics;
+	CHECK(GetThreadedRenderMetrics(device.get(), &metrics));
+	CHECK((metrics.shadowLayoutPatches > 0) == patches && metrics.shadowLayoutPatches < metrics.directShadowBatches);
+	geometry->Release();
+	CHECK(resources.Shutdown() == RENDER_RESULT_OK && renderer.Shutdown() == RENDER_RESULT_OK);
+	return metrics.peakPacketBytes; // Includes command storage as well as charged payload.
+}
+#endif
+#endif
+#endif
+
+void ShadowBatchOrderAndOwnership()
+{
+	for (unsigned int serial = 0; serial < 2; ++serial)
+	{
+		Fixture f;
+		ThreadedRenderOptions options;
+		options.serial = serial != 0;
+		auto device = Device(f, options);
+		CHECK(device->supportsShadowBatch());
+		LegacyLogicalState state;
+		state.pipeline.depthStencil.stencilEnable = true;
+		state.pipeline.depthStencil.depthWrite = false;
+		state.pipeline.blend.colorWriteMask = 0;
+		ThreadedShadowDraw draw(state);
+		const unsigned int size = RENDER_SHADOW_VOLUME_MAX;
+		const float vertices[9 * size] = {};
+		unsigned short indices[3 * size];
+		for (unsigned int i = 0; i < 3 * size; ++i) indices[i] = static_cast<unsigned short>(i % 3);
+		BufferDescriptor vb, ib;
+		vb.byteCount = sizeof(vertices); vb.binding = RENDER_BUFFER_VERTEX; vb.usage = RENDER_USAGE_IMMUTABLE;
+		ib.byteCount = sizeof(indices); ib.binding = RENDER_BUFFER_INDEX; ib.usage = RENDER_USAGE_IMMUTABLE;
+		CHECK(device->createBuffer(vb, vertices, sizeof(vertices), &draw.shared.vertexBuffer) == RENDER_RESULT_OK);
+		CHECK(device->createBuffer(ib, indices, sizeof(indices), &draw.shared.indexBuffer) == RENDER_RESULT_OK);
+		draw.shared.vertexStride = draw.shared.layout.stride = 12;
+		draw.shared.layout.elementCount = 1;
+		draw.shared.layout.elements[0].semantic = RENDER_VERTEX_SEMANTIC_POSITION;
+		draw.shared.layout.elements[0].format = RENDER_VERTEX_DATA_FLOAT3;
+		draw.shared.indexCount = 3;
+		draw.count = size;
+		for (unsigned int i = 0; i < size; ++i)
+		{
+			RenderShadowVolume &v = draw.volumes[i];
+			v.vertexCount = v.indexCount = 3;
+			v.vertexStart = v.indexStart = 3 * (size - 1 - i);
+			v.world.values[12] = static_cast<float>(i);
+		}
+		draw.shared.state.constants.world = draw.volumes[size - 1].world;
+		auto context = device->immediateContext();
+		CHECK(context->beginFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedIndexedDraw(device.get(), draw.shared) == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedShadowDraw(device.get(), draw) == RENDER_RESULT_OK);
+		draw.volumes[size - 1].world.values[12] = draw.shared.state.constants.world.values[12] = -3.25f;
+		CHECK(SubmitThreadedShadowDraw(device.get(), draw) == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedIndexedDraw(device.get(), draw.shared) == RENDER_RESULT_OK);
+		draw.volumes[0].world.values[12] = 777;
+		CHECK(context->endFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedRenderFrame(device.get(), false) == RENDER_RESULT_OK);
+		CHECK(!Complete(device.get()).presented && !f.wrongThread);
+		CHECK(f.shadowBatches.size() == 2 && f.indexedExecutions.size() == 2);
+		for (unsigned int j = 0; j < 2; ++j)
+		{
+			CHECK(f.shadowBatches[j].size() == size);
+			for (unsigned int i = 0; i < size; ++i)
+			{
+				const RenderShadowVolume &v = f.shadowBatches[j][i];
+				CHECK(v.vertexStart == 3 * (size - 1 - i) && v.indexStart == v.vertexStart);
+				CHECK(v.world.values[12] == (j && i == size - 1 ? -3.25f : static_cast<float>(i)));
+			}
+		}
+		CHECK(f.indexedExecutions.back().state.constants.world.values[12] == -3.25f);
+		if (!serial)
+		{
+			// An accepted backend failure suppresses subsequent work. Never
+			// replay part of a stencil batch or issue the following draw.
+			f.events.clear();
+			f.returnedFailureEvent = DRAW_SHADOW_BATCH;
+			f.returnedFailureOccurrence = 1;
+			CHECK(context->beginFrame() == RENDER_RESULT_OK);
+			CHECK(SubmitThreadedShadowDraw(device.get(), draw) == RENDER_RESULT_OK);
+			CHECK(SubmitThreadedIndexedDraw(device.get(), draw.shared) == RENDER_RESULT_OK);
+			CHECK(context->endFrame() == RENDER_RESULT_OK);
+			CHECK(SubmitThreadedRenderFrame(device.get(), true) == RENDER_RESULT_OK);
+			CHECK(!Complete(device.get(), RENDER_RESULT_UNSUPPORTED).presented);
+			CHECK(f.shadowBatches.size() == 3 && f.indexedExecutions.size() == 2);
+		}
+	}
+}
+
 void InstancedAndOrdinaryStateRoute()
 {
 	for (unsigned int serial = 0; serial != 2; ++serial)
@@ -1489,6 +2260,190 @@ void OwnedInstancedDrawPoisonAndFifo()
 	for (unsigned int i = 0; i != 2; ++i)
 		CHECK(f.instancedWorlds[i].size() == 2 && f.instancedWorlds[i][0].values[0] == 31.0f &&
 			f.instancedWorlds[i][1].values[0] == 47.0f);
+}
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && defined(RTS_RENDERER_HAS_D3D11)
+void AttachedOwnerReadiness()
+{
+	using Access = NativeW3DRecoveryTestAccess;
+	for (bool enabled : {false, true})
+	{
+		Fixture f;
+		ThreadedRenderOptions options;
+		options.ownerView = enabled;
+		options.drawPages = enabled;
+		options.resourceCapacity = 64;
+		auto device = Device(f, options);
+		NativeW3DRenderer renderer;
+		CHECK(Access::Attach(renderer, device.get()) == RENDER_RESULT_OK);
+#if defined(_CPPRTTI) || defined(__cpp_rtti)
+		const bool bound = enabled;
+#else
+		const bool bound = false;
+#endif
+		CHECK(Access::HasOwnerView(renderer) == bound);
+		CHECK(Access::HasDrawPages(renderer) == bound);
+		CHECK(renderer.IsInitialized() && renderer.IsBackendOperational() && Access::Ready(renderer, true));
+		NativeW3DResources resources(8);
+		CHECK(Access::CommandOwner(renderer, resources, false, false));
+		CHECK(resources.Bind(&renderer) == RENDER_RESULT_OK);
+		CHECK(Access::CommandOwner(renderer, resources, true, bound));
+		GpuHandle textures[LEGACY_TEXTURE_STAGE_COUNT];
+		NativeW3DTextureRetention pins[LEGACY_TEXTURE_STAGE_COUNT];
+		CHECK(resources.MatchesRetainedTextures(textures, pins));
+
+		// The view cannot confer authority on a second producer, or be
+		// invalidated by a failed foreign close.
+		bool rejected = false;
+		std::thread foreign([&] {
+			rejected = Access::CommandOwner(renderer, resources, false, false) &&
+				!resources.MatchesRetainedTextures(textures, pins) &&
+				!Access::Ready(renderer) && !renderer.IsInitialized() &&
+				!renderer.IsBackendOperational() &&
+				Access::State(renderer)->BeginShutdown() == RENDER_RESULT_INVALID_ARGUMENT;
+		});
+		foreign.join();
+		CHECK(rejected && Access::HasOwnerView(renderer) == bound && Access::Ready(renderer));
+
+		EmptyFrame(device.get());
+		EmptyFrame(device.get());
+		CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+		ThreadedRenderFrameCompletion completion;
+		for (unsigned int i = 1; i <= 2; ++i)
+		{
+			CHECK(!Access::Ready(renderer) && !Access::Ready(renderer, true) && renderer.IsInitialized());
+			CHECK(Access::CommandOwner(renderer, resources, true, bound, false));
+			CHECK(PollThreadedRenderCompletion(device.get(), &completion) && completion.sequence == i);
+		}
+		CHECK(Access::Ready(renderer, true));
+
+		// Same wrapper, changed underlying backend and capability publication.
+		f.rigidInstancing = false;
+		CHECK(device->recoverDevice() == RENDER_RESULT_OK);
+		CHECK(Access::Ready(renderer) && !Access::Ready(renderer, true) && !renderer.SupportsRigidInstancing());
+		f.rigidInstancing = true;
+		f.resizeReplacesDevice = true;
+		bool replaced = false;
+		CHECK(device->resizeWithRecovery(8, 8, &replaced) == RENDER_RESULT_OK && replaced);
+		CHECK(Access::Ready(renderer, true) && renderer.SupportsRigidInstancing());
+		f.recoverResult = RENDER_RESULT_FAILED;
+		CHECK(device->recoverDevice() == RENDER_RESULT_FAILED);
+		CHECK(!renderer.IsInitialized() && !renderer.IsBackendOperational() && !Access::Ready(renderer));
+		CHECK(Access::CommandOwner(renderer, resources, true, bound, false));
+		f.recoverResult = RENDER_RESULT_OK;
+		CHECK(device->recoverDevice() == RENDER_RESULT_OK && Access::Ready(renderer, true));
+
+		Fixture alternate;
+		FakeBackend proxy(alternate);
+		RenderDeviceParameters parameters; parameters.backend = RENDER_BACKEND_D3D11;
+		CHECK(proxy.initialize(parameters) == RENDER_RESULT_OK);
+		CHECK(Access::Replace(renderer, &proxy) == RENDER_RESULT_OK && !Access::HasOwnerView(renderer));
+		CHECK(Access::CommandOwner(renderer, resources, true, false));
+		CHECK(!Access::HasDrawPages(renderer));
+		CHECK(Access::Replace(renderer, device->immediateContext()) == RENDER_RESULT_OK);
+		CHECK(Access::CommandOwner(renderer, resources, true, bound));
+		CHECK(Access::HasDrawPages(renderer) == bound);
+		CHECK(Access::HasOwnerView(renderer) == bound && Access::Ready(renderer, true));
+		CHECK(Access::Replace(renderer, nullptr) == RENDER_RESULT_INVALID_ARGUMENT);
+		CHECK(Access::HasOwnerView(renderer) == bound && Access::Ready(renderer, true));
+
+		// Forwarding the real producer queue must never bypass proxy callbacks.
+		NativeW3DRenderer forwarded;
+		proxy.forwardedQueue = device->threadedDevice();
+		CHECK(Access::Attach(forwarded, &proxy) == RENDER_RESULT_OK && !Access::HasOwnerView(forwarded));
+		CHECK(Access::CommandOwner(forwarded, resources, true, false));
+		CHECK(!Access::HasDrawPages(forwarded));
+		alternate.rigidInstancing = false;
+		CHECK(Access::Ready(forwarded) && !Access::Ready(forwarded, true));
+		CHECK(alternate.instancingCapabilityCalls == 1);
+		proxy.shutdown();
+		CHECK(!forwarded.IsInitialized() && !Access::Ready(forwarded, true));
+		CHECK(alternate.instancingCapabilityCalls == 1);
+		CHECK(forwarded.Shutdown() == RENDER_RESULT_OK);
+		CHECK(Access::State(renderer)->BeginShutdown() == RENDER_RESULT_OK);
+		CHECK(Access::CommandOwner(renderer, resources, true, false));
+		CHECK(!resources.MatchesRetainedTextures(textures, pins));
+		CHECK(resources.Shutdown() == RENDER_RESULT_OK);
+		CHECK(Access::CommandOwner(renderer, resources, false, false));
+		CHECK(!Access::HasDrawPages(renderer));
+		CHECK(!Access::HasOwnerView(renderer) && !Access::Ready(renderer) && !renderer.IsInitialized());
+		device.reset();
+		CHECK(!renderer.IsBackendOperational() && !Access::Ready(renderer, true));
+		CHECK(renderer.Shutdown() == RENDER_RESULT_OK && !f.wrongThread);
+	}
+}
+
+// Time isolated facade probes, excluding creation, handoff and GPU work.
+// Alternate both orders so either mode can run after warm-up.
+void BenchmarkOwnerView()
+{
+	using Access = NativeW3DRecoveryTestAccess;
+	for (bool enabled : {false, true, true, false})
+	{
+		Fixture f;
+		ThreadedRenderOptions options;
+		options.ownerView = enabled;
+		options.resourceCapacity = 64;
+		auto device = Device(f, options);
+		NativeW3DRenderer renderer;
+		CHECK(Access::Attach(renderer, device.get()) == RENDER_RESULT_OK);
+		const auto measure = [&](const char *label, auto probe) {
+			constexpr unsigned int calls = 2000000;
+			for (unsigned int i = 0; i < 100000; ++i) CHECK(probe());
+			const auto start = std::chrono::steady_clock::now();
+			unsigned int accepted = 0;
+			for (unsigned int i = 0; i < calls; ++i) accepted += probe();
+			const auto elapsed = std::chrono::steady_clock::now() - start;
+			CHECK(accepted == calls);
+			std::printf("owner_view=%d bound=%d probe=%s calls=%u ns_per_call=%.3f\n",
+				enabled, Access::HasOwnerView(renderer), label, calls,
+				std::chrono::duration<double, std::nano>(elapsed).count() / calls);
+		};
+		measure("empty", [&] { return Access::Ready(renderer); });
+		measure("rigid", [&] { return Access::Ready(renderer, true); });
+		measure("initialized", [&] { return renderer.IsInitialized(); });
+		CHECK(renderer.Shutdown() == RENDER_RESULT_OK);
+	}
+}
+#endif
+
+void DrawCapabilitiesAfterResizeRetry()
+{
+	for (bool serial : {false, true})
+	{
+		Fixture f;
+		f.litRigidRanges = true;
+		ThreadedRenderOptions options;
+		options.serial = serial;
+		options.resourceCapacity = 64;
+		auto device = Device(f, options);
+		bool recovered = false;
+		auto check = [&](bool available, unsigned int queries) {
+			CHECK(device->supportsRigidInstancing() == available && f.instancingCapabilityCalls == queries);
+			CHECK(device->supportsRigidRanges() == available && f.rigidRangeCapabilityCalls == queries);
+			CHECK(device->supportsLitRigidRanges() == available && f.litRangeCapabilityCalls == queries);
+			CHECK(device->supportsShadowBatch() == available);
+#if defined(_WIN64)
+			CHECK(device->supportsImmutableShadowBatch() == available);
+#endif
+		};
+		check(true, 1);
+		f.resizeResult = RENDER_RESULT_FAILED;
+		CHECK(device->resizeWithRecovery(8, 8, &recovered) == RENDER_RESULT_FAILED && !recovered);
+		CHECK(device->isOperational());
+		check(false, 1);
+		f.resizeResult = RENDER_RESULT_OK;
+		// A minimized-window notification cannot reopen draw admission.
+		CHECK(device->resizeWithRecovery(0, 0, &recovered) == RENDER_RESULT_OK && !recovered);
+		check(false, 1);
+		CHECK(device->resizeWithRecovery(16, 16, &recovered) == RENDER_RESULT_OK && !recovered);
+		check(true, 2);
+		CHECK(device->resizeWithRecovery(24, 24, &recovered) == RENDER_RESULT_OK && !recovered);
+		check(true, 2);
+		// Refreshing capabilities does not acknowledge the original failure.
+		CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_FAILED);
+		CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK && !f.wrongThread);
+	}
 }
 
 void InstancingCapabilityReplacementBoundaries()
@@ -1718,6 +2673,574 @@ size_t EmptyPacketBytes(IRenderDevice *device)
 	return metrics.peakPacketBytes;
 }
 
+ThreadedRigidRangeDraw RangeRecord(IRenderDevice *device, RenderUsage usage = RENDER_USAGE_IMMUTABLE)
+{
+	LegacyLogicalState state;
+	state.constants.world.values[0] = 21.0f;
+	ThreadedRigidRangeDraw draw(state);
+	const float vertices[28] = {};
+	const unsigned short indices[] = {0, 0, 1, 2, 5, 6, 7};
+	BufferDescriptor vb, ib;
+	vb.byteCount = sizeof(vertices); vb.binding = RENDER_BUFFER_VERTEX; vb.usage = usage;
+	ib.byteCount = sizeof(indices); ib.binding = RENDER_BUFFER_INDEX; ib.usage = usage;
+	CHECK(device->createBuffer(vb, vertices, sizeof(vertices), &draw.shared.vertexBuffer) == RENDER_RESULT_OK);
+	CHECK(device->createBuffer(ib, indices, sizeof(indices), &draw.shared.indexBuffer) == RENDER_RESULT_OK);
+	draw.shared.vertexStride = draw.shared.layout.stride = 16;
+	draw.shared.layout.elementCount = 2;
+	draw.shared.layout.elements[1].byteOffset = 12;
+	draw.shared.vertexOffset = 16;
+	draw.shared.indexOffset = 2;
+	draw.shared.indexCount = 3;
+	draw.count = 2;
+	for (unsigned int i = 0; i < RENDER_RIGID_INSTANCE_MAX; ++i)
+	{
+		draw.worlds[i] = state.constants.world;
+		draw.worlds[i].values[0] += static_cast<float>(i);
+		draw.ranges[i] = i % 2 ? RenderRigidRange{3, 0, 5, 3, 3, -2} :
+			RenderRigidRange{3, 0, 0, 3, 0, 0};
+	}
+	return draw;
+}
+
+void RigidRangeOrderOwnershipAndBytes()
+{
+	for (unsigned int serial = 0; serial < 2; ++serial)
+	for (unsigned int split = 0; split < 2; ++split)
+	{
+		Fixture f;
+		ThreadedRenderOptions options; options.serial = serial != 0;
+		if (split) options.maxPacketCommands = 1;
+		auto device = Device(f, options);
+		const size_t commandBytes = EmptyPacketBytes(device.get());
+		auto draw = RangeRecord(device.get());
+		CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+		auto context = device->immediateContext();
+		CHECK(context->beginFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedRigidRangeDraw(device.get(), draw) == RENDER_RESULT_OK);
+		draw.count = RENDER_RIGID_INSTANCE_MAX;
+		draw.shared.state.constants.world.values[0] = draw.worlds[0].values[0] = 73.0f;
+		CHECK(SubmitThreadedRigidRangeDraw(device.get(), draw) == RENDER_RESULT_OK);
+		draw.shared.state.constants.world.values[0] = 21.0f;
+		CHECK(SubmitThreadedIndexedDraw(device.get(), draw.shared) == RENDER_RESULT_OK);
+		for (unsigned int i = 0; i < draw.count; ++i)
+		{
+			draw.worlds[i].values[0] = -1.0f;
+			draw.ranges[i].indexCount = 0;
+		}
+		CHECK(context->endFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedRenderFrame(device.get(), false) == RENDER_RESULT_OK);
+		CHECK(!Complete(device.get()).presented && !f.wrongThread);
+		CHECK(f.submittedLayoutInstanced == std::vector<bool>({true, true, false}));
+		CHECK(f.submittedLayoutStates[0].constants.world.values[0] == 21.0f &&
+			f.submittedLayoutStates[1].constants.world.values[0] == 73.0f &&
+			f.submittedLayoutStates[2].constants.world.values[0] == 21.0f);
+		CHECK(f.currentIndexed.vertexOffset == 16 && f.currentIndexed.indexOffset == 2);
+		CHECK(f.submittedRanges.size() == 2 && f.rangeWorlds.size() == 2);
+		for (unsigned int batch = 0; batch < 2; ++batch)
+		{
+			const unsigned int count = batch ? RENDER_RIGID_INSTANCE_MAX : 2;
+			CHECK(f.submittedRanges[batch].size() == count && f.rangeWorlds[batch].size() == count);
+			for (unsigned int i = 0; i < count; ++i)
+			{
+				const auto &range = f.submittedRanges[batch][i];
+				CHECK(range.startIndex == (i % 2) * 3 && range.indexCount == 3 &&
+					range.baseVertex == (i % 2 ? -2 : 0) && range.minimumVertexIndex == (i % 2) * 5);
+				CHECK(f.rangeWorlds[batch][i].values[0] == (batch && !i ? 73.0f : 21.0f + i));
+			}
+		}
+		if (!split)
+		{
+			ThreadedRenderMetrics metrics;
+			CHECK(GetThreadedRenderMetrics(device.get(), &metrics));
+			CHECK(metrics.peakPacketBytes == 4 * commandBytes + 3 * sizeof(ThreadedIndexedDraw) +
+				(2 + RENDER_RIGID_INSTANCE_MAX) * (sizeof(RenderMatrix4) + sizeof(RenderRigidRange)) -
+				2 * sizeof(LegacyLogicalState) + sizeof(RenderMatrix4));
+		}
+	}
+}
+
+void RigidRangeAdmissionAndCapabilities()
+{
+	Fixture f;
+	auto device = Device(f);
+	auto draw = RangeRecord(device.get());
+	CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+	auto context = device->immediateContext();
+	CHECK(SubmitThreadedRigidRangeDraw(nullptr, draw) == RENDER_RESULT_UNSUPPORTED);
+	CHECK(SubmitThreadedRigidRangeDraw(device.get(), draw) == RENDER_RESULT_INVALID_ARGUMENT);
+	for (unsigned int bad = 0; bad < 22; ++bad)
+	{
+		auto invalid = draw;
+		auto &tail = invalid.ranges[1];
+		switch (bad)
+		{
+		case 0: invalid.count = 1; break;
+		case 1: invalid.count = RENDER_RIGID_INSTANCE_MAX + 1; break;
+		case 2: invalid.shared.indexCount = 6; break;
+		case 3: invalid.shared.startIndex = 3; break;
+		case 4: invalid.shared.baseVertex = 1; break;
+		case 5: invalid.shared.bindIndexBuffer = false; break;
+		case 6: invalid.shared.useVertexFormat = true; break;
+		case 7: invalid.shared.indexFormat = RENDER_FORMAT_R32_UINT; break;
+		case 8: invalid.shared.indexOffset = 1; break;
+		case 9: invalid.shared.topology = RENDER_PRIMITIVE_TRIANGLE_STRIP; break;
+		case 10: tail.indexCount = 2; break;
+		case 11: tail.startIndex = ~0U; break;
+		case 12: tail.baseVertex = -6; break;
+		case 13: tail.vertexCount = 4; break;
+		case 14: tail.vertexCount = 0; break;
+		case 15: tail.minimumVertexIndex = 65535; tail.baseVertex = -65535; break;
+		case 16: invalid.shared.texturePresenceMask = 1; break;
+		case 17: invalid.worlds[0].values[0] = 0; break;
+		case 18: invalid.shared.vertexBuffer = GpuHandle(draw.shared.vertexBuffer.index(),
+			draw.shared.vertexBuffer.generation() + 1); break;
+		case 19: invalid.shared.indexBuffer = draw.shared.vertexBuffer; break;
+		case 20: invalid.worlds[1].values[0] = 0; break;
+		case 21: invalid.worlds[1].values[13] = std::numeric_limits<float>::infinity(); break;
+		}
+		CHECK(context->beginFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedRigidRangeDraw(device.get(), invalid) == RENDER_RESULT_INVALID_ARGUMENT);
+		CHECK(CancelThreadedRenderFrame(device.get(), RENDER_RESULT_INVALID_ARGUMENT) == RENDER_RESULT_OK);
+		CHECK(!Complete(device.get(), RENDER_RESULT_INVALID_ARGUMENT).presented);
+	}
+	CHECK(f.submittedLayouts.empty() && f.submittedRanges.empty());
+	CHECK(context->beginFrame() == RENDER_RESULT_OK);
+	RenderResult other = RENDER_RESULT_OK;
+	std::thread wrongProducer([&] { other = SubmitThreadedRigidRangeDraw(device.get(), draw); });
+	wrongProducer.join();
+	CHECK(other == RENDER_RESULT_INVALID_ARGUMENT);
+	CHECK(context->endFrame() == RENDER_RESULT_OK);
+	CHECK(SubmitThreadedRenderFrame(device.get(), false) == RENDER_RESULT_OK);
+	CHECK(!Complete(device.get()).presented && f.submittedRanges.empty());
+	CHECK(device->supportsRigidRanges() && f.rigidRangeCapabilityCalls == 1);
+	f.rigidRanges = false;
+	bool recovered = false;
+	CHECK(device->resizeWithRecovery(8, 8, &recovered) == RENDER_RESULT_OK && !recovered);
+	CHECK(device->supportsRigidRanges() && f.rigidRangeCapabilityCalls == 1);
+	f.resizeReplacesDevice = true;
+	CHECK(device->resizeWithRecovery(8, 8, &recovered) == RENDER_RESULT_OK && recovered);
+	CHECK(!device->supportsRigidRanges() && device->supportsRigidInstancing() && f.rigidRangeCapabilityCalls == 2);
+	context = device->immediateContext();
+	CHECK(context->beginFrame() == RENDER_RESULT_OK);
+	CHECK(SubmitThreadedRigidRangeDraw(device.get(), draw) == RENDER_RESULT_UNSUPPORTED);
+	CHECK(SubmitThreadedIndexedDraw(device.get(), draw.shared) == RENDER_RESULT_OK);
+	CHECK(context->endFrame() == RENDER_RESULT_OK);
+	CHECK(SubmitThreadedRenderFrame(device.get(), false) == RENDER_RESULT_OK);
+	CHECK(!Complete(device.get()).presented && f.indexedExecutions.size() == 1 && f.submittedRanges.empty());
+	f.rigidRanges = true;
+	CHECK(device->recoverDevice() == RENDER_RESULT_OK && device->supportsRigidRanges());
+	f.recoverResult = RENDER_RESULT_FAILED;
+	CHECK(device->recoverDevice() == RENDER_RESULT_FAILED && !device->supportsRigidRanges());
+	f.recoverResult = RENDER_RESULT_OK;
+	CHECK(device->recoverDevice() == RENDER_RESULT_OK && device->supportsRigidRanges());
+	f.failPresent = true;
+	EmptyFrame(device.get());
+	CHECK(!Complete(device.get(), RENDER_RESULT_DEVICE_REMOVED).operational && !device->supportsRigidRanges());
+	device.reset();
+
+	Fixture limited;
+	ThreadedRenderOptions options;
+	options.maxPacketBytes = sizeof(ThreadedIndexedDraw) +
+		2 * (sizeof(RenderMatrix4) + sizeof(RenderRigidRange)) - 1;
+	auto limitedDevice = Device(limited, options);
+	auto oversized = RangeRecord(limitedDevice.get());
+	CHECK(DrainThreadedRenderDevice(limitedDevice.get()) == RENDER_RESULT_OK);
+	CHECK(limitedDevice->immediateContext()->beginFrame() == RENDER_RESULT_OK);
+	CHECK(SubmitThreadedRigidRangeDraw(limitedDevice.get(), oversized) == RENDER_RESULT_OUT_OF_MEMORY);
+	CHECK(CancelThreadedRenderFrame(limitedDevice.get(), RENDER_RESULT_OUT_OF_MEMORY) == RENDER_RESULT_OK);
+	CHECK(!Complete(limitedDevice.get(), RENDER_RESULT_OUT_OF_MEMORY).presented && limited.submittedLayouts.empty());
+}
+
+std::vector<RenderRigidLightRun> RigidLightChanges(unsigned int count)
+{
+	std::vector<RenderRigidLightRun> runs(count);
+	for (unsigned int i = 0; i < count; ++i)
+	{
+		runs[i].first = i + 1;
+		runs[i].globalAmbient = RenderFloat4((i + 1) / 64.0f, 0, 0, 1);
+		for (unsigned int j = 0; j < LEGACY_LIGHT_COUNT; ++j)
+		{
+			auto &light = runs[i].lights[j];
+			light.enabled = (i + j) % 2 == 0;
+			light.diffuse.y = (i + j) / 64.0f;
+			light.phi = (j + 1) / 8.0f;
+		}
+	}
+	return runs;
+}
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && defined(RTS_RENDERER_HAS_D3D11)
+void FacadeRigidDrawPages()
+{
+	for (bool serial : {false, true})
+	for (bool split : {false, true})
+	for (bool fail : {false, true})
+	{
+		if (fail && (serial || split)) continue;
+		size_t referenceBytes = 0;
+		std::vector<int> referenceEvents;
+		for (bool enabled : {false, true})
+		{
+			Fixture f;
+			f.litRigidRanges = true;
+			if (fail)
+			{
+				f.returnedFailureEvent = DRAW_LIT_RIGID_RANGES;
+				f.returnedFailureOccurrence = 1;
+			}
+			ThreadedRenderOptions options;
+			options.serial = serial;
+			options.resourceCapacity = 64;
+			options.drawPages = enabled;
+			options.ownerView = false; // The two optimizations are independent.
+			if (split) options.maxPacketCommands = 1;
+			auto device = Device(f, options);
+			NativeW3DRenderer renderer;
+			CHECK(NativeW3DRecoveryTestAccess::Attach(renderer, device.get()) == RENDER_RESULT_OK);
+			NativeW3DResources resources;
+			CHECK(resources.Bind(&renderer) == RENDER_RESULT_OK);
+			NativeDrawPacket packet;
+			packet.vertexFormat = RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1;
+			packet.vertexStride = packet.vertexLayout.stride = 32;
+			packet.vertexLayout.elementCount = 3;
+			auto &elements = packet.vertexLayout.elements;
+			elements[1].semantic = RENDER_VERTEX_SEMANTIC_NORMAL;
+			elements[1].byteOffset = 12;
+			elements[2].semantic = RENDER_VERTEX_SEMANTIC_TEXTURE_COORDINATE;
+			elements[2].format = RENDER_VERTEX_DATA_FLOAT2;
+			elements[2].byteOffset = 24;
+			packet.indexed = true;
+			packet.vertexCount = packet.indexCount = 3;
+			static const unsigned char vertices[32768] = {};
+			const unsigned short indices[] = {0, 1, 2, 5, 6, 7};
+			BufferDescriptor vb, ib;
+			vb.binding = RENDER_BUFFER_VERTEX;
+			vb.byteCount = sizeof(vertices);
+			vb.stride = packet.vertexStride;
+			vb.usage = RENDER_USAGE_DYNAMIC;
+			ib.binding = RENDER_BUFFER_INDEX;
+			ib.byteCount = sizeof(indices);
+			ib.stride = 2;
+			CHECK(resources.CreateBuffer(vb, vertices, sizeof(vertices), &packet.vertexBuffer) == RENDER_RESULT_OK);
+			CHECK(resources.CreateBuffer(ib, indices, sizeof(indices), &packet.indexBuffer) == RENDER_RESULT_OK);
+			LegacyLogicalState state;
+			state.pipeline.lightingEnable = true;
+			RenderMatrix4 worlds[4];
+			RenderRigidRange ranges[] = {{3, 0, 0, 3, 0, 0}, {3, 0, 5, 3, 3, -2},
+				{3, 0, 0, 3, 0, 0}, {3, 0, 5, 3, 3, -2}};
+			auto lights = RigidLightChanges(2);
+			auto write = [&] {
+				return renderer.SubmitRigidRanges(resources, state, packet, worlds, ranges, 4);
+			};
+			auto lit = [&] {
+				return renderer.SubmitLitRigidRanges(resources, state, packet, worlds, ranges, 4,
+					lights.data(), 2);
+			};
+			CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+			// The first draw fits; a later range addresses an uninitialized tail.
+			CHECK(resources.UpdateBuffer(packet.vertexBuffer, vertices, 96, 0,
+				RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_OK);
+			CHECK(write() == RENDER_RESULT_INVALID_ARGUMENT);
+			// Two writes leave enough resident storage for all three records.
+			CHECK(resources.UpdateBuffer(packet.vertexBuffer, vertices, sizeof(vertices), 0,
+				RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_OK);
+			CHECK(resources.UpdateBuffer(packet.vertexBuffer, vertices, 256, 0,
+				RENDER_BUFFER_UPDATE_PRESERVE) == RENDER_RESULT_OK);
+			ranges[3].startIndex = 4;
+			CHECK(write() == RENDER_RESULT_INVALID_ARGUMENT);
+			ranges[3].startIndex = 3;
+			ranges[3].baseVertex = 1020;
+			CHECK(write() == RENDER_RESULT_INVALID_ARGUMENT);
+			ranges[3].baseVertex = -2;
+			worlds[3].values[0] = std::numeric_limits<float>::quiet_NaN();
+			CHECK(write() == RENDER_RESULT_INVALID_ARGUMENT);
+			worlds[3].values[0] = 1;
+			lights[1].first = 4;
+			CHECK(lit() == RENDER_RESULT_INVALID_ARGUMENT);
+			lights[1].first = 2;
+			CHECK(write() == RENDER_RESULT_OK);
+			state.constants.world.values[12] = worlds[0].values[12] = 7;
+			CHECK(lit() == RENDER_RESULT_OK);
+			state.constants.material.specularPower = 13;
+			CHECK(write() == RENDER_RESULT_OK);
+			for (auto &range : ranges) range.indexCount = 0;
+			for (auto &world : worlds) world.values[12] = -1;
+			for (auto &light : lights) light.first = 0;
+			state.constants.material.specularPower = 27;
+			CHECK(renderer.EndFrame(true) == RENDER_RESULT_OK);
+			const auto completion = Complete(device.get(), fail ? RENDER_RESULT_UNSUPPORTED : RENDER_RESULT_OK);
+			CHECK(completion.presented == !fail && !completion.resourceFailure && !f.wrongThread);
+			CHECK(resources.PublishThreadedCompletion(completion.sequence, false) == RENDER_RESULT_OK);
+			const size_t expected = fail ? 2 : 3;
+			CHECK(f.submittedRanges.size() == expected && f.rangeWorlds.size() == expected &&
+				f.submittedLayoutStates.size() == expected && f.submittedLights.size() == 1);
+			for (size_t i = 0; i < expected; ++i)
+			{
+				CHECK(f.submittedRanges[i].size() == 4 && f.submittedRanges[i][3].baseVertex == -2 &&
+					f.submittedRanges[i][3].indexCount == 3);
+				CHECK(f.rangeWorlds[i][0].values[12] == (i ? 7 : 0));
+				CHECK(f.submittedLayoutStates[i].constants.world.values[12] == (i ? 7 : 0));
+			}
+			CHECK(f.submittedLights[0].size() == 2 && f.submittedLights[0][1].first == 2);
+			if (!fail) CHECK(f.submittedLayoutStates[2].constants.material.specularPower == 13);
+			ThreadedRenderMetrics metrics;
+			CHECK(GetThreadedRenderMetrics(device.get(), &metrics) && !metrics.rejectedPackets);
+#if defined(_CPPRTTI) || defined(__cpp_rtti)
+			const bool direct = enabled && !split;
+#else
+			const bool direct = false;
+#endif
+			CHECK(metrics.directRangeCommands == (direct ? 3U : 0U));
+			CHECK(metrics.directRangeDraws == (direct ? 12U : 0U));
+			if (enabled)
+				CHECK(metrics.peakPacketBytes == referenceBytes && f.events == referenceEvents);
+			else
+			{
+				referenceBytes = metrics.peakPacketBytes;
+				referenceEvents = f.events;
+			}
+			CHECK(resources.Shutdown() == RENDER_RESULT_OK);
+			CHECK(renderer.Shutdown() == RENDER_RESULT_OK);
+		}
+	}
+}
+#endif
+
+void LitRigidRangeOrderOwnershipAndBytes()
+{
+	const size_t stride = sizeof(RenderMatrix4) + sizeof(RenderRigidRange);
+	const size_t maximum = sizeof(ThreadedIndexedDraw) + RENDER_RIGID_INSTANCE_MAX * stride +
+		(RENDER_RIGID_INSTANCE_MAX - 1) * sizeof(RenderRigidLightRun);
+	for (bool serial : {false, true})
+	for (unsigned int split = 0; split < 3; ++split)
+	{
+		Fixture f; f.litRigidRanges = true;
+		ThreadedRenderOptions options; options.serial = serial;
+		if (split == 1) options.maxPacketCommands = 1;
+		if (split == 2) options.maxPacketBytes = maximum;
+		auto device = Device(f, options);
+		const size_t commandBytes = EmptyPacketBytes(device.get());
+		auto draw = RangeRecord(device.get());
+		draw.shared.state.pipeline.lightingEnable = true;
+		draw.shared.state.constants.globalAmbient.x = 0.75f;
+		auto &world = draw.shared.state.constants.world.values[0];
+		CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+		auto context = device->immediateContext();
+		CHECK(context->beginFrame() == RENDER_RESULT_OK);
+		{
+			auto runs = RigidLightChanges(RENDER_RIGID_INSTANCE_MAX - 1);
+			draw.count = 5;
+			runs[1].first = 4; // The first change covers three consecutive ranges.
+			CHECK(SubmitThreadedLitRigidRangeDraw(device.get(), draw, runs.data(), 2) == RENDER_RESULT_OK);
+			runs[1].first = 2;
+			draw.count = RENDER_RIGID_INSTANCE_MAX;
+			world = draw.worlds[0].values[0] = 73.0f;
+			CHECK(SubmitThreadedLitRigidRangeDraw(device.get(), draw, runs.data(),
+				RENDER_RIGID_INSTANCE_MAX - 1) == RENDER_RESULT_OK);
+			for (auto &run : runs) run = RenderRigidLightRun();
+		}
+		// The first draw's original state remains reusable after the patch.
+		draw.count = 2;
+		world = draw.worlds[0].values[0] = 21.0f;
+		CHECK(SubmitThreadedRigidRangeDraw(device.get(), draw) == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedIndexedDraw(device.get(), draw.shared) == RENDER_RESULT_OK);
+		draw.shared.state.constants.globalAmbient.x = 0;
+		for (auto &range : draw.ranges) range.indexCount = 0;
+		for (auto &matrix : draw.worlds) matrix.values[0] = -1;
+		CHECK(context->endFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedRenderFrame(device.get(), true) == RENDER_RESULT_OK);
+		CHECK(Complete(device.get()).presented && !f.wrongThread);
+		std::vector<int> draws;
+		for (int event : f.events)
+			if (event == DRAW_LIT_RIGID_RANGES || event == DRAW_RIGID_RANGES || event == DRAW_INDEXED)
+				draws.push_back(event);
+		CHECK(draws == std::vector<int>({DRAW_LIT_RIGID_RANGES, DRAW_LIT_RIGID_RANGES,
+			DRAW_RIGID_RANGES, DRAW_INDEXED}));
+		CHECK(f.submittedLayoutInstanced == std::vector<bool>({true, true, true, false}));
+		CHECK(f.submittedLights.size() == 2 && f.rangeWorlds.size() == 3 && f.submittedRanges.size() == 3);
+		for (unsigned int batch = 0; batch < 4; ++batch)
+		{
+			const auto &base = f.submittedLayoutStates[batch].constants;
+			CHECK(base.globalAmbient.x == 0.75f && base.world.values[0] == (batch == 1 ? 73.0f : 21.0f));
+			if (batch >= 2) continue;
+			const unsigned int count = batch ? RENDER_RIGID_INSTANCE_MAX : 5;
+			CHECK(f.rangeWorlds[batch].size() == count && f.submittedRanges[batch].size() == count);
+			for (unsigned int i = 0; i < count; ++i)
+			{
+				CHECK(f.rangeWorlds[batch][i].values[0] == (i ? 21.0f + i : base.world.values[0]));
+				CHECK(f.submittedRanges[batch][i].indexCount == 3 &&
+					f.submittedRanges[batch][i].baseVertex == (i % 2 ? -2 : 0));
+			}
+			const auto &runs = f.submittedLights[batch];
+			CHECK(runs.size() == (batch ? count - 1 : 2));
+			for (unsigned int i = 0; i < runs.size(); ++i)
+			{
+				CHECK(runs[i].first == (!batch && i == 1 ? 4 : i + 1));
+				CHECK(runs[i].globalAmbient.x == (i + 1) / 64.0f);
+				for (unsigned int j = 0; j < LEGACY_LIGHT_COUNT; ++j)
+				{
+					const auto &light = runs[i].lights[j];
+					CHECK(light.enabled == ((i + j) % 2 == 0) && light.diffuse.y == (i + j) / 64.0f &&
+						light.phi == (j + 1) / 8.0f);
+				}
+			}
+		}
+		ThreadedRenderMetrics metrics;
+		CHECK(GetThreadedRenderMetrics(device.get(), &metrics));
+		// Four draws plus BEGIN. Without a split, the last three draws
+		// share the original state and only the second draw patches world.
+		const size_t packed = maximum + 5 * commandBytes + 7 * stride + 2 * sizeof(RenderRigidLightRun)
+			+ 3 * (sizeof(ThreadedIndexedDraw) - sizeof(LegacyLogicalState)) + sizeof(RenderMatrix4);
+		CHECK(metrics.peakPacketBytes == (split ? maximum + commandBytes : packed));
+	}
+}
+
+void LitRigidRangeAdmissionAndCapabilities()
+{
+	Fixture f; f.litRigidRanges = true; f.rigidRanges = false;
+	auto device = Device(f);
+	CHECK(device->supportsLitRigidRanges() && !device->supportsRigidRanges() && f.litRangeCapabilityCalls == 1);
+	auto draw = RangeRecord(device.get());
+	draw.count = 4;
+	const auto runs = RigidLightChanges(2);
+	CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+	auto context = device->immediateContext();
+	CHECK(SubmitThreadedLitRigidRangeDraw(nullptr, draw, runs.data(), 2) == RENDER_RESULT_UNSUPPORTED);
+	CHECK(SubmitThreadedLitRigidRangeDraw(device.get(), draw, runs.data(), 2) == RENDER_RESULT_INVALID_ARGUMENT);
+	for (unsigned int bad = 0; bad < 11; ++bad)
+	{
+		auto changes = runs;
+		unsigned int count = 2;
+		auto invalid = draw;
+		switch (bad)
+		{
+		case 0: break; // Null light array.
+		case 1: count = 0; break;
+		case 2: count = draw.count; break;
+		case 3: count = ~0U; break;
+		case 4: changes[0].first = 0; break;
+		case 5: changes[1].first = draw.count; break;
+		case 6: changes[1].first = 1; break;
+		case 7: changes[0].first = 3; break;
+		case 8: invalid.ranges[3].startIndex = ~0U; break;
+		case 9: invalid.worlds[3].values[13] = std::numeric_limits<float>::infinity(); break;
+		case 10: invalid.count = RENDER_RIGID_INSTANCE_MAX + 1; break;
+		}
+		CHECK(context->beginFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedLitRigidRangeDraw(device.get(), invalid, bad ? changes.data() : nullptr,
+			count) == RENDER_RESULT_INVALID_ARGUMENT);
+		CHECK(context->endFrame() == RENDER_RESULT_INVALID_ARGUMENT);
+		CHECK(SubmitThreadedRenderFrame(device.get(), false) == RENDER_RESULT_OK);
+		CHECK(!Complete(device.get(), RENDER_RESULT_INVALID_ARGUMENT).presented);
+	}
+	CHECK(f.submittedLayouts.empty() && f.submittedLights.empty());
+	CHECK(context->beginFrame() == RENDER_RESULT_OK);
+	RenderResult other = RENDER_RESULT_OK;
+	std::thread wrongProducer([&] { other = SubmitThreadedLitRigidRangeDraw(device.get(), draw, runs.data(), 2); });
+	wrongProducer.join();
+	CHECK(other == RENDER_RESULT_INVALID_ARGUMENT);
+	CHECK(SubmitThreadedRigidRangeDraw(device.get(), draw) == RENDER_RESULT_UNSUPPORTED);
+	CHECK(SubmitThreadedLitRigidRangeDraw(device.get(), draw, runs.data(), 2) == RENDER_RESULT_OK);
+	CHECK(context->endFrame() == RENDER_RESULT_OK);
+	CHECK(SubmitThreadedRenderFrame(device.get(), false) == RENDER_RESULT_OK);
+	CHECK(!Complete(device.get()).presented && f.submittedLights.size() == 1);
+	f.litRigidRanges = false; f.rigidRanges = true;
+	bool recovered = false;
+	CHECK(device->resizeWithRecovery(8, 8, &recovered) == RENDER_RESULT_OK && !recovered);
+	CHECK(device->supportsLitRigidRanges() && f.litRangeCapabilityCalls == 1);
+	f.resizeReplacesDevice = true;
+	CHECK(device->resizeWithRecovery(8, 8, &recovered) == RENDER_RESULT_OK && recovered);
+	CHECK(!device->supportsLitRigidRanges() && device->supportsRigidRanges() && f.litRangeCapabilityCalls == 2);
+	context = device->immediateContext();
+	CHECK(context->beginFrame() == RENDER_RESULT_OK);
+	CHECK(SubmitThreadedLitRigidRangeDraw(device.get(), draw, runs.data(), 2) == RENDER_RESULT_UNSUPPORTED);
+	CHECK(SubmitThreadedRigidRangeDraw(device.get(), draw) == RENDER_RESULT_OK);
+	CHECK(context->endFrame() == RENDER_RESULT_OK);
+	CHECK(SubmitThreadedRenderFrame(device.get(), true) == RENDER_RESULT_OK);
+	CHECK(Complete(device.get()).presented && f.submittedRanges.size() == 2 && f.submittedLights.size() == 1);
+	f.litRigidRanges = true;
+	CHECK(device->recoverDevice() == RENDER_RESULT_OK && device->supportsLitRigidRanges());
+	f.recoverResult = RENDER_RESULT_FAILED;
+	CHECK(device->recoverDevice() == RENDER_RESULT_FAILED && !device->supportsLitRigidRanges());
+	f.recoverResult = RENDER_RESULT_OK;
+	CHECK(device->recoverDevice() == RENDER_RESULT_OK && device->supportsLitRigidRanges());
+	f.failPresent = true;
+	EmptyFrame(device.get());
+	CHECK(!Complete(device.get(), RENDER_RESULT_DEVICE_REMOVED).operational && !device->supportsLitRigidRanges());
+	device.reset();
+
+	Fixture limited; limited.litRigidRanges = true;
+	ThreadedRenderOptions options;
+	options.maxPacketBytes = sizeof(ThreadedIndexedDraw) +
+		2 * (sizeof(RenderMatrix4) + sizeof(RenderRigidRange)) + sizeof(RenderRigidLightRun) - 1;
+	auto limitedDevice = Device(limited, options);
+	auto oversized = RangeRecord(limitedDevice.get());
+	CHECK(DrainThreadedRenderDevice(limitedDevice.get()) == RENDER_RESULT_OK);
+	CHECK(limitedDevice->immediateContext()->beginFrame() == RENDER_RESULT_OK);
+	CHECK(SubmitThreadedLitRigidRangeDraw(limitedDevice.get(), oversized, runs.data(), 1) == RENDER_RESULT_OUT_OF_MEMORY);
+	CHECK(CancelThreadedRenderFrame(limitedDevice.get(), RENDER_RESULT_OUT_OF_MEMORY) == RENDER_RESULT_OK);
+	CHECK(!Complete(limitedDevice.get(), RENDER_RESULT_OUT_OF_MEMORY).presented && limited.submittedLayouts.empty());
+	ThreadedRenderMetrics metrics;
+	CHECK(GetThreadedRenderMetrics(limitedDevice.get(), &metrics) && metrics.rejectedPackets == 1);
+}
+
+void RigidRangeOwnerFailures()
+{
+	for (bool lit : {false, true})
+	for (unsigned int serial = 0; serial < 2; ++serial)
+	for (unsigned int failure = 0; failure < 5; ++failure)
+	{
+		Fixture f;
+		f.litRigidRanges = lit;
+		ThreadedRenderOptions options;
+		options.serial = serial != 0;
+		options.maxPacketCommands = 1;
+		auto device = Device(f, options);
+		auto draw = RangeRecord(device.get(), RENDER_USAGE_DYNAMIC);
+		CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+		auto context = device->immediateContext();
+		CHECK(context->beginFrame() == RENDER_RESULT_OK);
+		if (failure < 2)
+		{
+			// Both bindings remain live. Only the second range lacks bytes.
+			const unsigned short indices[4] = {0, 0, 1, 2};
+			const float vertices[16] = {};
+			if (failure == 0)
+				CHECK(context->updateBuffer(draw.shared.indexBuffer, indices, sizeof(indices), 0,
+					RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_OK);
+			else
+				CHECK(context->updateBuffer(draw.shared.vertexBuffer, vertices, sizeof(vertices), 0,
+					RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_OK);
+		}
+		else if (failure == 2) f.failEvent = INDEX;
+		else if (failure == 3) f.failEvent = LAYOUT;
+		else
+		{
+			f.returnedFailureEvent = lit ? DRAW_LIT_RIGID_RANGES : DRAW_RIGID_RANGES;
+			f.returnedFailureOccurrence = 1;
+		}
+		const auto runs = RigidLightChanges(1);
+		for (unsigned int i = 0; i < 2; ++i)
+			CHECK((lit ? SubmitThreadedLitRigidRangeDraw(device.get(), draw, runs.data(), 1) :
+				SubmitThreadedRigidRangeDraw(device.get(), draw)) == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedIndexedDraw(device.get(), draw.shared) == RENDER_RESULT_OK);
+		CHECK(device->destroyResource(draw.shared.vertexBuffer));
+		CHECK(device->destroyResource(draw.shared.indexBuffer));
+		CHECK(context->endFrame() == RENDER_RESULT_OK);
+		const RenderResult expected = failure == 4 ? RENDER_RESULT_UNSUPPORTED : RENDER_RESULT_FAILED;
+		CHECK(SubmitThreadedRenderFrame(device.get(), true) == (options.serial ? expected : RENDER_RESULT_OK));
+		const auto completion = Complete(device.get(), expected);
+		CHECK(completion.outcome.hasCommandFailure() && !completion.presented && !f.wrongThread);
+		CHECK(completion.resourceFailure == (failure <= 2));
+		if (failure < 2) CHECK(f.submittedLayouts.empty());
+		CHECK(f.submittedRanges.size() == (failure == 4 ? 1U : 0U));
+		CHECK(f.submittedLights.size() == (lit && failure == 4 ? 1U : 0U));
+		CHECK(f.instancedExecutions.empty() && f.indexedExecutions.empty());
+		CHECK(std::count(f.events.begin(), f.events.end(), DESTROY_RESOURCE) == 2);
+		CHECK(std::count(f.events.begin(), f.events.end(), END) == 1 && !f.presents);
+	}
+}
+
 void PacketLocalIndexedState()
 {
 	for (unsigned int serial = 0; serial != 2; ++serial)
@@ -1814,11 +3337,710 @@ void PacketLocalIndexedState()
 	}
 }
 
-void PacketLocalWorldOverrides()
+#if defined(_WIN64)
+std::string ReadAndRemovePacketProfile(const std::wstring &directory, bool enabled)
+{
+	std::string rows;
+	WIN32_FIND_DATAW entry;
+	bool found = false;
+	HANDLE search = FindFirstFileW((directory + L"\\*.csv").c_str(), &entry);
+	CHECK(search != INVALID_HANDLE_VALUE);
+	do
+	{
+		const std::wstring name = entry.cFileName, file = directory + L"\\" + name;
+		if (name.find(L"packet-profile-") == 0)
+		{
+			CHECK(!found && enabled);
+			found = true;
+			std::FILE *input = _wfopen(file.c_str(), L"rt"); CHECK(input);
+			char line[256];
+			while (std::fgets(line, sizeof(line), input)) rows += line;
+			CHECK(!std::ferror(input) && !std::fclose(input));
+		}
+		CHECK(DeleteTraceFile(file.c_str()));
+	}
+	while (FindNextFileW(search, &entry));
+	CHECK(GetLastError() == ERROR_NO_MORE_FILES && FindClose(search));
+	CHECK(found == enabled && RemoveDirectoryW(directory.c_str()));
+	return rows;
+}
+
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+void ShadowPacketPinCapacity()
+{
+	Fixture f;
+	ThreadedRenderOptions options;
+	options.resourceCapacity = 16;
+	auto device = Device(f, options);
+	auto *ctx = device->immediateContext();
+	// Fill the 2048-entry table, including a repeated pass over the first
+	// 1024 blocks after both arenas grow. Equal bytes are distinct pins.
+	std::vector<ImmutableShadowDraw> draws(2048);
+	for (auto &draw : draws) draw.geometry = ShadowTriangle(7);
+	CHECK(ctx->beginFrame() == RENDER_RESULT_OK);
+	for (unsigned start : {0u, 0u, 1024u})
+		for (unsigned i = start; i < start + 1024; i += 32)
+			CHECK(ctx->drawImmutableShadowBatch(draws.data() + i, 32) == RENDER_RESULT_OK);
+	for (const auto &draw : draws) CHECK(draw.geometry->ReferenceCount() == 2);
+	// Even hits take the original whole-batch path when no slots remain.
+	CHECK(ctx->drawImmutableShadowBatch(draws.data(), 32) == RENDER_RESULT_OK);
+	for (unsigned i = 0; i < 32; ++i) CHECK(draws[i].geometry->ReferenceCount() == 3);
+	CHECK(ctx->endFrame() == RENDER_RESULT_OK);
+	CHECK(SubmitThreadedRenderFrame(device.get(), false) == RENDER_RESULT_OK);
+	CHECK(!Complete(device.get()).presented && f.immutablePositions.size() == 3072 + 32);
+	for (const auto &draw : draws) CHECK(draw.geometry->ReferenceCount() == 1);
+
+	// Recycled storage must pin again. Shutdown owns the unfinished frame.
+	CHECK(ctx->beginFrame() == RENDER_RESULT_OK);
+	CHECK(ctx->drawImmutableShadowBatch(draws.data(), 32) == RENDER_RESULT_OK);
+	CHECK(ctx->drawImmutableShadowBatch(draws.data(), 32) == RENDER_RESULT_OK);
+	for (unsigned i = 0; i < 32; ++i) CHECK(draws[i].geometry->ReferenceCount() == 2);
+	device.reset();
+	for (const auto &draw : draws)
+	{
+		CHECK(draw.geometry->ReferenceCount() == 1);
+		draw.geometry->Release();
+	}
+}
+
+void ShadowPacketPinContract()
+{
+	const wchar_t *pins = L"RTS_SHADOW_PACKET_PINS", *profile = L"RTS_PACKET_PROFILE";
+	const wchar_t *path = L"RTS_PRODUCER_CPU_PHASE_DIR";
+	wchar_t oldPins[MAX_PATH] = {}, oldProfile[MAX_PATH] = {}, oldPath[MAX_PATH] = {};
+	CHECK(GetEnvironmentVariableW(pins, oldPins, MAX_PATH) < MAX_PATH);
+	CHECK(GetEnvironmentVariableW(profile, oldProfile, MAX_PATH) < MAX_PATH);
+	CHECK(GetEnvironmentVariableW(path, oldPath, MAX_PATH) < MAX_PATH);
+	const bool native = rts::performance::UseNativeDefaults();
+	CHECK(SetEnvironmentVariableW(profile, L"1"));
+	const wchar_t *settings[] = { L"1", nullptr, L"0", L"10", L"1" };
+	for (unsigned mode = 0; mode < 5; ++mode)
+	{
+		const bool enabled = mode == 4;
+		rts::performance::UseNativeDefaults() = mode != 0;
+		CHECK(SetEnvironmentVariableW(pins, settings[mode]));
+		const auto directory = PipelineTestDirectory(L"shadow-pins");
+		CHECK(SetEnvironmentVariableW(path, directory.c_str()));
+		Fixture f;
+		ThreadedRenderOptions options;
+		options.resourceCapacity = 16;
+		options.maxPacketCommands = 4;
+		auto device = Device(f, options);
+		auto *ctx = device->immediateContext();
+		ReleaseGate release(f);
+		f.gateEvent = BEGIN;
+		const auto *a = ShadowTriangle(5), *b = ShadowTriangle(5);
+		ImmutableShadowDraw draws[32] = {};
+		for (unsigned i = 0; i < 32; ++i) draws[i].geometry = i % 2 ? a : b;
+		CHECK(ctx->beginFrame() == RENDER_RESULT_OK);
+		for (unsigned pass = 0; pass < 3; ++pass)
+		{
+			if (pass == 1) CHECK(ctx->draw(3, 0) == RENDER_RESULT_OK);
+			for (unsigned i = 0; i < 32; ++i) draws[i].transform[3] = float(pass * 32 + i);
+			CHECK(ctx->drawImmutableShadowBatch(draws, 32) == RENDER_RESULT_OK);
+			// Pass three forces publication. Hold the first packet on the
+			// owner so both independent pins must exist simultaneously.
+			if (pass == 2) f.waitForGate();
+			const unsigned refs = enabled ? (pass == 2 ? 3 : 2) : 1 + 16 * (pass + 1);
+			CHECK(a->ReferenceCount() == refs && b->ReferenceCount() == refs);
+		}
+		f.checkGateStillHeld();
+		f.release();
+		CHECK(ctx->endFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedRenderFrame(device.get(), false) == RENDER_RESULT_OK);
+		CHECK(!Complete(device.get()).presented && f.immutableTranslations.size() == 96);
+		for (unsigned i = 0; i < 96; ++i) CHECK(f.immutableTranslations[i] == float(i));
+		CHECK(a->ReferenceCount() == 1 && b->ReferenceCount() == 1);
+		a->Release();
+		b->Release();
+		device.reset();
+		const auto rows = ReadAndRemovePacketProfile(directory, true);
+		CHECK((rows.find("shadow-pins,attempted,96,0,0,0\n") != std::string::npos) == enabled);
+		CHECK((rows.find("shadow-pins,saved,92,0,0,0\n") != std::string::npos) == enabled);
+	}
+	CHECK(SetEnvironmentVariableW(profile, oldProfile[0] ? oldProfile : nullptr));
+	CHECK(SetEnvironmentVariableW(path, oldPath[0] ? oldPath : nullptr));
+	// Repeat the ordinary and fused-path failure, rejection, serial,
+	// cancellation and owner-cleanup assertions with pin sharing active.
+	ImmutableShadowPacketLifetime(true);
+#if defined(RTS_RENDERER_HAS_D3D11)
+	ImmutableShadowPacketPairs(true);
+#endif
+	ShadowPacketPinCapacity();
+	CHECK(SetEnvironmentVariableW(pins, oldPins[0] ? oldPins : nullptr));
+	rts::performance::UseNativeDefaults() = native;
+}
+#endif
+
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && defined(RTS_RENDERER_HAS_D3D11)
+void FacadeInstanceWriter(bool defaults)
+{
+	CHECK(rts::performance::UseNativeDefaults() == defaults);
+	const wchar_t *writer = L"RTS_INSTANCE_WRITER", *profile = L"RTS_PACKET_PROFILE";
+	const wchar_t *path = L"RTS_PRODUCER_CPU_PHASE_DIR";
+	wchar_t oldWriter[MAX_PATH] = {}, oldProfile[MAX_PATH] = {}, oldPath[MAX_PATH] = {};
+	CHECK(GetEnvironmentVariableW(writer, oldWriter, MAX_PATH) < MAX_PATH);
+	CHECK(GetEnvironmentVariableW(profile, oldProfile, MAX_PATH) < MAX_PATH);
+	CHECK(GetEnvironmentVariableW(path, oldPath, MAX_PATH) < MAX_PATH);
+	CHECK(SetEnvironmentVariableW(profile, L"1"));
+
+	for (bool serial : {false, true})
+	for (bool split : {false, true})
+	for (bool fail : {false, true})
+	{
+		if (fail && (serial || split)) continue;
+		size_t referenceBytes = 0;
+		std::vector<int> referenceEvents;
+		for (int mode : {0, 1, 2})
+		{
+			if (mode == 1 && (serial || split || fail)) continue;
+			const bool enabled = mode == 2 || (mode == 0 && defaults);
+			const auto directory = PipelineTestDirectory(L"instance-writer");
+			CHECK(SetEnvironmentVariableW(path, directory.c_str()));
+			CHECK(SetEnvironmentVariableW(writer, mode == 2 ? L"1" : mode == 1 ? L"10" : nullptr));
+			Fixture f;
+			f.captureLayoutBytes = true;
+			if (fail)
+			{
+				f.returnedFailureEvent = DRAW_INDEXED_INSTANCED;
+				f.returnedFailureOccurrence = 4;
+			}
+			ThreadedRenderOptions options;
+			options.serial = serial;
+			options.drawPages = false; // The homogeneous writer has its own gate.
+			options.ownerView = false;
+			if (split) options.maxPacketCommands = 1;
+			auto device = Device(f, options);
+			NativeW3DRenderer renderer;
+			CHECK(NativeW3DRecoveryTestAccess::Attach(renderer, device.get()) == RENDER_RESULT_OK);
+#if defined(_CPPRTTI) || defined(__cpp_rtti)
+			CHECK(NativeW3DRecoveryTestAccess::HasInstanceWriter(renderer) == enabled);
+			if (!mode && !serial && !split && !fail)
+			{
+				// Rebind the same queue after Win32-only changes that the CRT cannot see.
+				const auto rebind = [&](const wchar_t *setting, bool expected) {
+					CHECK(SetEnvironmentVariableW(writer, setting));
+					SetLastError(ERROR_ENVVAR_NOT_FOUND);
+					CHECK(NativeW3DRecoveryTestAccess::Replace(renderer, device->immediateContext()) == RENDER_RESULT_OK);
+					CHECK(NativeW3DRecoveryTestAccess::HasInstanceWriter(renderer) == expected);
+				};
+				rebind(L"1", true);
+				rebind(L"", false);
+				rebind(L"0", false);
+				rebind(nullptr, defaults);
+			}
+#else
+			CHECK(!NativeW3DRecoveryTestAccess::HasInstanceWriter(renderer));
+#endif
+			NativeW3DResources resources;
+			CHECK(resources.Bind(&renderer) == RENDER_RESULT_OK);
+			NativeDrawPacket packets[2];
+			static const unsigned char vertices[3 * 36] = {};
+			const unsigned short indices[3] = {0, 1, 2};
+			BufferDescriptor ib;
+			ib.binding = RENDER_BUFFER_INDEX; ib.byteCount = sizeof(indices);
+			ib.stride = 2; ib.usage = RENDER_USAGE_DEFAULT;
+			GpuHandle index;
+			CHECK(resources.CreateBuffer(ib, indices, sizeof(indices), &index) == RENDER_RESULT_OK);
+			for (unsigned int kind = 0; kind < 2; ++kind)
+			{
+				auto &packet = packets[kind];
+				packet.indexed = true; packet.vertexCount = packet.indexCount = 3;
+				packet.indexBuffer = index;
+				packet.vertexFormat = RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1;
+				packet.vertexStride = packet.vertexLayout.stride = kind ? 32 : 36;
+				packet.vertexLayout.elementCount = kind ? 3 : 4;
+				const RenderVertexSemantic semantics[] = {RENDER_VERTEX_SEMANTIC_POSITION,
+					RENDER_VERTEX_SEMANTIC_NORMAL, RENDER_VERTEX_SEMANTIC_DIFFUSE,
+					RENDER_VERTEX_SEMANTIC_TEXTURE_COORDINATE};
+				const RenderVertexDataFormat formats[] = {RENDER_VERTEX_DATA_FLOAT3,
+					RENDER_VERTEX_DATA_FLOAT3, RENDER_VERTEX_DATA_COLOR_BGRA8, RENDER_VERTEX_DATA_FLOAT2};
+				const unsigned int offsets[] = {0, 12, 24, 28};
+				for (unsigned int j = 0; j < packet.vertexLayout.elementCount; ++j)
+				{
+					const unsigned int source = kind && j == 2 ? 3 : j;
+					packet.vertexLayout.elements[j].semantic = semantics[source];
+					packet.vertexLayout.elements[j].format = formats[source];
+					packet.vertexLayout.elements[j].byteOffset = kind && j == 2 ? 24 : offsets[source];
+				}
+				BufferDescriptor vb;
+				vb.binding = RENDER_BUFFER_VERTEX; vb.stride = packet.vertexStride;
+				vb.byteCount = 3 * packet.vertexStride; vb.usage = RENDER_USAGE_DEFAULT;
+				CHECK(resources.CreateBuffer(vb, vertices, vb.byteCount, &packet.vertexBuffer) == RENDER_RESULT_OK);
+			}
+			CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+			f.events.clear();
+			ReleaseGate release(f);
+			if (!serial && !split) f.gateEvent = BEGIN;
+			CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+			const unsigned int counts[] = {2, 32, 3, 2, 31, 4, 2, 8, 32, 32, 2, 32};
+			std::vector<std::vector<RenderMatrix4>> expectedWorlds;
+			std::vector<unsigned char> expectedStates;
+			std::vector<bool> expectedRoutes;
+			LegacyLogicalState state;
+			RenderMatrix4 invalidWorlds[RENDER_RIGID_INSTANCE_MAX];
+			CHECK(renderer.SubmitInstanced(resources, state, packets[0], nullptr, 2) == RENDER_RESULT_INVALID_ARGUMENT);
+			CHECK(renderer.SubmitInstanced(resources, state, packets[0], invalidWorlds, 1) == RENDER_RESULT_INVALID_ARGUMENT);
+			CHECK(renderer.SubmitInstanced(resources, state, packets[0], invalidWorlds,
+				RENDER_RIGID_INSTANCE_MAX + 1) == RENDER_RESULT_INVALID_ARGUMENT);
+			for (unsigned int i = 0; i < sizeof(counts) / sizeof(*counts); ++i)
+			{
+				RenderMatrix4 worlds[RENDER_RIGID_INSTANCE_MAX];
+				for (unsigned int j = 0; j < counts[i]; ++j)
+					worlds[j].values[12] = j ? float((i + 1) * 40 + j) : (i == 3 || i == 7 ? 7.f : 0.f);
+				state.constants.world = worlds[0];
+				state.constants.material.specularPower = i == 1 || i == 4 || i == 6 ? 13.f : 3.f;
+				const auto *bytes = reinterpret_cast<const unsigned char *>(&state);
+				expectedStates.insert(expectedStates.end(), bytes, bytes + sizeof(state));
+				expectedRoutes.push_back(true);
+				expectedWorlds.emplace_back(worlds, worlds + counts[i]);
+				CHECK(renderer.SubmitInstanced(resources, state, packets[i % 2], worlds, counts[i]) == RENDER_RESULT_OK);
+				for (auto &world : worlds) world.values[12] = -999.f;
+				if (i == 4)
+				{
+					expectedStates.insert(expectedStates.end(), bytes, bytes + sizeof(state));
+					expectedRoutes.push_back(false);
+					CHECK(renderer.Submit(resources, state, packets[i % 2]) == RENDER_RESULT_OK);
+				}
+			}
+			state.constants.world.values[12] = -999.f;
+			CHECK(renderer.EndFrame(true) == RENDER_RESULT_OK);
+			if (!serial && !split) { f.waitForGate(); f.release(); }
+			const auto completion = Complete(device.get(), fail ? RENDER_RESULT_UNSUPPORTED : RENDER_RESULT_OK);
+			CHECK(completion.presented == !fail && !completion.resourceFailure && !f.wrongThread);
+			CHECK(resources.PublishThreadedCompletion(completion.sequence, false) == RENDER_RESULT_OK);
+			CHECK(f.instancedWorlds.size() == (fail ? 4U : expectedWorlds.size()) &&
+				f.indexedExecutions.size() == (fail ? 0U : 1U));
+			for (size_t i = 0; i < f.instancedWorlds.size(); ++i)
+			{
+				CHECK(f.instancedWorlds[i].size() == expectedWorlds[i].size());
+				CHECK(!std::memcmp(f.instancedWorlds[i].data(), expectedWorlds[i].data(),
+					expectedWorlds[i].size() * sizeof(RenderMatrix4)));
+			}
+			const auto checkLayout = [&](size_t slot, unsigned int kind) {
+				const auto &actual = f.submittedLayouts[slot];
+				const auto &expected = packets[kind].vertexLayout;
+				CHECK(actual.stride == expected.stride && actual.elementCount == expected.elementCount &&
+					actual.preTransformed == expected.preTransformed);
+				for (unsigned int j = 0; j < expected.elementCount; ++j)
+					CHECK(actual.elements[j].semantic == expected.elements[j].semantic &&
+						actual.elements[j].semanticIndex == expected.elements[j].semanticIndex &&
+						actual.elements[j].format == expected.elements[j].format &&
+						actual.elements[j].byteOffset == expected.elements[j].byteOffset);
+				const LegacyVertexLayout empty;
+				for (unsigned int j = expected.elementCount; j < LegacyVertexLayout::MAX_ELEMENT_COUNT; ++j)
+					CHECK(!std::memcmp(&actual.elements[j], &empty.elements[j], sizeof(actual.elements[j])));
+			};
+			size_t layout = 0;
+			CHECK(f.submittedLayouts.size() == (fail ? 4U : expectedRoutes.size()));
+			for (size_t i = 0; i < f.instancedWorlds.size(); ++i)
+			{
+				checkLayout(layout++, static_cast<unsigned int>(i % 2));
+				if (i == 4) checkLayout(layout++, static_cast<unsigned int>(i % 2));
+			}
+			CHECK(layout == f.submittedLayouts.size());
+			if (fail) expectedRoutes.resize(4);
+			CHECK(f.submittedLayoutInstanced == expectedRoutes &&
+				f.layoutBytes.size() == expectedRoutes.size() * sizeof(LegacyLogicalState) &&
+				std::equal(f.layoutBytes.begin(), f.layoutBytes.end(), expectedStates.begin()));
+			ThreadedRenderMetrics metrics;
+			CHECK(GetThreadedRenderMetrics(device.get(), &metrics) && !metrics.rejectedPackets);
+			if (mode) CHECK(metrics.peakPacketBytes == referenceBytes && f.events == referenceEvents);
+			else { referenceBytes = metrics.peakPacketBytes; referenceEvents = f.events; }
+			if (enabled && !serial && !split && !fail)
+			{
+				// A forwarding proxy has an independent mutable query. The
+				// optional writer must not invoke it or borrow the real queue.
+				Fixture other;
+				FakeBackend proxy(other);
+				RenderDeviceParameters parameters; parameters.backend = RENDER_BACKEND_D3D11;
+				CHECK(proxy.initialize(parameters) == RENDER_RESULT_OK);
+				proxy.forwardedQueue = device->threadedDevice();
+				NativeW3DRenderer forwarded;
+				CHECK(NativeW3DRecoveryTestAccess::Attach(forwarded, &proxy) == RENDER_RESULT_OK);
+				CHECK(!NativeW3DRecoveryTestAccess::HasInstanceWriter(forwarded));
+				NativeW3DResources proxyResources;
+				CHECK(proxyResources.Bind(&forwarded) == RENDER_RESULT_OK);
+				NativeDrawPacket proxyPacket = packets[0];
+				BufferDescriptor vb;
+				vb.binding = RENDER_BUFFER_VERTEX; vb.stride = 36;
+				vb.byteCount = sizeof(vertices); vb.usage = RENDER_USAGE_DEFAULT;
+				CHECK(proxyResources.CreateBuffer(vb, vertices, sizeof(vertices), &proxyPacket.vertexBuffer) == RENDER_RESULT_OK);
+				CHECK(proxyResources.CreateBuffer(ib, indices, sizeof(indices), &proxyPacket.indexBuffer) == RENDER_RESULT_OK);
+				CHECK(forwarded.BeginFrame() == RENDER_RESULT_OK);
+				int queried = 0;
+				proxy.changeBaseOnQueueQuery = &queried;
+				LegacyLogicalState proxyState;
+				RenderMatrix4 worlds[2];
+				CHECK(forwarded.SubmitInstanced(proxyResources, proxyState, proxyPacket, worlds, 2) == RENDER_RESULT_OK);
+				CHECK(queried == 0 && other.instancedWorlds.size() == 1);
+				proxy.changeBaseOnQueueQuery = nullptr;
+				CHECK(forwarded.EndFrame(false) == RENDER_RESULT_OK);
+				CHECK(proxyResources.Shutdown() == RENDER_RESULT_OK);
+				CHECK(forwarded.Shutdown() == RENDER_RESULT_OK);
+				proxy.shutdown();
+			}
+			CHECK(resources.Shutdown() == RENDER_RESULT_OK);
+			CHECK(renderer.Shutdown() == RENDER_RESULT_OK);
+			device->shutdown();
+			const auto rows = ReadAndRemovePacketProfile(directory, true);
+			const auto accepted = rows.find("instance-writer,accepted,");
+			const auto declined = rows.find("instance-writer,declined,");
+#if defined(_CPPRTTI) || defined(__cpp_rtti)
+			CHECK((accepted != std::string::npos) == (enabled && !split));
+			if (enabled && split) CHECK(declined != std::string::npos);
+			if (enabled && !split)
+			{
+				CHECK(rows.find("instance-writer,two-worlds,") != std::string::npos);
+				CHECK(rows.find("instance-writer,maximum-worlds,") != std::string::npos);
+			}
+#else
+			CHECK(accepted == std::string::npos);
+#endif
+			if (accepted != std::string::npos)
+			{
+				unsigned long long calls, charged, copied, expansion;
+				CHECK(std::sscanf(rows.c_str() + accepted, "instance-writer,accepted,%llu,%llu,%llu,%llu",
+					&calls, &charged, &copied, &expansion) == 4);
+				CHECK(calls && charged > copied && !expansion);
+			}
+		}
+	}
+	CHECK(SetEnvironmentVariableW(writer, oldWriter[0] ? oldWriter : nullptr));
+	CHECK(SetEnvironmentVariableW(profile, oldProfile[0] ? oldProfile : nullptr));
+	CHECK(SetEnvironmentVariableW(path, oldPath[0] ? oldPath : nullptr));
+}
+#endif
+
+void PacketProfileContract()
+{
+	const wchar_t *setting = L"RTS_PACKET_PROFILE", *path = L"RTS_PRODUCER_CPU_PHASE_DIR";
+	const wchar_t *factor = L"RTS_MESH_FACTOR";
+	wchar_t oldFactor[MAX_PATH] = {};
+	CHECK(GetEnvironmentVariableW(factor, oldFactor, MAX_PATH) < MAX_PATH);
+	wchar_t oldSetting[MAX_PATH] = {}, oldPath[MAX_PATH] = {};
+	CHECK(GetEnvironmentVariableW(setting, oldSetting, MAX_PATH) < MAX_PATH);
+	CHECK(GetEnvironmentVariableW(path, oldPath, MAX_PATH) < MAX_PATH);
+	std::vector<int> events;
+	for (int mode : {0, 1, 2})
+	{
+		const auto directory = PipelineTestDirectory(L"packet-profile");
+		const bool enabled = mode != 0, factored = mode == 2;
+		CHECK(SetEnvironmentVariableW(factor, factored ? L"1" : L"10"));
+		CHECK(SetEnvironmentVariableW(path, directory.c_str()));
+		CHECK(SetEnvironmentVariableW(setting, enabled ? L"1" : L"10"));
+		Fixture f;
+		ThreadedRenderOptions options;
+		options.meshPackets = options.packetAppend = true;
+		options.packetCopy = false;
+		auto device = Device(f, options);
+		auto draw = IndexedRecord(device.get());
+		BufferDescriptor vb; vb.byteCount = 32768; vb.binding = RENDER_BUFFER_VERTEX; vb.usage = RENDER_USAGE_DEFAULT;
+		GpuHandle buffer;
+		CHECK(device->createBuffer(vb, nullptr, 0, &buffer) == RENDER_RESULT_OK);
+		CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+		auto context = device->immediateContext();
+		static const unsigned char vertices[32768] = {};
+		for (unsigned frame = 0; frame < 2; ++frame)
+		{
+			CHECK(context->beginFrame() == RENDER_RESULT_OK);
+			CHECK(context->updateBuffer(buffer, vertices, sizeof(vertices), 0) == RENDER_RESULT_OK);
+			CHECK(context->updateBuffer(buffer, vertices, 3, 0) == RENDER_RESULT_OK);
+			for (unsigned index = 0; index < 2; ++index)
+			{
+				draw.state.constants.lights[3].theta = static_cast<float>(index);
+				// Stage one is a patch. A changed stage seven must replace the anchor.
+				draw.state.constants.textureTransforms[frame ? 7 : 1].values[3] = index ? 7.f : 0.f;
+				CHECK(SubmitThreadedIndexedDraw(device.get(), draw) == RENDER_RESULT_OK);
+				CHECK(context->setLegacyStateForLayout(draw.state, draw.layout, 0) == RENDER_RESULT_OK);
+			}
+			CHECK(context->endFrame() == RENDER_RESULT_OK);
+			CHECK(SubmitThreadedRenderFrame(device.get(), true) == RENDER_RESULT_OK);
+			CHECK(Complete(device.get()).presented && !f.wrongThread);
+			CHECK(f.submittedLayoutStates.size() == (frame + 1) * 4);
+			const auto &submitted = f.submittedLayoutStates[frame * 4 + 2].constants;
+			CHECK(submitted.lights[3].theta == 1.f && submitted.textureTransforms[frame ? 7 : 1].values[3] == 7.f);
+		}
+		WIN32_FIND_DATAW entry;
+		CHECK(FindFirstFileW((directory + L"\\packet-profile-*.csv").c_str(), &entry) == INVALID_HANDLE_VALUE);
+		device->shutdown();
+		if (enabled) CHECK(events == f.events);
+		else events = f.events;
+		const auto rows = ReadAndRemovePacketProfile(directory, enabled);
+		if (enabled)
+		{
+			CHECK(rows.find("append,update-buffer,4,65542,65542,0\n") != std::string::npos);
+			CHECK(rows.find(factored ? "indexed-full,indexed-record,3," :
+				"indexed-full,indexed-record,4,") != std::string::npos);
+			CHECK((rows.find("indexed-factored,indexed-record,1,") != std::string::npos) == factored);
+			const size_t full = 2 * sizeof(LegacyLogicalState);
+			const size_t patch = 2 * (sizeof(RenderMatrix4) + offsetof(LegacyFixedFunctionConstants, clipPlanes)
+				- offsetof(LegacyFixedFunctionConstants, material));
+			for (const char *stream : {"layout-state,", "mesh-state,"})
+			{
+				const std::string prefix = stream;
+				if (factored && prefix == "mesh-state,") continue;
+				CHECK(rows.find(prefix + "eligible,2," + std::to_string(full) + "," + std::to_string(patch) +
+					"," + std::to_string(full - patch) + "\n") != std::string::npos);
+				for (const char *item : {"first-in-packet", "changed-lighting", "changed-uv"})
+					CHECK(rows.find(prefix + item + ",2,") != std::string::npos);
+			}
+		}
+	}
+	CHECK(SetEnvironmentVariableW(setting, oldSetting[0] ? oldSetting : nullptr));
+	CHECK(SetEnvironmentVariableW(path, oldPath[0] ? oldPath : nullptr));
+	// A standalone instanced command evicts both decoded owner slots, but
+	// the producer can still share a factored state from its second slot.
+	{
+		Fixture f;
+		f.captureLayoutBytes = true;
+		ThreadedRenderOptions options;
+		options.meshPackets = true;
+		auto device = Device(f, options);
+		auto batch = InstancedRecord(device.get());
+		CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+		auto context = device->immediateContext();
+		CHECK(context->beginFrame() == RENDER_RESULT_OK);
+		auto &draw = batch.shared;
+		std::vector<unsigned char> expected;
+		auto submit = [&](bool instanced = false) {
+			const auto *data = reinterpret_cast<const unsigned char *>(&draw.state);
+			expected.insert(expected.end(), data, data + sizeof(draw.state));
+			CHECK((instanced ? SubmitThreadedIndexedInstancedDraw(device.get(), batch) :
+				SubmitThreadedIndexedDraw(device.get(), draw)) == RENDER_RESULT_OK);
+		};
+		submit();
+		draw.state.constants.textureTransforms[0].values[1] = -0.f;
+		draw.state.constants.material.specularPower = 17.f;
+		draw.state.constants.globalAmbient.x = 9.f;
+		submit();
+		draw.state.constants.world.values[0] = 59.f;
+		submit();
+		draw.state.constants.world.values[0] = 23.f;
+		draw.state.constants.material.specularPower = 31.f;
+		submit();
+		CHECK(context->drawIndexedInstanced(3, 0, 0, batch.worlds, batch.instanceCount) == RENDER_RESULT_OK);
+		draw.state.constants.material.specularPower = 17.f;
+		submit(true);
+		submit();
+		draw.state.constants.pixelShaderConstants[7].w = 11.f;
+		submit();
+		draw.state.constants.material.specularPower = 99.f;
+		CHECK(context->endFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedRenderFrame(device.get(), true) == RENDER_RESULT_OK);
+		CHECK(Complete(device.get()).presented && !f.wrongThread);
+		CHECK(f.layoutBytes == expected);
+	}
+	CHECK(SetEnvironmentVariableW(factor, oldFactor[0] ? oldFactor : nullptr));
+}
+#endif
+
+void PacketAppendWrites()
+{
+	const size_t upper = 1536 * 1024;
+	for (bool direct : {false, true})
+	for (bool chunks : {false, true})
+	{
+		Fixture f; ThreadedRenderOptions options;
+		options.packetAppend = direct; options.packetCopy = chunks;
+		options.maxPacketCommands = 4;
+		auto device = Device(f, options);
+		BufferDescriptor descriptor; descriptor.byteCount = upper + 16;
+		descriptor.usage = RENDER_USAGE_DEFAULT; descriptor.binding = RENDER_BUFFER_VERTEX;
+		GpuHandle buffer;
+		CHECK(device->createBuffer(descriptor, nullptr, 0, &buffer) == RENDER_RESULT_OK);
+		CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+		auto context = device->immediateContext();
+		std::vector<unsigned char> source(upper + 3, 7);
+		// Grow to 64 KiB, leaving the first layout unaligned but fully
+		// reserved. The next layout forces publication at the command limit.
+		CHECK(context->beginFrame() == RENDER_RESULT_OK);
+		CHECK(context->updateBuffer(buffer, source.data(), 32768, 0) == RENDER_RESULT_OK);
+		CHECK(context->updateBuffer(buffer, source.data(), 3, 0) == RENDER_RESULT_OK);
+		LegacyLogicalState state; LegacyVertexLayout layout;
+		layout.stride = 16; layout.elementCount = 1;
+		for (unsigned int i = 0; i < 2; ++i)
+		{
+			state.constants.world.values[12] = static_cast<float>(i + 7);
+			state.constants.pixelShaderConstants[LEGACY_PIXEL_CONSTANT_COUNT - 1].w = static_cast<float>(i + 11);
+			layout.elements[0].byteOffset = i * 4;
+			CHECK(context->setLegacyStateForLayout(state, layout, 1U << i) == RENDER_RESULT_OK);
+		}
+		state.constants.world.values[12] = 99; layout.elements[0].byteOffset = 99;
+		CHECK(context->endFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedRenderFrame(device.get(), true) == RENDER_RESULT_OK);
+		CHECK(Complete(device.get()).presented && !f.wrongThread);
+		CHECK(f.submittedLayoutStates.size() == 2 && f.submittedLayouts.size() == 2 &&
+			f.submittedLayoutMasks.size() == 2);
+		for (unsigned int i = 0; i < 2; ++i)
+		{
+			CHECK(f.submittedLayoutMasks[i] == (1U << i) && f.submittedLayouts[i].elements[0].byteOffset == i * 4);
+			const auto &constants = f.submittedLayoutStates[i].constants;
+			CHECK(constants.world.values[12] == static_cast<float>(i + 7));
+			CHECK(constants.pixelShaderConstants[LEGACY_PIXEL_CONSTANT_COUNT - 1].w == static_cast<float>(i + 11));
+		}
+		ThreadedRenderMetrics metrics;
+		CHECK(GetThreadedRenderMetrics(device.get(), &metrics));
+		CHECK(metrics.directLayoutWrites == (direct ? 1U : 0U));
+		uint64_t expected = 32768;
+		const size_t sizes[] = {8191, 8192, 8193, 12319, upper - 1, upper};
+		for (size_t count : sizes)
+		{
+			// Both endpoints are unaligned. Mutate the producer input before
+			// submission and check all bytes, including the final partial block.
+			for (size_t i = 0; i < count; ++i) source[3 + i] = static_cast<unsigned char>(i ^ (i >> 9));
+			const std::vector<unsigned char> snapshot(source.data() + 3, source.data() + 3 + count);
+			f.events.clear();
+			CHECK(context->beginFrame() == RENDER_RESULT_OK);
+			CHECK(context->updateBuffer(buffer, source.data(), 3, 0) == RENDER_RESULT_OK);
+			CHECK(context->updateBuffer(buffer, source.data() + 3, count, 7) == RENDER_RESULT_OK);
+			std::memset(source.data(), 0, source.size());
+			CHECK(context->endFrame() == RENDER_RESULT_OK);
+			CHECK(SubmitThreadedRenderFrame(device.get(), false) == RENDER_RESULT_OK);
+			CHECK(!Complete(device.get()).presented && f.updateBytes == snapshot);
+			CHECK(std::count(f.events.begin(), f.events.end(), UPDATE) == 2);
+			if (count >= 8192 && count < upper) expected += count;
+			CHECK(GetThreadedRenderMetrics(device.get(), &metrics));
+			CHECK(metrics.chunkedUploadBytes == (chunks ? expected : 0));
+		}
+		f.failEvent = LAYOUT;
+		CHECK(context->beginFrame() == RENDER_RESULT_OK);
+		CHECK(context->updateBuffer(buffer, source.data(), 32768, 0) == RENDER_RESULT_OK);
+		CHECK(context->updateBuffer(buffer, source.data(), 3, 0) == RENDER_RESULT_OK);
+		layout.elements[0].byteOffset = 0;
+		CHECK(context->setLegacyStateForLayout(state, layout, 0) == RENDER_RESULT_OK);
+		CHECK(context->endFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedRenderFrame(device.get(), true) == RENDER_RESULT_OK);
+		const auto layoutFailure = Complete(device.get(), RENDER_RESULT_FAILED);
+		CHECK(!layoutFailure.resourceFailure && !layoutFailure.presented && layoutFailure.outcome.hasCommandFailure());
+		f.failEvent = -1;
+		f.failUpdate = true; f.updateFailureResult = RENDER_RESULT_FAILED;
+		CHECK(context->beginFrame() == RENDER_RESULT_OK);
+		CHECK(context->updateBuffer(buffer, source.data(), 8193, 0) == RENDER_RESULT_OK);
+		CHECK(context->endFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedRenderFrame(device.get(), true) == RENDER_RESULT_OK);
+		const auto failure = Complete(device.get(), RENDER_RESULT_FAILED);
+		CHECK(failure.resourceFailure && !failure.presented);
+	}
+}
+
+template<size_t Bytes>
+void ExactDrawSpan()
+{
+	alignas(16) unsigned char left[Bytes + 32], right[Bytes + 32];
+	for (size_t skew = 1; skew <= 16; ++skew)
+	{
+		// Mismatching surrounding bytes expose a comparison that strays
+		// into the adjacent world, draw header or preceding upload.
+		std::memset(left, 0x1a, sizeof(left));
+		std::memset(right, 0x5b, sizeof(right));
+		unsigned char *a = left + skew;
+		unsigned char *b = right + 17 - skew;
+		for (size_t i = 0; i < Bytes; ++i)
+			a[i] = b[i] = static_cast<unsigned char>(i * 29U + i / 256);
+		CHECK(packet_detail::SameDrawBytes<Bytes>(a, b));
+		for (size_t i = 0; i < Bytes; ++i)
+		{
+			b[i] ^= 0x80;
+			CHECK(!packet_detail::SameDrawBytes<Bytes>(a, b));
+			b[i] ^= 0x80;
+		}
+	}
+}
+
+void ExactDrawSpans()
+{
+	ExactDrawSpan<64>();
+	ExactDrawSpan<65>();
+	ExactDrawSpan<129>();
+	ExactDrawSpan<193>();
+	ExactDrawSpan<257>();
+	ExactDrawSpan<312>();
+	ExactDrawSpan<320>();
+	ExactDrawSpan<321>();
+	ExactDrawSpan<580>();
+	constexpr size_t world = offsetof(LegacyLogicalState, constants) +
+		offsetof(LegacyFixedFunctionConstants, world);
+	ExactDrawSpan<world>();
+	ExactDrawSpan<sizeof(LegacyLogicalState) - world - sizeof(RenderMatrix4)>();
+}
+
+void PacketLocalUnalignedDraws(bool meshPackets)
 {
 	for (unsigned int serial = 0; serial != 2; ++serial)
 	{
 		Fixture f; ThreadedRenderOptions options; options.serial = serial != 0;
+		options.meshPackets = meshPackets;
+		options.packetAppend = meshPackets;
+		auto device = Device(f, options);
+		const size_t commandBytes = EmptyPacketBytes(device.get());
+		auto draw = IndexedRecord(device.get(), RENDER_USAGE_DEFAULT);
+		CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+		auto context = device->immediateContext();
+		// Place the first state at each possible SIMD alignment. Later full
+		// states force growth while earlier offsets are still being reused.
+		for (size_t bytes = 1; bytes <= 16; ++bytes)
+		{
+			f.submittedLayoutStates.clear();
+			CHECK(context->beginFrame() == RENDER_RESULT_OK);
+			unsigned char upload[16];
+			std::memset(upload, 53, sizeof(upload));
+			CHECK(context->updateBuffer(draw.vertexBuffer, upload, bytes, 0) == RENDER_RESULT_OK);
+			std::memset(upload, 0, sizeof(upload));
+			// Change one field at a time on either side of each boundary.
+			// Every other draw must recover the same original packet state.
+			const unsigned int cases[] = { 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0 };
+			for (unsigned int variant : cases)
+			{
+				auto &state = draw.state;
+				state.pipeline.shaderBits = variant == 1 ? 1 : 0;
+				state.pipeline.specularMaterialSource = variant == 2 ?
+					RENDER_MATERIAL_SOURCE_COLOR1 : RENDER_MATERIAL_SOURCE_MATERIAL;
+				const unsigned int world = variant == 3 ? 0x80000000U : 0U; // -0 vs +0
+				static_assert(sizeof(world) == sizeof(float), "Expected 32-bit floats");
+				std::memcpy(&state.constants.world.values[15], &world, sizeof(world));
+				state.constants.view.values[0] = variant == 4 ? 2.0f : 1.0f;
+				state.constants.lights[2].theta = variant == 5 ? 7.0f : 0.0f;
+				state.texturePresenceMask = variant == 6 ? 0x01000000U : 0U;
+				state.pipeline.textureStages[5].bumpEnvironmentLuminanceOffset = variant == 7 ? 9.0f : 0.0f;
+				CHECK(SubmitThreadedIndexedDraw(device.get(), draw) == RENDER_RESULT_OK);
+			}
+			draw.state.pipeline.shaderBits = 99;
+			CHECK(context->endFrame() == RENDER_RESULT_OK);
+			CHECK(SubmitThreadedRenderFrame(device.get(), false) == RENDER_RESULT_OK);
+			CHECK(!Complete(device.get()).presented && !f.wrongThread);
+			CHECK(f.updateBytes == std::vector<unsigned char>(bytes, 53));
+			const size_t count = sizeof(cases) / sizeof(cases[0]);
+			CHECK(f.submittedLayoutStates.size() == count);
+			for (size_t i = 0; i < count; ++i)
+			{
+				const auto &state = f.submittedLayoutStates[i];
+				CHECK(state.pipeline.shaderBits == (cases[i] == 1 ? 1U : 0U));
+				CHECK(state.pipeline.specularMaterialSource == (cases[i] == 2 ?
+					RENDER_MATERIAL_SOURCE_COLOR1 : RENDER_MATERIAL_SOURCE_MATERIAL));
+				const unsigned int world = cases[i] == 3 ? 0x80000000U : 0U;
+				CHECK(std::memcmp(&state.constants.world.values[15], &world, sizeof(world)) == 0);
+				CHECK(state.constants.view.values[0] == (cases[i] == 4 ? 2.0f : 1.0f));
+				CHECK(state.constants.lights[2].theta == (cases[i] == 5 ? 7.0f : 0.0f));
+				CHECK(state.texturePresenceMask == (cases[i] == 6 ? 0x01000000U : 0U));
+				CHECK(state.pipeline.textureStages[5].bumpEnvironmentLuminanceOffset == (cases[i] == 7 ? 9.0f : 0.0f));
+			}
+			// Seven full prefixes, eight shared, one world override. Peak rises
+			// by exactly the extra upload byte on each recycled frame.
+			ThreadedRenderMetrics metrics;
+			CHECK(GetThreadedRenderMetrics(device.get(), &metrics) && !metrics.rejectedPackets);
+			CHECK(metrics.peakPacketBytes == (count + 2) * commandBytes + bytes +
+				count * sizeof(ThreadedIndexedDraw) - 8 * sizeof(LegacyLogicalState) + sizeof(RenderMatrix4));
+		}
+	}
+}
+
+void PacketLocalWorldOverrides(bool meshPackets)
+{
+	for (unsigned int serial = 0; serial != 2; ++serial)
+	{
+		Fixture f; ThreadedRenderOptions options; options.serial = serial != 0;
+		options.meshPackets = meshPackets;
 		auto device = Device(f, options);
 		const size_t commandBytes = EmptyPacketBytes(device.get());
 		auto batch = InstancedRecord(device.get());
@@ -1878,6 +4100,7 @@ void PacketLocalWorldOverrides()
 		// If the matrix would cross a packet boundary, admit a fresh full
 		// record instead of carrying a reference into a recycled packet.
 		ThreadedRenderOptions options;
+		options.meshPackets = meshPackets;
 		const size_t pair = 2 * sizeof(ThreadedIndexedDraw) - sizeof(LegacyLogicalState) + sizeof(RenderMatrix4);
 		options.maxPacketBytes = pair - shortBy;
 		Fixture f; auto device = Device(f, options);
@@ -1901,6 +4124,108 @@ void PacketLocalWorldOverrides()
 		CHECK(GetThreadedRenderMetrics(device.get(), &metrics) && !metrics.rejectedPackets);
 		CHECK(metrics.peakPacketBytes == (shortBy ? sizeof(ThreadedIndexedDraw) + 2 * commandBytes :
 			pair + 3 * commandBytes));
+		CHECK(metrics.meshInputReuses == (meshPackets && !shortBy ? 4U : 0U));
+	}
+}
+
+void PacketMeshInputs()
+{
+	const unsigned int last = LEGACY_TEXTURE_STAGE_COUNT - 1;
+	for (bool serial : {false, true})
+	{
+		std::vector<int> events;
+		size_t peak = 0;
+		for (bool enabled : {false, true})
+		{
+			Fixture f; ThreadedRenderOptions options; options.serial = serial;
+			options.meshPackets = enabled;
+			auto device = Device(f, options);
+			auto draw = IndexedRecord(device.get());
+			TextureDescriptor texture; texture.width = texture.height = 1;
+			texture.format = RENDER_FORMAT_R8G8B8A8_UNORM;
+			texture.usage = RENDER_USAGE_DEFAULT;
+			texture.binding = RENDER_TEXTURE_SHADER_RESOURCE | RENDER_TEXTURE_RENDER_TARGET;
+			unsigned int pixel = 0; TextureSubresourceData data;
+			data.data = &pixel; data.rowPitch = data.slicePitch = sizeof(pixel);
+			GpuHandle textures[2];
+			for (auto &handle : textures)
+				CHECK(device->createTexture(texture, &data, 1, &handle) == RENDER_RESULT_OK);
+			CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+			f.events.clear();
+			auto context = device->immediateContext();
+			draw.texturePresenceMask = 1U << last;
+			// Force recycling. The altered declaration on draws 4-5 is
+			// valid for adjacency, but cannot name the original header.
+			const unsigned int frames = 5;
+			for (unsigned int frame = 0; frame < frames; ++frame)
+			{
+				f.indexedExecutions.clear(); f.textureBindings.clear(); f.topologies.clear();
+				CHECK(context->beginFrame() == RENDER_RESULT_OK);
+				for (unsigned int i = 0; i != 7; ++i)
+				{
+					if (i == 5) CHECK(context->setPrimitiveTopology(RENDER_PRIMITIVE_LINE_LIST) == RENDER_RESULT_OK);
+					draw.textures[last] = textures[i >= 2 && i < 5 ? 1 : 0];
+					draw.layout.elements[1].byteOffset = i == 3 || i == 4 ? 8 : 12;
+					draw.state.constants.world.values[12] = static_cast<float>(frame * 7 + i);
+					draw.vertexOffset = i & 1U ? 16 : 0;
+					draw.baseVertex = i & 1U ? -1 : 0;
+					CHECK(SubmitThreadedIndexedDraw(device.get(), draw) == RENDER_RESULT_OK);
+				}
+				CHECK(context->endFrame() == RENDER_RESULT_OK);
+				CHECK(SubmitThreadedRenderFrame(device.get(), true) == RENDER_RESULT_OK);
+				CHECK(Complete(device.get()).presented && !f.wrongThread);
+				CHECK(f.indexedExecutions.size() == 7);
+				for (unsigned int i = 0; i != 7; ++i)
+				{
+					const auto &record = f.indexedExecutions[i];
+					CHECK(record.layout.elements[1].byteOffset == (i == 3 || i == 4 ? 8U : 12U));
+					CHECK(record.state.constants.world.values[12] == static_cast<float>(frame * 7 + i));
+					CHECK(record.vertexOffset == (i & 1U ? 16U : 0U) && record.base == (i & 1U ? -1 : 0));
+				}
+				const size_t size = f.textureBindings.size();
+				CHECK(size >= 2 && f.textureBindings[size - 2].stage == last && f.textureBindings.back().stage == last);
+				CHECK(f.textureBindings[size - 2].texture != f.textureBindings.back().texture);
+				CHECK(f.topologies.size() >= 2 && f.topologies[f.topologies.size() - 2] == RENDER_PRIMITIVE_LINE_LIST &&
+					f.topologies.back() == RENDER_PRIMITIVE_TRIANGLE_LIST);
+			}
+			ThreadedRenderMetrics metrics;
+			CHECK(GetThreadedRenderMetrics(device.get(), &metrics) && !metrics.rejectedPackets);
+			if (!enabled)
+			{
+				events = f.events; peak = metrics.peakPacketBytes;
+				CHECK(!metrics.meshDraws && !metrics.meshBytesAvoided);
+				continue;
+			}
+			CHECK(f.events == events && metrics.peakPacketBytes == peak);
+			CHECK(metrics.meshDraws == 7 * frames && metrics.meshBindingHits == 3 * frames);
+			CHECK(metrics.meshInputReuses == 4 * frames && metrics.meshWorldPatches == 4 * frames);
+			CHECK(metrics.meshBytesAvoided && !metrics.meshLightPatches);
+
+			// The backend can unbind a texture that aliases the output.
+			// Both identical draws must issue that texture setter.
+			f.textureBindings.clear();
+			CHECK(context->beginFrame() == RENDER_RESULT_OK);
+			CHECK(context->setRenderTargets(textures[0], GpuHandle()) == RENDER_RESULT_OK);
+			CHECK(SubmitThreadedIndexedDraw(device.get(), draw) == RENDER_RESULT_OK);
+			CHECK(SubmitThreadedIndexedDraw(device.get(), draw) == RENDER_RESULT_OK);
+			CHECK(context->setRenderTargets(GpuHandle(), GpuHandle()) == RENDER_RESULT_OK);
+			CHECK(context->endFrame() == RENDER_RESULT_OK);
+			CHECK(SubmitThreadedRenderFrame(device.get(), false) == RENDER_RESULT_OK);
+			CHECK(!Complete(device.get()).presented);
+			CHECK(f.textureBindings.size() == LEGACY_TEXTURE_STAGE_COUNT + 1);
+			CHECK(f.textureBindings.back().stage == last);
+			CHECK(GetThreadedRenderMetrics(device.get(), &metrics) && metrics.meshBindingHits == 3 * frames);
+
+			// The numerical handles in the source record did not change.
+			// A destruction command in the same packet still retires the proof.
+			CHECK(context->beginFrame() == RENDER_RESULT_OK);
+			CHECK(SubmitThreadedIndexedDraw(device.get(), draw) == RENDER_RESULT_OK);
+			CHECK(device->destroyResource(textures[0]));
+			CHECK(SubmitThreadedIndexedDraw(device.get(), draw) == RENDER_RESULT_INVALID_ARGUMENT);
+			CHECK(CancelThreadedRenderFrame(device.get(), RENDER_RESULT_INVALID_ARGUMENT) ==
+				(serial ? RENDER_RESULT_INVALID_ARGUMENT : RENDER_RESULT_OK));
+			CHECK(!Complete(device.get(), RENDER_RESULT_INVALID_ARGUMENT).presented);
+		}
 	}
 }
 
@@ -2017,6 +4342,122 @@ void CompactIndexedDrawComponentFailuresAndRecovery()
 	}
 }
 
+void OwnerDrawRangesDoNotWrap()
+{
+	Fixture f;
+	auto device = Device(f);
+	const auto draw = IndexedRecord(device.get());
+	CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+	auto context = device->immediateContext();
+	// Narrow arithmetic would turn each out-of-range request into a
+	// valid first element or one-element count in the initialized buffer.
+	for (bool indexed : {false, true})
+	for (bool largeCount : {false, true})
+	{
+		f.events.clear();
+		const unsigned int wrap = indexed ? (1U << 31) : (1U << 28);
+		const unsigned int count = largeCount ? wrap + 1U : 1U;
+		const unsigned int first = largeCount ? 0U : wrap - 1U;
+		CHECK(context->beginFrame() == RENDER_RESULT_OK);
+		CHECK(context->setVertexBuffer(draw.vertexBuffer, 16, 16) == RENDER_RESULT_OK);
+		if (indexed)
+		{
+			CHECK(context->setIndexBuffer(draw.indexBuffer, RENDER_FORMAT_R16_UINT, 2) == RENDER_RESULT_OK);
+			CHECK(context->drawIndexed(count, first, 0) == RENDER_RESULT_OK);
+		}
+		else CHECK(context->draw(count, first) == RENDER_RESULT_OK);
+		CHECK(context->endFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedRenderFrame(device.get(), true) == RENDER_RESULT_OK);
+		const auto completion = Complete(device.get(), RENDER_RESULT_FAILED);
+		CHECK(completion.resourceFailure && !completion.presented);
+		CHECK(std::count(f.events.begin(), f.events.end(), indexed ? DRAW_INDEXED : DRAW) == 0);
+	}
+	// Both byte products fit in 64 bits. Their sum with the offset
+	// wraps to one, which would look like an initialized end position.
+	f.events.clear();
+	const unsigned int largest = ~0U;
+	CHECK(context->beginFrame() == RENDER_RESULT_OK);
+	CHECK(context->setVertexBuffer(draw.vertexBuffer, largest, 2) == RENDER_RESULT_OK);
+	CHECK(context->draw(2, largest) == RENDER_RESULT_OK);
+	CHECK(context->endFrame() == RENDER_RESULT_OK);
+	CHECK(SubmitThreadedRenderFrame(device.get(), true) == RENDER_RESULT_OK);
+	const auto completion = Complete(device.get(), RENDER_RESULT_FAILED);
+	CHECK(completion.resourceFailure && !completion.presented);
+	CHECK(std::count(f.events.begin(), f.events.end(), DRAW) == 0);
+}
+
+void SparseIndexedBindingsFailInOrder()
+{
+	enum class Failure { Bind, Unbind, Index };
+	const unsigned int last = LEGACY_TEXTURE_STAGE_COUNT - 1U;
+	for (bool serial : {false, true})
+	for (Failure failure : {Failure::Bind, Failure::Unbind, Failure::Index})
+	{
+		Fixture f;
+		ThreadedRenderOptions options;
+		options.serial = serial;
+		options.meshPackets = true;
+		auto device = Device(f, options);
+		auto draw = IndexedRecord(device.get());
+		TextureDescriptor descriptor;
+		descriptor.width = descriptor.height = 1;
+		descriptor.format = RENDER_FORMAT_R8G8B8A8_UNORM;
+		unsigned int pixel = 0;
+		TextureSubresourceData data;
+		data.data = &pixel;
+		data.rowPitch = data.slicePitch = sizeof(pixel);
+		GpuHandle texture;
+		CHECK(device->createTexture(descriptor, &data, 1, &texture) == RENDER_RESULT_OK);
+		CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+		f.events.clear();
+		// The first draw sets every stage. On the second draw only stages
+		// 0, 2 and the last change. A failed null bind has no live resource.
+		const bool unbind = failure == Failure::Unbind;
+		const bool index = failure == Failure::Index;
+		f.returnedFailureEvent = index ? INDEX : BIND_TEXTURE;
+		f.returnedFailureOccurrence = index ? 2U : LEGACY_TEXTURE_STAGE_COUNT + 2U;
+		auto context = device->immediateContext();
+		CHECK(context->beginFrame() == RENDER_RESULT_OK);
+		draw.textures[2] = unbind ? texture : GpuHandle();
+		draw.texturePresenceMask = unbind ? 4U : 0U;
+		CHECK(SubmitThreadedIndexedDraw(device.get(), draw) == RENDER_RESULT_OK);
+		draw.textures[0] = draw.textures[last] = texture;
+		draw.textures[2] = unbind ? GpuHandle() : texture;
+		draw.texturePresenceMask = 1U | (1U << last) | (unbind ? 0U : 4U);
+		CHECK(SubmitThreadedIndexedDraw(device.get(), draw) == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedIndexedDraw(device.get(), draw) == RENDER_RESULT_OK);
+		CHECK(device->destroyResource(texture));
+		CHECK(context->endFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedRenderFrame(device.get(), true) ==
+			(serial ? RENDER_RESULT_UNSUPPORTED : RENDER_RESULT_OK));
+		const auto completion = Complete(device.get(), RENDER_RESULT_UNSUPPORTED);
+		CHECK(!completion.presented && completion.outcome.hasCommandFailure() && !f.wrongThread);
+		CHECK(completion.resourceFailure == !unbind);
+		std::vector<int> expected = { BEGIN, LAYOUT, VERTEX };
+		expected.insert(expected.end(), LEGACY_TEXTURE_STAGE_COUNT, BIND_TEXTURE);
+		expected.insert(expected.end(), { TOPOLOGY, INDEX, DRAW_INDEXED, LAYOUT, VERTEX, BIND_TEXTURE, BIND_TEXTURE });
+		if (index) expected.insert(expected.end(), { BIND_TEXTURE, INDEX });
+		expected.insert(expected.end(), { DESTROY_RESOURCE, END });
+		CHECK(f.events == expected);
+		CHECK(f.textureBindings.size() == LEGACY_TEXTURE_STAGE_COUNT + (index ? 3U : 2U));
+		CHECK(f.textureBindings[LEGACY_TEXTURE_STAGE_COUNT].stage == 0);
+		CHECK(f.textureBindings[LEGACY_TEXTURE_STAGE_COUNT + 1].stage == 2);
+		CHECK(f.textureBindings[LEGACY_TEXTURE_STAGE_COUNT + 1].texture.isValid() == !unbind);
+		if (index) CHECK(f.textureBindings.back().stage == last);
+
+		f.returnedFailureEvent = -1;
+		f.events.clear();
+		draw.textures[0] = draw.textures[2] = draw.textures[last] = GpuHandle();
+		draw.texturePresenceMask = 0;
+		CHECK(context->beginFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedIndexedDraw(device.get(), draw) == RENDER_RESULT_OK);
+		CHECK(context->endFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedRenderFrame(device.get(), true) == RENDER_RESULT_OK);
+		CHECK(Complete(device.get()).presented);
+		CHECK(std::count(f.events.begin(), f.events.end(), DRAW_INDEXED) == 1);
+	}
+}
+
 void CompactIndexedDrawTextureTail()
 {
 	const unsigned int last = LEGACY_TEXTURE_STAGE_COUNT - 1;
@@ -2075,9 +4516,10 @@ void CompactIndexedDrawTextureTail()
 	}
 }
 
-void CompactIndexedDrawAdmissionAndResourceFailure()
+void CompactIndexedDrawAdmissionAndResourceFailure(bool meshPackets)
 {
-	Fixture f; auto device = Device(f); auto draw = IndexedRecord(device.get(), RENDER_USAGE_DYNAMIC);
+	ThreadedRenderOptions options; options.meshPackets = meshPackets;
+	Fixture f; auto device = Device(f, options); auto draw = IndexedRecord(device.get(), RENDER_USAGE_DYNAMIC);
 	TextureDescriptor maskDescriptor; maskDescriptor.width = maskDescriptor.height = 1;
 	maskDescriptor.format = RENDER_FORMAT_R8G8B8A8_UNORM;
 	unsigned int maskPixel = 0; TextureSubresourceData maskData;
@@ -2095,7 +4537,7 @@ void CompactIndexedDrawAdmissionAndResourceFailure()
 	CHECK(context->endFrame() == RENDER_RESULT_OK);
 	CHECK(SubmitThreadedRenderFrame(device.get(), false) == RENDER_RESULT_OK);
 	CHECK(!Complete(device.get()).presented);
-	for (unsigned int bad = 0; bad < 10; ++bad)
+	for (unsigned int bad = 0; bad < 14; ++bad)
 	{
 		auto invalid = draw;
 		if (bad == 0) invalid.vertexBuffer = GpuHandle(draw.vertexBuffer.index(), draw.vertexBuffer.generation() + 1);
@@ -2107,7 +4549,12 @@ void CompactIndexedDrawAdmissionAndResourceFailure()
 		if (bad == 7) { invalid.useVertexFormat = true; invalid.vertexStride = invalid.layout.stride = 12; }
 		if (bad == 8) { invalid.useVertexFormat = true; invalid.vertexFormat = RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1; }
 		if (bad == 9) { invalid.useVertexFormat = true; invalid.texturePresenceMask = 1; invalid.textures[0] = maskTexture; }
+		if (bad == 10) invalid.startIndex = ~0U;
+		if (bad == 11) invalid.indexCount = 0;
+		if (bad == 12) invalid.indexOffset = 1;
+		if (bad == 13) invalid.indexBuffer = GpuHandle(draw.indexBuffer.index(), draw.indexBuffer.generation() + 1);
 		CHECK(context->beginFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedIndexedDraw(device.get(), draw) == RENDER_RESULT_OK);
 		if (bad == 5) CHECK(context->endFrame() == RENDER_RESULT_OK);
 		CHECK(SubmitThreadedIndexedDraw(device.get(), invalid) == RENDER_RESULT_INVALID_ARGUMENT);
 		CHECK(CancelThreadedRenderFrame(device.get(), RENDER_RESULT_INVALID_ARGUMENT) == RENDER_RESULT_OK);
@@ -2135,7 +4582,7 @@ void CompactIndexedDrawAdmissionAndResourceFailure()
 	// A compact record is indivisible. Reject it if the configured owned-byte
 	// budget cannot fit it, even though all its resources fit separate packets.
 	device.reset();
-	Fixture smallFixture; ThreadedRenderOptions options;
+	Fixture smallFixture;
 	options.maxPacketBytes = sizeof(ThreadedIndexedDraw) - 1;
 	auto limited = Device(smallFixture, options); auto tooLarge = IndexedRecord(limited.get());
 	CHECK(DrainThreadedRenderDevice(limited.get()) == RENDER_RESULT_OK);
@@ -2146,6 +4593,119 @@ void CompactIndexedDrawAdmissionAndResourceFailure()
 }
 
 #if defined(RTS_RENDERER_HAS_D3D11)
+void DisplayRejectionPreservesOwnerResult()
+{
+	for (bool serial : {false, true})
+	{
+		Fixture f; ThreadedRenderOptions options; options.serial = serial;
+		auto device = Device(f, options);
+		auto context = device->immediateContext();
+		for (bool failDraw : {false, true})
+		{
+			f.failDraw = failDraw;
+			CHECK(context->beginFrame() == RENDER_RESULT_OK);
+			CHECK(context->draw(3, 0) == RENDER_RESULT_OK);
+			CHECK(context->endFrame() == RENDER_RESULT_OK);
+			const auto backend = failDraw ? RENDER_RESULT_FAILED : RENDER_RESULT_OK;
+			CHECK(SubmitFailedThreadedRenderFrame(device.get(), RENDER_RESULT_INVALID_ARGUMENT,
+				FrameOutputPolicy::Display) ==
+				(serial ? backend : RENDER_RESULT_OK));
+			const auto completed = Complete(device.get(), backend);
+			CHECK(completed.displayRejection == RENDER_RESULT_INVALID_ARGUMENT &&
+				completed.outcome.commandResult() == backend && !completed.presented &&
+				!completed.rejectedOutputOnly && !completed.resourceFailure);
+		}
+		f.failDraw = false;
+		EmptyFrame(device.get());
+		const auto retry = Complete(device.get());
+		CHECK(retry.presented && retry.displayRejection == RENDER_RESULT_OK &&
+			f.draws == 2 && !f.wrongThread);
+		ThreadedRenderMetrics metrics;
+		CHECK(GetThreadedRenderMetrics(device.get(), &metrics) &&
+			metrics.completedFrames == 3 && metrics.failedFrames == 2);
+	}
+}
+
+void FacadeFailureSealsPartialTarget()
+{
+	for (bool serial : {false, true})
+	for (bool publish : {false, true})
+	{
+		Fixture f; ThreadedRenderOptions options; options.serial = serial;
+		auto device = Device(f, options);
+		auto context = device->immediateContext();
+		NativeW3DRenderer renderer;
+		CHECK(NativeW3DRecoveryTestAccess::Attach(renderer, device.get()) == RENDER_RESULT_OK);
+		TextureDescriptor descriptor; descriptor.width = descriptor.height = 4;
+		descriptor.format = RENDER_FORMAT_B8G8R8A8_UNORM; descriptor.usage = RENDER_USAGE_DEFAULT;
+		descriptor.binding = RENDER_TEXTURE_SHADER_RESOURCE | RENDER_TEXTURE_RENDER_TARGET;
+		GpuHandle target;
+		CHECK(device->createTexture(descriptor, nullptr, 0, &target) == RENDER_RESULT_OK);
+		CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+		const auto sequence = renderer.CurrentThreadedFrameSequence();
+		CHECK(context->setRenderTargets(target, GpuHandle()) == RENDER_RESULT_OK);
+		CHECK(context->clearTargets(RENDER_CLEAR_COLOR, RenderFloat4(), 1, 0) == RENDER_RESULT_OK);
+		if (publish)
+		{
+			// Force execution of the prefix independently of pool availability.
+			CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+			CHECK(ThreadedCompletionQueueEmpty(device.get()));
+		}
+		NativeW3DRecoveryTestAccess::RecordFrameFailure(renderer, RENDER_RESULT_INVALID_ARGUMENT);
+		CHECK(renderer.EndFrame(!publish) == RENDER_RESULT_INVALID_ARGUMENT);
+		CHECK(!renderer.IsFrameOpen() && !renderer.CurrentThreadedFrameSequence());
+		CHECK(renderer.LastThreadedSubmissionSequence() == sequence);
+		const auto failed = Complete(device.get(), RENDER_RESULT_INVALID_ARGUMENT);
+		CHECK(failed.sequence == sequence && failed.resourceFailure && !failed.presented);
+		CHECK(failed.rejectedOutputOnly && failed.displayRejection == RENDER_RESULT_OK);
+		CHECK(failed.outcome.commandResult() == RENDER_RESULT_INVALID_ARGUMENT && failed.outcome.frameEnded());
+		CHECK(std::count(f.events.begin(), f.events.end(), CLEAR) == 1 &&
+			std::count(f.events.begin(), f.events.end(), END) == 1 && !f.presents);
+
+		// A dependent frame cannot sample the incomplete target. A new full
+		// clear reestablishes valid contents without inheriting the latch.
+		CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+		CHECK(context->setTexture(0, target) == RENDER_RESULT_OK);
+		CHECK(renderer.EndFrame(true) == (serial ? RENDER_RESULT_FAILED : RENDER_RESULT_OK));
+		CHECK(Complete(device.get(), RENDER_RESULT_FAILED).resourceFailure && f.textureBindings.empty());
+		CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+		CHECK(context->setRenderTargets(target, GpuHandle()) == RENDER_RESULT_OK);
+		CHECK(context->clearTargets(RENDER_CLEAR_COLOR, RenderFloat4(), 1, 0) == RENDER_RESULT_OK);
+		CHECK(context->setRenderTargets(GpuHandle(), GpuHandle()) == RENDER_RESULT_OK);
+		CHECK(context->setTexture(0, target) == RENDER_RESULT_OK);
+		CHECK(renderer.EndFrame(true) == RENDER_RESULT_OK);
+		CHECK(Complete(device.get()).presented && f.textureBindings.size() == 1);
+
+		// An earlier backend error in the same packet must still execute and
+		// win on the owner. The synchronous facade reports its own rejection.
+		f.failDraw = true;
+		CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+		CHECK(context->draw(3, 0) == RENDER_RESULT_OK);
+		NativeW3DRecoveryTestAccess::RecordFrameFailure(renderer, RENDER_RESULT_INVALID_ARGUMENT);
+		CHECK(renderer.EndFrame(false) == RENDER_RESULT_INVALID_ARGUMENT);
+		const auto earlier = Complete(device.get(), RENDER_RESULT_FAILED);
+		CHECK(earlier.outcome.commandResult() == RENDER_RESULT_FAILED && !earlier.resourceFailure);
+		CHECK(!earlier.rejectedOutputOnly);
+		CHECK(f.draws == 1 && f.presents == 1 && !f.wrongThread);
+		CHECK(device->destroyResource(target));
+		CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+		CHECK(renderer.Shutdown() == RENDER_RESULT_OK);
+	}
+}
+
+void CheckNativeLayout(const LegacyVertexLayout &layout, const NativeDrawPacket &packet)
+{
+	CHECK(layout.stride == packet.vertexLayout.stride && layout.elementCount == packet.vertexLayout.elementCount);
+	CHECK(layout.preTransformed == packet.vertexLayout.preTransformed);
+	for (unsigned int element = 0; element < layout.elementCount; ++element)
+	{
+		CHECK(layout.elements[element].semantic == packet.vertexLayout.elements[element].semantic);
+		CHECK(layout.elements[element].semanticIndex == packet.vertexLayout.elements[element].semanticIndex);
+		CHECK(layout.elements[element].format == packet.vertexLayout.elements[element].format);
+		CHECK(layout.elements[element].byteOffset == packet.vertexLayout.elements[element].byteOffset);
+	}
+}
+
 void CheckNativeSortedMapping(const LegacyLogicalState &actual, const LegacyLogicalState &expected,
 	const LegacyVertexLayout &layout, const NativeDrawPacket &packet)
 {
@@ -2158,24 +4718,484 @@ void CheckNativeSortedMapping(const LegacyLogicalState &actual, const LegacyLogi
 	CHECK(actual.constants.vertexShaderConstants[7].x == expected.constants.vertexShaderConstants[7].x);
 	CHECK(actual.constants.pixelShaderConstants[3].w == expected.constants.pixelShaderConstants[3].w);
 	CHECK(actual.texturePresenceMask == expected.texturePresenceMask);
-	CHECK(layout.stride == packet.vertexLayout.stride && layout.elementCount == packet.vertexLayout.elementCount);
-	CHECK(layout.preTransformed == packet.vertexLayout.preTransformed);
-	for (unsigned int element = 0; element < layout.elementCount; ++element)
-	{
-		CHECK(layout.elements[element].semantic == packet.vertexLayout.elements[element].semantic);
-		CHECK(layout.elements[element].semanticIndex == packet.vertexLayout.elements[element].semanticIndex);
-		CHECK(layout.elements[element].format == packet.vertexLayout.elements[element].format);
-		CHECK(layout.elements[element].byteOffset == packet.vertexLayout.elements[element].byteOffset);
-	}
+	CheckNativeLayout(layout, packet);
 }
 
 #ifdef _WIN64
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+void DrawInputPadding()
+{
+	// Poison only the two gaps in the compared prefix. Keep actual fields,
+	// the entire state, inactive elements and neighboring range data intact.
+	ThreadedIndexedDraw draw;
+	draw.layout.stride = 32;
+	draw.layout.elementCount = 2;
+	draw.layout.preTransformed = true;
+	draw.layout.elements[1].byteOffset = 12;
+	draw.useVertexFormat = true;
+	draw.texturePresenceMask = 0x55;
+	draw.vertexOffset = 48;
+	constexpr size_t transform = offsetof(ThreadedIndexedDraw, layout) +
+		offsetof(LegacyVertexLayout, preTransformed) + sizeof(bool);
+	constexpr size_t format = offsetof(ThreadedIndexedDraw, useVertexFormat) + sizeof(bool);
+	static_assert(transform + 3 == offsetof(ThreadedIndexedDraw, layout) +
+		offsetof(LegacyVertexLayout, elements) &&
+		format + 3 == offsetof(ThreadedIndexedDraw, texturePresenceMask),
+		"Update padding coverage if the native layout changes");
+	unsigned char expected[sizeof(draw)];
+	auto *bytes = reinterpret_cast<unsigned char *>(&draw);
+	for (auto offset : {transform, format}) {
+		std::memcpy(expected, bytes, sizeof(draw));
+		std::memset(expected + transform, 0, 3);
+		std::memset(expected + format, 0, 3);
+		std::memset(bytes + offset, 0xa5, 3);
+		detail::ClearDrawInputPadding(draw);
+		CHECK(std::memcmp(expected, bytes, sizeof(draw)) == 0);
+	}
+}
+
+void MixedFactoredMeshReferences(bool cohorts)
+{
+	// Isolate the profile so ordinary packet-lane draws cannot satisfy the
+	// factored-record check. Only shutdown exports the producer counters.
+	const auto directory = PipelineTestDirectory(L"mixed-mesh");
+	const wchar_t *setting = L"RTS_PACKET_PROFILE", *path = L"RTS_PRODUCER_CPU_PHASE_DIR";
+	wchar_t oldSetting[MAX_PATH] = {}, oldPath[MAX_PATH] = {};
+	CHECK(GetEnvironmentVariableW(setting, oldSetting, MAX_PATH) < MAX_PATH);
+	CHECK(GetEnvironmentVariableW(path, oldPath, MAX_PATH) < MAX_PATH);
+	CHECK(SetEnvironmentVariableW(setting, L"1"));
+	CHECK(SetEnvironmentVariableW(path, directory.c_str()));
+	Fixture f;
+	f.captureLayoutBytes = true;
+	ThreadedRenderOptions options;
+	options.meshPackets = options.fastState = true;
+	options.sortedCohorts = cohorts;
+	options.resourceCapacity = 16;
+	options.maxFramesInFlight = 2;
+	options.maxPacketCommands = 32;
+	auto owner = Device(f, options);
+	auto *device = owner.get();
+	NativeW3DRenderer renderer;
+	CHECK(NativeW3DRecoveryTestAccess::Attach(renderer, device) == RENDER_RESULT_OK);
+	NativeW3DResources resources;
+	CHECK(resources.Bind(&renderer) == RENDER_RESULT_OK);
+	static const unsigned char buffer[32768] = {};
+	const unsigned short indices[] = {0,1,2,2,1,0};
+	BufferDescriptor vb, ib;
+	vb.byteCount = sizeof(buffer); vb.stride = 32;
+	vb.binding = RENDER_BUFFER_VERTEX; vb.usage = RENDER_USAGE_DEFAULT;
+	ib.byteCount = sizeof(indices); ib.binding = RENDER_BUFFER_INDEX;
+	GpuHandle vertex, index;
+	CHECK(resources.CreateBuffer(vb, buffer, sizeof(buffer), &vertex) == RENDER_RESULT_OK);
+	CHECK(resources.CreateBuffer(ib, indices, sizeof(indices), &index) == RENDER_RESULT_OK);
+	CHECK(DrainThreadedRenderDevice(device) == RENDER_RESULT_OK && f.createdHandles.size() == 2);
+
+	std::vector<unsigned char> expected;
+	auto remember = [&](const LegacyLogicalState &state) {
+		const auto *data = reinterpret_cast<const unsigned char *>(&state);
+		expected.insert(expected.end(), data, data + sizeof(state));
+	};
+	CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+	auto context = device->immediateContext();
+	// Leave space for the entire sorted span without a grow or early publish.
+	for (unsigned i = 0; i < 4; ++i)
+		CHECK(context->updateBuffer(vertex, buffer, sizeof(buffer), 0) == RENDER_RESULT_OK);
+	CHECK(context->updateBuffer(vertex, buffer, 257, 0) == RENDER_RESULT_OK);
+	NativeDrawPacket packet;
+	packet.vertexBuffer = vertex; packet.indexBuffer = index;
+	packet.indexed = true; packet.vertexCount = packet.indexCount = 3;
+	packet.vertexStride = packet.vertexLayout.stride = 32;
+	packet.vertexFormat = RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1;
+	packet.vertexLayout.elementCount = 1;
+	packet.vertexLayout.elements[0].semantic = RENDER_VERTEX_SEMANTIC_POSITION;
+	packet.vertexLayout.elements[0].format = RENDER_VERTEX_DATA_FLOAT3;
+	ResetTrackedLegacyState();
+	TrackLegacyPipelineState(LegacyPipelineState());
+	std::vector<LegacyLogicalState> states(9);
+	LegacyMaterialState material;
+	LegacyLightState lights[LEGACY_LIGHT_COUNT];
+	RenderMatrix4 worlds[2];
+	for (unsigned i = 0; i < 5; ++i)
+	{
+		// Evict both decoded slots before the first patch and the second
+		// restoration. The first restoration exercises a still-hot slot.
+		if (i == 1 || i == 4)
+			CHECK(context->drawIndexedInstanced(3, 0, 0, worlds, 2) == RENDER_RESULT_OK);
+		material.specularPower = i % 2 ? 29.f : 3.f;
+		TrackLegacyMaterial(material);
+		lights[3].theta = i % 2 ? 13.f : 5.f;
+		TrackValidatedLegacyLightEnvironment(RenderFloat4(0, 0, 0, i % 2 ? -0.f : 1.f), lights);
+		LegacyShadowSnapshot lease;
+		const auto *state = lease.TryAcquire();
+		CHECK(state);
+		if (!i)
+		{
+			// The ordinary anchor differs only in its inline material. The
+			// original shadow state becomes a new factored record.
+			LegacyLogicalState anchor;
+			std::memcpy(&anchor, state, sizeof(anchor));
+			anchor.constants.material.specularPower = 41.f;
+			remember(anchor);
+			CHECK(renderer.Submit(resources, anchor, packet) == RENDER_RESULT_OK);
+		}
+		if (i == 4) std::memcpy(&states[0], state, sizeof(*state));
+		remember(*state);
+		CHECK(renderer.Submit(resources, *state, packet) == RENDER_RESULT_OK);
+	}
+	ResetTrackedLegacyState();
+
+	// A third distinct source evicts slot zero on the owner. Return to it
+	// just before the ninth source evicts it from the producer's eight-entry
+	// table, so the next lookup must recover its tag from the second MRU.
+	for (unsigned i = 1; i < states.size(); ++i)
+		states[i].constants.pixelShaderConstants[7].w = static_cast<float>(i + 50);
+	constexpr unsigned order[] = {0,1,2,0,3,4,5,6,7,0,8,0,2,3,0};
+	constexpr unsigned count = sizeof(order) / sizeof(order[0]);
+	const size_t sortedStart = expected.size() / sizeof(LegacyLogicalState);
+	NativeW3DSortedRunView runs[count] = {};
+	for (unsigned i = 0; i < count; ++i)
+	{
+		const auto &state = states[order[i]];
+		remember(state);
+		runs[i] = {&state, &packet, i * 32, 3, (i % 2) * 3, 3};
+	}
+	{
+		NativeW3DTextureBindingCache textures;
+		NativeW3DSortedBatchBindingCache bindings;
+		ThreadedSortedDrawBatch batch;
+		unsigned accepted = 0;
+		const NativeW3DSortedUpload upload = {vertex, index};
+		CHECK(NativeW3DRecoveryTestAccess::SortedRuns(renderer, resources, upload, runs,
+			count, textures, bindings, batch, accepted) == RENDER_RESULT_OK && accepted == count);
+	}
+	// A stage-seven edit replaces the pre-sort anchor. Stage one is inline
+	// and must now use the replacement, even after a cohort cleared the MRU.
+	auto &next = states[0];
+	auto submit = [&] {
+		remember(next);
+		CHECK(renderer.Submit(resources, next, packet) == RENDER_RESULT_OK);
+	};
+	next.constants.textureTransforms[7].values[3] = 37.f;
+	submit();
+	next.constants.textureTransforms[1].values[3] = -0.f;
+	next.constants.material.specularPower = 61.f;
+	submit();
+	auto finish = [&] {
+		CHECK(renderer.EndFrame(true) == RENDER_RESULT_OK);
+		const auto completion = Complete(device);
+		CHECK(completion.presented && !completion.resourceFailure && !f.wrongThread);
+		CHECK(resources.PublishThreadedCompletion(completion.sequence, false) == RENDER_RESULT_OK);
+		CHECK(f.layoutBytes == expected);
+		CHECK(f.indexedExecutions.size() * sizeof(LegacyLogicalState) == expected.size());
+		CHECK(f.submittedLayoutMasks.size() == f.indexedExecutions.size());
+		for (size_t i = 0; i < f.indexedExecutions.size(); ++i)
+		{
+			const auto &draw = f.indexedExecutions[i];
+			const bool sorted = i >= sortedStart && i < sortedStart + count;
+			CHECK(draw.vertex == f.createdHandles[0] && draw.index == f.createdHandles[1]);
+			CHECK(draw.stride == packet.vertexStride && draw.format == packet.indexFormat);
+			CHECK(draw.vertexOffset == (sorted ? runs[i - sortedStart].vertexOffset : packet.vertexOffset));
+			CHECK(draw.first == (sorted ? runs[i - sortedStart].startIndex : packet.startIndex));
+			CHECK(draw.count == 3 && !draw.base && !draw.indexOffset && !f.submittedLayoutMasks[i]);
+			CheckNativeLayout(draw.layout, packet);
+		}
+	};
+	for (auto &state : states) state.constants.material.specularPower = 999.f;
+	finish();
+
+	// Three packets in a two-slot pool force recycling. Start each at offset
+	// zero with the same base but different inline edits. Reusing a stale
+	// anchor would make the first draw reference itself on a recycled slot.
+	CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+	for (unsigned segment = 0; segment < 3; ++segment)
+	{
+		next.constants.textureTransforms[0].values[3] = static_cast<float>(segment + 1);
+		submit();
+		next.constants.material.specularPower = static_cast<float>(segment + 2);
+		submit();
+		// Fill exactly to the command limit, counting the first OP_BEGIN.
+		if (segment < 2)
+			for (unsigned n = segment ? 2 : 3; n < options.maxPacketCommands; ++n)
+				CHECK(context->draw(3, 0) == RENDER_RESULT_OK);
+	}
+	next.constants.textureTransforms[7].values[3] = 999.f;
+	finish();
+	ThreadedRenderMetrics metrics;
+	CHECK(GetThreadedRenderMetrics(device, &metrics));
+	CHECK(metrics.meshDraws == 14 && metrics.meshLightPatches == 2 && !metrics.rejectedPackets);
+	CHECK(metrics.sortedCohorts == (cohorts ? 1U : 0U));
+	CHECK(metrics.sortedCohortDraws == (cohorts ? count : 0U));
+	CHECK(resources.Shutdown() == RENDER_RESULT_OK);
+	CHECK(renderer.Shutdown() == RENDER_RESULT_OK);
+	device->shutdown();
+	CHECK(SetEnvironmentVariableW(setting, oldSetting[0] ? oldSetting : nullptr));
+	CHECK(SetEnvironmentVariableW(path, oldPath[0] ? oldPath : nullptr));
+	const auto rows = ReadAndRemovePacketProfile(directory, true);
+	// One original shadow, one after changing anchors and one per segment.
+	CHECK(rows.find("indexed-factored,indexed-record,5,") != std::string::npos);
+}
+
+void NativePacketLane(bool enabled)
+{
+	DrawInputPadding();
+	const wchar_t *factor = L"RTS_MESH_FACTOR";
+	const wchar_t *proof = L"RTS_MESH_PROOF", *profile = L"RTS_PACKET_PROFILE", *path = L"RTS_PRODUCER_CPU_PHASE_DIR";
+	wchar_t oldProof[MAX_PATH] = {}, oldProfile[MAX_PATH] = {}, oldPath[MAX_PATH] = {};
+	CHECK(GetEnvironmentVariableW(proof, oldProof, MAX_PATH) < MAX_PATH);
+	CHECK(GetEnvironmentVariableW(profile, oldProfile, MAX_PATH) < MAX_PATH);
+	CHECK(GetEnvironmentVariableW(path, oldPath, MAX_PATH) < MAX_PATH);
+	wchar_t oldFactor[MAX_PATH] = {};
+	CHECK(GetEnvironmentVariableW(factor, oldFactor, MAX_PATH) < MAX_PATH);
+	enum class Case { Ordinary, Split, OwnerFailure, Serial, NoMesh, NoFastState };
+	for (Case test : {Case::Ordinary, Case::Split, Case::OwnerFailure, Case::Serial, Case::NoMesh, Case::NoFastState})
+	{
+		std::vector<int> events;
+		ThreadedRenderMetrics reference;
+		std::string factoredRows;
+		for (unsigned mode : {0u, 1u, 2u})
+		{
+			const bool candidate = mode != 0;
+			// The proof alone must not enable factoring. An invalid value
+			// must give the exact factor-only baseline, including charges.
+			CHECK(SetEnvironmentVariableW(proof, mode == 1 ? L"10" : L"1"));
+			std::wstring directory;
+			if (test == Case::Ordinary)
+			{
+				directory = PipelineTestDirectory(L"mesh-proof");
+				CHECK(SetEnvironmentVariableW(profile, L"1"));
+				CHECK(SetEnvironmentVariableW(path, directory.c_str()));
+			}
+			// Compare to ordinary admission with the same packet policy.
+			// The reference always validates generations via the allocator.
+			Fixture f;
+			ThreadedRenderOptions options;
+			options.meshPackets = test != Case::NoMesh;
+			options.fastState = candidate && test != Case::NoFastState;
+			options.serial = test == Case::Serial;
+			options.packetAppend = test == Case::Split;
+			options.sortedCohorts = false;
+			options.maxPacketCommands = test == Case::Split ? 7 : 64;
+			CHECK(SetEnvironmentVariableW(factor, candidate ? L"1" : L"0"));
+			auto device = Device(f, options);
+			NativeW3DRenderer renderer;
+			CHECK(NativeW3DRecoveryTestAccess::Attach(renderer, device.get()) == RENDER_RESULT_OK);
+			NativeW3DResources resources;
+			CHECK(resources.Bind(&renderer) == RENDER_RESULT_OK);
+			NativeDrawPacket packet;
+			static const unsigned char vertices[32768] = {};
+			const unsigned short indices[] = {0,1,2,2,1,0};
+			BufferDescriptor vb; vb.byteCount = sizeof(vertices); vb.stride = 32;
+			vb.binding = RENDER_BUFFER_VERTEX; vb.usage = RENDER_USAGE_DEFAULT;
+			BufferDescriptor ib; ib.byteCount = sizeof(indices); ib.binding = RENDER_BUFFER_INDEX;
+			CHECK(resources.CreateBuffer(vb, vertices, sizeof(vertices), &packet.vertexBuffer) == RENDER_RESULT_OK);
+			CHECK(resources.CreateBuffer(ib, indices, sizeof(indices), &packet.indexBuffer) == RENDER_RESULT_OK);
+			TextureDescriptor texture; texture.width = texture.height = 1; texture.format = RENDER_FORMAT_R8G8B8A8_UNORM;
+			unsigned int pixel = 0xffffffff; TextureSubresourceData data;
+			data.data = &pixel; data.rowPitch = data.slicePitch = sizeof(pixel);
+			GpuHandle textures[2];
+			for (auto &handle : textures)
+				CHECK(resources.CreateTexture(texture, &data, 1, &handle) == RENDER_RESULT_OK);
+			CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK && f.createdHandles.size() == 4);
+			f.events.clear();
+			f.captureLayoutBytes = true;
+			const bool failed = test == Case::OwnerFailure;
+			if (failed)
+			{
+				f.returnedFailureEvent = DRAW_INDEXED;
+				f.returnedFailureOccurrence = 4;
+			}
+			CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+			auto context = device->immediateContext();
+			// Grow the resident arena, then misalign its first declaration.
+			CHECK(context->updateBuffer(packet.vertexBuffer, vertices, sizeof(vertices), 0) == RENDER_RESULT_OK);
+			CHECK(context->updateBuffer(packet.vertexBuffer, vertices, 257, 0) == RENDER_RESULT_OK);
+			packet.indexed = true; packet.vertexCount = 3;
+			packet.vertexStride = packet.vertexLayout.stride = 32;
+			packet.vertexFormat = RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1;
+			packet.vertexLayout.elementCount = 2;
+			packet.vertexLayout.elements[1].semantic = RENDER_VERTEX_SEMANTIC_NORMAL;
+			packet.vertexLayout.elements[1].byteOffset = 12;
+			ResetTrackedLegacyState();
+			LegacyPipelineState pipeline;
+			TrackLegacyPipelineState(pipeline);
+			std::vector<NativeDrawPacket> expected;
+			std::vector<unsigned char> bytes;
+			constexpr unsigned last = LEGACY_TEXTURE_STAGE_COUNT - 1;
+			for (unsigned i = 0; i < 29; ++i)
+			{
+				packet.vertexOffset = i * packet.vertexStride;
+				packet.startIndex = (i & 1U) * 3;
+				packet.indexCount = 6 - packet.startIndex;
+				packet.baseVertex = i & 1U;
+				RenderMatrix4 world;
+				world.values[12] = i == 1 ? -0.0f : static_cast<float>(i);
+				CHECK(TrackLegacyTransform(LEGACY_TRANSFORM_WORLD, world.values));
+				if (i == 2 || i == 3)
+				{
+					LegacyMaterialState material;
+					LegacyLightState lights[LEGACY_LIGHT_COUNT];
+					LegacyFogConstants fog;
+					if (i == 2) { material.specularPower = 8; lights[3].theta = 17; fog.density = 0.5f; }
+					TrackLegacyMaterial(material);
+					TrackLegacyFog(fog);
+					TrackValidatedLegacyLightEnvironment(RenderFloat4(0, 0, 0, i == 2 ? -0.0f : 0.0f), lights);
+				}
+				if (i == 4) packet.vertexLayout.elementCount = 1;
+				if (i == 5) packet.vertexLayout.elements[1].byteOffset = 24; // Inactive.
+				packet.topology = i == 6 ? RENDER_PRIMITIVE_TRIANGLE_STRIP : RENDER_PRIMITIVE_TRIANGLE_LIST;
+				if (i == 8) packet.vertexLayout.elements[0].byteOffset = 4;
+				if (i == 10 || i == 11)
+				{
+					packet.texturePresenceMask = 1U << last;
+					packet.textures[last] = textures[i - 10];
+					CHECK(TrackLegacyTexturePresence(last, true));
+				}
+				// The logical mask and input mask are independently serialized.
+				if (i == 12 || i == 13) CHECK(TrackLegacyTexturePresence(0, i == 12));
+				if (i == 14) { pipeline.textureFactor = 17; TrackLegacyPipelineState(pipeline); }
+				if (i == 15)
+				{
+					const float values[4] = {1, 2, -0.0f, 3};
+					CHECK(TrackLegacyPixelShaderConstants(3, values, 1));
+				}
+				if (i == 16) CHECK(context->setPrimitiveTopology(RENDER_PRIMITIVE_LINE_LIST) == RENDER_RESULT_OK);
+				// Fresh material bytes force the two MRU slots to miss. UV0/1
+				// are inline edits, while UV2 and UV7 require a new base.
+				if (i >= 20)
+				{
+					LegacyMaterialState changed;
+					changed.specularPower = static_cast<float>(i);
+					if (i == 26)
+					{
+						ResetTrackedLegacyState();
+						TrackLegacyPipelineState(pipeline);
+						CHECK(TrackLegacyTexturePresence(last, true));
+					}
+					if (i == 21 || i == 23) TrackLegacyPipelineState(pipeline);
+					if (i < 25)
+					{
+						const unsigned stages[] = {0, 1, 2, 0, 7};
+						const auto slot = static_cast<LegacyTransformSlot>(LEGACY_TRANSFORM_TEXTURE0 + stages[i - 20]);
+						CHECK(TrackLegacyTransform(slot, world.values));
+					}
+					TrackLegacyMaterial(changed);
+				}
+				LegacyMeshSnapshot lease;
+				const auto *state = lease.TryAcquire();
+				CHECK(state);
+				LegacyLogicalState copy;
+				if (i == 17)
+				{
+					// A copied address must never inherit the active lease's tag.
+					std::memcpy(&copy, state, sizeof(copy));
+					copy.constants.view.values[9] = 11;
+					state = &copy;
+				}
+				if (i == 18)
+				{
+					NativeDrawPacket bad = packet;
+					bad.textures[last] = GpuHandle(textures[1].index(), textures[1].generation() + 1);
+					CHECK(renderer.Submit(resources, *state, bad) == RENDER_RESULT_INVALID_ARGUMENT);
+					bad = packet; ++bad.indexCount;
+					CHECK(renderer.Submit(resources, *state, bad) == RENDER_RESULT_INVALID_ARGUMENT);
+				}
+				expected.push_back(packet);
+				const auto *raw = reinterpret_cast<const unsigned char *>(state);
+				bytes.insert(bytes.end(), raw, raw + sizeof(*state));
+				if (i == 3 && test == Case::Ordinary)
+				{
+					// Exercise a virtual queue lookup between range validation and
+					// the fourth draw, after the preceding writer populated scratch.
+					Fixture alternate;
+					FakeBackend proxy(alternate);
+					RenderDeviceParameters parameters; parameters.backend = RENDER_BACKEND_D3D11;
+					CHECK(proxy.initialize(parameters) == RENDER_RESULT_OK);
+					proxy.forwardedQueue = device->threadedDevice();
+					proxy.changeBaseOnQueueQuery = &packet.baseVertex;
+					using Access = NativeW3DRecoveryTestAccess;
+					auto *old = Access::SwapSubmissionDevice(renderer, &proxy);
+					const auto result = renderer.Submit(resources, *state, packet);
+					CHECK(Access::SwapSubmissionDevice(renderer, old) == &proxy);
+					CHECK(result == RENDER_RESULT_OK && packet.baseVertex == 1000000);
+					proxy.shutdown();
+				}
+				else CHECK(renderer.Submit(resources, *state, packet) == RENDER_RESULT_OK);
+			}
+			ResetTrackedLegacyState();
+			CHECK(renderer.EndFrame(true) == RENDER_RESULT_OK);
+			const auto done = Complete(device.get(), failed ? RENDER_RESULT_UNSUPPORTED : RENDER_RESULT_OK);
+			CHECK(done.presented == !failed && !done.resourceFailure && !f.wrongThread);
+			CHECK(resources.PublishThreadedCompletion(done.sequence, false) == RENDER_RESULT_OK);
+			const size_t count = failed ? 4 : expected.size();
+			bytes.resize(count * sizeof(LegacyLogicalState));
+			CHECK(f.layoutBytes == bytes && f.indexedExecutions.size() == count && f.submittedLayoutMasks.size() == count);
+			for (size_t i = 0; i < count; ++i)
+			{
+				const auto &draw = f.indexedExecutions[i];
+				const auto &source = expected[i];
+				CHECK(draw.vertex == f.createdHandles[0] && draw.index == f.createdHandles[1]);
+				CHECK(draw.stride == source.vertexStride && draw.vertexOffset == source.vertexOffset);
+				CHECK(draw.indexOffset == source.indexOffset && draw.format == source.indexFormat);
+				CHECK(draw.base == source.baseVertex && draw.first == source.startIndex && draw.count == source.indexCount);
+				CHECK(f.submittedLayoutMasks[i] == source.texturePresenceMask);
+				CheckNativeLayout(draw.layout, source);
+				if (i >= 4) CHECK(draw.layout.elements[1].semantic == RENDER_VERTEX_SEMANTIC_POSITION &&
+					draw.layout.elements[1].byteOffset == 0);
+			}
+			if (!failed)
+			{
+				const auto n = f.textureBindings.size();
+				CHECK(n >= 2 && f.textureBindings[n - 2].stage == last && f.textureBindings[n - 1].stage == last);
+				CHECK(f.textureBindings[n - 2].texture == f.createdHandles[2] &&
+					f.textureBindings[n - 1].texture == f.createdHandles[3]);
+			}
+			ThreadedRenderMetrics metrics;
+			CHECK(GetThreadedRenderMetrics(device.get(), &metrics) && !metrics.rejectedPackets);
+			const bool lane = enabled && options.meshPackets && options.fastState;
+			CHECK(lane ? metrics.packetLaneWrites >= 3 && metrics.packetLaneProbes >= 3 :
+				!metrics.packetLaneWrites && !metrics.packetLaneProbes);
+			if (!candidate)
+			{
+				reference = metrics;
+				events = f.events;
+			}
+			else
+			{
+				CHECK(events == f.events && reference.peakPacketBytes == metrics.peakPacketBytes);
+				CHECK(reference.meshDraws == metrics.meshDraws && reference.meshBindingHits == metrics.meshBindingHits &&
+					reference.meshWorldPatches == metrics.meshWorldPatches && reference.meshLightPatches == metrics.meshLightPatches &&
+					reference.meshInputReuses == metrics.meshInputReuses && reference.meshBytesAvoided == metrics.meshBytesAvoided);
+			}
+			CHECK(resources.Shutdown() == RENDER_RESULT_OK);
+			CHECK(renderer.Shutdown() == RENDER_RESULT_OK);
+			if (!directory.empty())
+			{
+				device->shutdown();
+				CHECK(SetEnvironmentVariableW(profile, oldProfile[0] ? oldProfile : nullptr));
+				CHECK(SetEnvironmentVariableW(path, oldPath[0] ? oldPath : nullptr));
+				const auto rows = ReadAndRemovePacketProfile(directory, true);
+				const auto proofStart = rows.find("mesh-proof,constants,");
+				CHECK((proofStart != std::string::npos) == (mode == 2 && enabled));
+				if (mode == 1) factoredRows = rows;
+				if (mode == 2) CHECK(rows.substr(0, proofStart) == factoredRows);
+			}
+		}
+	}
+	CHECK(SetEnvironmentVariableW(proof, oldProof[0] ? oldProof : nullptr));
+	CHECK(SetEnvironmentVariableW(factor, L"1"));
+	for (bool cohorts : {false, true}) MixedFactoredMeshReferences(cohorts);
+	CHECK(SetEnvironmentVariableW(factor, oldFactor[0] ? oldFactor : nullptr));
+}
+#endif
+
 void NativeShadowSnapshotDecoding()
 {
 	enum class Prefix { Skip, Publish, FailDraw, Cancel };
+	for (bool meshPackets : {false, true})
+	for (bool fastState : {false, true})
 	for (unsigned int capacity : { 6U, 32U })
 	for (unsigned int serial = 0; serial != 2; ++serial)
-	for (unsigned int shadow = 0; shadow != 2; ++shadow)
+	for (unsigned int shadow = 0; shadow != 3; ++shadow)
 	for (Prefix prefix : { Prefix::Skip, Prefix::Publish, Prefix::FailDraw, Prefix::Cancel })
 	{
 		const bool publish = prefix != Prefix::Skip;
@@ -2184,6 +5204,8 @@ void NativeShadowSnapshotDecoding()
 		const bool cancel = prefix == Prefix::Cancel;
 		const bool failed = failDraw || cancel;
 		Fixture f; ThreadedRenderOptions options; options.serial = serial != 0;
+		options.fastState = fastState;
+		options.meshPackets = meshPackets;
 		options.maxPacketCommands = capacity;
 		auto device = Device(f, options);
 		const size_t commandBytes = EmptyPacketBytes(device.get());
@@ -2225,7 +5247,17 @@ void NativeShadowSnapshotDecoding()
 		const size_t extra = 256;
 		CHECK(context->updateBuffer(packet.vertexBuffer, vertices, sizeof(vertices), 0) == RENDER_RESULT_OK);
 		CHECK(context->updateBuffer(packet.vertexBuffer, vertices, extra, 0) == RENDER_RESULT_OK);
+		const bool lighting = shadow == 2;
 		const float worlds[] = { 0.0f, -0.0f, 0.0f, 7, 9, 11, -0.0f, 13 };
+		LegacyMaterialState material;
+		material.specularPower = 3;
+		TrackLegacyMaterial(material);
+		LegacyLightState lights[LEGACY_LIGHT_COUNT];
+		lights[3].theta = 5;
+		TrackValidatedLegacyLightEnvironment(RenderFloat4(0, 0, 0, 1), lights);
+		LegacyFogConstants fog;
+		fog.density = 0.25f;
+		TrackLegacyFog(fog);
 		unsigned long long previous = 0;
 		for (unsigned int i = 0; i != 8; ++i)
 		{
@@ -2241,6 +5273,17 @@ void NativeShadowSnapshotDecoding()
 			}
 			RenderMatrix4 world; world.values[12] = worlds[i];
 			CHECK(TrackLegacyTransform(LEGACY_TRANSFORM_WORLD, world.values));
+			// Override both ends of the object block, reuse it without
+			// another copy, then restore the original with a different world.
+			if (lighting && (i == 1 || i == 3))
+			{
+				material.specularPower = i == 1 ? 29.0f : 3.0f;
+				TrackLegacyMaterial(material);
+				lights[3].theta = i == 1 ? 13.0f : 5.0f;
+				TrackValidatedLegacyLightEnvironment(RenderFloat4(0, 0, 0, i == 1 ? -0.0f : 1.0f), lights);
+				fog.density = i == 1 ? 0.75f : 0.25f;
+				TrackLegacyFog(fog);
+			}
 			if (i == 4)
 			{
 				pipeline.depthStencil.stencilReference = 17;
@@ -2261,7 +5304,8 @@ void NativeShadowSnapshotDecoding()
 			const LegacyLogicalState *state = lease.TryAcquire();
 			CHECK(state);
 			const auto identity = LegacyShadowSnapshot::NonWorldIdentity(*state);
-			CHECK(identity && ((i == 0 || i == 4) ? identity != previous : identity == previous));
+			const bool changed = i == 0 || i == 4 || (lighting && (i == 1 || i == 3));
+			CHECK(identity && (changed ? identity != previous : identity == previous));
 			previous = identity;
 			CHECK(renderer.Submit(resources, *state, packet) == RENDER_RESULT_OK);
 		}
@@ -2290,6 +5334,12 @@ void NativeShadowSnapshotDecoding()
 			const auto &draw = f.indexedExecutions[i];
 			CHECK(std::memcmp(&draw.state.constants.world.values[12], &worlds[i], sizeof(float)) == 0);
 			CHECK(draw.state.pipeline.depthStencil.stencilReference == (i < 4 ? 3U : i == 5 ? 31U : 17U));
+			const bool patched = lighting && (i == 1 || i == 2);
+			CHECK(draw.state.constants.material.specularPower == (patched ? 29.0f : 3.0f));
+			CHECK(draw.state.constants.lights[3].theta == (patched ? 13.0f : 5.0f));
+			CHECK(draw.state.constants.fog.density == (patched ? 0.75f : 0.25f));
+			const float ambient = patched ? -0.0f : 1.0f;
+			CHECK(std::memcmp(&draw.state.constants.globalAmbient.w, &ambient, sizeof(float)) == 0);
 			CHECK(draw.first == (i & 1U) * 3 && draw.count == 3 && draw.layout.elementCount == 1);
 		}
 		// Six commands split after A/B/A. The upload packet stays the largest.
@@ -2297,11 +5347,19 @@ void NativeShadowSnapshotDecoding()
 		const size_t draws = capacity == 6 ? 3 : 8;
 		const size_t shared = capacity == 6 ? 2 : 5;
 		const size_t overrides = capacity == 6 ? 1 : 4;
+		const size_t patchBytes = offsetof(LegacyFixedFunctionConstants, clipPlanes) -
+			offsetof(LegacyFixedFunctionConstants, material);
 		ThreadedRenderMetrics metrics;
 		CHECK(GetThreadedRenderMetrics(device.get(), &metrics) && !metrics.rejectedPackets);
 		CHECK(metrics.peakPacketBytes == uploads + (3 + draws) * commandBytes +
 			draws * sizeof(ThreadedIndexedDraw) - shared * sizeof(LegacyLogicalState) +
-			overrides * sizeof(RenderMatrix4));
+			overrides * sizeof(RenderMatrix4) + (lighting ? patchBytes : 0));
+		if (meshPackets)
+		{
+			CHECK(metrics.meshDraws == 8 && metrics.meshBindingHits >= 2 && metrics.meshInputReuses >= 2);
+			CHECK(metrics.meshWorldPatches && metrics.meshBytesAvoided);
+			CHECK(metrics.meshLightPatches == (lighting ? 2U : 0U));
+		}
 		if (failed)
 		{
 			// Retry the suppressed draw with changed world and pipeline state.
@@ -2332,6 +5390,526 @@ void NativeShadowSnapshotDecoding()
 		}
 		CHECK(resources.Shutdown() == RENDER_RESULT_OK);
 		CHECK(renderer.Shutdown() == RENDER_RESULT_OK);
+	}
+}
+#endif
+
+void NativeSortedInputRecords()
+{
+	for (unsigned int serial = 0; serial < 2; ++serial)
+	{
+		Fixture f; ThreadedRenderOptions options; options.serial = serial != 0;
+		options.maxPacketCommands = 8;
+		auto device = Device(f, options);
+		const size_t commandBytes = EmptyPacketBytes(device.get());
+		NativeW3DRenderer renderer;
+		CHECK(NativeW3DRecoveryTestAccess::Attach(renderer, device.get()) == RENDER_RESULT_OK);
+		NativeW3DResources resources;
+		CHECK(resources.Bind(&renderer) == RENDER_RESULT_OK);
+		NativeW3DSortedUpload upload;
+		unsigned char vertices[12 * 24] = {};
+		const unsigned short indices[] = {0,1,2,2,1,0};
+		BufferDescriptor vb; vb.byteCount = sizeof(vertices); vb.stride = 24;
+		vb.binding = RENDER_BUFFER_VERTEX; vb.usage = RENDER_USAGE_IMMUTABLE;
+		BufferDescriptor ib; ib.byteCount = sizeof(indices); ib.binding = RENDER_BUFFER_INDEX;
+		CHECK(resources.CreateBuffer(vb, vertices, sizeof(vertices), &upload.vertex) == RENDER_RESULT_OK);
+		CHECK(resources.CreateBuffer(ib, indices, sizeof(indices), &upload.index) == RENDER_RESULT_OK);
+		TextureDescriptor texture; texture.width = texture.height = 1; texture.format = RENDER_FORMAT_R8G8B8A8_UNORM;
+		unsigned int pixel = 0xffffffff; TextureSubresourceData data;
+		data.data = &pixel; data.rowPitch = data.slicePitch = sizeof(pixel);
+		GpuHandle handles[2];
+		for (auto &handle : handles)
+			CHECK(resources.CreateTexture(texture, &data, 1, &handle) == RENDER_RESULT_OK);
+		CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK && f.createdHandles.size() == 4);
+
+		LegacyLogicalState state; state.texturePresenceMask = 7;
+		NativeDrawPacket packet;
+		packet.indexed = true; packet.vertexStride = packet.vertexLayout.stride = 24;
+		packet.vertexLayout.elementCount = 1;
+		packet.vertexLayout.elements[0].semantic = RENDER_VERTEX_SEMANTIC_POSITION;
+		packet.vertexLayout.elements[0].format = RENDER_VERTEX_DATA_FLOAT3;
+		packet.vertexFormat = RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1;
+		packet.vertexCount = 3; packet.textures[0] = packet.textures[1] = handles[0];
+		NativeW3DTextureBindingCache textures; NativeW3DSortedBatchBindingCache bindings;
+		ThreadedSortedDrawBatch batch;
+		auto submit = [&](const NativeDrawPacket &draw) {
+			return NativeW3DRecoveryTestAccess::SortedSubmit(renderer, resources, state,
+				draw, textures, bindings, &batch, &upload);
+		};
+		CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+		for (unsigned int i = 0; i != 8; ++i)
+		{
+			// Draws 2 and 4 replace the original inputs. Draws 3 and 5 must
+			// restore them. Draw 7 forces a split with a fresh owned prefix.
+			packet.vertexOffset = i * 24;
+			packet.startIndex = (i & 1U) ? 3 : 0;
+			packet.indexCount = 6 - packet.startIndex;
+			packet.textures[2] = handles[i & 1U];
+			packet.textures[3] = i == 2 ? handles[1] : GpuHandle();
+			packet.texturePresenceMask = i == 2 ? 15 : 7;
+			packet.topology = i == 4 ? RENDER_PRIMITIVE_LINE_LIST : RENDER_PRIMITIVE_TRIANGLE_LIST;
+			if (i == 3)
+			{
+				NativeDrawPacket bad = packet;
+				bad.textures[2] = GpuHandle(handles[1].index(), handles[1].generation() + 1);
+				CHECK(submit(bad) == RENDER_RESULT_INVALID_ARGUMENT);
+				bad = packet; bad.textures[3] = handles[0];
+				CHECK(submit(bad) == RENDER_RESULT_INVALID_ARGUMENT);
+				bad = packet; ++bad.indexCount;
+				CHECK(submit(bad) == RENDER_RESULT_INVALID_ARGUMENT);
+				bad = packet; bad.vertexOffset = sizeof(vertices) - 24;
+				CHECK(submit(bad) == RENDER_RESULT_INVALID_ARGUMENT);
+			}
+			CHECK(submit(packet) == RENDER_RESULT_OK);
+		}
+		CHECK(renderer.EndFrame(true) == RENDER_RESULT_OK);
+		const auto done = Complete(device.get());
+		CHECK(done.presented && !done.resourceFailure && !f.wrongThread);
+		CHECK(resources.PublishThreadedCompletion(done.sequence, false) == RENDER_RESULT_OK);
+		CHECK(f.indexedExecutions.size() == 8 && f.submittedLayoutMasks.size() == 8);
+		for (unsigned int i = 0; i != 8; ++i)
+		{
+			const auto &draw = f.indexedExecutions[i];
+			CHECK(draw.vertex == f.createdHandles[0] && draw.index == f.createdHandles[1]);
+			CHECK(draw.vertexOffset == i * 24 && draw.first == ((i & 1U) ? 3U : 0U));
+			CHECK(draw.count == 6 - draw.first && draw.base == 0 && draw.indexOffset == 0);
+			CHECK(f.submittedLayoutMasks[i] == (i == 2 ? 15U : 7U));
+		}
+		unsigned int third = 0, fourth = 0;
+		for (const auto &binding : f.textureBindings)
+		{
+			if (binding.stage == 2)
+				CHECK(binding.texture == f.createdHandles[2 + (third++ & 1U)]);
+			if (binding.stage == 3)
+				CHECK(binding.texture == (fourth++ == 1 ? f.createdHandles[3] : GpuHandle()));
+		}
+		CHECK(third == 8 && fourth == 3);
+		CHECK(f.topologies == std::vector<RenderPrimitiveTopology>({RENDER_PRIMITIVE_TRIANGLE_LIST,
+			RENDER_PRIMITIVE_LINE_LIST, RENDER_PRIMITIVE_TRIANGLE_LIST}));
+		const size_t compactBytes = offsetof(ThreadedIndexedDraw, textures) + 3 * sizeof(GpuHandle) -
+			offsetof(ThreadedIndexedDraw, vertexOffset);
+		ThreadedRenderMetrics metrics;
+		CHECK(GetThreadedRenderMetrics(device.get(), &metrics) && !metrics.rejectedPackets);
+		CHECK(metrics.peakPacketBytes == 8 * commandBytes + sizeof(ThreadedIndexedDraw) +
+			2 * (sizeof(ThreadedIndexedDraw) - sizeof(LegacyLogicalState)) + 4 * compactBytes);
+
+		// Three originals outlive both decoded owner slots. Revisit each
+		// after eviction, then force a split and reuse the same batch object.
+		f.indexedExecutions.clear();
+		textures.Reset(); bindings.Reset();
+		LegacyLogicalState recurring[3] = {state, state, state};
+		for (unsigned int i = 0; i < 3; ++i)
+			recurring[i].constants.world.values[12] = static_cast<float>(13 + i);
+		CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+		for (unsigned int i = 0; i < 10; ++i)
+		{
+			packet.vertexOffset = i * 24;
+			packet.startIndex = (i % 2) * 3;
+			packet.indexCount = 3;
+			CHECK(NativeW3DRecoveryTestAccess::SortedSubmit(renderer, resources, recurring[i % 3],
+				packet, textures, bindings, &batch, &upload) == RENDER_RESULT_OK);
+		}
+		CHECK(renderer.EndFrame(true) == RENDER_RESULT_OK);
+		const auto replay = Complete(device.get());
+		CHECK(replay.presented && !replay.resourceFailure && !f.wrongThread);
+		CHECK(resources.PublishThreadedCompletion(replay.sequence, false) == RENDER_RESULT_OK);
+		CHECK(f.indexedExecutions.size() == 10);
+		for (unsigned int i = 0; i < f.indexedExecutions.size(); ++i)
+		{
+			const auto &draw = f.indexedExecutions[i];
+			CHECK(draw.state.constants.world.values[12] == static_cast<float>(13 + i % 3));
+			CHECK(draw.vertexOffset == i * 24 && draw.first == (i % 2) * 3 && draw.count == 3);
+		}
+		CHECK(GetThreadedRenderMetrics(device.get(), &metrics) && !metrics.rejectedPackets);
+		CHECK(metrics.peakPacketBytes == 8 * commandBytes + 3 * sizeof(ThreadedIndexedDraw) + 4 * compactBytes);
+		CHECK(resources.Shutdown() == RENDER_RESULT_OK && renderer.Shutdown() == RENDER_RESULT_OK);
+	}
+}
+
+void NativeSortedRunSpanParity()
+{
+	// Reference, enabled with a split boundary, and enabled with spare capacity.
+	for (unsigned int mode = 0; mode < 3; ++mode)
+	for (unsigned int serial = 0; serial < 2; ++serial)
+	for (unsigned int resourceFailure = 0; resourceFailure < 2; ++resourceFailure)
+	{
+		Fixture f;
+		ThreadedRenderOptions options;
+		options.serial = serial != 0;
+		options.sortedCohorts = mode != 0;
+		options.fastState = mode == 2;
+		const bool fullCohort = mode == 2;
+		options.maxPacketCommands = fullCohort ? 128U : 32U;
+		auto device = Device(f, options);
+		NativeW3DRenderer renderer;
+		CHECK(NativeW3DRecoveryTestAccess::Attach(renderer, device.get()) == RENDER_RESULT_OK);
+		NativeW3DResources resources;
+		CHECK(resources.Bind(&renderer) == RENDER_RESULT_OK);
+		NativeW3DSortedUpload upload;
+		// Leave ample byte capacity. Exercise both the command split
+		// fallback and a full cohort surrounded by ordinary records.
+		const std::vector<unsigned char> vertices(8192 * 24, 0);
+		const unsigned short indices[] = {0, 1, 2, 2, 1, 0};
+		BufferDescriptor vb, ib;
+		vb.byteCount = vertices.size(); vb.stride = 24;
+		vb.binding = RENDER_BUFFER_VERTEX; vb.usage = RENDER_USAGE_DYNAMIC;
+		ib.byteCount = sizeof(indices); ib.stride = 2;
+		ib.binding = RENDER_BUFFER_INDEX; ib.usage = RENDER_USAGE_DYNAMIC;
+		CHECK(resources.CreateBuffer(vb, nullptr, 0, &upload.vertex) == RENDER_RESULT_OK);
+		CHECK(resources.CreateBuffer(ib, nullptr, 0, &upload.index) == RENDER_RESULT_OK);
+		TextureDescriptor texture;
+		texture.width = texture.height = 1; texture.format = RENDER_FORMAT_R8G8B8A8_UNORM;
+		texture.binding = RENDER_TEXTURE_SHADER_RESOURCE | RENDER_TEXTURE_RENDER_TARGET;
+		texture.usage = RENDER_USAGE_DEFAULT;
+		unsigned int pixel = 0xffffffffU;
+		TextureSubresourceData data;
+		data.data = &pixel; data.rowPitch = data.slicePitch = sizeof(pixel);
+		GpuHandle handles[2];
+		for (auto &handle : handles)
+			CHECK(resources.CreateTexture(texture, &data, 1, &handle) == RENDER_RESULT_OK);
+		CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+
+		std::vector<int> events;
+		std::vector<TextureBindingExecution> textureTrace;
+		for (unsigned int pass = 0; pass < 3; ++pass)
+		{
+			// First inject an owner error on a repeated source. After recovery
+			// compare the ordinary path and the optimized span on this device.
+			f.events.clear(); f.indexedExecutions.clear(); f.textureBindings.clear();
+			f.submittedLayoutMasks.clear();
+			f.returnedFailureEvent = pass ? -1 : (resourceFailure ? VERTEX : DRAW_INDEXED);
+			f.returnedFailureOccurrence = 3;
+			f.returnedFailureSeen = 0;
+			CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+			CHECK(resources.UpdateBuffer(upload.vertex, vertices.data(), vertices.size(), 0,
+				RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_OK);
+			CHECK(resources.UpdateBuffer(upload.index, indices, sizeof(indices), 0,
+				RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_OK);
+			if (pass)
+				CHECK(device->immediateContext()->setRenderTargets(handles[0], GpuHandle()) == RENDER_RESULT_OK);
+
+			NativeDrawPacket source[2];
+			for (unsigned int i = 0; i < 2; ++i)
+			{
+				NativeDrawPacket &p = source[i];
+				p.indexed = true; p.vertexStride = p.vertexLayout.stride = 24;
+				p.vertexLayout.elementCount = 1;
+				p.vertexFormat = RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1;
+				p.textures[0] = handles[i];
+				p.texturePresenceMask = 1;
+				if (resourceFailure && (i || !pass))
+				{
+					p.textures[4] = handles[1];
+					p.texturePresenceMask |= 16;
+				}
+				p.baseVertex = -7; p.indexOffset = 4; // Transient bindings override both.
+			}
+			std::vector<LegacyLogicalState> states(10);
+			for (unsigned int i = 0; i < states.size(); ++i)
+			{
+				states[i].texturePresenceMask = source[0].texturePresenceMask;
+				states[i].constants.world.values[12] = float(100 + i);
+				states[i].constants.pixelShaderConstants[3].w = float(200 + i);
+			}
+			const unsigned int count = pass ? 64U : 24U;
+			// Evict the producer's eight slots, then rotate three returning
+			// originals through the owner's two decoded slots.
+			auto stateId = [](unsigned int i) {
+				if (i < 5) return 0U;
+				return i < 15 ? i - 5 : (i - 15) % 3;
+			};
+			NativeW3DSortedRunView runs[NativeW3DSortedRunView::Capacity] = {};
+			for (unsigned int i = 0; i < count; ++i)
+				runs[i] = {&states[stateId(i)], &source[(i / 2) % 2],
+					(i % 8) * 24, 3, (i % 2) * 3, 3};
+			NativeW3DTextureBindingCache textures;
+			NativeW3DSortedBatchBindingCache bindings;
+			ThreadedSortedDrawBatch batch;
+			unsigned int accepted = ~0U;
+			auto submit = [&](const NativeW3DSortedUpload &current, unsigned int size) {
+				return NativeW3DRecoveryTestAccess::SortedRuns(renderer, resources, current, runs,
+					size, textures, bindings, batch, accepted);
+			};
+			if (!pass)
+			{
+				NativeW3DSortedUpload stale = upload;
+				stale.vertex = GpuHandle(upload.vertex.index(), upload.vertex.generation() + 1);
+				CHECK(submit(stale, count) == RENDER_RESULT_OK && accepted == 0);
+				CHECK(submit(upload, NativeW3DSortedRunView::Capacity + 1) == RENDER_RESULT_OK && !accepted);
+				runs[1].vertexCount = ~0U;
+				CHECK(submit(upload, count) == RENDER_RESULT_OK && !accepted);
+				runs[1].vertexCount = 3;
+				runs[1].startIndex = 6;
+				CHECK(submit(upload, count) == RENDER_RESULT_OK && !accepted);
+				runs[1].startIndex = 3;
+				// Replacing both ends of the prefix does not authorize the hole.
+				CHECK(resources.UpdateBuffer(upload.vertex, vertices.data(), 24, 0,
+					RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_OK);
+				CHECK(resources.UpdateBuffer(upload.vertex, vertices.data(), 12 * 24, 48,
+					RENDER_BUFFER_UPDATE_NO_OVERWRITE) == RENDER_RESULT_OK);
+				CHECK(submit(upload, count) == RENDER_RESULT_OK && !accepted);
+				CHECK(resources.UpdateBuffer(upload.vertex, vertices.data(), vertices.size(), 0,
+					RENDER_BUFFER_UPDATE_DISCARD) == RENDER_RESULT_OK);
+				CHECK(!bindings.IsIndexBufferKnown(upload.index, RENDER_FORMAT_R16_UINT, 0));
+			}
+			accepted = 0;
+			if (pass == 2)
+			{
+				// A generation mismatch after two valid draws yields just their
+				// prefix. Resume from the repaired source without replaying it.
+				source[1].textures[0] = GpuHandle(handles[0].index(), handles[0].generation() + 1);
+				CHECK(submit(upload, count) == RENDER_RESULT_OK && accepted == 2);
+				source[1].textures[0] = handles[1];
+				// Leave two scalar draws to verify the previous cohort's final
+				// texture, index, and state-cache publication.
+				const unsigned int remaining = count - accepted - (fullCohort ? 2U : 0U);
+				unsigned int resumed = 0;
+				CHECK(NativeW3DRecoveryTestAccess::SortedRuns(renderer, resources, upload, runs + accepted,
+					remaining, textures, bindings, batch, resumed) == RENDER_RESULT_OK);
+				CHECK(fullCohort ? resumed == remaining : resumed < remaining);
+				accepted += resumed;
+				CHECK(accepted > 3 && accepted < count);
+			}
+			else if (!pass)
+				CHECK(submit(upload, count) == RENDER_RESULT_OK && accepted == count);
+			if (accepted)
+				CHECK(bindings.IsIndexBufferKnown(upload.index, RENDER_FORMAT_R16_UINT, 0));
+			for (unsigned int i = accepted; i < count; ++i)
+			{
+				const auto &run = runs[i];
+				NativeDrawPacket packet = *run.packet;
+				packet.vertexOffset = run.vertexOffset; packet.vertexCount = run.vertexCount;
+				packet.startIndex = run.startIndex; packet.indexCount = run.indexCount;
+				CHECK(NativeW3DRecoveryTestAccess::SortedSubmit(renderer, resources, *run.state,
+					packet, textures, bindings, &batch, &upload) == RENDER_RESULT_OK);
+			}
+			// All admissions are finished. Commands must own every borrowed value.
+			for (auto &state : states) state.constants.world.values[12] = -1.0f;
+			states.clear();
+			source[0].textures[0] = source[1].textures[0] = GpuHandle();
+			for (auto &run : runs) run = {};
+			const RenderResult expected = pass ? RENDER_RESULT_OK : RENDER_RESULT_UNSUPPORTED;
+			CHECK(renderer.EndFrame(true) == (serial ? expected : RENDER_RESULT_OK));
+			const auto done = Complete(device.get(), expected);
+			CHECK(done.presented == (pass != 0) && !f.wrongThread);
+			CHECK(done.resourceFailure == (!pass && resourceFailure));
+			ThreadedRenderMetrics metrics;
+			CHECK(GetThreadedRenderMetrics(device.get(), &metrics) && !metrics.rejectedPackets);
+			// The first cohort stops at its third attempted draw. After
+			// recovery the scalar reference contributes no cohort commands.
+			const bool completed = fullCohort && pass == 2;
+			CHECK(metrics.sortedCohorts == (options.sortedCohorts ? 1U : 0U) + (completed ? 1U : 0U));
+			CHECK(metrics.sortedCohortDraws == (options.sortedCohorts ? 3U : 0U) + (completed ? 60U : 0U));
+			CHECK(resources.PublishThreadedCompletion(done.sequence, done.resourceFailure) == RENDER_RESULT_OK);
+			if (!pass)
+			{
+				CHECK(done.outcome.hasCommandFailure());
+				CHECK(f.indexedExecutions.size() == (resourceFailure ? 2U : 3U));
+				CHECK(device->recoverDevice() == RENDER_RESULT_OK);
+				continue;
+			}
+			CHECK(f.indexedExecutions.size() == count && f.submittedLayoutMasks.size() == count);
+			for (unsigned int i = 0; i < count; ++i)
+			{
+				const auto &draw = f.indexedExecutions[i];
+				const unsigned int id = stateId(i);
+				CHECK(draw.state.constants.world.values[12] == float(100 + id));
+				CHECK(draw.state.constants.pixelShaderConstants[3].w == float(200 + id));
+				CHECK(draw.vertexOffset == (i % 8) * 24 && draw.first == (i % 2) * 3);
+				CHECK(draw.count == 3 && !draw.base && !draw.indexOffset);
+				CHECK(f.submittedLayoutMasks[i] == (resourceFailure && (i / 2) % 2 ? 17U : 1U));
+			}
+			// Stage zero aliases the target for both draws of each first
+			// pair. The next pair changes texture just once.
+			unsigned int stageZero = 0;
+			for (const auto &binding : f.textureBindings)
+				if (!binding.stage) ++stageZero;
+			CHECK(stageZero == 3 * count / 4);
+			if (pass == 1) { events = f.events; textureTrace = f.textureBindings; }
+			else
+			{
+				CHECK(f.events == events && textureTrace.size() == f.textureBindings.size());
+				for (size_t i = 0; i < textureTrace.size(); ++i)
+					CHECK(textureTrace[i].stage == f.textureBindings[i].stage &&
+						textureTrace[i].texture == f.textureBindings[i].texture);
+			}
+		}
+		CHECK(resources.Shutdown() == RENDER_RESULT_OK && renderer.Shutdown() == RENDER_RESULT_OK);
+	}
+}
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+void NativeDeferredSpriteTransaction()
+{
+	using Batch = DeferredSortedSprites;
+	constexpr unsigned count = 600;
+	enum Case { Disabled, Serial, PacketLimit, Success, Cancel, VertexFailure, IndexFailure, DrawFailure };
+	for (Case scenario : {Disabled, Serial, PacketLimit, Success, Cancel, VertexFailure, IndexFailure, DrawFailure})
+	{
+		Fixture f;
+		ThreadedRenderOptions options;
+		options.deferSprites = scenario != Disabled;
+		options.serial = scenario == Serial;
+		options.fastState = true;
+		if (scenario == PacketLimit) options.maxPacketCommands = 6;
+		auto device = Device(f, options);
+		NativeW3DRenderer renderer;
+		CHECK(NativeW3DRecoveryTestAccess::Attach(renderer, device.get()) == RENDER_RESULT_OK);
+		NativeW3DResources resources;
+		CHECK(resources.Bind(&renderer) == RENDER_RESULT_OK);
+		NativeW3DSortedUpload upload;
+		BufferDescriptor vb, ib;
+		vb.binding = RENDER_BUFFER_VERTEX; vb.usage = RENDER_USAGE_DYNAMIC;
+		vb.stride = Batch::Stride; vb.byteCount = 13 * vb.stride;
+		ib.binding = RENDER_BUFFER_INDEX; ib.usage = RENDER_USAGE_DYNAMIC;
+		ib.stride = 2; ib.byteCount = count * 6 + 2;
+		CHECK(resources.CreateBuffer(vb, nullptr, 0, &upload.vertex) == RENDER_RESULT_OK);
+		CHECK(resources.CreateBuffer(ib, nullptr, 0, &upload.index) == RENDER_RESULT_OK);
+		TextureDescriptor texture;
+		texture.width = texture.height = 1; texture.format = RENDER_FORMAT_R8G8B8A8_UNORM;
+		texture.binding = RENDER_TEXTURE_SHADER_RESOURCE;
+		texture.usage = RENDER_USAGE_DEFAULT;
+		unsigned int pixel = 0xffffffffU;
+		TextureSubresourceData data;
+		data.data = &pixel; data.rowPitch = data.slicePitch = sizeof(pixel);
+		GpuHandle handles[LEGACY_TEXTURE_STAGE_COUNT];
+		CHECK(resources.CreateTexture(texture, &data, 1, &handles[4]) == RENDER_RESULT_OK);
+		CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+
+		NativeDrawPacket packet;
+		packet.vertexStride = packet.vertexLayout.stride = Batch::Stride;
+		packet.vertexLayout.elementCount = 1;
+		packet.vertexFormat = RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1;
+		packet.indexed = true;
+		LegacyLogicalState states[3];
+		states[1].texturePresenceMask = 16;
+		states[1].pipeline.shaderBits = 71;
+		const unsigned referenceShader = states[0].pipeline.shaderBits;
+		Batch::Binding bindings[] = {{&states[0], packet.textures, 0, 0},
+			{&states[1], handles, 16, 1}, {&states[2], packet.textures, 0, 0}};
+		Batch::Source sources[] = {{0, 600, 0, 0}, {600, 600, 8, 1}, {1200, 600, 8, 2}};
+		std::vector<unsigned char> vertices(12 * Batch::Stride, 0x71);
+		// The second source's selected input is [65532,65535]. Its bias
+		// is (4 - 65532) modulo 65536. Original views are source-ordered.
+		std::vector<unsigned short> original(count * 3);
+		for (unsigned i = 0; i < original.size(); ++i)
+			original[i] = static_cast<unsigned short>((i % 4) + (i / 600 == 1 ? 65532 : 0));
+
+		struct Scalar { unsigned source, first; float depth; };
+		std::vector<Scalar> order;
+		std::vector<triangle_order::CompactTriangle> compact;
+		for (unsigned i = 0; i < count; ++i)
+		{
+			const unsigned id = i * 43 % count, source = id / 200, first = (id % 200) * 3;
+			const float z = i % 3 == 0 ? std::numeric_limits<float>::denorm_min() :
+				(i % 5 == 0 ? -0.0f : static_cast<float>(id % 7));
+			order.push_back({source, first, z});
+			compact.emplace_back(source, first, z);
+		}
+		const unsigned saved = _mm_getcsr();
+		const unsigned controls = (saved | _MM_MASK_MASK) ^ 0x6040U;
+		_mm_setcsr(controls);
+		triangle_order::Sort(order.data(), order.data() + count);
+		_mm_setcsr(saved);
+		std::vector<unsigned short> expected;
+		struct Run { unsigned group, start, count; };
+		std::vector<Run> runs;
+		for (const auto &triangle : order)
+		{
+			const unsigned group = triangle.source == 1;
+			if (runs.empty() || runs.back().group != group)
+				runs.push_back({group, static_cast<unsigned>(expected.size()), 0});
+			runs.back().count += 3;
+			for (unsigned k = 0; k < 3; ++k)
+				expected.push_back(static_cast<unsigned short>(4 * triangle.source + (triangle.first + k) % 4));
+		}
+		CHECK(runs.size() > 64);
+		Batch sprites{packet, vertices, compact, sources, original, bindings, controls};
+		CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+		bool accepted = true;
+		auto submit = [&](const NativeW3DSortedUpload &current) {
+			CHECK(NativeW3DRecoveryTestAccess::Deferred(renderer, resources, current, sprites,
+				accepted) == RENDER_RESULT_OK);
+			return accepted;
+		};
+		auto stale = upload;
+		stale.index = GpuHandle(upload.index.index(), upload.index.generation() + 1);
+		CHECK(!submit(stale));
+		const GpuHandle textureHandle = handles[4];
+		handles[4] = GpuHandle(textureHandle.index(), textureHandle.generation() + 1);
+		CHECK(!submit(upload));
+		handles[4] = textureHandle;
+		sources[1].indexBase++;
+		CHECK(!submit(upload));
+		sources[1].indexBase--;
+		const bool admitted = scenario >= Success;
+		CHECK(submit(upload) == admitted);
+		// Poison all borrowed views before owner dispatch. No command should
+		// retain caller addresses, including texture or source-state pointers.
+		for (auto &s : states) s.pipeline.shaderBits = 999;
+		handles[4] = GpuHandle();
+		for (auto &source : sources) source = {};
+		for (auto &binding : bindings) binding = {};
+		std::fill(compact.begin(), compact.end(), triangle_order::CompactTriangle(0, 0, 0));
+		std::fill(original.begin(), original.end(), 0);
+		if (scenario == IndexFailure || scenario == VertexFailure)
+		{
+			f.returnedFailureEvent = UPDATE;
+			f.returnedFailureOccurrence = scenario == IndexFailure ? 2 : 1;
+		}
+		if (scenario == DrawFailure)
+		{
+			f.returnedFailureEvent = DRAW_INDEXED;
+			f.returnedFailureOccurrence = 3;
+		}
+		if (scenario == Success)
+		{
+			device->PublishPendingDraws();
+			// A subsequent state command cannot inherit an inferred final
+			// binding from an order that was unknown on the producer.
+			CHECK(device->immediateContext()->setTexture(4, textureHandle) == RENDER_RESULT_OK);
+		}
+		if (scenario == Cancel)
+			CHECK(renderer.CancelThreadedFrame(RENDER_RESULT_FAILED) == RENDER_RESULT_OK);
+		else CHECK(renderer.EndFrame(true) == RENDER_RESULT_OK);
+		const auto completion = Complete(device.get(), scenario == Cancel ? RENDER_RESULT_FAILED :
+			(scenario > Cancel ? RENDER_RESULT_UNSUPPORTED : RENDER_RESULT_OK));
+		CHECK(!f.wrongThread && completion.presented == (scenario <= Success));
+		CHECK(completion.resourceFailure == (scenario == VertexFailure || scenario == IndexFailure));
+		CHECK(std::count(f.events.begin(), f.events.end(), UPDATE) == (admitted ? 2 : 0));
+		CHECK(resources.PublishThreadedCompletion(completion.sequence, completion.resourceFailure) == RENDER_RESULT_OK);
+		GpuHandle validated;
+		CHECK((resources.AcquireIndexBufferRange(upload.index, RENDER_FORMAT_R16_UINT, 0, 0,
+			count * 3, &validated) == RENDER_RESULT_OK) == (admitted && !completion.resourceFailure));
+		CHECK(resources.AcquireIndexBufferRange(upload.index, RENDER_FORMAT_R16_UINT, 0, 0,
+			count * 3 + 1, &validated) != RENDER_RESULT_OK);
+		if (admitted && scenario != IndexFailure)
+		{
+			CHECK(f.updateBytes.size() == expected.size() * sizeof(unsigned short));
+			CHECK(!std::memcmp(f.updateBytes.data(), expected.data(), f.updateBytes.size()));
+		}
+		const size_t drawn = scenario == Success ? runs.size() : (scenario == DrawFailure ? 3U : 0U);
+		ThreadedRenderMetrics metrics;
+		CHECK(renderer.GetThreadedMetrics(&metrics));
+		CHECK(metrics.deferredSpriteUploads == (admitted ? 1U : 0U));
+		CHECK(metrics.deferredSpriteTriangles == (admitted ? count : 0U));
+		CHECK(metrics.deferredSpriteDraws == drawn && f.indexedExecutions.size() == drawn);
+		for (size_t i = 0; i < drawn; ++i)
+		{
+			const auto &draw = f.indexedExecutions[i];
+			CHECK(draw.first == runs[i].start && draw.count == runs[i].count);
+			CHECK(!draw.vertexOffset && !draw.indexOffset && !draw.base && draw.stride == Batch::Stride);
+			CHECK(draw.state.pipeline.shaderBits == (runs[i].group ? 71U : referenceShader));
+			CHECK(f.submittedLayoutMasks[i] == (runs[i].group ? 16U : 0U));
+		}
+		if (scenario == Success)
+		{
+			CHECK(std::count(f.events.begin(), f.events.end(), INDEX) == 1);
+			CHECK(std::count(f.events.begin(), f.events.end(), TOPOLOGY) == 1);
+			CHECK(f.textureBindings.size() == LEGACY_TEXTURE_STAGE_COUNT + drawn);
+			CHECK(f.textureBindings.back().stage == 4 && f.textureBindings.back().texture.isValid());
+		}
+		CHECK(resources.Shutdown() == RENDER_RESULT_OK && renderer.Shutdown() == RENDER_RESULT_OK);
 	}
 }
 #endif
@@ -2453,6 +6031,17 @@ void NativeSortedCompactIntegrationAndPartialFailure()
 		f.indexedExecutions.clear(); f.submittedLayouts.clear(); f.submittedLayoutStates.clear();
 		CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
 		const LegacyLogicalState original = firstState;
+		// The same state can change declarations and return to the packet's
+		// original layout. Change both element count and live semantics.
+		NativeDrawPacket shrunk = first, changed = second;
+		shrunk.vertexLayout.elementCount = 2;
+		changed.vertexLayout.elements[2].semanticIndex = 1;
+		changed.vertexLayout.preTransformed = true;
+		const auto packetFor = [&](unsigned int i) -> const NativeDrawPacket & {
+			if (i % 6 == 2) return shrunk;
+			if (i % 6 == 3) return changed;
+			return (i & 1U) ? second : first;
+		};
 		for (unsigned int pass = 0; pass < 2; ++pass)
 		{
 			ThreadedSortedDrawBatch batch;
@@ -2462,7 +6051,7 @@ void NativeSortedCompactIntegrationAndPartialFailure()
 			{
 				const bool alternate = (i & 1U) != 0;
 				const auto &state = alternate ? secondState : firstState;
-				const auto &packet = alternate ? second : first;
+				const auto &packet = packetFor(i);
 				if (i == 4)
 				{
 					// A repeated state must not bypass live packet validation.
@@ -2485,11 +6074,48 @@ void NativeSortedCompactIntegrationAndPartialFailure()
 		for (unsigned int i = 0; i < 62; ++i)
 		{
 			const bool alternate = ((i % 31) & 1U) != 0;
-			const auto &packet = alternate ? second : first;
+			const auto &packet = packetFor(i % 31);
 			const auto &state = alternate ? secondState : (i < 31 ? original : firstState);
 			CheckNativeSortedMapping(f.submittedLayoutStates[i], state, f.submittedLayouts[i], packet);
 			CHECK(f.indexedExecutions[i].first == packet.startIndex &&
 				f.indexedExecutions[i].base == packet.baseVertex);
+		}
+		// Exercise the sorted transient upload across a forced publication.
+		// The source has no live handles and its original bases must be ignored.
+		f.indexedExecutions.clear(); f.submittedLayouts.clear(); f.submittedLayoutStates.clear();
+		textures.Reset(); bindings.Reset();
+		CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+		const NativeW3DSortedUpload upload = {first.vertexBuffer, first.indexBuffer};
+		ThreadedSortedDrawBatch transientBatch;
+		for (unsigned int i = 0; i < 4; ++i)
+		{
+			NativeDrawPacket packet = packetFor(i);
+			packet.vertexBuffer = packet.indexBuffer = GpuHandle();
+			packet.vertexCount = 7;
+			packet.startIndex = (i & 1U) ? 5 : 2;
+			const auto &state = (i & 1U) ? secondState : firstState;
+			if (i == 2)
+			{
+				NativeW3DSortedUpload stale = upload;
+				stale.index = GpuHandle(upload.index.index(), upload.index.generation() + 1);
+				CHECK(NativeW3DRecoveryTestAccess::SortedSubmit(renderer, resources, state, packet,
+					textures, bindings, &transientBatch, &stale) == RENDER_RESULT_INVALID_ARGUMENT);
+			}
+			CHECK(NativeW3DRecoveryTestAccess::SortedSubmit(renderer, resources, state, packet,
+				textures, bindings, &transientBatch, &upload) == RENDER_RESULT_OK);
+			if (i == 1) device->PublishPendingDraws();
+		}
+		CHECK(renderer.EndFrame(true) == RENDER_RESULT_OK);
+		const auto transient = Complete(device.get());
+		CHECK(transient.presented && !transient.resourceFailure && !f.wrongThread);
+		CHECK(resources.PublishThreadedCompletion(transient.sequence, false) == RENDER_RESULT_OK);
+		CHECK(f.indexedExecutions.size() == 4);
+		for (unsigned int i = 0; i < f.indexedExecutions.size(); ++i)
+		{
+			const auto &draw = f.indexedExecutions[i];
+			CHECK(draw.vertex == f.createdHandles[0] && draw.index == f.createdHandles[1]);
+			CHECK(draw.vertexOffset == 16 && draw.indexOffset == 0 && draw.base == 0);
+			CHECK(draw.count == 3 && draw.first == ((i & 1U) ? 5U : 2U));
 		}
 		// Ordinary callers can rewrite one state object between draws. Exercise
 		// full copies, world-only changes, shrinking layouts and packet splits.
@@ -2524,6 +6150,67 @@ void NativeSortedCompactIntegrationAndPartialFailure()
 				CHECK(f.submittedLayouts[i].elements[2].semanticIndex == LegacyVertexLayout().elements[2].semanticIndex);
 			CHECK(f.indexedExecutions[i].first == packet.startIndex &&
 				f.indexedExecutions[i].base == packet.baseVertex);
+		}
+		if (capacity == 7 && !serial && !resourceFailure)
+		{
+			// BEGIN and six draws fill one packet. Even if early publication
+			// loses its try-lock, the seventh draw forces the same split.
+			f.indexedExecutions.clear();
+			ReleaseGate release(f);
+			f.gateEvent = BEGIN;
+			CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+			const LegacyLogicalState saved = firstState;
+			textures.Reset(); bindings.Reset();
+			{
+				ThreadedSortedDrawBatch batch;
+				for (unsigned int i = 0; i < 7; ++i)
+				{
+					if (i == 6) device->PublishPendingDraws();
+					CHECK(NativeW3DRecoveryTestAccess::SortedSubmit(renderer, resources,
+						firstState, i == 2 ? shorter : first, textures, bindings, &batch) == RENDER_RESULT_OK);
+				}
+			}
+			f.waitForGate();
+			CHECK(renderer.CancelThreadedFrame(RENDER_RESULT_FAILED) == RENDER_RESULT_OK);
+			// The owner has not decoded the first compact payload yet. Reuse
+			// the same producer addresses before it can read any draw state.
+			firstState = secondState;
+			firstState.constants.world.values[12] = 123;
+			f.checkGateStillHeld();
+			f.release();
+			const auto cancelled = Complete(device.get(), RENDER_RESULT_FAILED);
+			CHECK(!cancelled.presented && !cancelled.resourceFailure && cancelled.outcome.hasCommandFailure());
+			CHECK(resources.PublishThreadedCompletion(cancelled.sequence, false) == RENDER_RESULT_OK);
+			CHECK(f.indexedExecutions.size() == 6);
+			for (unsigned int i = 0; i < f.indexedExecutions.size(); ++i)
+			{
+				const auto &draw = f.indexedExecutions[i];
+				const auto &expectedPacket = i == 2 ? shorter : first;
+				CheckNativeSortedMapping(draw.state, saved, draw.layout, expectedPacket);
+				CHECK(draw.first == expectedPacket.startIndex && draw.base == expectedPacket.baseVertex);
+			}
+
+			// Recycled packet offsets must name the replacement state and layout.
+			f.indexedExecutions.clear();
+			textures.Reset(); bindings.Reset();
+			CHECK(renderer.BeginFrame() == RENDER_RESULT_OK);
+			{
+				ThreadedSortedDrawBatch batch;
+				for (unsigned int i = 0; i < 9; ++i)
+					CHECK(NativeW3DRecoveryTestAccess::SortedSubmit(renderer, resources,
+						firstState, shorter, textures, bindings, &batch) == RENDER_RESULT_OK);
+			}
+			CHECK(renderer.EndFrame(true) == RENDER_RESULT_OK);
+			const auto replacement = Complete(device.get());
+			CHECK(replacement.presented && !replacement.resourceFailure &&
+				replacement.sequence > cancelled.sequence && !f.wrongThread);
+			CHECK(resources.PublishThreadedCompletion(replacement.sequence, false) == RENDER_RESULT_OK);
+			CHECK(f.indexedExecutions.size() == 9);
+			for (const auto &draw : f.indexedExecutions)
+			{
+				CheckNativeSortedMapping(draw.state, firstState, draw.layout, shorter);
+				CHECK(draw.first == shorter.startIndex && draw.base == shorter.baseVertex);
+			}
 		}
 		CHECK(resources.Shutdown() == RENDER_RESULT_OK);
 		CHECK(renderer.Shutdown() == RENDER_RESULT_OK);
@@ -2859,10 +6546,11 @@ void SynchronousProducerRejectionsDoNotPoisonNextFrame()
 	}
 }
 
-void GenerationsAndResourceFailure()
+void GenerationsAndResourceFailure(bool fastState)
 {
 	Fixture f;
 	ThreadedRenderOptions options; options.resourceCapacity = 1;
+	options.fastState = fastState;
 	auto device = Device(f, options);
 	BufferDescriptor descriptor; descriptor.byteCount = 4; descriptor.usage = RENDER_USAGE_DEFAULT;
 	unsigned int value = 0x12345678;
@@ -2889,6 +6577,55 @@ void GenerationsAndResourceFailure()
 	const ThreadedRenderFrameCompletion failed = Complete(device.get(), RENDER_RESULT_OUT_OF_MEMORY);
 	CHECK(failed.outcome.hasCommandFailure() && failed.resourceFailure);
 	CHECK(f.presents == 0);
+
+	// The creation passed producer validation and failed on the owner.
+	// A successful rollback revokes the sole descriptor immediately.
+	f.failCreate = false;
+	CHECK(RollbackThreadedRenderResource(device.get(), first) == RENDER_RESULT_OK);
+	CHECK(RollbackThreadedRenderResource(device.get(), first) == RENDER_RESULT_INVALID_ARGUMENT);
+	const auto rejected = [&](GpuHandle stale, bool texture) {
+		IRenderContext *context = device->immediateContext();
+		CHECK(context->beginFrame() == RENDER_RESULT_OK);
+		CHECK((texture ? context->setTexture(0, stale) :
+			context->setVertexBuffer(stale, 4, 0)) == RENDER_RESULT_INVALID_ARGUMENT);
+		CHECK(context->endFrame() == RENDER_RESULT_INVALID_ARGUMENT);
+		CHECK(device->present() == RENDER_RESULT_OK);
+		CHECK(Complete(device.get(), RENDER_RESULT_INVALID_ARGUMENT).outcome.hasCommandFailure());
+	};
+	rejected(first, false);
+
+	// A rejected texture reserves and then releases its logical slot.
+	// Recycle that same index across types, create and destroy boundaries.
+	TextureDescriptor texture;
+	texture.width = texture.height = 1;
+	texture.format = RENDER_FORMAT_R8G8B8A8_UNORM;
+	texture.usage = RENDER_USAGE_DEFAULT;
+	GpuHandle tex;
+	CHECK(device->createTexture(texture, nullptr, 1, &tex) == RENDER_RESULT_INVALID_ARGUMENT);
+	CHECK(!tex.isValid());
+	CHECK(device->createTexture(texture, nullptr, 0, &tex) == RENDER_RESULT_OK);
+	CHECK(tex.index() == first.index() && tex.generation() != first.generation());
+	CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+	rejected(first, true);
+	rejected(tex, false);
+	rejected(GpuHandle(tex.index() + 1, tex.generation()), true);
+	auto *context = device->immediateContext();
+	CHECK(context->beginFrame() == RENDER_RESULT_OK);
+	CHECK(context->setTexture(0, tex) == RENDER_RESULT_OK);
+	CHECK(context->setTexture(0, GpuHandle(tex.index(), 0)) == RENDER_RESULT_OK);
+	CHECK(context->endFrame() == RENDER_RESULT_OK);
+	CHECK(device->present() == RENDER_RESULT_OK && Complete(device.get()).presented);
+	CHECK(device->destroyResource(tex));
+	rejected(tex, true);
+	CHECK(device->createBuffer(descriptor, &value, sizeof(value), &second) == RENDER_RESULT_OK);
+	CHECK(second.index() == tex.index() && second.generation() != tex.generation());
+	rejected(tex, false);
+	CHECK(context->beginFrame() == RENDER_RESULT_OK);
+	CHECK(context->setVertexBuffer(second, 4, 0) == RENDER_RESULT_OK);
+	CHECK(context->endFrame() == RENDER_RESULT_OK);
+	CHECK(device->present() == RENDER_RESULT_OK && Complete(device.get()).presented);
+	CHECK(RollbackThreadedRenderResource(device.get(), second) == RENDER_RESULT_OK);
+	rejected(second, false);
 }
 
 void ProducerFailureTraceIsOptInAndRateLimited()
@@ -2996,10 +6733,32 @@ void OwnerFailureTraceCapturesActualOrigin()
 			_putenv_s("RTS_RENDER_FAILURE_TRACE", previous.c_str());
 			DeleteFileA(base.c_str()); DeleteFileA(output.c_str()); DeleteFileA(pending.c_str());
 		}
-		std::string read() const
+		std::string read(unsigned int serial, unsigned int mode) const
 		{
-			std::ifstream file(output, std::ios::binary);
-			return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+			for (unsigned int retry = 0; ; ++retry)
+			{
+				HANDLE file = CreateFileA(output.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+					nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+				if (file != INVALID_HANDLE_VALUE)
+				{
+					char bytes[4096];
+					DWORD count = 0;
+					const BOOL ok = ReadFile(file, bytes, sizeof(bytes), &count, nullptr);
+					CHECK(CloseHandle(file));
+					CHECK(ok && count < sizeof(bytes));
+					return std::string(bytes, count);
+				}
+				const DWORD error = GetLastError();
+				if (error == ERROR_SHARING_VIOLATION && retry < 10)
+				{
+					Sleep(10);
+					continue;
+				}
+				if (mode == 0 && error == ERROR_FILE_NOT_FOUND) return {};
+				fprintf(stderr, "Owner trace %s serial=%u mode=%u read error=%lu pending=%lu\n",
+					output.c_str(), serial, mode, error, GetFileAttributesA(pending.c_str()));
+				CHECK(false);
+			}
 		}
 		std::string previous, base, output, pending;
 	};
@@ -3060,7 +6819,7 @@ void OwnerFailureTraceCapturesActualOrigin()
 			CHECK(SubmitThreadedRenderFrame(device.get(), true) == (options.serial ? expected : RENDER_RESULT_OK));
 			CHECK(!Complete(device.get(), expected).presented);
 		}
-		const std::string contents = trace.read();
+		const std::string contents = trace.read(serial, mode);
 		if (mode == 0) CHECK(contents.empty());
 		else
 		{
@@ -3078,7 +6837,7 @@ void OwnerFailureTraceCapturesActualOrigin()
 				CHECK(context->endFrame() == RENDER_RESULT_OK);
 				CHECK(SubmitThreadedRenderFrame(device.get(), true) == (options.serial ? expected : RENDER_RESULT_OK));
 				CHECK(!Complete(device.get(), expected).presented);
-				CHECK(trace.read() == contents);
+				CHECK(trace.read(serial, mode) == contents);
 			}
 		}
 	}
@@ -3447,8 +7206,11 @@ void FailedGpuCopyDependencies()
 	f.release();
 	CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_FAILED);
 	ThreadedRenderFrameCompletion first, dependent;
+	CHECK(!ThreadedCompletionQueueEmpty(device.get()));
 	CHECK(PollThreadedRenderCompletion(device.get(), &first));
+	CHECK(!ThreadedCompletionQueueEmpty(device.get()));
 	CHECK(PollThreadedRenderCompletion(device.get(), &dependent));
+	CHECK(ThreadedCompletionQueueEmpty(device.get()));
 	CHECK(first.outcome.endFrameResult() == RENDER_RESULT_FAILED && first.resourceFailure);
 	CHECK(dependent.outcome.hasCommandFailure() && dependent.resourceFailure && !dependent.presented);
 	CHECK(std::find(f.events.begin(), f.events.end(), BIND_TEXTURE) == f.events.end());
@@ -3551,6 +7313,81 @@ void PublishedDrawsExecuteInFifoBeforeFrameSubmission()
 		expectedEvents.push_back(END);
 		if (!failPublishedDraw) expectedEvents.push_back(PRESENT);
 		CHECK(f.events == expectedEvents && !f.wrongThread);
+	}
+}
+
+void WorldPublicationContinuesThroughOverlay()
+{
+	for (bool failOverlay : {false, true})
+	{
+		Fixture f;
+		ThreadedRenderOptions options;
+		options.maxFramesInFlight = 3;
+		options.maxPacketCommands = 3;
+		auto device = Device(f, options);
+		CHECK(DrainThreadedRenderDevice(device.get()) == RENDER_RESULT_OK);
+		f.events.clear();
+		ReleaseGate release(f);
+		f.busyDraw = true;
+		f.gateEvent = DRAW_INDEXED;
+		if (failOverlay)
+		{
+			f.returnedFailureEvent = DRAW_INDEXED;
+			f.returnedFailureOccurrence = 2;
+		}
+
+		auto context = device->immediateContext();
+		CHECK(context->beginFrame() == RENDER_RESULT_OK);
+		const uint64_t sequence = CurrentThreadedRenderFrameSequence(device.get());
+		CHECK(context->setViewport(0, 0, 640, 480, 0, 1) == RENDER_RESULT_OK);
+		CHECK(context->draw(3, 0) == RENDER_RESULT_OK);
+		// Starting the world suffix sends the full first packet to the owner.
+		LegacyLogicalState state;
+		LegacyVertexLayout layout;
+		state.constants.world.values[0] = 11;
+		layout.stride = 24; layout.elementCount = 1; layout.elements[0].byteOffset = 0;
+		CHECK(context->setLegacyStateForLayout(state, layout, 0) == RENDER_RESULT_OK);
+		CHECK(context->drawIndexed(3, 3, 0) == RENDER_RESULT_OK);
+		f.waitForEvent(DRAW, 1);
+		device->PublishPendingDraws(); // before walking drawable icons
+		f.busyRelease.store(true);
+		// Hold the world suffix with a spare slot available. A second
+		// publication before any 2D draw must leave that slot free.
+		f.waitForGate();
+		ThreadedRenderMetrics before, after;
+		CHECK(GetThreadedRenderMetrics(device.get(), &before) && before.pendingPackets == 1);
+		device->PublishPendingDraws();
+		f.checkGateStillHeld();
+		CHECK(GetThreadedRenderMetrics(device.get(), &after) && after.pendingPackets == 1);
+
+		state.constants.world.values[0] = 22;
+		layout.stride = 16;
+		CHECK(context->setLegacyStateForLayout(state, layout, 0) == RENDER_RESULT_OK);
+		CHECK(context->drawIndexed(6, 9, 0) == RENDER_RESULT_OK);
+		device->PublishPendingDraws(); // original post-view publication
+		state.constants.world.values[0] = 99;
+		layout.stride = 99;
+		CHECK(context->draw(3, 1) == RENDER_RESULT_OK);
+		device->PublishPendingDraws(); // no spare slot
+		f.checkGateStillHeld();
+		CHECK(GetThreadedRenderMetrics(device.get(), &after) && after.pendingPackets == 2);
+		CHECK(after.backpressureWaits == before.backpressureWaits && !after.submittedFrames);
+		CHECK(CurrentThreadedRenderFrameSequence(device.get()) == sequence);
+		f.release();
+		CHECK(context->endFrame() == RENDER_RESULT_OK);
+		CHECK(SubmitThreadedRenderFrame(device.get(), true) == RENDER_RESULT_OK);
+		const auto completion = Complete(device.get(), failOverlay ? RENDER_RESULT_UNSUPPORTED : RENDER_RESULT_OK);
+		CHECK(completion.sequence == sequence && completion.presented == !failOverlay);
+		CHECK(completion.outcome.hasCommandFailure() == failOverlay);
+		CHECK(f.indexedExecutions.size() == 2);
+		const auto &world = f.indexedExecutions[0], &overlay = f.indexedExecutions[1];
+		CHECK(world.first == 3 && world.layout.stride == 24 && world.state.constants.world.values[0] == 11);
+		CHECK(overlay.first == 9 && overlay.layout.stride == 16 && overlay.state.constants.world.values[0] == 22);
+		std::vector<int> expected = { BEGIN, VIEWPORT, DRAW, LAYOUT, DRAW_INDEXED, LAYOUT, DRAW_INDEXED };
+		if (!failOverlay) expected.push_back(DRAW);
+		expected.push_back(END);
+		if (!failOverlay) expected.push_back(PRESENT);
+		CHECK(f.events == expected && !f.wrongThread);
 	}
 }
 
@@ -4009,6 +7846,15 @@ LRESULT CALLBACK ContractWindowProcedure(HWND window, UINT message, WPARAM wpara
 	if (fixture && message == WM_APP + 1)
 	{
 		++fixture->sentMessages;
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11)
+		if (fixture->waitingRenderer)
+		{
+			++fixture->waitingProbes;
+			fixture->reentrantRejected = fixture->reentrantRejected &&
+				fixture->waitingRenderer->IsInitialized() &&
+				!NativeW3DRecoveryTestAccess::Ready(*fixture->waitingRenderer);
+		}
+#endif
 		fixture->reentrantRejected = fixture->reentrantRejected &&
 			fixture->proxy->resize(1, 1) == RENDER_RESULT_INVALID_ARGUMENT;
 		return 0;
@@ -4031,13 +7877,27 @@ void SentMessageOnlyLifecycleWaits()
 	SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&f));
 	f.window = window;
 	ThreadedRenderOptions options; options.serial = true;
+	options.ownerView = true;
 	std::unique_ptr<IRenderDevice> device(CreateThreadedRenderDevice(Factory, &f, options));
 	CHECK(device.get() != 0); f.proxy = device.get();
 	CHECK(PostMessageW(window, WM_APP + 2, 0, 0));
 	RenderDeviceParameters parameters; parameters.backend = RENDER_BACKEND_D3D11;
 	CHECK(device->initialize(parameters) == RENDER_RESULT_OK);
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11)
+	NativeW3DRenderer renderer;
+	CHECK(NativeW3DRecoveryTestAccess::Attach(renderer, device.get()) == RENDER_RESULT_OK);
+	f.waitingRenderer = &renderer;
+#endif
 	EmptyFrame(device.get());
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11)
+	CHECK(Complete(device.get()).presented && NativeW3DRecoveryTestAccess::Ready(renderer));
+#endif
 	CHECK(device->resize(8, 8) == RENDER_RESULT_OK);
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11)
+	CHECK(f.waitingProbes == 2 && NativeW3DRecoveryTestAccess::Ready(renderer));
+	f.waitingRenderer = nullptr;
+	CHECK(renderer.Shutdown() == RENDER_RESULT_OK);
+#endif
 	device->shutdown();
 	CHECK(f.sentMessages == 4 && f.postedMessages == 0 && f.reentrantRejected);
 	MSG message;
@@ -4088,6 +7948,45 @@ int main(int argc, char **argv)
 			return 0;
 		}
 #endif
+		if (argc == 3 && std::strcmp(argv[1], "--instance-writer") == 0)
+		{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && defined(RTS_RENDERER_HAS_D3D11) && !defined(_M_ARM64EC)
+			rts::performance::SelectZeroHourDefaults();
+			FacadeInstanceWriter(std::strcmp(argv[2], "defaults") == 0);
+			CHECK(rts::JobSystem::instance().unregisterCurrentThread(rts::JOB_OWNER_GAME));
+			return 0;
+#else
+			CHECK(rts::JobSystem::instance().unregisterCurrentThread(rts::JOB_OWNER_GAME));
+			return 77;
+#endif
+		}
+		if (argc == 3 && std::strcmp(argv[1], "--packet-lane") == 0)
+		{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && defined(RTS_RENDERER_HAS_D3D11) && !defined(_M_ARM64EC)
+			const bool defaults = std::strcmp(argv[2], "defaults") == 0;
+			const bool checkTitle = defaults || std::strcmp(argv[2], "opt_out") == 0;
+			const bool enabled = defaults || std::strcmp(argv[2], "1") == 0;
+			if (checkTitle) CHECK(!ThreadedRenderOptions().deferSprites);
+			if (std::strcmp(argv[2], "no_title") != 0) rts::performance::SelectZeroHourDefaults();
+			if (checkTitle) CHECK(ThreadedRenderOptions().deferSprites == defaults);
+			NativePacketLane(enabled);
+			if (enabled) NativeShadowSnapshotDecoding();
+			CHECK(rts::JobSystem::instance().unregisterCurrentThread(rts::JOB_OWNER_GAME));
+			std::puts("Native packet lane contracts passed");
+			return 0;
+#else
+			CHECK(rts::JobSystem::instance().unregisterCurrentThread(rts::JOB_OWNER_GAME));
+			return 77;
+#endif
+		}
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && defined(RTS_RENDERER_HAS_D3D11)
+		if (argc == 2 && std::strcmp(argv[1], "--benchmark-owner-view") == 0)
+		{
+			BenchmarkOwnerView();
+			CHECK(rts::JobSystem::instance().unregisterCurrentThread(rts::JOB_OWNER_GAME));
+			return 0;
+		}
+#endif
 		if (argc == 2 && std::strcmp(argv[1], "--benchmark-completion-poll") == 0)
 		{
 			BenchmarkCompletionPolling();
@@ -4100,21 +7999,64 @@ int main(int argc, char **argv)
 #endif
 		ProducerTextureBindingCachePreservesOrderedInvalidation();
 		ProducerTopologyCachePreservesAdmissionAndFailure();
+#if defined(_WIN64)
+		ImmutableShadowPacketLifetime();
+#if defined(RTS_RENDERER_HAS_D3D11)
+		ImmutableShadowSubmission();
+#if defined(_M_X64) || defined(__x86_64__)
+		ImmutableShadowPacketPairs();
+		CHECK(ImmutableShadowLayoutSplits(false) == ImmutableShadowLayoutSplits(true));
+#endif
+#endif
+#endif
+		ShadowBatchOrderAndOwnership();
 		InstancedAndOrdinaryStateRoute();
 		OwnedInstancedDrawPoisonAndFifo();
 		OwnedInstancedDrawAdmissionAndFailure();
 		OwnedInstancedSingletonRejectedBeforeAdmission();
 		OwnedInstancedDrawComponentFailures();
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && defined(RTS_RENDERER_HAS_D3D11)
+		AttachedOwnerReadiness();
+		FacadeRigidDrawPages();
+#endif
+		DrawCapabilitiesAfterResizeRetry();
 		InstancingCapabilityReplacementBoundaries();
+		RigidRangeOrderOwnershipAndBytes();
+		LitRigidRangeOrderOwnershipAndBytes();
+		LitRigidRangeAdmissionAndCapabilities();
+		RigidRangeAdmissionAndCapabilities();
+		RigidRangeOwnerFailures();
 		PacketLocalIndexedState();
-		PacketLocalWorldOverrides();
+#if defined(_WIN64)
+		PacketProfileContract();
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && defined(RTS_RENDERER_HAS_D3D11)
+		FacadeInstanceWriter(false);
+#endif
+#endif
+		PacketAppendWrites();
+		ExactDrawSpans();
+		for (bool meshPackets : {false, true})
+		{
+			PacketLocalUnalignedDraws(meshPackets);
+			PacketLocalWorldOverrides(meshPackets);
+			CompactIndexedDrawAdmissionAndResourceFailure(meshPackets);
+		}
+		PacketMeshInputs();
 		CompactIndexedDrawSuccessAndBoundaries();
 		CompactIndexedDrawComponentFailuresAndRecovery();
+		OwnerDrawRangesDoNotWrap();
+		SparseIndexedBindingsFailInOrder();
 		CompactIndexedDrawTextureTail();
-		CompactIndexedDrawAdmissionAndResourceFailure();
 #if defined(RTS_RENDERER_HAS_D3D11)
+		DisplayRejectionPreservesOwnerResult();
+		FacadeFailureSealsPartialTarget();
 #ifdef _WIN64
 		NativeShadowSnapshotDecoding();
+#endif
+		NativeSortedInputRecords();
+		NativeSortedRunSpanParity();
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		NativeDeferredSpriteTransaction();
 #endif
 		NativeSortedCompactIntegrationAndPartialFailure();
 #endif
@@ -4124,7 +8066,8 @@ int main(int argc, char **argv)
 		DebugResourceOwnerTransport();
 		OwnershipAndDeepCopy();
 		SynchronousProducerRejectionsDoNotPoisonNextFrame();
-		GenerationsAndResourceFailure();
+		GenerationsAndResourceFailure(false);
+		GenerationsAndResourceFailure(true);
 		ProducerFailureTraceIsOptInAndRateLimited();
 		OwnerFailureTraceCapturesActualOrigin();
 		FailurePublicationAndRecovery();
@@ -4139,6 +8082,7 @@ int main(int argc, char **argv)
 		OpenFrameReportIsRejectedBeforeExecution();
 		FailedGpuCopyDependencies();
 		PublishedDrawsExecuteInFifoBeforeFrameSubmission();
+		WorldPublicationContinuesThroughOverlay();
 		PublishedResourceFailureReachesItsFence();
 		PublicationDoesNotBlockWhenSerialOrSaturated();
 		OverlapAndBoundedBackpressure();
@@ -4150,8 +8094,14 @@ int main(int argc, char **argv)
 		ConcurrentOperationalPublicationAndLifecycle();
 		ShutdownWithQueuedFrames();
 		SerialAndInitializationFailure();
+#ifdef RTS_HAS_PRESENT_CADENCE
+		PresentCadenceTransport();
+#endif
 #ifdef _WIN32
 		SentMessageOnlyLifecycleWaits();
+#endif
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+		ShadowPacketPinContract();
 #endif
 		CHECK(rts::JobSystem::instance().unregisterCurrentThread(rts::JOB_OWNER_GAME));
 		std::puts("Threaded render-owner contracts passed");

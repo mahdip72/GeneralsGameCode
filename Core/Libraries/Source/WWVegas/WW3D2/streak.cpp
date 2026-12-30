@@ -47,6 +47,11 @@
 #include "WWMath/vp.h"
 #include "WWMath/Vector3i.h"
 #include "sortingrenderer.h"
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#include "NativeStreakAhead.h"
+#include "pointgr.h"
+#include <typeinfo>
+#endif
 
 static SegLineRendererClass _LineRenderer;
 
@@ -159,6 +164,22 @@ void StreakLineClass::Set_Colors( unsigned int num_points, Vector4 *colors )
 	}
 
 }
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+bool StreakLineClass::Try_Set_Particle_Points(unsigned count, const Vector3 *positions,
+	const float *sizes, const Vector4 *colors, unsigned *personalities)
+{
+	// Only the manager's private, disjoint inputs use this entry point.
+	if (!rts::streak::FillWarm(PointLocations, PointWidths, PointColors, count,
+		static_cast<const SimpleVecClass<Vector3> &>(PointLocations).Length(),
+		static_cast<const SimpleVecClass<float> &>(PointWidths).Length(),
+		static_cast<const SimpleVecClass<Vector4> &>(PointColors).Length(),
+		positions, sizes, colors, [this] { Invalidate_Cached_Bounding_Volumes(); }))
+		return false;
+	Personalities = personalities;
+	return true;
+}
+#endif
 
 void StreakLineClass::Set_LocsWidthsColors( unsigned int num_points,
 																					 Vector3 *locs,
@@ -432,6 +453,14 @@ int StreakLineClass::Get_Num_Polys() const
 
 void StreakLineClass::Render(RenderInfoClass & rinfo)
 {
+#if defined(_WIN64)
+	Render_Particle_Line(rinfo, nullptr);
+}
+
+void StreakLineClass::Render_Particle_Line(RenderInfoClass &rinfo, ParticlePublicationLane *lane,
+	const rts::streak::AheadCandidate *ahead)
+{
+#endif
 	if (Is_Not_Hidden_At_All() == false) {
 		return ;
 	}
@@ -457,7 +486,11 @@ void StreakLineClass::Render(RenderInfoClass & rinfo)
 		}
 		else
 		{
+#if defined(_WIN64)
+			Render_Streak_Line(rinfo, lane, ahead);
+#else
 			Render_Streak_Line(rinfo);
+#endif
 		}
 	}
 }
@@ -653,7 +686,11 @@ void StreakLineClass::Render_Seg_Line(RenderInfoClass & rinfo)
 }
 
 
-void StreakLineClass::Render_Streak_Line(RenderInfoClass & rinfo)
+void StreakLineClass::Render_Streak_Line(RenderInfoClass & rinfo
+#if defined(_WIN64)
+	, ParticlePublicationLane *lane, const rts::streak::AheadCandidate *ahead
+#endif
+	)
 {
 
 	WWASSERT(PointLocations.Count() == PointColors.Count());
@@ -668,7 +705,14 @@ void StreakLineClass::Render_Streak_Line(RenderInfoClass & rinfo)
 	if(PointLocations.Count() != PointWidths.Count()) return;
 
 	SphereClass bounding_sphere;
-	Get_Obj_Space_Bounding_Sphere(bounding_sphere);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	if (ahead && ahead->page.sourceSpace && typeid(*this) == typeid(StreakLineClass) &&
+		ahead->sphere(&PointLocations[0], PointLocations.Count(), LineRenderer.Get_Width(),
+			MaxSubdivisionLevels, bounding_sphere.Center, bounding_sphere.Radius)) {
+		if (lane && lane->streamStats) ++lane->streamStats->spheres;
+	} else
+#endif
+		Get_Obj_Space_Bounding_Sphere(bounding_sphere);
 
 
 //	StreakRenderer.Render(
@@ -687,6 +731,9 @@ void StreakLineClass::Render_Streak_Line(RenderInfoClass & rinfo)
 		&(PointWidths[0]),
 		bounding_sphere,
 		Personalities
+#if defined(_WIN64)
+		, lane, ahead
+#endif
 		);
 }
 

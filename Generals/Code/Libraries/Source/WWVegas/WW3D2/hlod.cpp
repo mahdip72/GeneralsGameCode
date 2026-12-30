@@ -127,6 +127,10 @@
 
 
 #include "hlod.h"
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+#include "mesh.h"
+#include "WW3D2/NativeMeshTemplates.h"
+#endif
 #include "assetmgr.h"
 #include "hmdldef.h"
 #include "w3derr.h"
@@ -1262,7 +1266,8 @@ HLodClass & HLodClass::operator = (const HLodClass & that)
 					newnode.Model->Notify_Added(Scene);
 				}
 
-				Lod[lod].Add(newnode);
+				Add_Model_Node(Lod[lod], newnode);
+				Invalidate_Mesh_Publication();
 			}
 		}
 
@@ -1277,7 +1282,8 @@ HLodClass & HLodClass::operator = (const HLodClass & that)
 				newnode.Model->Notify_Added(Scene);
 			}
 
-			AdditionalModels.Add(newnode);
+			Add_Model_Node(AdditionalModels, newnode);
+			Invalidate_Mesh_Publication();
 		}
 
 		LODBias = that.LODBias;
@@ -1335,6 +1341,8 @@ HLodClass::~HLodClass()
  *=============================================================================================*/
 void HLodClass::Free()
 {
+	Invalidate_Bone_Lookup();
+	Invalidate_Mesh_Publication();
 	int lod,model;
 
 	for (lod = 0; lod < LodCount; lod++) {
@@ -1342,6 +1350,7 @@ void HLodClass::Free()
 
 			RenderObjClass * robj = Lod[lod][model].Model;
 			Lod[lod][model].Model = nullptr;
+			Invalidate_Bone_Lookup(); // Set_Container and Release_Ref may reenter.
 
 			WWASSERT(robj);
 			robj->Set_Container(nullptr);
@@ -1350,6 +1359,7 @@ void HLodClass::Free()
 		}
 
 		Lod[lod].Delete_All();
+		Invalidate_Bone_Lookup();
 	}
 
 	delete[] Lod;
@@ -1365,12 +1375,14 @@ void HLodClass::Free()
 	for (model = 0; model < AdditionalModels.Count(); model++) {
 		RenderObjClass * robj = AdditionalModels[model].Model;
 		AdditionalModels[model].Model = nullptr;
+		Invalidate_Bone_Lookup();
 
 		WWASSERT(robj);
 		robj->Set_Container(nullptr);
 		robj->Release_Ref();
 	}
 	AdditionalModels.Delete_All();
+	Invalidate_Bone_Lookup();
 
 	REF_PTR_RELEASE(SnapPoints);
 	REF_PTR_RELEASE(ProxyArray);
@@ -1944,6 +1956,7 @@ void HLodClass::Include_NULL_Lod(bool include)
 
 			RenderObjClass * robj = Lod[index][model].Model;
 			Lod[index][model].Model = nullptr;
+			Invalidate_Bone_Lookup();
 
 			WWASSERT(robj);
 			robj->Set_Container (nullptr);
@@ -1953,6 +1966,7 @@ void HLodClass::Include_NULL_Lod(bool include)
 		// Resize the lod array
 		LodCount -= 1;
 		Lod[index].Delete_All ();
+		Invalidate_Bone_Lookup();
 		ModelArrayClass *temp_lods = W3DNEWARRAY ModelArrayClass[LodCount];
 		for (index = 0; index < LodCount; index ++) {
 			temp_lods[index] = Lod[index + 1];
@@ -1968,6 +1982,7 @@ void HLodClass::Include_NULL_Lod(bool include)
 		delete [] Value;
 		delete [] Cost;
 		Lod = temp_lods;
+		Invalidate_Bone_Lookup();
 		Value = temp_value;
 		Cost = temp_cost;
 		CurLod = (CurLod >= LodCount) ? (LodCount - 1) : CurLod;
@@ -1998,6 +2013,7 @@ void HLodClass::Include_NULL_Lod(bool include)
 			Value = temp_value;
 			Cost = temp_cost;
 			LodCount ++;
+			Invalidate_Bone_Lookup();
 
 			// Add this null object to the start of the lod list
 			Add_Lod_Model (0, null_object, 0);
@@ -2132,10 +2148,33 @@ void HLodClass::Render(RenderInfoClass & rinfo)
 
 	Animatable3DObjClass::Render(rinfo);
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	const bool directLeaves = rts::render::MeshTemplatesEnabled();
+	const bool useVisits = rts::animation::PoseVisitsEnabled(*this);
+	for (i = 0; ; ++i) {
+		// Re-read the LOD and the live child after each render callback.
+		RenderObjClass *child;
+		if (useVisits && PoseChildren.Ready()) {
+			child = PoseChildren.Peek(CurLod, i);
+			if (!child) break;
+		} else {
+			if (i >= Lod[CurLod].Count()) break;
+			child = Lod[CurLod][i].Model;
+		}
+		if (directLeaves && child->Is_Attached_Plain_Mesh()) {
+			static_cast<MeshClass *>(child)->MeshClass::Render(rinfo);
+			continue;
+		}
+		// A custom Class_ID can replace both the LOD and its children.
+		if (child->Class_ID() != CLASSID_OBBOX)
+			Lod[CurLod][i].Model->Render(rinfo);
+	}
+#else
 	for (i = 0; i < Lod[CurLod].Count(); i++) {
 		if (Lod[CurLod][i].Model->Class_ID() != CLASSID_OBBOX)	///We have no use for these - MW
 			Lod[CurLod][i].Model->Render(rinfo);
 	}
+#endif
 
 	if (Is_Sub_Objects_Match_LOD_Enabled()) {
 		for (i = 0; i < AdditionalModels.Count(); i++) {
@@ -2378,7 +2417,7 @@ int HLodClass::Remove_Sub_Object(RenderObjClass * removeme)
 			if (Lod[lod][model].Model == removeme) {
 
 				// remove the model from the array.
-				Lod[lod].Delete(model);
+				Remove_Model_Node(Lod[lod], model);
 
 				// record that we found it
 				found = true;
@@ -2392,14 +2431,13 @@ int HLodClass::Remove_Sub_Object(RenderObjClass * removeme)
 
 	for (int model = 0; (model < AdditionalModels.Count()) && (!found); model++) {
 		if (AdditionalModels[model].Model == removeme) {
-			AdditionalModels.Delete(model);
+			Remove_Model_Node(AdditionalModels, model);
 			found = true;
 			iscurrent = true;
 		}
 	}
 
 	if (found) {
-
 		// clear the object's container pointer
 		removeme->Set_Container(nullptr);
 
@@ -2466,6 +2504,10 @@ int HLodClass::Get_Num_Sub_Objects_On_Bone(int boneindex) const
  *=============================================================================================*/
 RenderObjClass * HLodClass::Get_Sub_Object_On_Bone(int index,int boneindex) const
 {
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	if (index == 0)
+		return FirstChild.Acquire(boneindex, LodCount, Lod, AdditionalModels);
+#endif
 	int count = 0;
 	for (int lod = 0; lod < LodCount; lod++) {
 		for (int model = 0; model < Lod[lod].Count(); model++) {
@@ -2552,7 +2594,8 @@ int HLodClass::Add_Sub_Object_To_Bone(RenderObjClass * subobj,int boneindex)
 	newnode.Model->Set_Animation_Hidden(HTree->Get_Visibility (boneindex) == false);
 	newnode.BoneIndex = boneindex;
 
-	int result = AdditionalModels.Add(newnode);
+	int result = Add_Model_Node(AdditionalModels, newnode);
+	Invalidate_Mesh_Publication();
 
 	Update_Sub_Object_Bits();
 	Update_Obj_Space_Bounding_Volumes();
@@ -3329,12 +3372,26 @@ void HLodClass::Get_Snap_Point(int index,Vector3 * set)
  *=============================================================================================*/
 void HLodClass::Update_Sub_Object_Transforms()
 {
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	const bool useVisits = rts::animation::PoseVisitsEnabled(*this);
+	if (useVisits) PoseChildren.Prepare(LodCount, Lod, AdditionalModels);
+	if (useVisits && PoseChildren.Ready())
+		PublishedMeshes.PrefetchLeaves(PoseChildren);
+	else if (rts::animation::PackedPoseKeysEnabled() && CurMotionMode == SINGLE_ANIM)
+		PublishedMeshes.PrefetchLeaves(LodCount, Lod, AdditionalModels);
+#endif
 	/*
 	** Update the animation transforms, recurse up to the
 	** top of the tree...
 	*/
 	Animatable3DObjClass::Update_Sub_Object_Transforms();
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	// Animation clocks, sound triggers and hierarchy validation always run.
+	// Only the leaf writes can be redundant, and only after an exact tree hit.
+	PublishedMeshes.Update(this, HTree, LodCount, Lod, AdditionalModels,
+		useVisits && PoseChildren.Ready() ? &PoseChildren : nullptr);
+#else
 	/*
 	** Put the computed transforms into our sub objects.
 	*/
@@ -3362,6 +3419,7 @@ void HLodClass::Update_Sub_Object_Transforms()
 		robj->Update_Sub_Object_Transforms();
 	}
 
+#endif
 	Set_Sub_Object_Transforms_Dirty(false);
 }
 
@@ -3509,7 +3567,9 @@ void HLodClass::Add_Lod_Model(int lod, RenderObjClass * robj, int boneindex)
 	if (Is_In_Scene() && lod == CurLod) {
 		newnode.Model->Notify_Added(Scene);
 	}
-	Lod[lod].Add(newnode);
+	Add_Model_Node(Lod[lod], newnode);
+	// Notify_Added can run a hierarchy update before the node is in the list.
+	Invalidate_Mesh_Publication();
 }
 
 

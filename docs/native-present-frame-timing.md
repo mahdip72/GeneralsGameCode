@@ -8,14 +8,51 @@ The configured directory must fit the bounded Windows path buffer. Missing or
 invalid configuration leaves the diagnostic off without changing game results.
 No directories, global environment/settings, or game policy are changed.
 
-With both diagnostics off, no records/queries or Present clocks are allocated or
-sampled. With only GPU timing enabled, its previous clock path is unchanged.
+With both diagnostics and the pacing experiment off, the owner allocates no
+records or queries and samples no Present clocks. With only GPU timing enabled,
+its previous clock path is unchanged.
 With Present timing enabled, exactly two QPC calls and one frequency read bracket
 each actual swapchain Present call, whether GPU sampling is enabled, skipped, or
 unavailable. An available GPU record receives those same values without additional
 clock calls. Configuration samples one owner-session start QPC after successful
 allocation. Native Present failures and positive statuses still create events.
 Begin/end render intervals that never call native Present create none.
+
+## Optional Zero Hour pacing experiment
+
+Native x64 Zero Hour accepts an exact single-digit `RTS_PRESENT_CADENCE` value
+when native optimizations are enabled. The default is off. Mode 1 records
+opportunities with the timing directory enabled and never holds a frame.
+Mode 2 retains the original cycle-average trial with up to 1.6 ms requested.
+Mode 3 compares the short incoming interval with the gap that followed the
+previous logic tick. Modes 2 and 3 can run in interactive play without writing
+diagnostics.
+
+The producer must be running the matching logic tick in an active, unpaused,
+uncapped local skirmish at normal speed. The only background exception is the
+designated windowed battle benchmark during its active display interval with an
+isolated profile and working timing capture. Switching between the fixture and
+interactive play clears timing history. Offscreen rendering, VSync, serial
+rendering, queued work and outstanding completions remain ineligible.
+
+Mode 3 requires two qualifying cycles. The gap after the previous tick must
+reach 11 ms and exceed the incoming interval by at least 4.5 ms. An incoming
+interval of 10.5 ms or more already counts as late. On a match the renderer
+requests a 2 ms budget from readiness, arms a private high-resolution timer for
+1.2 ms and waits once with a 2 ms watchdog. The owner skips stale requests.
+Producer demand, tick retirement or shutdown interrupts the wait. The scheduler
+can deliver a wake late. A delay over 2.2 ms, an interruption, queue pressure,
+a blocked Present or a failed frame forces a 30-frame cooldown and fresh evidence.
+An unavailable timer disables waits. No timer resolution or priority is changed.
+
+With capture enabled, join the separate `cadence-*.csv` to the Present report
+by owner session, device epoch and Present ordinal. `requested_ticks` measures
+the budget from `ready_qpc`. `wait_ticks` records elapsed time, including
+interruptions and watchdog expiries. Mode 3 retains the `timeout` label and
+can preserve history when the wait measures at least 0.5 ms and Present
+starts within 2.2 ms of readiness. The wait
+precedes the native Present timing interval. Compare adjacent successful
+Present completions as well as throughput and added delay.
 
 ## Records and bounds
 

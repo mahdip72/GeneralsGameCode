@@ -61,4 +61,32 @@ private:
 	ShareBufferClass<uint8> *m_angleBuffer;			///< array of particle orientations
 	Bool m_readyToRender;											///< if true, it is OK to render
 	ParticleRenderBatch m_preparedParticles;
+#if defined(_WIN64)
+	struct PointAhead;
+	PointAhead *m_pointAhead = nullptr;
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	rts::point::EffectHold *m_effectHold = nullptr;
+#endif
+	struct StreakAhead;
+	StreakAhead *m_streakAhead = nullptr;
+	unsigned long long m_resetSerial = 0;
+	unsigned long long m_particleFrames = 0;
+	unsigned long long m_sortedBatches = 0;
+	unsigned long long m_afterStreakBatches = 0;
+	unsigned long long m_materialResumeAttempts = 0;
+	unsigned long long m_streamSubmissionsAccepted = 0;
+	PointGroupClass::BillboardStreamCounters m_billboardCounters;
+	PointGroupClass::PointStreamCounters m_pointCounters;
+	ParticlePublicationLane::StreamCounters m_quadStreamCounters;
+	unsigned long long m_rawViews = 0, m_packedStreaks = 0;
+	unsigned long long m_laneStreaks = 0, m_laneMaterials = 0;
+	unsigned long long m_laneStreakShaders = 0, m_lanePointShaders = 0;
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	bool m_effectPrep = false;
+	unsigned long long m_foldedTextureNames = 0;
+	unsigned long long m_streamSpans = 0, m_streamPoints = 0, m_streamWhole = 0, m_sharedNames = 0;
+	unsigned long long m_effectEmitters = 0, m_effectInputs = 0;
+	unsigned long long m_compactEmitters = 0, m_compactInputs = 0, m_compactVisible = 0;
+#endif
+#endif
 };

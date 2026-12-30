@@ -14,6 +14,49 @@ namespace rts
 namespace render
 {
 
+// Entries are captured in mesh update order. The old task list prepends
+// each mesh. Visit only the new suffix in reverse for the first pass, then
+// the entire list in reverse for the second. Overflow rejects a whole walk
+// before emission, so the caller can still traverse the original task list.
+template<class Entry, unsigned int Capacity>
+class ShadowVolumePassPlan
+{
+public:
+	ShadowVolumePassPlan() : count(0), complete(false) {}
+
+	void Begin(bool enabled)
+	{
+		count = 0;
+		complete = enabled;
+	}
+
+	unsigned int Size() const { return count; }
+
+	void Append(const Entry &entry)
+	{
+		if (complete && count < Capacity)
+			entries[count++] = entry;
+		else
+			complete = false;
+	}
+
+	template<class Visitor>
+	bool VisitReverse(unsigned int first, Visitor &visit) const
+	{
+		if (!complete || first > count)
+			return false;
+		for (unsigned int i = count; i > first; --i)
+			if (!visit(entries[i - 1]))
+				break; // Epoch retired. Never retry an already admitted prefix.
+		return true;
+	}
+
+private:
+	Entry entries[Capacity];
+	unsigned int count;
+	bool complete;
+};
+
 // Share uploads without changing stencil draw order. Each group must fit in
 // both page tails selected for its first volume, even when VB and IB differ.
 template <class Volume, class Submitter>

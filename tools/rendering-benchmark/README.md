@@ -48,6 +48,7 @@ $runtime = 'INSTALLED_ZERO_HOUR_DIRECTORY'
 $env:RTS_STAGE5_VALIDATION_PROFILE_ROOT = 'ABSOLUTE_PROFILE_DIRECTORY'
 $env:RTS_PRESENT_FRAME_TIMING_DIR = 'ABSOLUTE_TIMING_DIRECTORY'
 $env:GGC_BENCHMARK_OFFSCREEN = '1'
+Remove-Item Env:GGC_BENCHMARK_OFFSCREEN_MIX -ErrorAction SilentlyContinue
 $env:GGC_PROFILE_LAUNCH_WAIT = '1'
 Remove-Item Env:GGC_BENCHMARK_OFFSCREEN_CAPTURE, Env:GGC_BENCHMARK_OFFSCREEN_CAPTURE_FRAME, Env:GGC_BENCHMARK_OFFSCREEN_CAPTURE_LOGIC -ErrorAction SilentlyContinue
 Remove-Item Env:RTS_RENDER_VISUAL_CAPTURE_SAMPLES, Env:RTS_RENDERED_BATTLE_VISUAL_CAPTURE -ErrorAction SilentlyContinue
@@ -58,6 +59,10 @@ Remove-Item Env:RTS_RENDER_VISUAL_CAPTURE_SAMPLES, Env:RTS_RENDERED_BATTLE_VISUA
 # Or choose battle, using a fresh profile and timing directory:
 & (Join-Path $runtime 'Run_GeneralsGameCode_Profile.cmd') -win -nologo -xres 1920 -yres 1080 -runRenderedBattleBenchmark 637808953 -renderer d3d11
 ```
+
+The default offscreen run uses dummy audio. For a separate x64 Zero Hour timing run with native audio, set `$env:GGC_BENCHMARK_OFFSCREEN_MIX = '1'` before launching. The game sets its own XAudio2 mastering voice to zero before it creates sources. Leave system volume and in-game audio settings unchanged. A working audio device and audible game content in the test profile are required. This mode rejects `-noaudio` and image capture.
+
+Require exit code zero and retain `OffscreenAudio-<PID>.csv` from the isolated profile. Each muted mastering voice must close, at least one voice must start and accept nonempty buffers, and the failure flag must be zero. The `measured_playbacks` field counts source buffer start callbacks between the scenario measurement markers and must be positive. Other counters cover the process lifetime. Compare only runs using the same audio mode. Offscreen runs still lack window presentation timing.
 
 Use `launcher.lcf` for the game executable and pass the benchmark options once. Offscreen mode requires the explicit `-win`, `-nologo`, D3D11, and 1920×1080 arguments and exactly one benchmark mode. For battle, leave `RTS_RENDERED_BATTLE_PROFILE` unset for the legacy fixture or use one exact profile from the table below. Use the designated arena map for `mechanized_512`. The menu has a 20-second warmup and 30-second measurement after shell readiness. Battle uses 150 warmup and 450 measured logic advances. Both write QPC phase markers.
 
@@ -78,7 +83,7 @@ $game | Select-Object Id, ExitCode
 
 Named, isolated x64 D3D11 battle windows ignore mouse buttons and wheel input. This prevents accidental player commands and zoom changes when a background window receives input. Cursor rendering, mouse motion and window close handling stay active. Keep the whole replay and verify its command stream against the reference. Exclude runs with unexpected player commands even if the final checksum matches. Camera records can repeat between logic updates.
 
-After exit code 0, retain the published `offscreen-frame-timing-*.csv` from the timing directory and the matching native phase and frame integrity files from the isolated profile. The menu writes `AnimatedMenuBenchmark-markers-<PID>.csv`, the battle writes `RenderedBattleDiagnostic-<PID>-<nonce>.txt`, and both write `RenderFrameIntegrity-<PID>.csv`. Keep the original filenames and process-exit evidence. Analyze from the repository root. By default the analyzer looks for the integrity receipt beside the phase file.
+After exit code 0, retain the published `offscreen-frame-timing-*.csv` from the timing directory and the matching native phase and frame integrity files from the isolated profile. The menu samples the warmup and measurement markers at the transition and flushes both rows with the stop marker. A write or close failure invalidates the run. The menu writes `AnimatedMenuBenchmark-markers-<PID>.csv`, the battle writes `RenderedBattleDiagnostic-<PID>-<nonce>.txt`, and both write `RenderFrameIntegrity-<PID>.csv`. Keep the original filenames and process-exit evidence. Analyze from the repository root. By default the analyzer looks for the integrity receipt beside the phase file.
 
 ```powershell
 python -B tools/rendering-benchmark/analyze_offscreen.py TIMING_CSV PHASE_LOG

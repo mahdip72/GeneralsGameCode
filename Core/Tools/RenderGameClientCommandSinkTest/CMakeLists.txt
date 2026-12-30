@@ -34,3 +34,11 @@ add_test(NAME core_render_game_client_command_sink_tests
 set_tests_properties(core_render_game_client_command_sink_tests PROPERTIES
     TIMEOUT 30
 )
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    foreach(setting IN ITEMS 0 1 10)
+        add_test(NAME core_render_owner_gate_${setting}
+            COMMAND core_render_game_client_command_sink_tests)
+        set_tests_properties(core_render_owner_gate_${setting} PROPERTIES
+            ENVIRONMENT "RTS_OWNER_GATE=${setting}" TIMEOUT 30 LABELS "renderer;native;ownership")
+    endforeach()
+endif()

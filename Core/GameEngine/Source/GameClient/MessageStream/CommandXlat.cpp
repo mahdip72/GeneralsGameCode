@@ -33,6 +33,7 @@
 #include "Common/AudioAffect.h"
 #include "Common/ActionManager.h"
 #include "Common/FramePacer.h"
+#include "Lib/SkirmishCadence.h"
 #include "Common/GameAudio.h"
 #include "Common/GameEngine.h"
 #include "Common/GameType.h"
@@ -180,9 +181,23 @@ Bool hasThingsInProduction(PlayerType playerType)
 #endif // defined(RTS_DEBUG) || defined(_ALLOW_DEBUG_CHEATS_IN_RELEASE)
 
 
+static UnsignedInt speedControlRenderFps()
+{
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+	// Shell hotkeys start at the player's original cap.
+	if (rts::skirmish_cadence::Current().menuRequested)
+		rts::skirmish_cadence::Current().renderOverride = true;
+#endif
+	return rts::skirmish_cadence::DisplayLimit(
+		TheFramePacer->getFramesPerSecondLimit(), RenderFpsPreset::UncappedFpsValue);
+}
+
 bool changeMaxRenderFps(FpsValueChange change)
 {
-	UnsignedInt maxRenderFps = TheFramePacer->getFramesPerSecondLimit();
+	UnsignedInt maxRenderFps = speedControlRenderFps();
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+	rts::skirmish_cadence::OnManualSpeed();
+#endif
 	maxRenderFps = RenderFpsPreset::changeFpsValue(maxRenderFps, change);
 
 	TheFramePacer->setFramesPerSecondLimit(maxRenderFps);
@@ -204,12 +219,16 @@ bool changeMaxRenderFps(FpsValueChange change)
 	return true;
 }
 
-bool changeLogicTimeScale(FpsValueChange change)
+static void applyLogicTimeScaleChange(FpsValueChange change)
 {
-	if (TheNetwork != nullptr)
-		return false;
-
-	const UnsignedInt maxRenderFps = TheFramePacer->getFramesPerSecondLimit();
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+	const int step = LogicTimeScaleFpsPreset::StepFpsValue;
+	if (rts::skirmish_cadence::Current().adjustLocalSpeed(*TheFramePacer,
+		change == FpsValueChange_Decrease ? -step : step))
+		return;
+	rts::skirmish_cadence::ExplicitSpeed() = true;
+#endif
+	const UnsignedInt maxRenderFps = speedControlRenderFps();
 	UnsignedInt maxRenderRemainder = LogicTimeScaleFpsPreset::StepFpsValue;
 	maxRenderRemainder -= maxRenderFps % LogicTimeScaleFpsPreset::StepFpsValue;
 	maxRenderRemainder %= LogicTimeScaleFpsPreset::StepFpsValue;
@@ -241,8 +260,15 @@ bool changeLogicTimeScale(FpsValueChange change)
 	{
 		TheFramePacer->setLogicTimeScaleFps(logicTimeScaleFps);
 	}
+}
 
-	logicTimeScaleFps = TheFramePacer->getLogicTimeScaleFps();
+bool changeLogicTimeScale(FpsValueChange change)
+{
+	if (TheNetwork != nullptr)
+		return false;
+
+	applyLogicTimeScaleChange(change);
+	const UnsignedInt logicTimeScaleFps = TheFramePacer->getLogicTimeScaleFps();
 	const UnsignedInt actualLogicTimeScaleFps = TheFramePacer->getActualLogicTimeScaleFps();
 	const Real actualLogicTimeScaleRatio = TheFramePacer->getActualLogicTimeScaleRatio();
 

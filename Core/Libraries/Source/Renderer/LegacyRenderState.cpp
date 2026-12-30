@@ -1,9 +1,13 @@
 #include "Renderer/LegacyRenderState.h"
+#include "Renderer/MeshWorldStream.h"
+#include "Renderer/NativeMatrixLanes.h"
 
 #include <math.h>
 #include <string.h>
 #ifdef _WIN64
+#include "Lib/NativePerformance.h"
 #include <type_traits>
+#include <cstddef>
 #endif
 
 class TextureBaseClass;
@@ -22,16 +26,105 @@ LegacyLogicalState g_shadowSnapshot;
 bool g_shadowDirty = true;
 bool g_shadowInUse = false;
 unsigned long long g_shadowIdentity = 0;
+bool g_shadowBaseDirty = true;
+unsigned long long g_shadowBaseIdentity = 0;
+// Reset and same-address replacement must both invalidate earlier runs.
+// Saturating disables the optimization rather than recycling a revision.
+unsigned long long g_pipelineRevision = 1;
+// Names the live lights (including disabled slots), fog and ambient.
+// Independent of leases that consume the ordinary shadow dirty bits.
+unsigned long long g_lightingRevision = 1;
+// Ordinary sorted sprites frequently alternate two shaders. The world and
+// camera are checked directly, and presence is always read independently.
+// Material and lighting writes require a fresh byte comparison. Other
+// constant changes invalidate both entries, never an outstanding lease.
+struct BillboardSlot
+{
+	LegacyLogicalState state;
+	unsigned long long pipelineRevision = 0;
+	unsigned long long shaderBase = 0;
+	unsigned long long identity = 0;
+	bool constantsCurrent = false;
+	bool materialCurrent = false;
+	bool lightingCurrent = false;
+};
+BillboardSlot g_billboards[2];
+const BillboardSlot *g_activeBillboard = nullptr;
+unsigned long long g_billboardIdentity = 0;
+// Only native shader publications with the same write mask and their
+// unchanged winding preambles can extend a run. Other pipeline edits
+// advance g_pipelineRevision without updating last.
+struct BillboardShaderRun
+{
+	unsigned long long base = 0;
+	unsigned long long last = 0;
+	unsigned long long reused = 0;
+
+	unsigned long long currentBase() const
+	{
+		return last == g_pipelineRevision ? base : 0;
+	}
+};
+BillboardShaderRun g_billboardShaders;
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+// Only non-world transforms, shader registers, clip planes and reset
+// invalidate the constants outside the world and material-to-ambient ranges.
+bool g_meshConstantsCurrent = false;
+// Pending writes target the live image only. A held snapshot remains
+// byte-stable even if a nested command resets the entire domain.
+static_assert(LEGACY_TEXTURE_STAGE_COUNT == 8 &&
+	LEGACY_TRANSFORM_COUNT - LEGACY_TRANSFORM_TEXTURE0 == LEGACY_TEXTURE_STAGE_COUNT,
+	"mesh texture dirty mask");
+unsigned int g_meshDirtyTextures = 0;
+LegacyLogicalState g_meshSnapshot;
+bool g_meshInUse = false;
+unsigned long long g_meshPacketBase = 0;
+unsigned long long g_meshFactoredConstants = 0;
+#endif
 #endif
 
-// All writes except world and an identical vertex program invalidate reuse.
+// All non-world writes invalidate reuse. Exact no-op setters need no write.
 // Never modify an outstanding snapshot, even during a reentrant reset.
 LegacyLogicalState &editTrackedState()
 {
 #ifdef _WIN64
-	g_shadowDirty = true;
+	g_shadowDirty = g_shadowBaseDirty = true;
+	if (g_pipelineRevision != ~0ULL)
+		++g_pipelineRevision;
 #endif
 	return g_liveState;
+}
+
+// Revalidate only the affected billboard fields when next acquired. The
+// ordinary non-world revision still changes on each publication.
+void invalidateLighting()
+{
+#ifdef _WIN64
+	if (g_lightingRevision != ~0ULL)
+		++g_lightingRevision;
+	g_shadowDirty = true;
+	g_billboards[0].lightingCurrent = g_billboards[1].lightingCurrent = false;
+#endif
+}
+
+LegacyFixedFunctionConstants &editTrackedConstants()
+{
+#ifdef _WIN64
+	g_shadowDirty = g_shadowBaseDirty = true;
+	g_billboards[0].constantsCurrent = g_billboards[1].constantsCurrent = false;
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	g_meshConstantsCurrent = false;
+#endif
+#endif
+	return g_liveState.constants;
+}
+
+unsigned int &editTrackedPresence()
+{
+#ifdef _WIN64
+	g_shadowDirty = g_shadowBaseDirty = true;
+#endif
+	return g_liveState.texturePresenceMask;
 }
 bool g_trackedPipelineStateValid = false;
 bool g_legacyStatePublicationFailed = false;
@@ -53,6 +146,15 @@ RenderMatrix4::RenderMatrix4()
 
 void RenderMatrix4::setIdentity()
 {
+#ifdef _WIN64
+	static const float identity[16] = {
+		1, 0, 0, 0,
+		0, 1, 0, 0,
+		0, 0, 1, 0,
+		0, 0, 0, 1
+	};
+	memcpy(values, identity, sizeof(values));
+#else
 	for (unsigned int index = 0; index < 16; ++index)
 	{
 		values[index] = 0.0f;
@@ -61,6 +163,7 @@ void RenderMatrix4::setIdentity()
 	values[5] = 1.0f;
 	values[10] = 1.0f;
 	values[15] = 1.0f;
+#endif
 }
 
 LegacyBlendState::LegacyBlendState() :
@@ -510,6 +613,9 @@ bool DecodeLegacyShaderBits(unsigned int shaderBits,
 
 void ResetTrackedLegacyState()
 {
+	// A whole-state replacement includes the constants as well as the pipeline.
+	(void)editTrackedConstants();
+	invalidateLighting();
 	editTrackedState() = LegacyLogicalState();
 	g_trackedPipelineStateValid = false;
 	g_legacyStatePublicationFailed = false;
@@ -588,14 +694,8 @@ void TrackLegacyShaderBits(unsigned int shaderBits)
 }
 
 #ifdef _WIN64
-bool TryTrackNativeShaderBits(unsigned int shaderBits, bool frontCounterClockwise)
+static void publishNativeShader(const LegacyPipelineState &decoded, bool frontCounterClockwise)
 {
-	LegacyPipelineState decoded;
-	if (!decodeFreshLegacyShaderBits(shaderBits, &decoded))
-	{
-		return false;
-	}
-
 	mergeTrackedShaderFields(decoded);
 	LegacyPipelineState &current = editTrackedState().pipeline;
 	// The legacy adapter publishes combiners separately after shader bits.
@@ -623,6 +723,43 @@ bool TryTrackNativeShaderBits(unsigned int shaderBits, bool frontCounterClockwis
 	}
 	current.rasterizer.frontCounterClockwise = frontCounterClockwise;
 	g_trackedPipelineStateValid = true;
+}
+
+bool TryTrackNativeShaderBits(unsigned int shaderBits, bool frontCounterClockwise)
+{
+	const unsigned long long base = g_trackedPipelineStateValid && !g_legacyStatePublicationFailed ?
+		g_billboardShaders.currentBase() : 0;
+	if (base && !g_activeBillboard && g_pipelineRevision < ~0ULL - 2ULL)
+	{
+		for (BillboardSlot &slot : g_billboards)
+		{
+			const LegacyPipelineState &saved = slot.state.pipeline;
+			if (slot.shaderBase != base || saved.shaderBits != shaderBits ||
+				saved.rasterizer.frontCounterClockwise != frontCounterClockwise)
+				continue;
+			// The two ordinary edits still publish all fields and invalidate
+			// previous proofs. The untouched fields date to the same base, so
+			// this slot now matches without comparing eight stages again.
+			publishNativeShader(saved, frontCounterClockwise);
+			slot.pipelineRevision = g_pipelineRevision;
+			g_billboardShaders.last = g_billboardShaders.reused = g_pipelineRevision;
+			return true;
+		}
+	}
+
+	LegacyPipelineState decoded;
+	if (!decodeFreshLegacyShaderBits(shaderBits, &decoded))
+		return false;
+
+	publishNativeShader(decoded, frontCounterClockwise);
+	// With blending enabled and alpha testing disabled every shader
+	// replaces the blend factors and retains the alpha comparison and
+	// reference. Any other write mask ends the run.
+	if (decoded.blend.blendEnable && !decoded.alphaTestEnable && g_pipelineRevision != ~0ULL)
+	{
+		g_billboardShaders.base = base ? base : g_pipelineRevision;
+		g_billboardShaders.last = g_pipelineRevision;
+	}
 	return true;
 }
 
@@ -630,7 +767,15 @@ void TrackNativeFrontFaceIfValid(bool frontCounterClockwise)
 {
 	if (g_trackedPipelineStateValid)
 	{
+		// ShaderClass::Apply always publishes winding before the bits.
+		// Keep the new revision (all prior draw proofs expire), but an
+		// identical value does not change any field in the shader run.
+		const bool continues = g_billboardShaders.currentBase() &&
+			!g_legacyStatePublicationFailed && !g_activeBillboard &&
+			g_trackedLogicalState.pipeline.rasterizer.frontCounterClockwise == frontCounterClockwise;
 		editTrackedState().pipeline.rasterizer.frontCounterClockwise = frontCounterClockwise;
+		if (continues && g_pipelineRevision != ~0ULL)
+			g_billboardShaders.last = g_pipelineRevision;
 	}
 }
 #endif
@@ -691,17 +836,84 @@ bool GetTrackedLegacyPipelineState(LegacyPipelineState *state)
 }
 
 #ifdef _WIN64
-bool MatchesTrackedLegacyBillboardState(const LegacyPipelineState &pipeline,
-	const LegacyMaterialState &material)
+LegacyPipelineState &LegacyPipelineState::BeginValidatedEdit()
+{
+	LegacyPipelineState &pipeline = editTrackedState().pipeline;
+	if (!g_trackedPipelineStateValid)
+	{
+		pipeline = LegacyPipelineState();
+		g_trackedPipelineStateValid = true;
+	}
+	return pipeline;
+}
+
+bool LegacyBillboardPipeline::Capture()
+{
+	revision = 0;
+	if (!g_trackedPipelineStateValid || g_legacyStatePublicationFailed ||
+		g_pipelineRevision == ~0ULL)
+		return false;
+	revision = g_pipelineRevision;
+	shaderBits = g_trackedLogicalState.pipeline.shaderBits;
+	return true;
+}
+
+bool LegacyBillboardPipeline::ReusedShaderPublication() const
+{
+	return g_trackedPipelineStateValid && !g_legacyStatePublicationFailed &&
+		revision && revision == g_pipelineRevision && revision == g_billboardShaders.reused;
+}
+
+namespace
+{
+// Compare the complete matrix or material object representation, including
+// signed zeros and NaN payloads. Never perform FP arithmetic on those bits.
+template<class Value>
+inline bool sameBillboardBytes(const Value &a, const Value &b)
+{
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	static_assert(sizeof(Value) >= 64, "short billboard field");
+	const unsigned char *left = reinterpret_cast<const unsigned char *>(&a);
+	const unsigned char *right = reinterpret_cast<const unsigned char *>(&b);
+	const auto difference = [&](size_t offset) {
+		__m128i x, y;
+		memcpy(&x, left + offset, 16);
+		memcpy(&y, right + offset, 16);
+		return _mm_xor_si128(x, y);
+	};
+	const __m128i lo = _mm_or_si128(difference(0), difference(16));
+	const __m128i hi = _mm_or_si128(difference(32), difference(48));
+	const __m128i equal = _mm_cmpeq_epi32(_mm_or_si128(lo, hi), _mm_setzero_si128());
+	return _mm_movemask_epi8(equal) == 0xffff &&
+		(sizeof(Value) == 64 || !memcmp(left + 64, right + 64, sizeof(Value) - 64));
+#else
+	return !memcmp(&a, &b, sizeof(Value));
+#endif
+}
+
+inline bool billboardWorldIsIdentity()
 {
 	static const float identity[16] = {
 		1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1
 	};
+	return sameBillboardBytes(g_trackedLogicalState.constants.world.values, identity);
+}
+}
+
+bool MatchesTrackedBillboardView(const RenderMatrix4 &camera)
+{
+	return sameBillboardBytes(g_trackedLogicalState.constants.view.values, camera.values);
+}
+
+const LegacyPipelineState *LegacyBillboardPipeline::Current(const LegacyMaterialState &material) const
+{
 	const LegacyLogicalState &live = g_trackedLogicalState;
-	return g_trackedPipelineStateValid && !g_legacyStatePublicationFailed &&
-		!memcmp(&live.pipeline, &pipeline, sizeof(pipeline)) &&
-		!memcmp(live.constants.world.values, identity, sizeof(identity)) &&
-		!memcmp(&live.constants.material, &material, sizeof(material));
+	if (!g_trackedPipelineStateValid || g_legacyStatePublicationFailed ||
+		revision != g_pipelineRevision ||
+		!billboardWorldIsIdentity() ||
+		!sameBillboardBytes(live.constants.material, material))
+		return 0;
+	return &live.pipeline;
 }
 #endif
 
@@ -729,17 +941,36 @@ bool TrackLegacyTransform(LegacyTransformSlot slot, const float *values)
 	}
 	else if (slot == LEGACY_TRANSFORM_VIEW)
 	{
-		target = &editTrackedState().constants.view;
+		target = &g_liveState.constants.view;
 	}
 	else if (slot == LEGACY_TRANSFORM_PROJECTION)
 	{
-		target = &editTrackedState().constants.projection;
+		target = &g_liveState.constants.projection;
 	}
 	else
 	{
-		target = &editTrackedState().constants.textureTransforms[
+		target = &g_liveState.constants.textureTransforms[
 			static_cast<unsigned int>(slot) - LEGACY_TRANSFORM_TEXTURE0];
 	}
+#ifdef _WIN64
+	if (slot != LEGACY_TRANSFORM_WORLD)
+	{
+		g_shadowDirty = g_shadowBaseDirty = true;
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+		if (g_meshConstantsCurrent && slot >= LEGACY_TRANSFORM_TEXTURE0 && MapperStreamEnabled())
+			g_meshDirtyTextures |= 1U << (slot - LEGACY_TRANSFORM_TEXTURE0);
+		else
+			g_meshConstantsCurrent = false;
+#endif
+		// Billboard geometry was packed with the supplied camera. TryAcquire
+		// checks that camera against the live view and publishes identity.
+		// Projection and mapper transforms, in contrast, are captured as-is.
+		if (slot != LEGACY_TRANSFORM_VIEW &&
+			(g_billboards[0].constantsCurrent || g_billboards[1].constantsCurrent) &&
+			memcmp(target->values, values, sizeof(target->values)))
+			g_billboards[0].constantsCurrent = g_billboards[1].constantsCurrent = false;
+	}
+#endif
 	for (unsigned int index = 0; index < 16; ++index)
 	{
 		target->values[index] = values[index];
@@ -784,7 +1015,7 @@ bool TrackLegacyVertexShaderConstants(unsigned int startRegister,
 	{
 		return false;
 	}
-	RenderFloat4 *registers = editTrackedState().constants.vertexShaderConstants;
+	RenderFloat4 *registers = editTrackedConstants().vertexShaderConstants;
 	for (unsigned int index = 0; index < registerCount; ++index)
 	{
 		RenderFloat4 &target = registers[startRegister + index];
@@ -805,7 +1036,7 @@ bool TrackLegacyPixelShaderConstants(unsigned int startRegister,
 	{
 		return false;
 	}
-	RenderFloat4 *registers = editTrackedState().constants.pixelShaderConstants;
+	RenderFloat4 *registers = editTrackedConstants().pixelShaderConstants;
 	for (unsigned int index = 0; index < registerCount; ++index)
 	{
 		RenderFloat4 &target = registers[startRegister + index];
@@ -819,7 +1050,11 @@ bool TrackLegacyPixelShaderConstants(unsigned int startRegister,
 
 void TrackLegacyMaterial(const LegacyMaterialState &material)
 {
-	editTrackedState().constants.material = material;
+#ifdef _WIN64
+	g_shadowDirty = true;
+	g_billboards[0].materialCurrent = g_billboards[1].materialCurrent = false;
+#endif
+	g_liveState.constants.material = material;
 }
 
 void TrackValidatedLegacyVertexMaterial(const LegacyVertexMaterialState &material)
@@ -859,13 +1094,78 @@ void TrackValidatedLegacyVertexMaterial(const LegacyVertexMaterialState &materia
 	TrackLegacyMaterial(material.material);
 }
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+bool TryTrackOrdinaryMaterial(const LegacyVertexMaterialState &state)
+{
+	static_assert(LEGACY_TEXTURE_STAGE_COUNT == 8 && sizeof(RenderFloat4) == 16,
+		"Material validation uses eight coordinate indices and four-float colors");
+	constexpr unsigned int lastSource = static_cast<unsigned int>(RENDER_MATERIAL_SOURCE_COLOR2);
+	if ((state.textureStageResetMask & ~255U) ||
+		static_cast<unsigned int>(state.ambientMaterialSource) > lastSource ||
+		static_cast<unsigned int>(state.diffuseMaterialSource) > lastSource ||
+		static_cast<unsigned int>(state.emissiveMaterialSource) > lastSource)
+		return false;
+	// No FP evaluation on a miss. In particular, a denormal or signaling
+	// NaN must reach the original ordered checks with unchanged MXCSR.
+	const auto &m = state.material;
+	unsigned int power;
+	memcpy(&power, &m.specularPower, sizeof(power));
+	power &= 0x7fffffffU;
+	if ((power && power < 0x00800000U) || power >= 0x7f800000U) return false;
+	using matrix_lanes::ExceptionalMatrixLanes;
+	const auto first = _mm_or_si128(ExceptionalMatrixLanes(&m.diffuse.x),
+		ExceptionalMatrixLanes(&m.ambient.x));
+	const auto second = _mm_or_si128(ExceptionalMatrixLanes(&m.specular.x),
+		ExceptionalMatrixLanes(&m.emissive.x));
+	const auto uv = _mm_or_si128(
+		_mm_loadu_si128(reinterpret_cast<const __m128i *>(state.textureCoordinateIndex)),
+		_mm_loadu_si128(reinterpret_cast<const __m128i *>(state.textureCoordinateIndex + 4)));
+	const auto invalid = _mm_andnot_si128(_mm_set1_epi32(7), uv);
+	if (_mm_movemask_epi8(_mm_or_si128(first, second)) ||
+		_mm_movemask_epi8(_mm_cmpeq_epi32(invalid, _mm_setzero_si128())) != 0xffff)
+		return false;
+	TrackValidatedLegacyVertexMaterial(state);
+	return true;
+}
+
+bool TryTrackTextureCoordinate(unsigned int index, unsigned int coordinate,
+	bool normal, bool position, bool reflection)
+{
+	if (!g_trackedPipelineStateValid || index >= LEGACY_TEXTURE_STAGE_COUNT ||
+		coordinate >= LEGACY_TEXTURE_STAGE_COUNT) return false;
+	// TrackLegacyTextureStage checks the resulting transform even when
+	// only the UV source changed. Preserve its rejection without a write.
+	const auto &current = g_trackedLogicalState.pipeline.textureStages[index];
+	if (!IsLegacyProjectedTextureTransformValid(current.textureTransformCount,
+		current.projectedCoordinates)) return false;
+	auto &stage = editTrackedState().pipeline.textureStages[index];
+	stage.textureCoordinateIndex = coordinate;
+	stage.cameraSpaceNormal = normal;
+	stage.cameraSpacePosition = position;
+	stage.cameraSpaceReflectionVector = reflection;
+	return true;
+}
+
+bool TryTrackTextureTransformMode(unsigned int index, unsigned int count, bool projected)
+{
+	if (!g_trackedPipelineStateValid || index >= LEGACY_TEXTURE_STAGE_COUNT ||
+		!IsLegacyProjectedTextureTransformValid(count, projected)) return false;
+	auto &stage = editTrackedState().pipeline.textureStages[index];
+	stage.textureTransformCount = count;
+	stage.textureTransformEnable = count != 0;
+	stage.projectedCoordinates = projected;
+	return true;
+}
+#endif
+
 bool TrackLegacyLight(unsigned int index, const LegacyLightState &light)
 {
 	if (index >= LEGACY_LIGHT_COUNT)
 	{
 		return false;
 	}
-	editTrackedState().constants.lights[index] = light;
+	invalidateLighting();
+	g_liveState.constants.lights[index] = light;
 	return true;
 }
 
@@ -960,18 +1260,24 @@ bool TrackLegacyTexturePresence(unsigned int index, bool present)
 	const unsigned int bit = 1U << index;
 	if (present)
 	{
-		editTrackedState().texturePresenceMask |= bit;
+		editTrackedPresence() |= bit;
 	}
 	else
 	{
-		editTrackedState().texturePresenceMask &= ~bit;
+		editTrackedPresence() &= ~bit;
 	}
 	return true;
 }
 
 void TrackLegacyFog(const LegacyFogConstants &fog)
 {
-	editTrackedState().constants.fog = fog;
+	invalidateLighting();
+	g_liveState.constants.fog = fog;
+}
+
+LegacyFogConstants GetTrackedLegacyFogOrDefault()
+{
+	return g_trackedPipelineStateValid ? g_trackedLogicalState.constants.fog : LegacyFogConstants();
 }
 
 bool TrackLegacyClipPlane(unsigned int index, const float *plane)
@@ -980,7 +1286,7 @@ bool TrackLegacyClipPlane(unsigned int index, const float *plane)
 	{
 		return false;
 	}
-	RenderFloat4 &target = editTrackedState().constants.clipPlanes[index];
+	RenderFloat4 &target = editTrackedConstants().clipPlanes[index];
 	target.x = plane[0];
 	target.y = plane[1];
 	target.z = plane[2];
@@ -999,7 +1305,8 @@ RenderFloat4 DecodeLegacyAmbientColor(unsigned int color)
 
 void TrackLegacyGlobalAmbient(const RenderFloat4 &ambient)
 {
-	editTrackedState().constants.globalAmbient = ambient;
+	invalidateLighting();
+	g_liveState.constants.globalAmbient = ambient;
 }
 
 bool GetTrackedLegacyLogicalState(LegacyLogicalState *state)
@@ -1018,7 +1325,256 @@ LegacyLogicalState CaptureTrackedLegacyLogicalState(bool &valid)
 	return g_trackedLogicalState;
 }
 
+void TrackValidatedLegacyLightEnvironment(const RenderFloat4 &ambient,
+	const LegacyLightState *lights)
+{
 #ifdef _WIN64
+	const LegacyFixedFunctionConstants &current = g_trackedLogicalState.constants;
+	// Only compare when an outstanding identity could be preserved. Compare
+	// every byte, including disabled lights, signed zero and NaN payloads.
+	// Different padding can only cause an unnecessary invalidation.
+	if (!g_shadowDirty &&
+		memcmp(&ambient, &current.globalAmbient, sizeof(ambient)) == 0 &&
+		memcmp(lights, current.lights, sizeof(current.lights)) == 0)
+		return;
+#endif
+	invalidateLighting();
+	LegacyFixedFunctionConstants &constants = g_liveState.constants;
+	constants.globalAmbient = ambient;
+	for (unsigned int i = 0; i < LEGACY_LIGHT_COUNT; ++i)
+		constants.lights[i] = lights[i];
+}
+
+#ifdef _WIN64
+const LegacyLogicalState *LegacyBillboardSnapshot::TryAcquire(const RenderMatrix4 &camera)
+{
+	const LegacyLogicalState &live = g_trackedLogicalState;
+	if (g_activeBillboard || !g_trackedPipelineStateValid || g_legacyStatePublicationFailed ||
+		g_pipelineRevision == ~0ULL || g_billboardIdentity == ~0ULL ||
+		!billboardWorldIsIdentity() || !MatchesTrackedBillboardView(camera))
+		return nullptr;
+
+	for (BillboardSlot &slot : g_billboards)
+	{
+		if (!slot.constantsCurrent || slot.state.texturePresenceMask != live.texturePresenceMask)
+			continue;
+		if (!slot.materialCurrent)
+		{
+			if (!sameBillboardBytes(slot.state.constants.material, live.constants.material)) continue;
+			slot.materialCurrent = true;
+		}
+		if (!slot.lightingCurrent)
+		{
+			// Include disabled slots, fog and the quantized global ambient.
+			// A padding mismatch is a conservative cache miss.
+			const size_t begin = offsetof(LegacyFixedFunctionConstants, lights);
+			const size_t end = offsetof(LegacyFixedFunctionConstants, clipPlanes);
+			if (memcmp(reinterpret_cast<const unsigned char *>(&slot.state.constants) + begin,
+				reinterpret_cast<const unsigned char *>(&live.constants) + begin, end - begin))
+				continue;
+			slot.lightingCurrent = true;
+		}
+		if (slot.pipelineRevision != g_pipelineRevision)
+		{
+			// A shader transition can return to a prior pipeline. Compare every
+			// field, including other stages and sampler policy, before reuse.
+			if (slot.state.pipeline.shaderBits != live.pipeline.shaderBits ||
+				memcmp(&slot.state.pipeline, &live.pipeline, sizeof(live.pipeline)))
+				continue;
+			slot.pipelineRevision = g_pipelineRevision;
+			slot.shaderBase = g_billboardShaders.currentBase();
+		}
+		g_activeBillboard = &slot;
+		acquired = true;
+		return &slot.state;
+	}
+	static_assert(std::is_trivially_copyable<LegacyLogicalState>::value,
+		"Billboard snapshots must preserve the complete draw state");
+	BillboardSlot &slot = g_billboards[g_billboardIdentity % 2];
+	memcpy(&slot.state, &live, sizeof(live));
+	slot.state.constants.view.setIdentity();
+	slot.pipelineRevision = g_pipelineRevision;
+	slot.shaderBase = g_billboardShaders.currentBase();
+	slot.identity = ++g_billboardIdentity;
+	slot.constantsCurrent = slot.materialCurrent = slot.lightingCurrent = true;
+	g_activeBillboard = &slot;
+	acquired = true;
+	return &slot.state;
+}
+
+LegacyBillboardSnapshot::~LegacyBillboardSnapshot()
+{
+	if (acquired)
+		g_activeBillboard = nullptr;
+}
+
+unsigned long long LegacyBillboardSnapshot::Identity(const LegacyLogicalState &state)
+{
+	return g_activeBillboard && &state == &g_activeBillboard->state ?
+		g_activeBillboard->identity : 0;
+}
+
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+bool MapperStreamEnabled()
+{
+	if (!performance::UseNativeDefaults()) return false;
+	static const bool requested = performance::IsOne(performance::Option("RTS_MAPPER_STREAM")) &&
+		performance::IsOne(performance::Option("RTS_COMMAND_STREAM")) &&
+		performance::IsOne(performance::Option("RTS_OWNER_STREAM")) &&
+		performance::IsOne(performance::Option("RTS_OWNER_VIEW"));
+	return requested;
+}
+
+const LegacyLogicalState *LegacyMeshSnapshot::TryAcquire()
+{
+	// A nested draw gets the ordinary by-value fallback. Keep other leases
+	// independent: a rigid flush can need its own original shadow proof.
+	if (g_meshInUse || g_shadowInUse || g_activeBillboard || !g_trackedPipelineStateValid ||
+		g_legacyStatePublicationFailed || g_pipelineRevision == ~0ULL)
+		return nullptr;
+	static_assert(std::is_trivially_copyable<LegacyLogicalState>::value,
+		"Mesh admission must preserve all bytes compared by the queue");
+	LegacyLogicalState &value = g_meshSnapshot;
+	static unsigned long long pipelineRevision = 0;
+	static unsigned long long lightingRevision = 0;
+	const auto &live = g_trackedLogicalState;
+	full = !g_meshConstantsCurrent;
+	textures = full ? 0 : static_cast<unsigned char>(g_meshDirtyTextures);
+	// Name the unchanged bytes of this snapshot, independent of the live
+	// tracker's subsequent writes or reset. Texture transforms are part of
+	// that proof, including identical writes. Never recycle a tag.
+	if ((full || textures || pipelineRevision != g_pipelineRevision) && g_meshPacketBase != ~0ULL)
+		++g_meshPacketBase;
+	// Only a full refresh or stages 2..7 can edit the constants outside
+	// the packet's inline patches. Both already advance the lease serial.
+	// A nested reset invalidates the next acquire, never the held bytes.
+	if (full || (textures & ~3U)) g_meshFactoredConstants = g_meshPacketBase;
+	if (full)
+	{
+		memcpy(&value, &live, sizeof(value));
+		g_meshConstantsCurrent = true;
+	}
+	else
+	{
+		if (pipelineRevision != g_pipelineRevision)
+			memcpy(&value.pipeline, &live.pipeline, sizeof(value.pipeline));
+		value.texturePresenceMask = live.texturePresenceMask;
+		value.constants.world = live.constants.world;
+		unsigned int dirty = textures;
+		for (unsigned int stage = 0; dirty; ++stage, dirty >>= 1)
+			if (dirty & 1U)
+				memcpy(&value.constants.textureTransforms[stage], &live.constants.textureTransforms[stage],
+					sizeof(RenderMatrix4));
+		// Always refresh material and padding. Lighting writes or revision
+		// exhaustion extend the copy through ambient, even after a rigid seal.
+		const size_t begin = offsetof(LegacyFixedFunctionConstants, material);
+		auto *dst = reinterpret_cast<unsigned char *>(&value.constants) + begin;
+		const auto *src = reinterpret_cast<const unsigned char *>(&live.constants) + begin;
+		if (lightingRevision == g_lightingRevision && g_lightingRevision != ~0ULL)
+			memcpy(dst, src, offsetof(LegacyFixedFunctionConstants, lights) - begin);
+		else
+			memcpy(dst, src, offsetof(LegacyFixedFunctionConstants, clipPlanes) - begin);
+	}
+	g_meshDirtyTextures = 0;
+	pipelineRevision = g_pipelineRevision;
+	lightingRevision = g_lightingRevision;
+	acquired = g_meshInUse = true;
+	return &value;
+}
+
+unsigned long long LegacyMeshSnapshot::PacketBase(const LegacyLogicalState &state)
+{
+	return &state == &g_meshSnapshot && g_meshInUse && g_meshPacketBase != ~0ULL ? g_meshPacketBase : 0;
+}
+
+unsigned long long LegacyMeshSnapshot::FactoredConstants(const LegacyLogicalState &state)
+{
+	return PacketBase(state) ? g_meshFactoredConstants : 0;
+}
+
+LegacyMeshSnapshot::~LegacyMeshSnapshot()
+{
+	if (acquired) g_meshInUse = false;
+}
+#endif
+
+static unsigned long long CleanShadowIdentity()
+{
+	if (g_shadowDirty || g_shadowInUse || !g_trackedPipelineStateValid ||
+		g_legacyStatePublicationFailed || !g_shadowIdentity) return 0;
+	return g_shadowIdentity;
+}
+
+LegacyShadowSnapshot::MeshLighting LegacyShadowSnapshot::PublishedMeshLighting()
+{
+	if (g_shadowInUse || g_activeBillboard || emitting ||
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+		g_meshInUse ||
+#endif
+		!g_trackedPipelineStateValid || g_legacyStatePublicationFailed ||
+		g_lightingRevision == ~0ULL || g_shadowIdentity == ~0ULL)
+		return {};
+	return {g_lightingRevision, g_shadowDirty ? 0 : g_shadowIdentity};
+}
+
+bool LegacyShadowSnapshot::RepeatMeshLighting(const MeshLighting &previous, bool allowDirty,
+	MeshWorldStream *chain)
+{
+	const auto live = PublishedMeshLighting();
+	if (!live.revision || previous.revision != live.revision) return false;
+	if (!g_shadowDirty)
+	{
+		if (!live.clean || previous.clean != live.clean) return false;
+		// PublishedMeshLighting checked the live tracker and all leases.
+		// Only readiness polls and the WORLD write can intervene before
+		// TryStreamLane. A failed poll abandons this stack-local proof.
+		if (chain)
+		{
+			chain->lightIdentity = live.clean;
+			chain->lightBase = g_shadowBaseIdentity;
+			chain->lightMask = g_trackedLogicalState.texturePresenceMask;
+			chain->lightWorld = &g_trackedLogicalState.constants.world;
+		}
+		return true;
+	}
+	if (!allowDirty) return false;
+	// TrackValidatedLegacyLightEnvironment would rewrite the very same
+	// bytes. Leave the shadow dirty and preserve its billboard invalidation.
+	g_billboards[0].lightingCurrent = g_billboards[1].lightingCurrent = false;
+	return true;
+}
+
+void MeshWorldStream::Publish(const float (&values)[16])
+{
+	// Exactly the WORLD arm of TrackLegacyTransform. The producer's affine
+	// conversion is a disjoint, complete value. Non-world proofs stay valid.
+	memcpy(g_liveState.constants.world.values, values, sizeof(values));
+}
+
+static const RenderMatrix4 *CleanLiveWorld(unsigned long long identity, unsigned long long base, unsigned int mask)
+{
+	if (!identity || CleanShadowIdentity() != identity || (base && base != g_shadowBaseIdentity) ||
+		g_trackedLogicalState.texturePresenceMask != mask) return nullptr;
+	// The immutable shadow may have a previous world, even on an exact
+	// non-world match. World setters only write the live state.
+	return &g_trackedLogicalState.constants.world;
+}
+
+const RenderMatrix4 *MeshWorldStream::LiveWorld(unsigned long long identity, unsigned long long base,
+	unsigned int mask) const
+{
+	return CleanLiveWorld(identity, base, mask);
+}
+
+bool LegacyShadowSnapshot::CopyCleanWorld(unsigned long long identity, unsigned long long base, unsigned int textureMask,
+	RenderMatrix4 &world)
+{
+	const auto *live = CleanLiveWorld(identity, base, textureMask);
+	if (!live) return false;
+	world = *live;
+	return true;
+}
+
 const LegacyLogicalState *LegacyShadowSnapshot::TryAcquire()
 {
 	if (g_shadowInUse || !g_trackedPipelineStateValid || g_legacyStatePublicationFailed)
@@ -1032,8 +1588,22 @@ const LegacyLogicalState *LegacyShadowSnapshot::TryAcquire()
 		// The packet comparison includes padding in the logical state.
 		static_assert(std::is_trivially_copyable<LegacyLogicalState>::value,
 			"Shadow snapshots must preserve the complete draw state");
-		memcpy(&g_shadowSnapshot, &g_trackedLogicalState, sizeof(g_shadowSnapshot));
 		++g_shadowIdentity;
+		if (g_shadowBaseDirty)
+		{
+			memcpy(&g_shadowSnapshot, &g_trackedLogicalState, sizeof(g_shadowSnapshot));
+			g_shadowBaseIdentity = g_shadowIdentity;
+			g_shadowBaseDirty = false;
+		}
+		else
+		{
+			g_shadowSnapshot.constants.world = g_trackedLogicalState.constants.world;
+			const size_t begin = offsetof(LegacyFixedFunctionConstants, material);
+			const size_t end = offsetof(LegacyFixedFunctionConstants, clipPlanes);
+			memcpy(reinterpret_cast<unsigned char *>(&g_shadowSnapshot.constants) + begin,
+				reinterpret_cast<const unsigned char *>(&g_trackedLogicalState.constants) + begin,
+				end - begin);
+		}
 		g_shadowDirty = false;
 	}
 	else
@@ -1046,6 +1616,28 @@ LegacyShadowSnapshot::~LegacyShadowSnapshot()
 {
 	if (acquired)
 		g_shadowInUse = false;
+}
+
+thread_local const LegacyShadowSnapshot::RigidEmission *LegacyShadowSnapshot::emitting = nullptr;
+
+LegacyShadowSnapshot::RigidEmission::RigidEmission(const LegacyLogicalState &value, DrawProof source)
+	: state(value), proof(source), previous(emitting)
+{
+	emitting = this;
+}
+
+LegacyShadowSnapshot::RigidEmission::~RigidEmission()
+{
+	emitting = previous;
+}
+
+LegacyShadowSnapshot::DrawProof LegacyShadowSnapshot::Proof(const LegacyLogicalState &state)
+{
+	if (&state == &g_shadowSnapshot && g_shadowInUse)
+		return {g_shadowIdentity, g_shadowBaseIdentity};
+	if (emitting && &state == &emitting->state)
+		return emitting->proof;
+	return {0, 0};
 }
 
 unsigned long long LegacyShadowSnapshot::NonWorldIdentity(const LegacyLogicalState &state)

@@ -16,3 +16,13 @@ add_test(NAME core_native_w3d_owner_queue_tests
     COMMAND core_native_w3d_owner_queue_tests
 )
 set_tests_properties(core_native_w3d_owner_queue_tests PROPERTIES TIMEOUT 30)
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    if(MSVC AND NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "ARM")
+        add_test(NAME core_native_w3d_owner_queue_title_defaults
+            COMMAND core_native_w3d_owner_queue_tests --zero-hour-options CONFIGURATIONS Release)
+        set_tests_properties(core_native_w3d_owner_queue_title_defaults PROPERTIES TIMEOUT 30)
+    endif()
+    add_test(NAME core_native_w3d_owner_queue_inline COMMAND core_native_w3d_owner_queue_tests)
+    set_tests_properties(core_native_w3d_owner_queue_inline PROPERTIES
+        ENVIRONMENT "RTS_READY_INLINE=1" TIMEOUT 30)
+endif()

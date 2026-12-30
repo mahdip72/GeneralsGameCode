@@ -119,6 +119,9 @@
 #include "WWDebug/wwmemlog.h"
 #include <WWDebug/wwprofile.h>
 #include "Renderer/RenderGameClient.h"
+#ifdef _WIN64
+#include "WW3D2/NativeW3DMeshVisibility.h"
+#endif
 
 
 bool MeshClass::Legacy_Meshes_Fogged = true;
@@ -680,8 +683,17 @@ void MeshClass::Render(RenderInfoClass & rinfo)
 
 		const FrustumClass & frustum=rinfo.Camera.Get_Frustum();
 
-		if (	Model->Get_Flag(MeshGeometryClass::SKIN) ||
-				CollisionMath::Overlap_Test(frustum,Get_Bounding_Box())!=CollisionMath::OUTSIDE )
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		const bool useTemplate = rts::render::MeshTemplatesEnabled() && Is_Attached_Plain_Mesh();
+#elif defined(_WIN64)
+		const bool useTemplate = false;
+#endif
+		if (Model->Get_Flag(MeshGeometryClass::SKIN) ||
+#ifdef _WIN64
+			!rts::render::CullMeshBox(frustum, Get_Bounding_Box(), useTemplate))
+#else
+			CollisionMath::Overlap_Test(frustum, Get_Bounding_Box()) != CollisionMath::OUTSIDE)
+#endif
 		{
 			bool rendered_something = false;
 
@@ -705,6 +717,18 @@ void MeshClass::Render(RenderInfoClass & rinfo)
 				m_materialPassEmissiveOverride = rinfo.materialPassEmissiveOverride;
 			}
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+			// Culling, registration and lighting have all run. Only the
+			// original base-pass insertions are left for ordinary leaves.
+			if (useTemplate && sort_level == SORT_LEVEL_NONE && !DecalMesh &&
+				!rinfo.Additional_Pass_Count() && !rinfo.Current_Override_Flags() &&
+				!Model->Get_Flag(MeshGeometryClass::SKIN) &&
+				!Model->Get_Flag(MeshGeometryClass::SORT) &&
+				Model->PolygonTemplate.Submit(this)) {
+				return;
+			}
+#endif
+
 			/*
 			** Process texture reductions:
 			*/
@@ -714,7 +738,11 @@ void MeshClass::Render(RenderInfoClass & rinfo)
 			** Look up the FVF container that this mesh is in
 			** TODO: make this a little nicer?
 			*/
-			DX8FVFCategoryContainer * fvf_container = Model->PolygonRendererList.Peek_Head()->Get_Texture_Category()->Get_Container();
+			// Ordinary rigid base passes only need the polygon list. Avoid
+			// walking through its head and category to fetch an unused container.
+			DX8FVFCategoryContainer * fvf_container = nullptr;
+			if (rinfo.Additional_Pass_Count() || Model->Get_Flag(MeshGeometryClass::SKIN))
+				fvf_container = Model->PolygonRendererList.Peek_Head()->Get_Texture_Category()->Get_Container();
 			if ((rinfo.Current_Override_Flags() & RenderInfoClass::RINFO_OVERRIDE_ADDITIONAL_PASSES_ONLY) == 0) {
 
 				/*
@@ -1471,10 +1499,12 @@ void MeshClass::Update_Cached_Bounding_Volumes() const
 {
 	Get_Obj_Space_Bounding_Sphere(CachedBoundingSphere);
 
+	// Validate the hierarchy once for both parts of this bounds update.
+	const Matrix3D &world = Get_Transform();
 #ifdef ALLOW_TEMPORARIES
-	CachedBoundingSphere.Center = Get_Transform() * CachedBoundingSphere.Center;
+	CachedBoundingSphere.Center = world * CachedBoundingSphere.Center;
 #else
-	Get_Transform().mulVector3(CachedBoundingSphere.Center);
+	world.mulVector3(CachedBoundingSphere.Center);
 #endif
 
 	// If we are camera-aligned or -oriented, we don't know which way we are facing at this point,
@@ -1484,7 +1514,7 @@ void MeshClass::Update_Cached_Bounding_Volumes() const
 		CachedBoundingBox.Extent.Set(CachedBoundingSphere.Radius, CachedBoundingSphere.Radius, CachedBoundingSphere.Radius);
 	} else {
 		Get_Obj_Space_Bounding_Box(CachedBoundingBox);
-		CachedBoundingBox.Transform(Get_Transform());
+		CachedBoundingBox.Transform(world);
 	}
 
 	Validate_Cached_Bounding_Volumes();

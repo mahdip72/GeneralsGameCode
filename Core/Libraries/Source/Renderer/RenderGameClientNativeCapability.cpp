@@ -13,6 +13,7 @@
 #include "Renderer/RenderTexturePublication.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -39,9 +40,83 @@ namespace
 {
 rts::render::GameDebugRenderStats g_debug_render_stats;
 std::atomic<rts::render::IGameRenderClientNativeOwner *> g_native_owner_atomic(0);
-std::recursive_mutex g_native_owner_mutex;
-thread_local unsigned int g_native_owner_pin_depth = 0;
-thread_local unsigned int g_native_owner_lifecycle_depth = 0;
+
+// Keep the full unsigned command depth in the low word. At most one
+// lifecycle scope can participate, so it needs only the next bit. Either
+// kind can outlive the scope that took the gate, even with a null owner.
+constexpr unsigned int MaxCommandPins = (std::numeric_limits<unsigned int>::max)();
+constexpr unsigned long long LifecyclePin = MaxCommandPins + 1ULL;
+constexpr unsigned long long CommandPin = 1;
+thread_local unsigned long long g_native_owner_pins = 0;
+
+// Commands and lifecycle queries on one thread share one outer acquisition.
+// Entry may be recursive, and destruction need not be in stack order. Only
+// the last scope can release the aggregate to another thread.
+class NativeOwnerGate
+{
+public:
+	bool EnterOuter(bool wait)
+	{
+#if defined(_WIN64) && defined(__cpp_lib_atomic_wait)
+		if (UseInlineGate())
+		{
+			unsigned expected = Free;
+			if (state.compare_exchange_strong(expected, Held,
+				std::memory_order_acquire, std::memory_order_relaxed)) return true;
+			if (!wait) return false;
+			// A slow acquirer keeps the wake obligation, even when a
+			// different thread acquired and released the gate before it ran.
+			while (state.exchange(Contended, std::memory_order_acquire) != Free)
+				state.wait(Contended, std::memory_order_relaxed);
+			return true;
+		}
+#endif
+		if (!wait) return fallback.try_lock();
+		fallback.lock();
+		return true;
+	}
+
+	void LeaveOuter()
+	{
+#if defined(_WIN64) && defined(__cpp_lib_atomic_wait)
+		if (mode.load(std::memory_order_relaxed) == Inline)
+		{
+			if (state.exchange(Free, std::memory_order_release) == Contended)
+				state.notify_one();
+			return;
+		}
+#endif
+		fallback.unlock();
+	}
+
+#if defined(_WIN64) && defined(__cpp_lib_atomic_wait)
+	bool UseInlineGate()
+	{
+		const auto choice = mode.load(std::memory_order_relaxed);
+		if (choice != Unselected) return choice == Inline;
+		// One immutable choice for the whole process, including pre-title
+		// queries. Racing first calls all cache the same decision. This
+		// byte skips the static initialization guard on later entries.
+		// Only the selected lock synchronizes access to the aggregate.
+		static const bool requested = [] {
+			const char *value = std::getenv("RTS_OWNER_GATE");
+			return value && value[0] == '1' && !value[1];
+		}();
+		mode.store(requested ? Inline : Fallback, std::memory_order_relaxed);
+		return requested;
+	}
+#endif
+
+private:
+#if defined(_WIN64) && defined(__cpp_lib_atomic_wait)
+	enum Mode : unsigned char { Unselected, Inline, Fallback };
+	std::atomic<Mode> mode{ Unselected };
+	enum : unsigned { Free, Held, Contended };
+	std::atomic<unsigned> state{ Free };
+#endif
+	std::recursive_mutex fallback;
+};
+NativeOwnerGate g_native_owner_gate;
 
 // Map only logical formats with a proven native upload representation.  The
 // result is still checked by the owner against the active device/resource
@@ -94,6 +169,17 @@ namespace rts
 namespace render
 {
 
+#if defined(_WIN64)
+bool UsingInlineOwnerGate()
+{
+#if defined(__cpp_lib_atomic_wait)
+	return g_native_owner_gate.UseInlineGate();
+#else
+	return false;
+#endif
+}
+#endif
+
 IGameRenderClientNativeOwner *GetGameRenderClientNativeOwner()
 {
 	return g_native_owner_atomic.load(std::memory_order_acquire);
@@ -101,9 +187,16 @@ IGameRenderClientNativeOwner *GetGameRenderClientNativeOwner()
 
 bool IsNativeGameRenderOwnerPinnedByCurrentThread()
 {
-	return g_native_owner_pin_depth != 0 ||
-		g_native_owner_lifecycle_depth != 0;
+	return g_native_owner_pins != 0;
 }
+
+#ifdef _WIN64
+bool IsPinnedNativeGameRenderOwner(const IGameRenderClientNativeOwner *owner)
+{
+	return owner && IsNativeGameRenderOwnerPinnedByCurrentThread() &&
+		GetGameRenderClientNativeOwner() == owner;
+}
+#endif
 
 void SetGameRenderClientNativeOwner(IGameRenderClientNativeOwner *owner)
 {
@@ -111,47 +204,53 @@ void SetGameRenderClientNativeOwner(IGameRenderClientNativeOwner *owner)
 	scope.Publish(owner);
 }
 
-NativeGameRenderOwnerScope::NativeGameRenderOwnerScope() :
-	NativeGameRenderOwnerScope(WaitForOwner)
+static inline IGameRenderClientNativeOwner *AcquireOwnerPin(bool wait, bool &locked)
 {
+	if (static_cast<unsigned int>(g_native_owner_pins) == MaxCommandPins)
+		throw std::overflow_error("native render owner pin depth overflow");
+	locked = g_native_owner_pins != 0 || g_native_owner_gate.EnterOuter(wait);
+	if (!locked) return 0;
+	IGameRenderClientNativeOwner *owner = g_native_owner_atomic.load(std::memory_order_acquire);
+	g_native_owner_pins += CommandPin;
+	return owner;
+}
+
+static inline void ReleaseOwnerPin(unsigned long long pin)
+{
+	g_native_owner_pins -= pin;
+	if (!g_native_owner_pins) g_native_owner_gate.LeaveOuter();
 }
 
 NativeGameRenderOwnerScope::NativeGameRenderOwnerScope(PinMode mode) :
 	m_owner(0), m_locked(false)
 {
-	// One recursive gate level belongs to all live same-thread command pins,
-	// not to the first scope object (which may be destroyed before the others).
-	// A pre-existing lifecycle scope retains its own separate gate level.
-	if (g_native_owner_pin_depth == (std::numeric_limits<unsigned int>::max)())
-		throw std::overflow_error("native render owner pin depth overflow");
-	if (g_native_owner_pin_depth == 0)
-	{
-		if (mode == WaitForOwner)
-			g_native_owner_mutex.lock();
-		else if (!g_native_owner_mutex.try_lock())
-			return;
-	}
-	m_owner = g_native_owner_atomic.load(std::memory_order_acquire);
-	++g_native_owner_pin_depth;
-	m_locked = true;
+	m_owner = AcquireOwnerPin(mode == WaitForOwner, m_locked);
+}
+
+#ifdef _WIN64
+IGameRenderClientNativeOwner *NativeGameRenderOwnerScope::Acquire()
+{
+	bool locked;
+	return AcquireOwnerPin(true, locked);
+}
+
+void NativeGameRenderOwnerScope::Release()
+{
+	ReleaseOwnerPin(CommandPin);
+}
+#else
+NativeGameRenderOwnerScope::NativeGameRenderOwnerScope() :
+	NativeGameRenderOwnerScope(WaitForOwner)
+{
 }
 
 NativeGameRenderOwnerScope::~NativeGameRenderOwnerScope()
 {
-	if (m_locked)
-	{
-		m_locked = false;
-		--g_native_owner_pin_depth;
-		// m_locked denotes active participation, not an individual mutex level.
-		if (g_native_owner_pin_depth == 0)
-			g_native_owner_mutex.unlock();
-	}
+	if (m_locked) ReleaseOwnerPin(CommandPin);
 }
 
-IGameRenderClientNativeOwner *NativeGameRenderOwnerScope::Get() const
-{
-	return m_owner;
-}
+IGameRenderClientNativeOwner *NativeGameRenderOwnerScope::Get() const { return m_owner; }
+#endif
 
 NativeGameRenderOwnerLifecycleScope::NativeGameRenderOwnerLifecycleScope() :
 	m_locked(false)
@@ -160,8 +259,8 @@ NativeGameRenderOwnerLifecycleScope::NativeGameRenderOwnerLifecycleScope() :
 	// could destroy the aggregate that the outer command is still using.
 	if (IsNativeGameRenderOwnerPinnedByCurrentThread())
 		return;
-	g_native_owner_mutex.lock();
-	++g_native_owner_lifecycle_depth;
+	g_native_owner_gate.EnterOuter(true);
+	g_native_owner_pins = LifecyclePin;
 	m_locked = true;
 }
 
@@ -170,8 +269,7 @@ NativeGameRenderOwnerLifecycleScope::~NativeGameRenderOwnerLifecycleScope()
 	if (m_locked)
 	{
 		m_locked = false;
-		--g_native_owner_lifecycle_depth;
-		g_native_owner_mutex.unlock();
+		ReleaseOwnerPin(LifecyclePin);
 	}
 }
 
@@ -188,7 +286,7 @@ IGameRenderClientNativeOwner *NativeGameRenderOwnerLifecycleScope::Get() const
 void NativeGameRenderOwnerLifecycleScope::Publish(
 	IGameRenderClientNativeOwner *owner)
 {
-	if (m_locked && g_native_owner_pin_depth == 0)
+	if (m_locked && g_native_owner_pins == LifecyclePin)
 	{
 		g_native_owner_atomic.store(owner, std::memory_order_release);
 	}

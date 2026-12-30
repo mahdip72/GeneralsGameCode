@@ -120,6 +120,172 @@
 #include "WW3D2/dx8rendererdebugger.h"
 #include <WWDebug/wwprofile.h>
 #include "Renderer/RenderGameClient.h"
+#ifdef _WIN64
+#include "WW3D2/NativeW3DMeshVisibility.h"
+#endif
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <process.h>
+#include "WW3D2/NativeFusedMeshBounds.h"
+#include "Lib/ShadowAheadDiagnostics.h"
+#include "Lib/ShadowOverlapCapture.h"
+#include "WW3D2/NativePlayerVisit.h"
+#include "WW3D2/NativeMeshVisit.h"
+#include "WW3D2/NativeMeshWalk.h"
+#include "hlod.h"
+namespace {
+// Resolve the process options only after the native title has selected
+// its defaults. Keep the leaf-specific checks separate from this choice.
+WWINLINE bool MeshBoundsOptions()
+{
+	if (!rts::performance::UseNativeDefaults()) return false;
+	static const bool enabled = rts::performance::IsOne(rts::performance::Option("RTS_MESH_BOUNDS")) &&
+		rts::render::MeshTemplatesEnabled() && rts::render::MeshStreamEnabled() &&
+		rts::render::MaterialStreamEnabled();
+	return enabled;
+}
+
+using FusedBounds = rts::render::FusedMeshBounds<8192>;
+WWINLINE FusedBounds *FusedBoundsOwner(bool direct)
+{
+	if (!direct) return nullptr;
+	static const bool requested = rts::performance::IsOne(std::getenv("RTS_FUSED_BOUNDS"));
+	if (!requested) return nullptr;
+	// One fixed 1 MiB slot array, never allocated or resized inside a
+	// borrowed child walk. Do not transfer it when an owner thread exits.
+	static std::atomic_flag claimed = ATOMIC_FLAG_INIT;
+	static thread_local const bool owner = !claimed.test_and_set(std::memory_order_relaxed);
+	if (!owner) return nullptr;
+	static FusedBounds table;
+	return &table;
+}
+
+struct MeshBoundsStream
+{
+	using Slot = rts::render::MeshBoundsSlot;
+	static constexpr unsigned Capacity = 8192;
+	// Leave the one-time table allocation to an ordinary leaf. Never
+	// initialize it while borrowing another mesh's directional prefix.
+	inline static thread_local bool warm = false;
+	MeshBoundsStream() { warm = true; }
+	Slot *slots = static_cast<Slot *>(std::calloc(Capacity, sizeof(Slot)));
+	unsigned long long computed = 0, reused = 0, declined = 0, unavailable = 0;
+	const bool trace = [] {
+		const char *directory = std::getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+		return directory && *directory;
+	}();
+
+	static bool Transform(unsigned id, const Matrix3D &world, SphereClass &sphere, AABoxClass &box)
+	{
+		// Keep one bounded table per calling thread. The sequential ID is
+		// only a locality hint. Even a wrapped ID must match every input.
+		static thread_local MeshBoundsStream stream;
+		if (!stream.slots) {
+			if (stream.trace) ++stream.unavailable;
+			return rts::render::TryTransformMeshBounds(world, sphere.Center, box);
+		}
+		const auto result = stream.slots[id % Capacity].Transform(world, sphere, box);
+		if (stream.trace) {
+			if (result == Slot::Reused) ++stream.reused;
+			else if (result == Slot::Computed) ++stream.computed;
+			else ++stream.declined;
+		}
+		return result != Slot::Declined;
+	}
+
+	~MeshBoundsStream()
+	{
+		warm = false;
+		std::free(slots);
+		if (!trace) return;
+		const char *directory = std::getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+		if (!directory || !*directory) return;
+		char path[1024];
+		const int length = std::snprintf(path, sizeof(path), "%s\\bounds-stream-%d.csv", directory, _getpid());
+		if (length <= 0 || static_cast<size_t>(length) >= sizeof(path)) return;
+		if (FILE *output = std::fopen(path, "wx")) {
+			std::fprintf(output, "computed,reused,declined,unavailable\n%llu,%llu,%llu,%llu\n",
+				computed, reused, declined, unavailable);
+			std::fclose(output);
+		}
+	}
+};
+
+struct MeshStreamStats
+{
+	rts::render::RigidWalk::Counts walk;
+	FusedBounds::Counts bounds;
+	unsigned long long candidates = 0, plain = 0, skins = 0, valid = 0, packed = 0;
+	unsigned long long visible = 0, skinTemplates = 0, rigidTemplates = 0;
+	unsigned long long fused = 0, fusedOutside = 0;
+
+	static MeshStreamStats *Current()
+	{
+		static const bool trace = [] {
+			const char *directory = std::getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+			return directory && *directory;
+		}();
+		if (!trace) return nullptr;
+		static thread_local MeshStreamStats stats;
+		return &stats;
+	}
+
+	~MeshStreamStats()
+	{
+		const char *directory = std::getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+		if (!directory || !*directory || (!candidates && !walk.runs)) return;
+		char path[1024];
+		const int length = std::snprintf(path, sizeof(path), "%s\\mesh-stream-%d.csv", directory, _getpid());
+		if (length <= 0 || static_cast<size_t>(length) >= sizeof(path)) return;
+		if (FILE *output = std::fopen(path, "wx")) {
+			std::fprintf(output, "candidates,plain,skins,valid_bounds,packed_bounds,visible_plain,skin_templates,rigid_templates,fused_bounds,fused_outside\n"
+				"%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+				candidates, plain, skins, valid, packed, visible, skinTemplates, rigidTemplates, fused, fusedOutside);
+			std::fclose(output);
+		}
+		if (bounds.views) {
+			const int count = std::snprintf(path, sizeof(path), "%s\\fused-bounds-%d.csv", directory, _getpid());
+			if (count > 0 && static_cast<size_t>(count) < sizeof(path)) {
+				if (FILE *output = std::fopen(path, "wx")) {
+					std::fprintf(output, "view_checks,view_changes,cold,view_misses,world_misses,local_misses,"
+						"mxcsr_misses,hits,outside_hits,declined\n%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+						bounds.views, bounds.changes, bounds.empty, bounds.camera, bounds.world,
+						bounds.local, bounds.status, bounds.hits, bounds.outside, bounds.declined);
+					std::fclose(output);
+				}
+			}
+		}
+		if (!walk.runs && !walk.individual) return;
+		if (rts::render::RigidWalk::LayoutEnabled()) {
+			const int count = std::snprintf(path, sizeof(path), "%s\\rigid-layout-%d.csv", directory, _getpid());
+			if (count > 0 && static_cast<size_t>(count) < sizeof(path)) {
+				if (FILE *output = std::fopen(path, "wx")) {
+					const auto &l = walk.layout;
+					std::fprintf(output, "no_proof,builds,hits,different_frame_hits,changed_pose_hits,"
+						"hidden_tests_saved,hidden,visible,outside,declined,cold,hot_tasks,consecutive,alternating\n"
+						"%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+						l.noProof, l.builds, l.hits, l.newFrame, l.newPose, l.skipped, l.hidden,
+						l.visible, l.outside, l.declined, l.cold, l.pushed, l.consecutive, l.alternating);
+					std::fclose(output);
+				}
+			}
+		}
+		const int n = std::snprintf(path, sizeof(path), "%s\\rigid-walk-%d.csv", directory, _getpid());
+		if (n <= 0 || static_cast<size_t>(n) >= sizeof(path)) return;
+		if (FILE *output = std::fopen(path, "wx")) {
+			std::fprintf(output, "runs,hidden,outside,visible,directional_reuse,declined,cold,"
+				"packets,singles,continued,individual,individual_hot\n"
+				"%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+				walk.runs, walk.hidden, walk.outside, walk.visible, walk.copies, walk.declined, walk.cold,
+				walk.packets, walk.singles, walk.continued, walk.individual, walk.individualHot);
+			std::fclose(output);
+		}
+	}
+};
+}
+#endif
 
 static unsigned MeshDebugIdCount;
 
@@ -644,6 +810,106 @@ int MeshClass::Get_Num_Polys() const
 }
 
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+// Shared by individual and consecutive concrete leaves. Publish both caches
+// at the original point, even if frustum culling subsequently rejects them.
+template<class Counts, class Span>
+WWINLINE auto MeshClass::Prepare_Rigid_Bounds(RenderInfoClass &rinfo, bool directBounds,
+	bool keepBounds, Counts *stream, Span &span)
+{
+	using BoundsCull = rts::render::MeshBoundsCull;
+	const Matrix3D &world = Get_Transform_No_Validity_Check();
+	const auto *planes = directBounds ? rinfo.Camera.Peek_Mesh_Frustum() : nullptr;
+	if (planes) {
+		const auto result = span.Resolve(Get_Debug_Id(), *planes, world,
+			Model->BoundBoxMin, Model->BoundBoxMax, Model->BoundSphereCenter,
+			[&](const rts::render::mesh_bounds::Transformed &bounds) {
+				bounds.Store(CachedBoundingSphere.Center, CachedBoundingBox);
+				// Radius is copied live. It never participates in the box test.
+				CachedBoundingSphere.Radius = Model->BoundSphereRadius;
+				Validate_Cached_Bounding_Volumes();
+			}, stream ? &stream->bounds : nullptr);
+		if (auto *capture = rts::ShadowOverlapCapture::collecting; capture && result != BoundsCull::Ordinary)
+			capture->Capture(world, CachedBoundingBox, _mm_getcsr() & ~_MM_EXCEPT_MASK);
+		if (stream && result != BoundsCull::Ordinary) {
+			if (auto *probe = rts::ShadowAheadProbe::active; probe && probe->collecting)
+				probe->Capture(world, CachedBoundingBox, _mm_getcsr() & ~_MM_EXCEPT_MASK);
+			++stream->packed;
+			++stream->fused;
+			if (result == BoundsCull::Outside) ++stream->fusedOutside;
+		}
+		return result;
+	}
+	if ((_mm_getcsr() & _MM_MASK_MASK) == _MM_MASK_MASK) {
+		SphereClass sphere;
+		AABoxClass box;
+		Model->Get_Bounding_Sphere(&sphere);
+		Model->Get_Bounding_Box(&box);
+		if (keepBounds ? MeshBoundsStream::Transform(Get_Debug_Id(), world, sphere, box) :
+			rts::render::TryTransformMeshBounds(world, sphere.Center, box)) {
+			CachedBoundingSphere = sphere;
+			CachedBoundingBox = box;
+			Validate_Cached_Bounding_Volumes();
+			if (stream) ++stream->packed;
+		}
+	}
+	return BoundsCull::Ordinary;
+}
+
+int MeshClass::Render_Rigid_Children(HLodClass *owner,
+	const rts::animation::PoseVisits<RenderObjClass *> &visits, int lod, int index, RenderInfoClass &rinfo,
+	rts::render::RigidLayout &layout)
+{
+#if defined(RTS_WW3D2_MESH_RENDERER_FACADE_H) && !defined(ENABLE_WWPROFILE) && !defined(DEBUG_CRASHING)
+	using Walk = rts::render::RigidWalk;
+	using BoundsCull = rts::render::MeshBoundsCull;
+	const bool direct = MeshBoundsOptions();
+	const bool keep = !direct && rts::render::MeshBoundsStreamEnabled();
+	const bool canTransform = !keep || MeshBoundsStream::warm;
+	FusedBounds::Span span(FusedBoundsOwner(direct));
+	auto *stream = MeshStreamStats::Current();
+	auto *material = rts::render::MaterialStreamCounts::Current();
+	auto eligible = [](MeshClass *mesh) -> decltype(&mesh->Model->PolygonTemplate) {
+		auto *model = mesh->Model;
+		if (!model || mesh->DecalMesh || model->Get_Sort_Level() != SORT_LEVEL_NONE ||
+			model->Get_Flag(MeshGeometryClass::SKIN) || model->Get_Flag(MeshGeometryClass::SORT) ||
+			model->Get_Flag(MeshModelClass::ALIGNED) || model->Get_Flag(MeshModelClass::ORIENTED))
+			return nullptr;
+		return &model->PolygonTemplate;
+	};
+	auto cull = [&](MeshClass *mesh, const FrustumClass &frustum) {
+		const bool valid = mesh->Bounding_Volumes_Valid();
+		if (!valid && !canTransform) return Walk::Result::Ordinary;
+		const auto result = valid ? BoundsCull::Ordinary :
+			mesh->Prepare_Rigid_Bounds(rinfo, direct, keep, stream, span);
+		// An exceptional transformation left both caches untouched. Let
+		// the ordinary virtual bounds update handle that same child.
+		if (!valid && !mesh->Bounding_Volumes_Valid()) return Walk::Result::Ordinary;
+		const bool outside = result == BoundsCull::Ordinary ?
+			rts::render::CullMeshBox(frustum, mesh->CachedBoundingBox, true, true) :
+			result == BoundsCull::Outside;
+		if (stream) {
+			++stream->candidates;
+			++stream->plain;
+			if (valid) ++stream->valid;
+			if (!outside) { ++stream->visible; ++stream->rigidTemplates; }
+		}
+		if (material) {
+			++material->leaves;
+			++material->boxes;
+			if (!outside) ++material->registered;
+		}
+		return outside ? Walk::Result::Outside : Walk::Result::Visible;
+	};
+	return Walk::Render<MeshClass>(owner, visits, lod, index, rinfo, eligible, cull,
+		[](MeshClass *mesh) { rts::render::PlayerVisitTable::Capture::leaf(&mesh->Bits); },
+		stream ? &stream->walk : nullptr, &layout, stream ? WW3D::Get_Frame_Count() : 0);
+#else
+	return index;
+#endif
+}
+#endif
+
 /***********************************************************************************************
  * MeshClass::Render -- renders this mesh                                                      *
  *                                                                                             *
@@ -659,6 +925,9 @@ int MeshClass::Get_Num_Polys() const
 void MeshClass::Render(RenderInfoClass & rinfo)
 {
 	WWPROFILE("Mesh::Render");
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	rts::render::PlayerVisitTable::Capture::leaf(&Bits);
+#endif
 	if (Is_Not_Hidden_At_All() == false) {
 		return;
 	}
@@ -689,15 +958,79 @@ void MeshClass::Render(RenderInfoClass & rinfo)
 
 		const FrustumClass & frustum=rinfo.Camera.Get_Frustum();
 
-		if (	Model->Get_Flag(MeshGeometryClass::SKIN) ||
-				CollisionMath::Overlap_Test(frustum,Get_Bounding_Box())!=CollisionMath::OUTSIDE )
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+#if !defined(_M_ARM64EC)
+		const bool directBounds = Is_Attached_Plain_Mesh() && MeshBoundsOptions();
+#else
+		const bool directBounds = false;
+#endif
+		const bool useTemplate = directBounds || (rts::render::MeshTemplatesEnabled() && Is_Attached_Plain_Mesh());
+#if !defined(_M_ARM64EC)
+		// A clean, directly owned concrete leaf has no transform or bounds
+		// callbacks. Rebuild both caches from live data at the same point
+		// as Get_Bounding_Box. Dirty hierarchies still perform validation.
+		const bool meshStream = directBounds || rts::render::MeshStreamEnabled();
+		MeshStreamStats *stream = meshStream ? MeshStreamStats::Current() : nullptr;
+		if (stream) ++stream->candidates;
+		const bool materialStream = directBounds || (useTemplate && rts::render::MaterialStreamEnabled());
+		const bool keepBounds = !directBounds && rts::render::MeshBoundsStreamEnabled();
+		using BoundsCull = rts::render::MeshBoundsCull;
+		BoundsCull boundsCull = BoundsCull::Ordinary;
+		if ((meshStream || keepBounds) && useTemplate) {
+			if (stream) ++stream->plain;
+			if (Model->Get_Flag(MeshGeometryClass::SKIN)) {
+				if (stream) ++stream->skins;
+			} else if (Bounding_Volumes_Valid()) {
+				if (stream) ++stream->valid;
+			} else if (!Model->Get_Flag(MeshModelClass::ALIGNED) &&
+				!Model->Get_Flag(MeshModelClass::ORIENTED) &&
+				rts::animation::CleanMeshParent(true, Get_Container())) {
+				FusedBounds::Span span(FusedBoundsOwner(directBounds));
+				boundsCull = Prepare_Rigid_Bounds(rinfo, directBounds, keepBounds, stream, span);
+			}
+		}
+#endif
+#elif defined(_WIN64)
+		const bool useTemplate = false;
+#endif
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+		auto *materialStats = materialStream ? rts::render::MaterialStreamCounts::Current() : nullptr;
+		const bool skin = Model->Get_Flag(MeshGeometryClass::SKIN) != 0;
+		// Registration uses a rigid container without a link buffer. Do not
+		// queue a skin there or cast that container to a skin container.
+		if (skin && rts::performance::UseNativeDefaults() && (!Model->VertexBoneLink ||
+			Model->VertexBoneLink->Get_Count() < Model->Get_Vertex_Count())) return;
+		const bool cachedBox = materialStream && !skin && Bounding_Volumes_Valid();
+		if (materialStats) {
+			++materialStats->leaves;
+			if (cachedBox) ++materialStats->boxes;
+		}
+		// Only exact attached meshes can read the already valid box here.
+		// Missing bounds still run the original virtual update and validation.
+		if (skin || (boundsCull == BoundsCull::Ordinary ?
+			!rts::render::CullMeshBox(frustum, cachedBox ? CachedBoundingBox : Get_Bounding_Box(),
+				useTemplate, cachedBox) : boundsCull == BoundsCull::Visible))
+#else
+		if (Model->Get_Flag(MeshGeometryClass::SKIN) ||
+#ifdef _WIN64
+			!rts::render::CullMeshBox(frustum, Get_Bounding_Box(), useTemplate))
+#else
+			CollisionMath::Overlap_Test(frustum, Get_Bounding_Box()) != CollisionMath::OUTSIDE)
+#endif
+#endif
 		{
 			bool rendered_something = false;
 
 			/*
 			** If this mesh model has never been rendered, we need to generate the DX8 datastructures
 			*/
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+			const bool registered = materialStream && Model->PolygonTemplate.Ready();
+			if (materialStats && registered) ++materialStats->registered;
+			if (!registered && Model->PolygonRendererList.Is_Empty()) {
+#else
 			if (Model->PolygonRendererList.Is_Empty()) {
+#endif
 				Model->Register_For_Rendering();
 				WWASSERT(!Model->PolygonRendererList.Is_Empty());
 			}
@@ -714,6 +1047,43 @@ void MeshClass::Render(RenderInfoClass & rinfo)
 				m_materialPassEmissiveOverride = rinfo.materialPassEmissiveOverride;
 			}
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+			// Culling, registration and lighting have all run. Only the
+			// original base-pass insertions are left for ordinary leaves.
+#if !defined(_M_ARM64EC)
+			if (stream && useTemplate) ++stream->visible;
+#endif
+			if (useTemplate && sort_level == SORT_LEVEL_NONE && !DecalMesh &&
+				!rinfo.Additional_Pass_Count() && !rinfo.Current_Override_Flags() &&
+				!Model->Get_Flag(MeshGeometryClass::SORT)) {
+				bool submitted = false;
+				if (!Model->Get_Flag(MeshGeometryClass::SKIN)) {
+#if !defined(_M_ARM64EC) && defined(RTS_WW3D2_MESH_RENDERER_FACADE_H) && !defined(ENABLE_WWPROFILE) && !defined(DEBUG_CRASHING)
+					// Camera validation or registration can call out. Resolve
+					// the live model and concrete attachment again here.
+					if (rts::render::RigidWalk::PacketEnabled() && Is_Attached_Plain_Mesh())
+						submitted = rts::render::RigidWalk::SubmitIndividual(this, Model->PolygonTemplate,
+							stream ? &stream->walk : nullptr);
+					else
+#endif
+						submitted = Model->PolygonTemplate.Submit(this);
+#if !defined(_M_ARM64EC)
+					if (stream && submitted) ++stream->rigidTemplates;
+				} else if (meshStream && Is_Attached_Plain_Mesh()) {
+					submitted = Model->PolygonTemplate.SubmitSkin(this, [](DX8FVFCategoryContainer *container, MeshClass *mesh) {
+						if (mesh->Peek_Model()->Get_Flag(MeshGeometryClass::SKIN))
+							static_cast<DX8SkinFVFCategoryContainer *>(container)->Add_Visible_Skin(mesh);
+					});
+					if (stream && submitted) ++stream->skinTemplates;
+#endif
+				}
+				if (submitted) {
+					DX8RendererDebugger::Add_Mesh(this);
+					return;
+				}
+			}
+#endif
+
 			/*
 			** Process texture reductions:
 			*/
@@ -722,7 +1092,11 @@ void MeshClass::Render(RenderInfoClass & rinfo)
 			/*
 			** Look up the FVF container that this mesh is in
 			*/
-			DX8FVFCategoryContainer * fvf_container = Model->PolygonRendererList.Peek_Head()->Get_Texture_Category()->Get_Container();
+			// Ordinary rigid base passes only need the polygon list. Avoid
+			// walking through its head and category to fetch an unused container.
+			DX8FVFCategoryContainer * fvf_container = nullptr;
+			if (rinfo.Additional_Pass_Count() || Model->Get_Flag(MeshGeometryClass::SKIN))
+				fvf_container = Model->PolygonRendererList.Peek_Head()->Get_Texture_Category()->Get_Container();
 
 			/*
 			** Check if we should render the base passes.  One special case here: if
@@ -731,13 +1105,12 @@ void MeshClass::Render(RenderInfoClass & rinfo)
 			** to get our tree shadows and other alpha textured shadows to work.
 			*/
 			bool render_base_passes = ((rinfo.Current_Override_Flags() & RenderInfoClass::RINFO_OVERRIDE_ADDITIONAL_PASSES_ONLY) == 0);
-			bool is_alpha =	(Model->Get_Single_Shader().Get_Alpha_Test() == ShaderClass::ALPHATEST_ENABLE) ||
-									(Model->Get_Single_Shader().Get_Src_Blend_Func() == ShaderClass::SRCBLEND_SRC_ALPHA);
-
-			if (	(rinfo.Current_Override_Flags() & RenderInfoClass::RINFO_OVERRIDE_SHADOW_RENDERING) &&
-					(is_alpha == true))
+			if (!render_base_passes &&
+				(rinfo.Current_Override_Flags() & RenderInfoClass::RINFO_OVERRIDE_SHADOW_RENDERING))
 			{
-				render_base_passes = true;
+				const ShaderClass shader = Model->Get_Single_Shader();
+				render_base_passes = shader.Get_Alpha_Test() == ShaderClass::ALPHATEST_ENABLE ||
+					shader.Get_Src_Blend_Func() == ShaderClass::SRCBLEND_SRC_ALPHA;
 			}
 
 			if (render_base_passes) {
@@ -1515,10 +1888,12 @@ void MeshClass::Update_Cached_Bounding_Volumes() const
 {
 	Get_Obj_Space_Bounding_Sphere(CachedBoundingSphere);
 
+	// Validate the hierarchy once for both parts of this bounds update.
+	const Matrix3D &world = Get_Transform();
 #ifdef ALLOW_TEMPORARIES
-	CachedBoundingSphere.Center = Get_Transform() * CachedBoundingSphere.Center;
+	CachedBoundingSphere.Center = world * CachedBoundingSphere.Center;
 #else
-	Get_Transform().mulVector3(CachedBoundingSphere.Center);
+	world.mulVector3(CachedBoundingSphere.Center);
 #endif
 
 	// If we are camera-aligned or -oriented, we don't know which way we are facing at this point,
@@ -1528,7 +1903,7 @@ void MeshClass::Update_Cached_Bounding_Volumes() const
 		CachedBoundingBox.Extent.Set(CachedBoundingSphere.Radius, CachedBoundingSphere.Radius, CachedBoundingSphere.Radius);
 	} else {
 		Get_Obj_Space_Bounding_Box(CachedBoundingBox);
-		CachedBoundingBox.Transform(Get_Transform());
+		CachedBoundingBox.Transform(world);
 	}
 
 	Validate_Cached_Bounding_Volumes();

@@ -252,7 +252,17 @@ Bool captureContiguousHordePrefix(
 	HordeHeapNode *heap = new (std::nothrow)
 		HordeHeapNode[sleepyUpdates.size()];
 	if (heap == 0) return FALSE;
+#if defined(RTS_ZH_HORDE_STREAM)
+	// The first module is tested in isolation. On the direct-access
+	// path, reading a wake priority has no side effects. Keep both
+	// allocations and every live eligibility check in their old order.
+	zh_update::Stream *stream = zh_update::stream();
+	const UnsignedInt size = static_cast<UnsignedInt>(sleepyUpdates.size());
+	UnsignedInt copied = stream ? 1u : size;
+	for (UnsignedInt index = 0; index != copied; ++index)
+#else
 	for (UnsignedInt index = 0; index != sleepyUpdates.size(); ++index)
+#endif
 	{
 		heap[index].update = sleepyUpdates[index];
 		heap[index].priority = sleepyUpdates[index] != 0 ?
@@ -271,6 +281,16 @@ Bool captureContiguousHordePrefix(
 			!horde->isObjectComputationScanDue(now))
 			break;
 
+#if defined(RTS_ZH_HORDE_STREAM)
+		// Only a due Horde root can need the simulated descendant heap.
+		// Complete the copy before any snapshot or rebalance.
+		for (; copied < size; ++copied)
+		{
+			heap[copied].update = sleepyUpdates[copied];
+			heap[copied].priority = sleepyUpdates[copied] != 0 ?
+				sleepyUpdates[copied]->friend_getPriority() : ~0u;
+		}
+#endif
 		HordeModuleCapture &capture = captures[*captureCount];
 		if (!horde->captureObjectComputationOwnerSnapshot(now, ordinal,
 			capture.snapshot))
@@ -291,6 +311,13 @@ Bool captureContiguousHordePrefix(
 		rebalanceSimulatedRoot(heap,
 			static_cast<UnsignedInt>(sleepyUpdates.size()));
 	}
+#if defined(RTS_ZH_HORDE_STREAM)
+	if (stream && stream->counts)
+	{
+		++stream->counts->hordeChecks;
+		stream->counts->hordePrioritiesSkipped += size - copied;
+	}
+#endif
 	delete[] heap;
 	return *captureCount >= 2;
 }

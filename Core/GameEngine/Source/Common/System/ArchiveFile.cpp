@@ -32,6 +32,9 @@
 #include "Common/ArchiveFileSystem.h"
 #include "Common/file.h"
 #include "Common/PerfTimer.h"
+#if defined(_WIN64) && RTS_ZEROHOUR
+#include "Common/ArtArchiveReadAhead.h"
+#endif
 
 
 // checks to see if str matches searchString.  Search string is done in the
@@ -182,6 +185,58 @@ void ArchiveFile::getFileListInDirectory(const DetailedArchivedDirectoryInfo *di
 		fileiter++;
 	}
 }
+
+#if defined(_WIN64) && RTS_ZEROHOUR
+void ArchiveFile::planArtReads(rts::art_read_ahead::ReadPlan &plan, bool artStart) const
+{
+	// Only the owner may visit the archive index. Copy block priorities,
+	// never File handles, strings or references into pooled data.
+	const auto art = m_rootDirectory.m_directories.find("art");
+	if (art == m_rootDirectory.m_directories.end()) return;
+	for (const auto &dir : art->second.m_directories)
+	{
+		const char *name = dir.first.str();
+		if (strcmp(name, "w3d") && strcmp(name, "textures")) continue;
+		for (const auto &entry : dir.second.m_files)
+		{
+			const ArchivedFileInfo &file = entry.second;
+			plan.hint(entry.first.str(), file.m_offset, file.m_size, artStart);
+		}
+	}
+}
+
+void ArchiveFile::planTreeReads(rts::art_read_ahead::ReadPlan &plan) const
+{
+	const auto art = m_rootDirectory.m_directories.find("art");
+	if (art == m_rootDirectory.m_directories.end()) return;
+	const auto terrain = art->second.m_directories.find("terrain");
+	if (terrain == art->second.m_directories.end()) return;
+	for (const auto &entry : terrain->second.m_files)
+		plan.hintTreeTile(entry.first.str(), entry.second.m_offset, entry.second.m_size);
+}
+
+void ArchiveFile::planSoundReads(rts::art_read_ahead::ReadPlan &plan, bool earlySound, bool soundStart) const
+{
+	const auto *dir = &m_rootDirectory;
+	for (const char *component : { "data", "audio", "sounds" })
+	{
+		const auto it = dir->m_directories.find(component);
+		if (it == dir->m_directories.end()) return;
+		dir = &it->second;
+	}
+	const auto hint = [&plan, earlySound, soundStart](const DetailedArchivedDirectoryInfo &sounds, bool localized) {
+		for (const auto &entry : sounds.m_files)
+		{
+			const ArchivedFileInfo &file = entry.second;
+			plan.hintSound(entry.first.str(), file.m_offset, file.m_size, localized, earlySound, soundStart);
+		}
+	};
+	hint(*dir, false);
+	const auto english = dir->m_directories.find("english");
+	if (english != dir->m_directories.end()) hint(english->second, true);
+	if (soundStart) plan.splitSoundStart();
+}
+#endif
 
 Bool ArchiveFile::getReadLocation(const AsciiString& filename, AsciiString& archivePath,
 	UnsignedInt& offset, UnsignedInt& size) const

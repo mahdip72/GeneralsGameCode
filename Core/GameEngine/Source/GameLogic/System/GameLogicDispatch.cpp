@@ -32,6 +32,11 @@
 
 #include "Common/CRCDebug.h"
 #include "Common/FramePacer.h"
+#include "Lib/SkirmishCadence.h"
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+#include "Lib/AnimatedMenuBenchmarkOptions.h"
+#include "Common/SkirmishAITestRunner.h"
+#endif
 #include "Common/GameAudio.h"
 #include "Common/GameEngine.h"
 #include "Common/GlobalData.h"
@@ -898,6 +903,13 @@ bool GameLogic::onNewGame(MAYBE_UNUSED GameMessage *msg)
 	if ( msg->getArgumentCount() >= 3 )
 		rankPoints = msg->getArgument( 2 )->integer;
 
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+	// Arm before map setup so even a script that sets the stock cap wins.
+	if (gameMode == GAME_SHELL && msg->getArgumentCount() == 1 &&
+		rts::skirmish_cadence::MenuSelected() && !rts::skirmish_cadence::ExplicitSpeed() &&
+		!rts::animated_menu::ProcessOptions().requested && !IsSkirmishAITestRunnerArmed())
+		rts::skirmish_cadence::Current().menuRequested = true;
+#endif
 	if ( msg->getArgumentCount() >= 4 )
 	{
 		Int maxFPS = msg->getArgument( 3 )->integer;
@@ -905,6 +917,22 @@ bool GameLogic::onNewGame(MAYBE_UNUSED GameMessage *msg)
 			maxFPS = TheGlobalData->m_framesPerSecondLimit;
 		DEBUG_LOG(("Setting max FPS limit to %d FPS", maxFPS));
 		TheFramePacer->setFramesPerSecondLimit(maxFPS);
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+		// A recorded match also has a fourth argument. It must keep the
+		// playback clock even when the recorded mode was GAME_SKIRMISH.
+		{
+			using namespace rts::skirmish_cadence;
+			const bool fixture = Current().clockFixture && IsSkirmishAITestRunnerArmed();
+			const bool local = !IsSkirmishAITestRunnerArmed() && Selected() == Mode::Local;
+			Current().request(msg->getArgument(3)->integer,
+				(local || fixture) && gameMode == GAME_SKIRMISH && !TheNetwork &&
+				!TheGlobalData->m_headless && TheRecorder && !TheRecorder->isPlaybackMode() &&
+				!ExplicitSpeed() && TheGlobalData->m_useFpsLimit &&
+				TheGlobalData->m_framesPerSecondLimit == LOGICFRAMES_PER_SECOND,
+				TheGlobalData->m_useFpsLimit);
+			Current().clockFixture = fixture;
+		}
+#endif
 		TheWritableGlobalData->m_useFpsLimit = true;
 	}
 

@@ -50,6 +50,10 @@
 #include "Common/ThingSort.h"
 #include "Common/PerfTimer.h"
 #include "Lib/RenderAssetTiming.h"
+#include "Lib/SkirmishCadence.h"
+#include "Lib/ScriptCameraCadence.h"
+#include "Lib/CameraEase.h"
+#include "Lib/LocalMotion.h"
 #include "Common/PlayerList.h"
 #include "Common/Player.h"
 
@@ -57,6 +61,10 @@
 #include "GameClient/CommandXlat.h"
 #include "GameClient/Drawable.h"
 #include "GameClient/GameClient.h"
+#if RTS_ZEROHOUR && defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#define RTS_NATIVE_OVERLAY_SHROUD
+#include "GameClient/NativeClientLane.h"
+#endif
 #include "GameClient/GameWindowManager.h"
 #include "GameClient/Image.h"
 #include "GameClient/InGameUI.h"
@@ -1248,11 +1256,19 @@ static void drawablePostDraw( Drawable *draw, void *userData )
 
 	Object* obj = draw->getObject();
 	const Int localPlayerIndex = rts::getObservedOrLocalPlayerIndex_Safe();
+	ObjectShroudStatus ss = OBJECTSHROUD_CLEAR;
 #if ENABLE_CONFIGURABLE_SHROUD
-	ObjectShroudStatus ss = (!obj || !TheGlobalData->m_shroudOn) ? OBJECTSHROUD_CLEAR : obj->getShroudedStatus(localPlayerIndex);
+	if (obj && TheGlobalData->m_shroudOn)
 #else
-	ObjectShroudStatus ss = (!obj) ? OBJECTSHROUD_CLEAR : obj->getShroudedStatus(localPlayerIndex);
+	if (obj)
 #endif
+	{
+#ifdef RTS_NATIVE_OVERLAY_SHROUD
+		ss = rts::client_lane::OverlayShroud(*obj, localPlayerIndex);
+#else
+		ss = obj->getShroudedStatus(localPlayerIndex);
+#endif
+	}
 	if (ss > OBJECTSHROUD_PARTIAL_CLEAR)
 		return;
 
@@ -1290,34 +1306,74 @@ static void renderAIDebug()
 {
 }
 
-// ------------------------------------------------------------------------------------------------
+// A frozen display can revisit this view until the camera finishes, without
+// another client tick. Keep advancing even if one movement clears its freeze
+// flag while another is still running in the same display loop.
+static bool advanceScriptedCameraFrame(W3DView &view)
+{
+	return rts::skirmish_cadence::AdvanceVisualStep() || &view != TheTacticalView ||
+		TheFramePacer->isTimeFrozen() || TheFramePacer->isGameHalted() ||
+		view.getTimeMultiplier() != 1 || (view.isTimeFrozen() && !view.isCameraMovementFinished());
+}
+
 // ------------------------------------------------------------------------------------------------
 Bool W3DView::updateCameraMovements()
 {
 	Bool didUpdate = false;
+	// Held frames still own the camera height and constraints.
+	const bool advanceFrame = hasScriptedState(Scripted_Zoom | Scripted_Pitch | Scripted_Rotate) &&
+		advanceScriptedCameraFrame(*this);
 
 	if (hasScriptedState(Scripted_Zoom))
 	{
-		zoomCameraOneFrame();
+		if (advanceFrame) zoomCameraOneFrame();
 		didUpdate = true;
 	}
 	if (hasScriptedState(Scripted_Pitch))
 	{
-		pitchCameraOneFrame();
+		if (advanceFrame) pitchCameraOneFrame();
 		didUpdate = true;
 	}
 	if (hasScriptedState(Scripted_Rotate))
 	{
 		m_previousLookAtPosition = getPosition();
-		rotateCameraOneFrame();
+		if (advanceFrame) rotateCameraOneFrame();
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+		if (this == TheTacticalView && rts::camera_ease::Current().rotating)
+		{
+			auto &pilot = rts::camera_ease::Current();
+			if (m_scriptedState != Scripted_Rotate || m_rcInfo.trackObject ||
+				m_isCameraSlaved || m_freezeTimeForCameraMovement || m_timeMultiplier != 1 ||
+				m_rcInfo.endTimeMultiplier != 1 || TheGlobalData->m_disableCameraMovement ||
+				getCameraLock() != INVALID_ID || getCameraLockDrawable())
+				pilot.rotating = false;
+			else
+			{
+				// Use the regular camera update once, before culling, reflections,
+				// overlays and the subsequent mouse pick all read this view.
+				const Real t = pilot.progress(m_rcInfo.curFrame, m_rcInfo.numFrames);
+				View::setAngle(WWMath::Lerp(m_rcInfo.angle.startAngle, m_rcInfo.angle.endAngle, m_rcInfo.ease(t)));
+			}
+		}
+#endif
 		didUpdate = true;
 	}
 	else if (hasScriptedState(Scripted_MoveOnWaypointPath))
 	{
 		m_previousLookAtPosition = getPosition();
-		// TheSuperHackers @tweak The scripted camera movement is now decoupled from the render update.
-		// The scripted camera will still move when the time is frozen, but not when the game is halted.
-		moveAlongWaypointPath(TheFramePacer->getLogicTimeStepMilliseconds(FramePacer::IgnoreFrozenTime));
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+		// A zero-length sample can still consume a segment or shutter.
+		// Skip the entire path update on intermediate skirmish draws.
+		using namespace rts::script_camera;
+		const WaypointStep step = SelectWaypointStep(rts::skirmish_cadence::Current(),
+			this == TheTacticalView, TheFramePacer->isTimeFrozen() ||
+				(isTimeFrozen() && !isCameraMovementFinished()),
+			TheFramePacer->isGameHalted(), m_timeMultiplier);
+		if (step == WaypointStep::Logic)
+			moveAlongWaypointPath(MSEC_PER_LOGICFRAME_REAL);
+		else if (step == WaypointStep::Display)
+#endif
+			moveAlongWaypointPath(TheFramePacer->getLogicTimeStepMilliseconds(FramePacer::IgnoreFrozenTime));
 		didUpdate = true;
 	}
 	if (hasScriptedState(Scripted_CameraLock))
@@ -1434,9 +1490,13 @@ void W3DView::update()
 		}
 		else
 		{
+			// User locks follow every display. For a scripted lock keep resolving
+			// the target and handling snaps, but step the easing only once.
+			const bool advanceFollow = followFactor < 0 || !hasScriptedState(Scripted_CameraLock) ||
+				advanceScriptedCameraFrame(*this);
 			if (followFactor<0) {
 				followFactor = 0.05f;
-			} else {
+			} else if (advanceFollow) {
 				followFactor += 0.05f;
 				if (followFactor>1.0f) followFactor = 1.0f;
 			}
@@ -1473,7 +1533,7 @@ void W3DView::update()
 
 						Vector3 tranDiff = (camtran - prevCamTran);	//vector old position to new position.
 
-						camtran = prevCamTran + tranDiff * 0.1f;	//slowly move camera to new position.
+						camtran = advanceFollow ? prevCamTran + tranDiff * 0.1f : prevCamTran;
 
 						Matrix3D camXForm;
 						camXForm.Look_At(camtran,objPos,0);
@@ -1494,7 +1554,7 @@ void W3DView::update()
 					curpos.x = objpos.x;
 					curpos.y = objpos.y;
 				}
-				else
+				else if (advanceFollow)
 				{
 //					Real ratio = 1.0f - snapThreshSqr/curDistSqr;
 					Real dx = objpos.x-curpos.x;
@@ -1531,7 +1591,7 @@ void W3DView::update()
 				}
 				setPosition(curpos);
 
-				if (m_lockType == LOCK_FOLLOW)
+				if (m_lockType == LOCK_FOLLOW && (m_snapImmediate || advanceFollow))
 				{
 					// camera follow objects if they are flying
 					if (cameraLockObj->isUsingAirborneLocomotor() && cameraLockObj->isAboveTerrainOrWater())
@@ -1882,6 +1942,12 @@ void W3DView::draw()
 		if (m_isWireFrameEnabled)
 			W3DDisplay::m_3DScene->Set_Extra_Pass_Polygon_Mode(SceneClass::EXTRA_PASS_CLEAR_LINE);
 		{
+#if RTS_ZEROHOUR && defined(RTS_HAS_LOCAL_MOTION)
+			rts::local_motion::ViewScope motion(rts::local_motion::live && this == TheTacticalView &&
+				!m_isWireFrameEnabled && m_viewFilterMode == FM_VIEW_DEFAULT && m_viewFilter == FT_VIEW_DEFAULT &&
+				getCameraLock() == INVALID_ID && !getCameraLockDrawable() && !m_isCameraSlaved ?
+				m_3DCamera : nullptr);
+#endif
 			W3DDisplay::m_3DScene->doRender( m_3DCamera );
 		}
 		W3DDisplay::m_3DScene->Set_Extra_Pass_Polygon_Mode(SceneClass::EXTRA_PASS_DISABLE);
@@ -2751,6 +2817,10 @@ void W3DView::rotateCamera(Real rotations, Int milliseconds, Real easeIn, Real e
 	addScriptedState(Scripted_Rotate);
 	m_rcInfo.angle.startAngle = m_angle;
 	m_rcInfo.angle.endAngle = m_angle + 2*PI*rotations;
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+	if (this == TheTacticalView)
+		rts::camera_ease::Current().start(rotations, milliseconds, easeIn, easeOut);
+#endif
 	m_rcInfo.startTimeMultiplier = m_timeMultiplier;
 	m_rcInfo.endTimeMultiplier = m_timeMultiplier;
 	m_rcInfo.ease.setEaseTimes(easeIn/milliseconds, easeOut/milliseconds);
@@ -3452,6 +3522,10 @@ Bool W3DView::hasScriptedState(ScriptedState state) const
 // ------------------------------------------------------------------------------------------------
 void W3DView::addScriptedState(ScriptedState state)
 {
+#if RTS_ZEROHOUR && defined(RTS_HAS_SKIRMISH_CADENCE)
+	// Includes replacement rotations and compound scripted movements.
+	if (this == TheTacticalView) rts::camera_ease::Current().rotating = false;
+#endif
 	m_scriptedState |= state;
 	setUserControlled(false);
 }
@@ -3517,6 +3591,13 @@ void W3DView::moveAlongWaypointPath(Real milliseconds)
 			return;
 		}
 	}
+	// The shell still samples paths every draw. Step its shutter and rolling
+	// average at the original rate unless the path changes the multiplier.
+	const bool advanceEffects = (m_mcwpInfo.shutter == 1 && m_mcwpInfo.rollingAverageFrames == 1) ||
+		advanceScriptedCameraFrame(*this) || m_mcwpInfo.timeMultiplier[m_mcwpInfo.numWaypoints] != 1 ||
+		m_mcwpInfo.timeMultiplier[m_mcwpInfo.curSegment] != 1 ||
+		m_mcwpInfo.timeMultiplier[m_mcwpInfo.curSegment + 1] != 1;
+	if (m_mcwpInfo.shutter > 1 && !advanceEffects) return;
 	Real avgFactor = 1.0/m_mcwpInfo.rollingAverageFrames;
 	m_mcwpInfo.curShutter--;
 	if (m_mcwpInfo.curShutter>0) {
@@ -3544,7 +3625,7 @@ void W3DView::moveAlongWaypointPath(Real milliseconds)
 	if (fabs(deltaAngle) > PI/10) {
 		DEBUG_LOG(("Huh."));
 	}
-	View::setAngle(m_angle + (avgFactor*deltaAngle));
+	if (advanceEffects) View::setAngle(m_angle + (avgFactor*deltaAngle));
 
 	Real timeMultiplier = m_mcwpInfo.timeMultiplier[m_mcwpInfo.curSegment]*factor1 +
 			m_mcwpInfo.timeMultiplier[m_mcwpInfo.curSegment+1]*factor2;

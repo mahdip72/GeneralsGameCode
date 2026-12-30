@@ -8,9 +8,20 @@
 #include "Common/AudioSettings.h"
 #if defined(RTS_NATIVE_AUDIO_ENGINE_FILESYSTEM)
 #include "Common/FileSystem.h"
+#if defined(_MSC_VER) && defined(_M_X64) && defined(_CPPRTTI) && !defined(_M_ARM64EC)
+// Standalone non-MSVC manager targets may not link the RAMFile RTTI.
+#define RTS_OWN_RAM_AUDIO_TRACK
+#include "Common/RAMFile.h"
+#include <typeinfo>
+#endif
 #endif
 #include "Common/GameCommon.h"
 #include "Lib/FrameTimingDiagnostics.h"
+#include "Lib/ProducerCpuPhaseDiagnostics.h"
+#include "Lib/SkirmishCadence.h"
+#if defined(_WIN64)
+#include "Lib/NativePerformanceWin.h"
+#endif
 #include "AudioDevice/AudioChannelPolicy.h"
 
 #include <algorithm>
@@ -30,6 +41,13 @@ struct XAudio2CompatibilityPcmBudget
 namespace
 {
 constexpr Real LOGIC_FRAME_MS = MSEC_PER_LOGICFRAME_REAL;
+
+// Service, completion delivery and command intake still run every display.
+// Only the legacy tick-based delays and fades follow the shell or skirmish step.
+bool advanceAudioTimers() noexcept
+{
+	return !rts::skirmish_cadence::VisualStepsActive() || rts::skirmish_cadence::AdvanceVisualStep();
+}
 constexpr UnsignedInt DEFAULT_2D_CHANNELS = 32;
 constexpr UnsignedInt DEFAULT_3D_CHANNELS = 32;
 constexpr UnsignedInt DEFAULT_STREAM_CHANNELS = 8;
@@ -98,8 +116,24 @@ private:
 class EngineVirtualAudioSource final : public AudioVirtualFileSource
 {
 public:
+	explicit EngineVirtualAudioSource(bool zeroHour) : m_zeroHour(zeroHour) {}
+
 	Bool readFile(const AsciiString &fileName, std::vector<std::uint8_t> &bytes,
 		std::string &identity) const override
+	{
+		return read(fileName, bytes, identity, nullptr);
+	}
+
+	Bool readStreamFile(const AsciiString &fileName, std::vector<std::uint8_t> &bytes,
+		std::string &identity, OwnedBytes &owned) const override
+	{
+		return read(fileName, bytes, identity, m_zeroHour ? &owned : nullptr);
+	}
+
+private:
+	const bool m_zeroHour;
+	Bool read(const AsciiString &fileName, std::vector<std::uint8_t> &bytes,
+		std::string &identity, [[maybe_unused]] OwnedBytes *owned) const
 	{
 		bytes.clear();
 		identity.clear();
@@ -126,6 +160,20 @@ public:
 			closeFile();
 			return FALSE;
 		}
+#if defined(RTS_OWN_RAM_AUDIO_TRACK)
+		if (owned && rts::performance::UseNativeDefaults() && typeid(*file) == typeid(RAMFile)) {
+			// A null destination advances this concrete RAMFile without copying.
+			// Check the entire range and backing allocation before detaching.
+			if (file->read(nullptr, fileSize) != fileSize) {
+				closeFile();
+				return FALSE;
+			}
+			owned->data.reset(file->readEntireAndClose());
+			owned->size = static_cast<std::size_t>(fileSize);
+			identity = fileName.str();
+			return owned->data != nullptr;
+		}
+#endif
 		bytes.resize(static_cast<std::size_t>(fileSize));
 		std::size_t offset = 0;
 		while (offset < bytes.size()) {
@@ -233,7 +281,7 @@ XAudio2AudioManager::XAudio2AudioManager() :
 }
 
 XAudio2AudioManager::XAudio2AudioManager(XAudio2AudioService *service,
-	AudioAssetSource *assetSource) :
+	AudioAssetSource *assetSource, bool zeroHour) :
 	m_compatibilityPcmBudget(std::make_shared<XAudio2CompatibilityPcmBudget>()),
 	m_service(service),
 	m_ownsService(FALSE),
@@ -246,13 +294,17 @@ XAudio2AudioManager::XAudio2AudioManager(XAudio2AudioService *service,
 	m_providerSelected(TRUE),
 	m_open(FALSE),
 	m_admissionOpen(FALSE),
-	m_ambientPaused(FALSE)
+	m_ambientPaused(FALSE),
+	m_zeroHour(zeroHour)
 {
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	m_audioAdmission = zeroHour && rts::performance::Enabled("RTS_AUDIO_ADMISSION");
+#endif
 	if (m_assetSource == nullptr) {
 		m_ownedAssetSource = std::make_unique<FileAudioAssetSource>();
 		m_assetSource = m_ownedAssetSource.get();
 	}
-	m_ownedVirtualFileSource = std::make_shared<EngineVirtualAudioSource>();
+	m_ownedVirtualFileSource = std::make_shared<EngineVirtualAudioSource>(zeroHour);
 	configureVirtualAssetSource(dynamic_cast<FileAudioAssetSource *>(m_assetSource),
 		m_ownedVirtualFileSource);
 	setDeviceListenerPosition();
@@ -264,6 +316,14 @@ XAudio2AudioManager::~XAudio2AudioManager()
 }
 
 #if defined(RTS_NATIVE_AUDIO_TEST_HOOK)
+bool XAudio2AudioManager::setPlayingDelayForTest(AudioHandle handle, Real delay)
+{
+	PlayingAudio *playing = findPlaying(handle);
+	if (!playing || playing->event == nullptr) return false;
+	playing->event->decrementDelay(playing->event->getDelay() - delay);
+	return true;
+}
+
 Bool XAudio2AudioManager::runInjectedPlaybackProbe(AsciiString fileName)
 {
 	if (!m_admissionOpen || m_service == nullptr || m_assetSource == nullptr) {
@@ -484,7 +544,7 @@ void XAudio2AudioManager::update()
 	setDeviceListenerPosition();
 	processRequestList();
 	processActiveAudio();
-	processFades();
+	if (advanceAudioTimers()) processFades();
 	updatePlayingVolumes();
 	updateDisallowSpeechGuard();
 }
@@ -572,44 +632,49 @@ AudioHandle XAudio2AudioManager::addAudioEvent(const AudioEventRTS *eventToAdd)
 	if (!isAudibleAtAdmission(*eventToAdd)) {
 		return AHSV_NotForLocal;
 	}
-	const UnsignedInt objectID = const_cast<AudioEventRTS *>(eventToAdd)->getObjectID();
-	Bool pendingSameObjectVoice = FALSE;
-	for (const AudioRequest *request : m_audioRequests) {
-		if (request != nullptr && request->m_request == AR_Play
-			&& request->m_pendingEvent != nullptr
-			&& request->m_pendingEvent->getAudioEventInfo() != nullptr
-			&& BitIsSet(request->m_pendingEvent->getAudioEventInfo()->m_type, ST_VOICE)
-			&& request->m_pendingEvent->getObjectID() == objectID) {
-			pendingSameObjectVoice = TRUE;
-			break;
+	if (m_audioAdmission && eventInfo->m_soundType == AT_SoundEffect &&
+		eventToAdd->getAudioEventInfo() == eventInfo) {
+		if (!admitsSample(*const_cast<AudioEventRTS *>(eventToAdd), *eventInfo)) return AHSV_NoSound;
+	} else {
+		const UnsignedInt objectID = const_cast<AudioEventRTS *>(eventToAdd)->getObjectID();
+		Bool pendingSameObjectVoice = FALSE;
+		for (const AudioRequest *request : m_audioRequests) {
+			if (request != nullptr && request->m_request == AR_Play
+				&& request->m_pendingEvent != nullptr
+				&& request->m_pendingEvent->getAudioEventInfo() != nullptr
+				&& BitIsSet(request->m_pendingEvent->getAudioEventInfo()->m_type, ST_VOICE)
+				&& request->m_pendingEvent->getObjectID() == objectID) {
+				pendingSameObjectVoice = TRUE;
+				break;
+			}
 		}
-	}
-	if (BitIsSet(eventInfo->m_type, ST_VOICE) && objectID != 0
-		&& (isObjectPlayingVoice(objectID) || pendingSameObjectVoice)
-		&& !BitIsSet(eventInfo->m_control, AC_INTERRUPT)) {
-		return AHSV_NoSound;
-	}
-	const Bool interrupting = BitIsSet(eventInfo->m_control, AC_INTERRUPT);
-	const Bool speechTakeover = eventInfo->m_soundType == AT_Streaming
-		&& eventToAdd->getUninterruptible();
-	// A takeover releases all active speech before creating its voice, but
-	// pending reservations must still remain bounded (including a zero budget).
-	if (speechTakeover && pendingChannelCount(Channel::STREAM) >= m_numStreams) {
-		return AHSV_NoSound;
-	}
-	// Reserve current + outgoing music independently of dialogue streams,
-	// accounting for music stops already ahead of this request in the queue.
-	if (channelFor(*eventToAdd) == Channel::MUSIC && isChannelFull(Channel::MUSIC)) {
-		return AHSV_NoSound;
-	}
-	const Bool pendingLimitFull = eventInfo->m_limit > 0
-		&& pendingEventCount(eventToAdd->getEventName())
-			>= static_cast<UnsignedInt>(eventInfo->m_limit);
-	if (doesViolateLimit(const_cast<AudioEventRTS *>(eventToAdd))
-		&& (pendingLimitFull
-			|| (!speechTakeover && !interrupting
-				&& !isPlayingLowerPriority(const_cast<AudioEventRTS *>(eventToAdd))))) {
-		return AHSV_NoSound;
+		if (BitIsSet(eventInfo->m_type, ST_VOICE) && objectID != 0
+			&& (isObjectPlayingVoice(objectID) || pendingSameObjectVoice)
+			&& !BitIsSet(eventInfo->m_control, AC_INTERRUPT)) {
+			return AHSV_NoSound;
+		}
+		const Bool interrupting = BitIsSet(eventInfo->m_control, AC_INTERRUPT);
+		const Bool speechTakeover = eventInfo->m_soundType == AT_Streaming
+			&& eventToAdd->getUninterruptible();
+		// A takeover releases all active speech before creating its voice, but
+		// pending reservations must still remain bounded (including a zero budget).
+		if (speechTakeover && pendingChannelCount(Channel::STREAM) >= m_numStreams) {
+			return AHSV_NoSound;
+		}
+		// Reserve current + outgoing music independently of dialogue streams,
+		// accounting for music stops already ahead of this request in the queue.
+		if (channelFor(*eventToAdd) == Channel::MUSIC && isChannelFull(Channel::MUSIC)) {
+			return AHSV_NoSound;
+		}
+		const Bool pendingLimitFull = eventInfo->m_limit > 0
+			&& pendingEventCount(eventToAdd->getEventName())
+				>= static_cast<UnsignedInt>(eventInfo->m_limit);
+		if (doesViolateLimit(const_cast<AudioEventRTS *>(eventToAdd))
+			&& (pendingLimitFull
+				|| (!speechTakeover && !interrupting
+					&& !isPlayingLowerPriority(const_cast<AudioEventRTS *>(eventToAdd))))) {
+			return AHSV_NoSound;
+		}
 	}
 	Real adjustedVolume = eventToAdd->getVolume();
 	for (const std::pair<AsciiString, Real> &adjustment : m_adjustedVolumes) {
@@ -664,6 +729,7 @@ void XAudio2AudioManager::releaseAudioRequest(AudioRequest *requestToRelease)
 
 void XAudio2AudioManager::processRequestList()
 {
+	const bool advance = advanceAudioTimers();
 	for (std::list<AudioRequest *>::iterator it = m_audioRequests.begin();
 		it != m_audioRequests.end();) {
 		AudioRequest *request = *it;
@@ -672,15 +738,26 @@ void XAudio2AudioManager::processRequestList()
 			continue;
 		}
 		if (request->m_pendingEvent != nullptr && request->m_pendingEvent->getDelay() > 0.0f) {
-			const Real remainingDelay = request->m_pendingEvent->getDelay();
-			request->m_pendingEvent->decrementDelay(
-				remainingDelay < LOGIC_FRAME_MS ? remainingDelay : LOGIC_FRAME_MS);
-			request->m_requiresCheckForSample = TRUE;
-			// A positive delay is never consumed and played in the same owner tick;
-			// this keeps a sub-frame residual from being rounded up early.
+			if (advance) {
+				const Real remainingDelay = request->m_pendingEvent->getDelay();
+				request->m_pendingEvent->decrementDelay(
+					remainingDelay < LOGIC_FRAME_MS ? remainingDelay : LOGIC_FRAME_MS);
+				request->m_requiresCheckForSample = TRUE;
+#if defined(_WIN64)
+				request->m_cadenceDelayHold = rts::skirmish_cadence::VisualStepsActive();
+#endif
+			}
+			// Even an exhausted delay waits for the following logic step.
 			++it;
 			continue;
 		}
+#if defined(_WIN64)
+		if (request->m_cadenceDelayHold && !advance) {
+			++it;
+			continue;
+		}
+		request->m_cadenceDelayHold = FALSE;
+#endif
 
 		if (request->m_request == AR_Play) {
 			processPlayRequest(request);
@@ -693,6 +770,57 @@ void XAudio2AudioManager::processRequestList()
 		it = m_audioRequests.erase(it);
 	}
 }
+
+#if defined(_WIN64)
+template<std::size_t Capacity>
+class XAudio2AudioManager::EffectRetirements
+{
+	using Replies = XAudio2AudioService::VoiceRetirements;
+	XAudio2AudioManager &manager;
+	// Keep event metadata on the game thread through callback quiescence.
+	RefCountPtr<DynamicAudioEventRTS> held[Capacity];
+	std::size_t count = 0;
+	Replies replies;
+
+public:
+	EffectRetirements(XAudio2AudioManager &owner, XAudio2AudioService *service, Replies::Scope scope) :
+		manager(owner), replies(service, scope) {}
+	~EffectRetirements() { drain(); }
+
+	void drain()
+	{
+		if (!count) return;
+		if (!replies.drain()) {
+			// As with synchronous releaseVoice, close admission for the
+			// next request without undoing an already selected play.
+			manager.m_open = FALSE;
+			manager.m_admissionOpen = FALSE;
+		}
+		for (std::size_t i = 0; i < count; ++i) held[i].Assign_No_Add_Ref(nullptr);
+		count = 0;
+	}
+
+	void finish(PlayingAudio &playing, Bool natural = FALSE)
+	{
+		if (count == Capacity) drain();
+		// Never change the stream and retry budget fences. Only terminal
+		// effects whose PCM already belongs to the owner may overlap.
+		if (replies && playing.voiceOpen && !playing.pendingPcmReady && !playing.pcmStream
+			&& playing.phaseSubmittedFrames == playing.phaseTotalFrames
+			&& (playing.channel == Channel::SAMPLE_2D || playing.channel == Channel::SAMPLE_3D)
+			&& playing.event != nullptr && playing.event->getAudioEventInfo() != nullptr
+			&& playing.event->getAudioEventInfo()->m_soundType == AT_SoundEffect
+			&& replies.tryRetire(playing.voice)) {
+			playing.voiceOpen = FALSE; // Both STOP and DESTROY are in the FIFO.
+			manager.finishPlaying(playing, natural);
+			held[count++].Assign_No_Add_Ref(playing.event.Release());
+			return;
+		}
+		drain();
+		manager.finishPlaying(playing, natural);
+	}
+};
+#endif
 
 void XAudio2AudioManager::processPlayRequest(AudioRequest *request)
 {
@@ -760,44 +888,50 @@ void XAudio2AudioManager::processPlayRequest(AudioRequest *request)
 	playing.speechVolumeOverride = playing.forced
 		&& event->getAudioEventInfo()->m_soundType == AT_Streaming;
 
+#if defined(_WIN64)
+	// A play can displace one channel victim and one same-event victim.
+	// Post each STOP + DESTROY at the original eviction point. The owner can
+	// retire them while this thread prepares the replacement. Its synchronous
+	// CREATE follows both pairs in the same FIFO, preserving the voice budget.
+	// Join even if admission later rejects the play or no CREATE is needed.
+	EffectRetirements<2> replacements(*this,
+		m_zeroHour && event->getAudioEventInfo()->m_soundType == AT_SoundEffect ? m_service : nullptr,
+		XAudio2AudioService::VoiceRetirements::Scope::Replacement);
+	const auto finishVictim = [&](PlayingAudio &victim) { replacements.finish(victim); };
+#else
+	const auto finishVictim = [&](PlayingAudio &victim) { finishPlaying(victim); };
+#endif
+	const auto eraseVictim = [&](PlayingAudio *victim) {
+		// Both scans return a current vector element. Save its index before
+		// teardown and never carry a candidate into the following scan.
+		const auto index = victim - m_playing.data();
+		finishVictim(*victim);
+		m_playing.erase(m_playing.begin() + index);
+	};
 	if (!playing.forced && isChannelFullForEvent(playing.channel, event->getPlayingHandle())) {
 		PlayingAudio *victim = findLowestPriority(playing.channel, *event);
-		if (victim == nullptr) {
-			return;
-		}
-		for (std::size_t victimIndex = 0; victimIndex < m_playing.size(); ++victimIndex) {
-			if (&m_playing[victimIndex] == victim) {
-				finishPlaying(m_playing[victimIndex]);
-				m_playing.erase(m_playing.begin() + victimIndex);
-				break;
-			}
-		}
+		if (victim == nullptr) return;
+		eraseVictim(victim);
 	}
-	if (!playing.forced && event->getAudioEventInfo()->m_limit > 0) {
+	const auto *limited = playing.forced ? nullptr : event->getAudioEventInfo();
+	if (limited && limited->m_limit > 0) {
 		UnsignedInt sameEvent = 0;
 		PlayingAudio *sameEventVictim = nullptr;
+		const AudioEventInfo *lowest = nullptr;
 		for (PlayingAudio &candidate : m_playing) {
 			if (!candidate.forced && !candidate.stopping && candidate.event != nullptr
 				&& candidate.event->getEventName() == event->getEventName()) {
 				++sameEvent;
-				if (canReplace(candidate, *event) && (sameEventVictim == nullptr
-					|| candidate.event->getAudioEventInfo()->m_priority
-						< sameEventVictim->event->getAudioEventInfo()->m_priority)) {
+				const auto *info = replaceableInfo(candidate, *limited);
+				if (info && (!lowest || info->m_priority < lowest->m_priority)) {
+					lowest = info;
 					sameEventVictim = &candidate;
 				}
 			}
 		}
-		if (sameEvent >= static_cast<UnsignedInt>(event->getAudioEventInfo()->m_limit)) {
-			if (sameEventVictim == nullptr) {
-				return;
-			}
-			for (std::size_t victimIndex = 0; victimIndex < m_playing.size(); ++victimIndex) {
-				if (&m_playing[victimIndex] == sameEventVictim) {
-					finishPlaying(m_playing[victimIndex]);
-					m_playing.erase(m_playing.begin() + victimIndex);
-					break;
-				}
-			}
+		if (sameEvent >= static_cast<UnsignedInt>(limited->m_limit)) {
+			if (sameEventVictim == nullptr) return;
+			eraseVictim(sameEventVictim);
 		}
 	}
 	// Keep this record visible to the rest of the ordered request pass, but avoid
@@ -810,7 +944,7 @@ void XAudio2AudioManager::processPlayRequest(AudioRequest *request)
 			Coord3D distance = *position;
 			distance.sub(m_listenerPosition);
 			if (distance.length() < info->m_maxDistance
-				&& isBelow3DVolumeThreshold(playing)) {
+				&& isBelow3DVolumeThreshold(playing, m_audioAdmission ? position : nullptr)) {
 				playing.deferPhaseStart = TRUE;
 			}
 		}
@@ -884,6 +1018,11 @@ void XAudio2AudioManager::startNextPhase(PlayingAudio &playing)
 		}
 
 		{
+#if defined(_WIN64)
+			// Keep the local filename alive through publication, even if the
+			// voice fails. Read, decoder, cache fill and setup scopes nest here.
+			rts::producer_cpu::AssetScope phase(rts::producer_cpu::AudioPhaseStart, fileName.str());
+#endif
 			playing.assetFileName = fileName;
 			playing.pendingPcm = {};
 			playing.pendingPcmReady = FALSE;
@@ -987,11 +1126,18 @@ Bool XAudio2AudioManager::ensureVoice(PlayingAudio &playing)
 	if (playing.voiceOpen || m_service == nullptr || !m_service->isOpen()) {
 		return playing.voiceOpen;
 	}
+	rts::producer_cpu::Scope setup(rts::producer_cpu::AudioVoiceSetup);
 	// Play preparation already selected the event's pitch. Miles applies that
 	// selection to samples only, once across attack/body/decay and loop phases.
 	const Bool sample = playing.event != nullptr
 		&& (playing.channel == Channel::SAMPLE_2D || playing.channel == Channel::SAMPLE_3D);
 	const Real pitchShift = sample ? playing.event->getPitchShift() : 1.0f;
+#if defined(_WIN64)
+	if (m_zeroHour && sample && m_service->tryStartSampleVoice(playing.generation, pitchShift, playing.voice)) {
+		playing.voiceOpen = playing.voice.isValid();
+		return playing.voiceOpen;
+	}
+#endif
 	playing.voice = sample ? m_service->createVoice(std::max(1.0f, pitchShift))
 		: m_service->createVoice();
 	playing.voiceOpen = playing.voice.isValid();
@@ -1070,10 +1216,16 @@ Bool XAudio2AudioManager::submitPhase(PlayingAudio &playing)
 	Bool decoded = FALSE;
 	{
 		rts::frame_timing::Scope timing(rts::frame_timing::AudioDecodeRead);
-		decoded = playing.pcmStream != nullptr
-			? playing.pcmStream->readPcm(chunk, framesToSubmit)
-			: m_assetSource->decodePcmAt(fileName, chunk, framesToSubmit,
-				playing.phaseSubmittedFrames);
+		rts::producer_cpu::Scope pcmRead(rts::producer_cpu::AudioPcmRead);
+		if (playing.pcmStream) {
+#if defined(_WIN64)
+			decoded = playing.pcmStream->readForPlayback(chunk, framesToSubmit);
+#else
+			decoded = playing.pcmStream->readPcm(chunk, framesToSubmit);
+#endif
+		} else {
+			decoded = m_assetSource->decodePcmAt(fileName, chunk, framesToSubmit, playing.phaseSubmittedFrames);
+		}
 	}
 	if (!decoded && playing.pcmStream != nullptr && playing.pcmStream->isEnded()) {
 		if (playing.phaseSubmittedFrames == 0) {
@@ -1188,6 +1340,15 @@ void XAudio2AudioManager::drainCompletions()
 
 void XAudio2AudioManager::processActiveAudio()
 {
+	const bool advance = advanceAudioTimers();
+#if defined(_WIN64)
+	EffectRetirements<32> retirements(*this, m_service, XAudio2AudioService::VoiceRetirements::Scope::Terminal);
+	const auto drain = [&]() { retirements.drain(); };
+	const auto finish = [&](PlayingAudio &playing, Bool natural) { retirements.finish(playing, natural); };
+#else
+	const auto drain = []() {};
+	const auto finish = [&](PlayingAudio &playing, Bool natural) { finishPlaying(playing, natural); };
+#endif
 	for (std::size_t index = 0; index < m_playing.size();) {
 		PlayingAudio &playing = m_playing[index];
 		if (!playing.stopping && playing.channel == Channel::SAMPLE_3D
@@ -1205,17 +1366,18 @@ void XAudio2AudioManager::processActiveAudio()
 				if (!retire && m_audioSettings != nullptr) {
 					// Match Miles' range-volume culling, expressed without dividing
 					// by a possibly muted category. Drawable owns ambient restarts.
-					retire = isBelow3DVolumeThreshold(playing);
+					retire = isBelow3DVolumeThreshold(playing, m_audioAdmission ? position : nullptr);
 				}
 			}
 			if (retire) playing.stopping = TRUE;
 		}
 		if (playing.stopping) {
-			finishPlaying(playing);
+			finish(playing, FALSE);
 			m_playing.erase(m_playing.begin() + index);
 			continue;
 		}
 		if (playing.deferPhaseStart) {
+			drain();
 			// If the emitter changed during this update, start the still-audible
 			// record on the original tick instead of losing its first phase.
 			playing.deferPhaseStart = FALSE;
@@ -1234,6 +1396,7 @@ void XAudio2AudioManager::processActiveAudio()
 			continue;
 		}
 		if (playing.pendingPcmReady && !playing.stopping) {
+			drain();
 			const UnsignedInt submittedBefore = playing.phaseSubmittedFrames;
 			if (!queuePhaseLowWater(playing)) {
 				failPlaying(playing);
@@ -1245,11 +1408,16 @@ void XAudio2AudioManager::processActiveAudio()
 			}
 		}
 		if (playing.waitingForGeneratedDelay) {
+			if (!advance) {
+				++index;
+				continue;
+			}
 			if (playing.event->getDelay() > 0.0f) {
 				playing.event->decrementDelay(LOGIC_FRAME_MS);
 				++index;
 				continue;
 			}
+			drain();
 			playing.waitingForGeneratedDelay = FALSE;
 			playing.phaseRemainingMS = 0.0f;
 			startNextPhase(playing);
@@ -1270,20 +1438,30 @@ void XAudio2AudioManager::processActiveAudio()
 			continue;
 		}
 		if (playing.fadeFrames > 0 && playing.phaseRemainingMS <= 0.0f) {
+			drain();
 			finishPlaying(playing, FALSE);
 			m_playing.erase(m_playing.begin() + index);
 			continue;
 		}
 		if (!playing.stopping && playing.phaseRemainingMS <= 0.0f
 			&& playing.event->getDelay() > 0.0f) {
-			playing.event->decrementDelay(LOGIC_FRAME_MS);
+			if (advance) {
+				playing.event->decrementDelay(LOGIC_FRAME_MS);
+				playing.waitingForPhaseDelayTick = rts::skirmish_cadence::VisualStepsActive();
+			}
 			++index;
 			continue;
 		}
 		if (playing.phaseRemainingMS <= 0.0f) {
+			if (playing.waitingForPhaseDelayTick && !advance) {
+				++index;
+				continue;
+			}
+			playing.waitingForPhaseDelayTick = FALSE;
 			Bool restartedLoop = FALSE;
 			const AudioEventInfo *eventInfo = playing.event->getAudioEventInfo();
 			if (eventInfo != nullptr && eventInfo->m_soundType == AT_Music) {
+				drain();
 				if (playing.phase == PP_Sound) {
 					recordMusicCompletion(playing);
 				}
@@ -1292,6 +1470,7 @@ void XAudio2AudioManager::processActiveAudio()
 				playing.waitingForGeneratedDelay = playing.event->getDelay() > 0.0f;
 				restartedLoop = TRUE;
 			} else if (eventInfo != nullptr && BitIsSet(eventInfo->m_control, AC_LOOP)) {
+				drain();
 				// Miles counts a completed attack as the first loop portion and
 				// decrements before deciding whether another body may play.
 				if (playing.event->getNextPlayPortion() == PP_Attack) {
@@ -1310,11 +1489,12 @@ void XAudio2AudioManager::processActiveAudio()
 				playing.event->advanceNextPlayPortion();
 			}
 			if (playing.event->getNextPlayPortion() == PP_Done) {
-				finishPlaying(playing, TRUE);
+				finish(playing, TRUE);
 				m_playing.erase(m_playing.begin() + index);
 				continue;
 			}
 			if (!playing.waitingForGeneratedDelay) {
+				drain();
 				startNextPhase(playing);
 			}
 			if (playing.stopping) {
@@ -1325,6 +1505,7 @@ void XAudio2AudioManager::processActiveAudio()
 		}
 		++index;
 	}
+	drain();
 }
 
 void XAudio2AudioManager::processFades()
@@ -1537,6 +1718,17 @@ void XAudio2AudioManager::killAudioEventImmediately(AudioHandle audioEvent)
 		updateDisallowSpeechGuard();
 	}
 }
+
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+void XAudio2AudioManager::primeMusicTrack(const AsciiString &fileName)
+{
+	if (!m_zeroHour || !m_admissionOpen || !m_assetSource || m_assetSource != m_ownedAssetSource.get())
+		return;
+	auto *source = dynamic_cast<FileAudioAssetSource *>(m_assetSource);
+	if (source && source->getVirtualFileSource() == m_ownedVirtualFileSource.get())
+		source->primeVirtualStream(fileName);
+}
+#endif
 
 AsciiString XAudio2AudioManager::nextMusicTrack()
 {
@@ -1761,7 +1953,12 @@ Bool XAudio2AudioManager::isChannelFullForEvent(Channel channel,
 			}
 			if (request->m_request == AR_Play && request->m_pendingEvent != nullptr
 				&& channelFor(*request->m_pendingEvent.Peek()) == channel) {
-				if (request->m_paused || request->m_pendingEvent->getDelay() > 0.0f) {
+#if defined(_WIN64)
+				const bool heldForTick = request->m_cadenceDelayHold && !advanceAudioTimers();
+#else
+				const bool heldForTick = false;
+#endif
+				if (request->m_paused || request->m_pendingEvent->getDelay() > 0.0f || heldForTick) {
 					++deferred;
 				} else {
 					++active;
@@ -1776,8 +1973,11 @@ Bool XAudio2AudioManager::isChannelFullForEvent(Channel channel,
 		}
 		return active + deferred >= channelLimit(channel);
 	}
-	const UnsignedInt used = channelCount(channel) + pendingChannelCount(channel, excludeHandle);
-	return used >= channelLimit(channel);
+	const UnsignedInt pending = pendingChannelCount(channel, excludeHandle);
+	const UnsignedInt limit = channelLimit(channel);
+	if (pending >= limit) return TRUE;
+	const UnsignedInt needed = limit - pending;
+	return m_playing.size() >= needed && channelCount(channel) >= needed;
 }
 
 UnsignedInt XAudio2AudioManager::getNumAvailable2DSamples() const
@@ -1792,6 +1992,65 @@ UnsignedInt XAudio2AudioManager::getNumAvailable3DSamples() const
 	const UnsignedInt used = channelCount(Channel::SAMPLE_3D)
 		+ pendingChannelCount(Channel::SAMPLE_3D);
 	return used >= m_num3DSamples ? 0U : m_num3DSamples - used;
+}
+
+// Only the game owner touches these lists. Fuse the reservation and voice
+// checks for samples, retaining no state across preparation or playback.
+Bool XAudio2AudioManager::admitsSample(AudioEventRTS &event, const AudioEventInfo &verified) const
+{
+	const AudioEventInfo *info = &verified;
+	const bool interrupt = BitIsSet(info->m_control, AC_INTERRUPT);
+	const UnsignedInt limit = info->m_limit > 0 ? static_cast<UnsignedInt>(info->m_limit) : 0;
+	// Channel pressure alone never rejects an interrupt at admission.
+	if (interrupt && !limit) return TRUE;
+
+	const Channel channel = channelFor(event);
+	const UnsignedInt objectID = !interrupt && BitIsSet(info->m_type, ST_VOICE) ? event.getObjectID() : 0;
+	const auto conflicts = [objectID](AudioEventRTS *other) {
+		const auto *candidate = objectID && other ? other->getAudioEventInfo() : nullptr;
+		return candidate && BitIsSet(candidate->m_type, ST_VOICE) && other->getObjectID() == objectID;
+	};
+
+	UnsignedInt used = 0;
+	UnsignedInt same = 0;
+	for (const AudioRequest *request : m_audioRequests) {
+		if (!request || request->m_request != AR_Play || request->m_pendingEvent == nullptr) continue;
+		auto *pending = request->m_pendingEvent.Peek();
+		// Forced voices still occupy their object, but not a channel or event slot.
+		if (conflicts(pending)) return FALSE;
+		const AudioHandle handle = pending->getPlayingHandle();
+		if (handle == AHSV_NoSound || std::find(m_forcePlayHandles.begin(), m_forcePlayHandles.end(),
+				handle) != m_forcePlayHandles.end()) continue;
+		if (limit && pending->getEventName() == event.getEventName() && ++same >= limit) return FALSE;
+		if (!interrupt && channelFor(*pending) == channel) ++used;
+	}
+
+	// Even if every active record occupied this channel and had this
+	// name, neither limit could be reached. Object conflicts still scan.
+	const UnsignedInt capacity = channelLimit(channel);
+	if (!objectID && (!limit || m_playing.size() < limit - same)
+		&& (interrupt || (used < capacity && m_playing.size() < capacity - used))) return TRUE;
+
+	const UnsignedInt reserved = same;
+	AudioHandle first = AHSV_NoSound;
+	for (const PlayingAudio &playing : m_playing) {
+		if (playing.stopping) continue;
+		auto *active = playing.event.Peek();
+		if (conflicts(active)) return FALSE;
+		if (playing.forced) continue;
+		if (!interrupt && playing.channel == channel) ++used;
+		if (limit && active && active->getEventName() == event.getEventName()) {
+			if (same == reserved) first = active->getPlayingHandle();
+			++same;
+			if (interrupt && same >= limit) {
+				// Match doesViolateLimit: first active match, independent of channel.
+				event.setHandleToKill(first);
+				return TRUE;
+			}
+		}
+	}
+	if (interrupt || ((!limit || same < limit) && used < capacity)) return TRUE;
+	return isPlayingLowerPriority(&event);
 }
 
 Bool XAudio2AudioManager::doesViolateLimit(AudioEventRTS *event) const
@@ -1828,16 +2087,13 @@ Bool XAudio2AudioManager::doesViolateLimit(AudioEventRTS *event) const
 
 Bool XAudio2AudioManager::isPlayingLowerPriority(AudioEventRTS *event) const
 {
-	if (event == nullptr || event->getAudioEventInfo() == nullptr) {
-		return FALSE;
-	}
+	const auto *incoming = event ? event->getAudioEventInfo() : nullptr;
+	if (!incoming) return FALSE;
 	const Channel channel = channelFor(*event);
 	for (const PlayingAudio &playing : m_playing) {
-		if (!playing.forced && !playing.stopping && playing.channel == channel
-			&& canReplace(playing, *event)
-			&& playing.event->getAudioEventInfo()->m_priority < event->getAudioEventInfo()->m_priority) {
-			return TRUE;
-		}
+		if (playing.stopping || playing.channel != channel) continue;
+		const auto *info = replaceableInfo(playing, *incoming);
+		if (info && info->m_priority < incoming->m_priority) return TRUE;
 	}
 	return FALSE;
 }
@@ -1873,9 +2129,9 @@ Bool XAudio2AudioManager::isObjectPlayingVoice(UnsignedInt objID) const
 		return FALSE;
 	}
 	for (const PlayingAudio &playing : m_playing) {
-		if (!playing.stopping && playing.event->getAudioEventInfo() != nullptr
-			&& BitIsSet(playing.event->getAudioEventInfo()->m_type, ST_VOICE)
-			&& playing.event->getObjectID() == objID) {
+		if (playing.stopping || playing.event == nullptr) continue;
+		const auto *info = playing.event->getAudioEventInfo();
+		if (info && BitIsSet(info->m_type, ST_VOICE) && playing.event->getObjectID() == objID) {
 			return TRUE;
 		}
 	}
@@ -2006,33 +2262,29 @@ Bool XAudio2AudioManager::requestAffectMatches(const AudioRequest *request, Audi
 		: BitIsSet(which, AudioAffect_Sound);
 }
 
-Bool XAudio2AudioManager::canReplace(const PlayingAudio &victim,
-	const AudioEventRTS &incoming) const
+// Only reuse verified metadata within one callback-free scan. Resolving
+// the event checks its name, and a mismatched name clears the binding.
+const AudioEventInfo *XAudio2AudioManager::replaceableInfo(const PlayingAudio &victim,
+	const AudioEventInfo &incoming) const
 {
-	if (victim.forced || victim.event == nullptr || victim.event->getAudioEventInfo() == nullptr
-		|| victim.event->getUninterruptible()) {
-		return FALSE;
-	}
-	const AudioEventInfo *victimInfo = victim.event->getAudioEventInfo();
-	const AudioEventInfo *incomingInfo = incoming.getAudioEventInfo();
-	if (incomingInfo == nullptr) {
-		return FALSE;
-	}
-	const Bool incomingInterrupt = BitIsSet(incomingInfo->m_control, AC_INTERRUPT);
+	if (victim.forced || victim.event == nullptr) return nullptr;
+	const auto *info = victim.event->getAudioEventInfo();
+	if (!info || victim.event->getUninterruptible()) return nullptr;
+	const Bool interrupt = BitIsSet(incoming.m_control, AC_INTERRUPT);
 	// Production events do not copy the INI priority into AudioEventRTS::m_priority.
 	if (victim.channel == Channel::SAMPLE_3D) {
 		return rts::CanReplace3DChannel(
-			incomingInterrupt,
-			static_cast<int>(incomingInfo->m_priority),
-			static_cast<int>(victimInfo->m_priority),
-			victimInfo->m_priority == AP_CRITICAL,
-			BitIsSet(victimInfo->m_type, ST_VOICE),
-			BitIsSet(victimInfo->m_type, ST_UI),
-			BitIsSet(victimInfo->m_type, ST_GLOBAL),
-			BitIsSet(victimInfo->m_control, AC_LOOP));
+			interrupt,
+			static_cast<int>(incoming.m_priority),
+			static_cast<int>(info->m_priority),
+			info->m_priority == AP_CRITICAL,
+			BitIsSet(info->m_type, ST_VOICE),
+			BitIsSet(info->m_type, ST_UI),
+			BitIsSet(info->m_type, ST_GLOBAL),
+			BitIsSet(info->m_control, AC_LOOP)) ? info : nullptr;
 	}
-	return victimInfo->m_priority < incomingInfo->m_priority
-		|| (incomingInterrupt && victimInfo->m_priority == incomingInfo->m_priority);
+	return (info->m_priority < incoming.m_priority
+		|| (interrupt && info->m_priority == incoming.m_priority)) ? info : nullptr;
 }
 
 XAudio2AudioManager::PlayingAudio *XAudio2AudioManager::findPlaying(AudioHandle handle)
@@ -2058,46 +2310,46 @@ const XAudio2AudioManager::PlayingAudio *XAudio2AudioManager::findPlaying(AudioH
 XAudio2AudioManager::PlayingAudio *XAudio2AudioManager::findLowestPriority(Channel channel,
 	const AudioEventRTS &incoming)
 {
+	const auto *request = incoming.getAudioEventInfo();
+	if (!request) return nullptr;
 	PlayingAudio *victim = nullptr;
+	const AudioEventInfo *lowest = nullptr;
 	for (PlayingAudio &playing : m_playing) {
-		if (playing.forced || playing.stopping || playing.channel != channel
-			|| !canReplace(playing, incoming)) {
-			continue;
-		}
-		if (victim == nullptr || playing.event->getAudioEventInfo()->m_priority
-			< victim->event->getAudioEventInfo()->m_priority) {
+		if (playing.stopping || playing.channel != channel) continue;
+		const auto *info = replaceableInfo(playing, *request);
+		if (info && (!lowest || info->m_priority < lowest->m_priority)) {
+			lowest = info;
 			victim = &playing;
 		}
 	}
 	return victim;
 }
 
-Real XAudio2AudioManager::effectiveVolume(const PlayingAudio &playing) const
+Real XAudio2AudioManager::effectiveVolume(const PlayingAudio &playing, const Coord3D *resolved) const
 {
 	Real volume = playing.volume * playing.fadeVolume;
 	if (playing.event != nullptr) {
 		volume *= playing.event->getVolumeShift();
 	}
-	if (playing.event != nullptr && playing.event->getAudioEventInfo() != nullptr) {
-		const AudioEventInfo *info = playing.event->getAudioEventInfo();
+	const auto *info = playing.event != nullptr ? playing.event->getAudioEventInfo() : nullptr;
+	if (info) {
 		if (playing.speechVolumeOverride) volume *= m_speechVolume;
 		else if (info->m_soundType == AT_Music) volume *= m_musicVolume;
 		else if (info->m_soundType == AT_Streaming) volume *= m_speechVolume;
 		else if (playing.event->isPositionalAudio()) volume *= m_sound3DVolume;
 		else volume *= m_soundVolume;
 	}
-	if (playing.channel == Channel::SAMPLE_3D) {
-		if (playing.event != nullptr && playing.event->getAudioEventInfo() != nullptr
-			&& playing.event->isPositionalAudio()) {
-			const Coord3D *position = playing.event->getCurrentPosition();
-			const AudioEventInfo *info = playing.event->getAudioEventInfo();
+	if (playing.channel == Channel::SAMPLE_3D && info && playing.event->isPositionalAudio()) {
+		const Coord3D *position = resolved ? resolved : playing.event->getCurrentPosition();
+		if (!resolved) info = playing.event->getAudioEventInfo();
+		if (info && position) {
 			Real minDistance = info->m_minDistance;
 			Real maxDistance = info->m_maxDistance;
 			if (m_audioSettings != nullptr && BitIsSet(info->m_type, ST_GLOBAL)) {
 				minDistance = static_cast<Real>(m_audioSettings->m_globalMinRange);
 				maxDistance = static_cast<Real>(m_audioSettings->m_globalMaxRange);
 			}
-			if (position != nullptr && info != nullptr && maxDistance > minDistance) {
+			if (maxDistance > minDistance) {
 				Coord3D distance = *position;
 				distance.sub(m_listenerPosition);
 				const Real length = distance.length();
@@ -2123,35 +2375,32 @@ Real XAudio2AudioManager::effectiveVolume(const PlayingAudio &playing) const
 	return volume;
 }
 
-Bool XAudio2AudioManager::isBelow3DVolumeThreshold(const PlayingAudio &playing) const
+Bool XAudio2AudioManager::isBelow3DVolumeThreshold(const PlayingAudio &playing, const Coord3D *resolved) const
 {
 	// Preserve the same muted-category comparison used by active-audio retirement.
 	const Real category = m_sound3DVolume > 0.0f ? m_soundVolume : 1.0f;
-	return effectiveVolume(playing) < m_audioSettings->m_minVolume * category;
+	return effectiveVolume(playing, resolved) < m_audioSettings->m_minVolume * category;
 }
 
-Real XAudio2AudioManager::outputVolume(const PlayingAudio &playing) const
+Real XAudio2AudioManager::outputVolume(const PlayingAudio &playing, const Coord3D *resolved) const
 {
 	// Miles maps sample/stream volume to mixer gain before the 3D provider's
 	// distance rolloff. Keep that response out of effectiveVolume: admission
 	// and inaudible-source retirement compare the unconverted game volume.
 	Real gain = static_cast<Real>(std::pow(
-		static_cast<double>(effectiveVolume(playing)), 5.0 / 3.0));
+		static_cast<double>(effectiveVolume(playing, resolved)), 5.0 / 3.0));
 	if (playing.channel != Channel::SAMPLE_3D) {
 		// Both 2D samples and streams use Miles' default centered pan law.
 		return gain * static_cast<Real>(std::pow(0.5, 0.30000001192092896));
 	}
-	if (playing.event == nullptr
-		|| playing.event->getAudioEventInfo() == nullptr
-		|| !playing.event->isPositionalAudio()) {
-		return gain;
+	const auto *info = playing.event != nullptr ? playing.event->getAudioEventInfo() : nullptr;
+	if (!info || !playing.event->isPositionalAudio()) return gain;
+	const Coord3D *position = resolved ? resolved : playing.event->getCurrentPosition();
+	if (!position) return gain;
+	if (!resolved) {
+		info = playing.event->getAudioEventInfo();
+		if (!info) return gain;
 	}
-
-	const Coord3D *position = playing.event->getCurrentPosition();
-	if (position == nullptr) {
-		return gain;
-	}
-	const AudioEventInfo *info = playing.event->getAudioEventInfo();
 	Real minDistance = info->m_minDistance;
 	Real maxDistance = info->m_maxDistance;
 	if (m_audioSettings != nullptr && BitIsSet(info->m_type, ST_GLOBAL)) {
@@ -2178,7 +2427,46 @@ Real XAudio2AudioManager::outputVolume(const PlayingAudio &playing) const
 
 void XAudio2AudioManager::updatePlayingVolumes()
 {
-	for (PlayingAudio &playing : m_playing) {
+#if defined(_WIN64)
+	using Updates = XAudio2AudioService::SpatialUpdates;
+	Updates spatial(m_zeroHour ? m_service : nullptr);
+	const bool group = m_audioAdmission && spatial.canGroup();
+	std::size_t nextScan = 0;
+#endif
+	for (std::size_t index = 0; index < m_playing.size(); ++index) {
+#if defined(_WIN64)
+		if (group && index >= nextScan && index + 1 < m_playing.size()) {
+			// Keep live object/drawable queries, starts and their immediate
+			// failure checks at their ordinary positions. Fixed coordinates
+			// are stored on the event itself and require no game callbacks.
+			nextScan = index;
+			while (nextScan < m_playing.size() && nextScan - index < Updates::MAX_GROUP) {
+				const auto &item = m_playing[nextScan];
+				if (!item.voiceOpen || item.needsVoiceService || item.paused || item.stopping
+					|| item.channel != Channel::SAMPLE_3D || item.event == nullptr
+					|| item.event->getOwnerType() != OT_Positional || !item.event->isPositionalAudio()) break;
+				++nextScan;
+			}
+			const auto count = nextScan - index;
+			if (count > 1) {
+				Updates::ActivePose poses[Updates::MAX_GROUP];
+				std::size_t prepared = 0;
+				for (; prepared < count; ++prepared) {
+					PlayingAudio &item = m_playing[index + prepared];
+					const auto *position = item.event->getCurrentPosition();
+					if (!position) break;
+					poses[prepared] = {item.voice, makeSpatialPose(*position, m_listenerOrientation),
+						outputVolume(item, position)};
+				}
+				if (prepared == count && spatial.tryPostGroup(m_listenerPose, poses, count)) {
+					index = nextScan - 1;
+					continue;
+				}
+				// No partial publication. Retry each voice in order below.
+			}
+		}
+#endif
+		PlayingAudio &playing = m_playing[index];
 		if (playing.voiceOpen && m_service != nullptr) {
 			if (playing.channel == Channel::SAMPLE_3D && playing.event != nullptr
 				&& playing.event->isPositionalAudio()) {
@@ -2186,6 +2474,21 @@ void XAudio2AudioManager::updatePlayingVolumes()
 				if (position != nullptr) {
 					const XAudio2SpatializationPose emitterPose = makeSpatialPose(
 						*position, m_listenerOrientation);
+#if defined(_WIN64)
+					if (spatial) {
+						const bool start = playing.needsVoiceService && !playing.paused && !playing.stopping;
+						// Reuse only within this calculation. A backend call below
+						// requires a fresh lookup on the synchronous fallback.
+						if (spatial.tryPost(playing.voice, m_listenerPose, emitterPose,
+								outputVolume(playing, m_audioAdmission ? position : nullptr), start)) {
+							if (start) {
+								playing.needsVoiceService = FALSE;
+								if (m_service->isVoiceFailed(playing.voice)) failPlaying(playing);
+							}
+							continue;
+						}
+					}
+#endif
 					if (!m_service->setVoiceSpatialization(playing.voice,
 							m_listenerPose, emitterPose)) {
 						failPlaying(playing);
@@ -2216,12 +2519,9 @@ void XAudio2AudioManager::updateDisallowSpeechGuard()
 {
 	Bool guarded = FALSE;
 	for (const PlayingAudio &playing : m_playing) {
-		if (playing.stopping || playing.event == nullptr
-			|| playing.event->getAudioEventInfo() == nullptr) {
-			continue;
-		}
-		if (playing.event->getAudioEventInfo()->m_soundType == AT_Streaming
-			&& playing.event->getUninterruptible()) {
+		if (playing.stopping || playing.event == nullptr) continue;
+		const auto *info = playing.event->getAudioEventInfo();
+		if (info && info->m_soundType == AT_Streaming && playing.event->getUninterruptible()) {
 			guarded = TRUE;
 			break;
 		}

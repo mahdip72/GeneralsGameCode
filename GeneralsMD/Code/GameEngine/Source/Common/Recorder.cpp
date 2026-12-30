@@ -50,8 +50,11 @@
 #include "Common/SkirmishAIReplayEpoch.h"
 #include "Common/version.h"
 #include "Lib/ReplayFieldReader.h"
+#include "Lib/ProducerCpuPhaseDiagnostics.h"
 
 #if defined(_WIN64)
+#include "Common/LocalFile.h"
+#include "Lib/NativeReplayWriter.h"
 #include "Lib/RuntimeEpochContract.h"
 #include "Lib/ReplayPathContract.h"
 #include "Lib/ReplayCommandContract.h"
@@ -97,6 +100,72 @@ static constexpr Int kNativeReplayChecksumChunkSize = 64 * 1024;
 // intentionally signed 32-bit, so schema 2 fails closed above this limit.
 static constexpr std::uint64_t kNativeReplayMaxPayloadBytes =
 	static_cast<std::uint64_t>(INT_MAX - kNativeReplayPayloadBase);
+
+struct NativeReplayRecording
+{
+	// The writer retains both payload and per-tick flush order under pressure.
+	rts::replay::RecordingQueue<rts::replay::ReplayStream,
+		rts::replay_command::kMaxReplayCommandBytes> queue;
+
+	explicit NativeReplayRecording(FILE *stream) : queue(rts::replay::ReplayStream{stream}) {}
+
+	static FILE *borrow(File *file)
+	{
+#if USE_BUFFERED_IO && (defined(_CPPRTTI) || defined(__cpp_rtti))
+		// Win32LocalFile and StdLocalFile both use LocalFile's w+b stream.
+		// Archive and memory files must keep their virtual File operations.
+		LocalFile *local = dynamic_cast<LocalFile *>(file);
+		if (local && local->getAccess() == (File::READWRITE | File::BINARY | File::TRUNCATE))
+			return local->m_file;
+#endif
+		return nullptr;
+	}
+};
+
+void RecorderClass::startNativeWriter()
+{
+	char disabled[2] = {};
+	if (GetEnvironmentVariableA("RTS_REPLAY_SYNC_WRITES", disabled, sizeof(disabled)) == 1 &&
+		disabled[0] == '1') return;
+	FILE *stream = NativeReplayRecording::borrow(m_file);
+	if (!stream) return;
+	// The last header field is buffered. Establish one checked append
+	// position instead of forcing fseek(0, SEEK_CUR) before every command.
+	const Int position = m_file->position();
+	if (position < kNativeReplayPayloadBase || std::ferror(stream))
+	{
+		m_replayWriteError = TRUE;
+		return;
+	}
+	try
+	{
+		m_nativeWriter = std::make_unique<NativeReplayRecording>(stream);
+	}
+	catch (...)
+	{
+		// Product allocations can also throw the legacy game-memory error.
+		// No command has been admitted, so synchronous recording is safe.
+		return;
+	}
+	if (!m_nativeWriter->queue.start(position, kNativeReplayPayloadBase))
+		m_nativeWriter.reset();
+	else
+		DEBUG_LOG(("RecorderClass::startNativeWriter - queued native replay writes enabled"));
+}
+
+void RecorderClass::finishNativeWriter()
+{
+	if (!m_nativeWriter) return;
+	rts::producer_cpu::Scope producerCpuDrain(rts::producer_cpu::RecorderWriterDrain);
+	const Int expected = m_nativeWriter->queue.position();
+	const bool complete = m_nativeWriter->queue.finish();
+	m_nativeWriter.reset();
+	if (!complete || !m_file || m_file->position() != expected)
+	{
+		m_replayWriteError = TRUE;
+		DEBUG_LOG(("RecorderClass::finishNativeWriter - replay append or flush failed"));
+	}
+}
 
 static_assert(static_cast<std::int32_t>(GameMessage::MSG_CLEAR_GAME_DATA) ==
 	 rts::replay_command::kClearGameDataMessageType, "native replay clear-data ID must remain stable");
@@ -670,6 +739,7 @@ void RecorderClass::logGameStart(AsciiString options)
 	time(&startTime);
 	replay_time_t tmp = (replay_time_t)startTime;
 #if defined(_WIN64)
+	finishNativeWriter();
 	if (!writeNativeReplayU32AtOffset(m_file, startTimeOffset,
 		static_cast<std::uint32_t>(static_cast<std::int32_t>(tmp))))
 		m_replayWriteError = TRUE;
@@ -709,6 +779,7 @@ void RecorderClass::logPlayerDisconnect(UnicodeString player, Int slot)
 	}
 	Bool flag = TRUE;
 #if defined(_WIN64)
+	finishNativeWriter();
 	Int playerSlotDisconOffset = disconOffset + slot;
 	if (!writeNativeReplayBoolAtOffset(m_file, playerSlotDisconOffset, flag))
 		m_replayWriteError = TRUE;
@@ -740,6 +811,7 @@ void RecorderClass::logCRCMismatch()
 
 	Bool flag = TRUE;
 #if defined(_WIN64)
+	finishNativeWriter();
 	if (!writeNativeReplayBoolAtOffset(m_file, desyncOffset, flag))
 		m_replayWriteError = TRUE;
 #else
@@ -773,6 +845,7 @@ void RecorderClass::logGameEnd()
 	UnsignedInt frameCount = TheGameLogic->getFrame();
 	replay_time_t tmp = (replay_time_t)t;
 #if defined(_WIN64)
+	finishNativeWriter();
 	if (!writeNativeReplayU32AtOffset(m_file, endTimeOffset,
 			static_cast<std::uint32_t>(static_cast<std::int32_t>(tmp))) ||
 		!writeNativeReplayU32AtOffset(m_file, frameCountOffset,
@@ -905,6 +978,10 @@ RecorderClass::RecorderClass()
  * Destructor
  */
 RecorderClass::~RecorderClass() {
+#if defined(_WIN64)
+	finishNativeWriter();
+	if (m_file && m_mode == RECORDERMODETYPE_RECORD) m_file->close();
+#endif
 }
 
 /**
@@ -915,6 +992,10 @@ RecorderClass::~RecorderClass() {
  * will set the recorder mode to RECORDERMODETYPE_PLAYBACK.
  */
 void RecorderClass::init() {
+#if defined(_WIN64)
+	finishNativeWriter();
+	if (m_file && m_mode == RECORDERMODETYPE_RECORD) m_file->close();
+#endif
 	m_originalGameMode = GAME_NONE;
 	m_mode = RECORDERMODETYPE_NONE;
 	m_file = nullptr;
@@ -948,6 +1029,9 @@ void RecorderClass::init() {
  * Reset the recorder to the "initialized state."
  */
 void RecorderClass::reset() {
+#if defined(_WIN64)
+	finishNativeWriter();
+#endif
 	if (m_file != nullptr) {
 		m_file->close();
 		m_file = nullptr;
@@ -963,6 +1047,7 @@ void RecorderClass::reset() {
  */
 void RecorderClass::update() {
 	rts::frame_timing::Scope frameTiming(rts::frame_timing::RecorderUpdate);
+	rts::producer_cpu::Scope producerCpuRecorder(rts::producer_cpu::RecorderUpdate);
 	if (m_mode == RECORDERMODETYPE_RECORD || m_mode == RECORDERMODETYPE_NONE) {
 		updateRecord();
 	} else if (isPlaybackMode()) {
@@ -1019,6 +1104,9 @@ void RecorderClass::updatePlayback() {
  * reaching the end of the playback file.
  */
 void RecorderClass::stopPlayback() {
+#if defined(_WIN64)
+	finishNativeWriter();
+#endif
 	if (m_file != nullptr) {
 		m_file->close();
 		m_file = nullptr;
@@ -1089,7 +1177,15 @@ void RecorderClass::updateRecord()
 	if (needFlush) {
 		rts::frame_timing::Scope flushTiming(rts::frame_timing::RecorderFlush);
 		DEBUG_ASSERTCRASH(m_file != nullptr, ("RecorderClass::updateRecord() - unexpected call to fflush(m_file)"));
+#if defined(_WIN64)
+		// A queued flush is a producer publication, not the worker's disk time.
+		rts::producer_cpu::Scope producerCpuFlush(m_nativeWriter ?
+			rts::producer_cpu::RecorderQueuedFlush : rts::producer_cpu::RecorderSyncFlush);
+		if (!m_file || !(m_nativeWriter ? m_nativeWriter->queue.flushTick() : m_file->flush()))
+			m_replayWriteError = TRUE;
+#else
 		m_file->flush();
+#endif
 	}
 }
 
@@ -1324,6 +1420,8 @@ void RecorderClass::startRecording(GameDifficulty diff, Int originalGameMode, In
 		m_replayWriteError = TRUE;
 		DEBUG_LOG(("RecorderClass::startRecording - failed to write canonical replay fields"));
 	}
+	else
+		startNativeWriter();
 	#else
 	m_file->write(&diff, sizeof(diff));
 
@@ -1353,6 +1451,7 @@ void RecorderClass::startRecording(GameDifficulty diff, Int originalGameMode, In
  * every game.
  */
 void RecorderClass::stopRecording() {
+	rts::producer_cpu::Scope producerCpuStop(rts::producer_cpu::RecorderStop);
 	logGameEnd();
 	Bool replayFinalized = !m_replayWriteError;
 	#if defined(_WIN64)
@@ -1430,7 +1529,8 @@ void RecorderClass::writeToFile(GameMessage * msg) {
 	std::array<rts::replay_command::Byte, rts::replay_command::kMaxReplayCommandBytes> record = {{}};
 	std::size_t recordBytes = 0U;
 	if (!buildNativeReplayCommand(msg, record, &recordBytes) ||
-		!writeNativeReplayExact(m_file, record.data(), recordBytes))
+		!(m_nativeWriter ? m_nativeWriter->queue.append(record.data(), recordBytes) :
+			writeNativeReplayExact(m_file, record.data(), recordBytes)))
 	{
 		m_replayWriteError = TRUE;
 		DEBUG_LOG(("RecorderClass::writeToFile - failed to write canonical replay command"));
@@ -1543,6 +1643,10 @@ void RecorderClass::writeArgument(GameMessageArgumentDataType type, const GameMe
  */
 Bool RecorderClass::readReplayHeader(ReplayHeader& header)
 {
+#if defined(_WIN64)
+	// Never replace a live recording stream with a playback handle.
+	if (m_nativeWriter || (hasOpenRecordingFile() && (m_file->getAccess() & File::WRITE))) return FALSE;
+#endif
 	AsciiString filepath = getReplayDir();
 #if defined(_WIN64)
 	if (header.forPlayback && TheGlobalData != 0 && TheGlobalData->m_headless)

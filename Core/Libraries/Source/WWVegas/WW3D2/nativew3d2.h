@@ -9,6 +9,7 @@
 #include "nativew3dsorting.h"
 #include "nativew3dline.h"
 
+#include <memory>
 #include <vector>
 
 // A narrow native WW3D entry point.  It owns the lifetime ordering between
@@ -51,10 +52,54 @@ public:
 	virtual bool IsInitialized() const;
 	virtual bool IsOperational() const;
 	virtual bool IsReadyForRendering() const { return IsOperational(); }
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	// Include nativew3d2ready.h at the call site. Only for an exact NativeW3D2
+	// held under a live command pin. Does not admit the command itself.
+	inline bool IsReadyForPinnedRendering() const;
+	// Synchronous facade entries. Keep the caller's pin and outer failure
+	// notification. Each entry includes its own live readiness check.
+	static bool TrySubmitPinnedState(rts::render::IGameRenderClientNativeOwner *owner,
+		const rts::render::GameRenderCommand &command, rts::render::RenderResult &result);
+	rts::render::RenderResult ReadPinnedBillboardView(rts::render::RenderMatrix4 &view,
+		const rts::render::ThreadedRenderOwnerView **next = nullptr);
+	// False means no command was started. A handled failure is final.
+	bool TryApplyPinnedBillboardShader(unsigned bits, bool inverted, bool &published);
+	rts::render::RenderResult BindPinnedTexture(unsigned int stage, rts::render::GameRenderHandle handle,
+		bool effect = false, const rts::render::ThreadedRenderOwnerView **next = nullptr);
+	rts::render::RenderResult SubmitPinnedBillboard(unsigned int triangles, unsigned int vertices,
+		unsigned int stride, unsigned int format, const rts::render::GameSortedIndexedTrianglesUPData &data);
+#endif
 	// Resource cleanup/reacquire callbacks run on the owner between lifecycle
 	// fences. They may rebuild logical shaders while frame/state admission stays
 	// closed; the capability gate consumes this narrow predicate separately.
 	virtual bool IsRebuildingResources() const;
+#ifdef _WIN64
+	virtual rts::render::RenderResult SetGameWorldMatrix(
+		const rts::render::RenderMatrix4 &world) override;
+	// Concrete sorted emitters only. Each method admits a separate command.
+	rts::render::RenderResult SetGameViewMatrix(const rts::render::RenderMatrix4 &view);
+	// Omit identical particle state only when neither a completion nor a rigid flush needs service.
+	bool CanReuseParticlePublication() const { return ReadyForPinnedCommand(true) && m_rigidDrawBatch.Count() == 0; }
+	rts::render::RenderResult BindGameSortedIndex(const unsigned short *indices,
+		unsigned int indexCount);
+	rts::render::RenderResult BindGameSortedVertex(const void *vertices,
+		unsigned int vertexCount, unsigned int stride, unsigned int fvf);
+	rts::render::RenderResult DrawGameSortedStreak(const rts::render::GameBoundingSphere &sphere,
+		unsigned int triangles, unsigned int vertices);
+	virtual rts::render::RenderResult SubmitGameMesh(unsigned int baseVertex,
+		unsigned short startIndex, unsigned short triangles, unsigned short minVertex,
+		unsigned short vertices) override;
+	virtual rts::render::RenderResult ReadGameTransform(unsigned int slot,
+		rts::render::RenderMatrix4 &matrix) override;
+	virtual rts::render::RenderResult BindGameTexture(unsigned int stage,
+		rts::render::GameRenderHandle handle) override;
+	virtual rts::render::RenderResult DrawGameSortedIndexedUP(unsigned int triangles,
+		unsigned int vertices, unsigned int stride, unsigned int format,
+		const rts::render::GameSortedIndexedTrianglesUPData &data, bool snapshotView) override;
+	virtual rts::render::RenderResult SetGameLightEnvironmentSnapshot(
+		const rts::render::RenderFloat4 &ambient,
+		const rts::render::LegacyLightState (&lights)[rts::render::LEGACY_LIGHT_COUNT]) override;
+#endif
 	virtual rts::render::RenderResult BeginGameRigidDrawScope(
 		const void *geometry, const void *category);
 	virtual void EndGameRigidDrawScope();
@@ -168,9 +213,92 @@ public:
 	unsigned int DisplayIterationEpoch() const;
 
 private:
+	template<class Prepare, class Submit>
+	rts::render::RenderResult ReplayCapturedSortedPass(const rts::render::NativeSortedPass &pass,
+		Prepare prepare, Submit submit);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	rts::render::RenderResult TrySubmitNativeDeferredSprites(const rts::render::NativeSortedPass &pass,
+		const rts::render::DeferredSortedSprites &sprites, bool &accepted) override;
+#endif
+	rts::render::RenderResult SubmitNativeSortedPassRuns(const rts::render::NativeSortedPass &pass,
+		const rts::render::NativeSortedBatch &batch, const void *vertexData, size_t vertexBytes,
+		const void *indexData, size_t indexBytes, unsigned int *submittedDrawCount) override;
+	rts::render::RenderResult SubmitNativeSortedBatch(const rts::render::NativeSortedBatch &batch,
+		const void *vertexData, size_t vertexBytes, const void *indexData, size_t indexBytes,
+		unsigned int *submittedDrawCount);
+
 	friend class rts::render::NativeW3DRecoveryTestAccess;
+	class NativeRigidDrawSink;
+#ifdef _WIN64
+	friend class rts::render::GameRigidMeshScope;
+#if defined(RTS_HAS_MAPPER_STREAM) && defined(RTS_RENDERER_HAS_D3D11)
+	friend class rts::render::GameMapperStream;
+	// Only the synchronous point producer can consume a borrowed command
+	// view. No general facade caller may substitute an old owner observation.
+	friend struct PackedQuadCommand;
+	bool CanWarmBillboards() const { return m_billboardLane.warm; }
+	bool TryApplyWarmShader(unsigned bits, bool inverted, bool &published,
+		const rts::render::ThreadedRenderOwnerView *previous);
+	rts::render::RenderResult SubmitWarmBillboard(unsigned int triangles, unsigned int vertices,
+		unsigned int stride, unsigned int format, const rts::render::GameSortedIndexedTrianglesUPData &data,
+		const rts::render::ThreadedRenderOwnerView *previous);
+	const rts::render::ThreadedRenderOwnerView *PreparePinnedView() const;
+	bool ReadyFromView(const rts::render::ThreadedRenderOwnerView &view) const;
+	enum class MapperEdit { Material, Matrix, Coordinate, Mode, State };
+	template<MapperEdit Edit> rts::render::RenderResult ExecuteMapperEdit(
+		const rts::render::ThreadedRenderOwnerView &view,
+		const rts::render::GameRenderCommand &command, bool &clean);
+	template<MapperEdit Edit> rts::render::RenderResult FinishPolledMapperEdit(
+		const rts::render::GameRenderCommand &command, bool &clean);
+	template<MapperEdit Edit> bool SubmitMapperEdit(const rts::render::ThreadedRenderOwnerView &view,
+		const rts::render::GameRenderCommand &command, bool tread = false);
+#endif
+	// A miss leaves the command for normal dispatch, including completion service.
+	bool TrySetPinnedRigidWorld(const rts::render::RenderMatrix4 &world);
+	struct TypedMeshResult { rts::render::RenderResult result; bool written; };
+	TypedMeshResult SubmitTypedMesh(unsigned int baseVertex, unsigned short startIndex,
+		unsigned short triangles, unsigned short minVertex, unsigned short vertices);
+#if defined(_M_X64) || defined(__x86_64__)
+	bool TrySetMeshLane(const rts::render::MeshLightEnvironment *lights,
+		const rts::render::RenderMatrix4 &world, bool &lightsApplied, bool continuing = false);
+	template<bool Streaming, bool SkinIdentity = false, bool InPlace = false>
+	bool TrySetMeshLaneValues(const rts::render::MeshLightEnvironment *lights,
+		const float (&values)[16], bool &lightsApplied, bool continuing, rts::render::MeshWorldStream *stream);
+	template<bool Streaming, bool InPlace = false>
+	bool TryAppendLaneDraw(const void *geometry, const void *category,
+		const rts::render::GameRigidDrawBatch::MeshTriangles &draw, const rts::render::MeshWorldStream *stream,
+		bool sameBindings, const rts::render::ThreadedRenderOwnerView **nextView = nullptr);
+#if defined(RTS_RENDERER_HAS_D3D11) && !defined(_M_ARM64EC)
+	bool WriteRigidPageSlot(const rts::render::MeshLightEnvironment *lights, const Matrix3D &world,
+		bool &lightsApplied, const void *geometry, const void *category,
+		const rts::render::GameRigidDrawBatch::MeshTriangles &draw, bool &appended,
+		const rts::render::ThreadedRenderOwnerView *&view, unsigned int *page);
+	bool TrySetSkinWorld(const rts::render::MeshLightEnvironment *lights, bool &lightsApplied,
+		bool &flushed);
+	bool TryPackLaneDraw(const void *geometry, const void *category,
+		const rts::render::GameRigidDrawBatch::MeshTriangles &draw);
+#endif
+	bool TrySetAndAppendMeshLane(const rts::render::MeshLightEnvironment *lights, const Matrix3D &world,
+		bool &lightsApplied, bool continuing, const void *geometry, const void *category,
+		const rts::render::GameRigidDrawBatch::MeshTriangles &draw, bool &appended,
+		const rts::render::ThreadedRenderOwnerView **categoryView = nullptr, unsigned int *page = nullptr);
+	void CountPageWorlds(unsigned int count);
+	void FinishRigidPage(unsigned int narrow, unsigned int colored);
+#endif
+	bool TryAppendPinnedRigidMesh(const void *geometry, const void *category,
+		unsigned int baseVertex, unsigned short startIndex, unsigned short triangles,
+		unsigned short minVertex, unsigned short vertices);
+	// True consumes the draw, including failures handled by the normal handler.
+	bool TrySubmitJoinedRigidMesh(const void *geometry, const void *category,
+		unsigned int baseVertex, unsigned short startIndex, unsigned short triangles,
+		unsigned short minVertex, unsigned short vertices, bool meshLane = false);
+	rts::render::GameRigidDrawBatch::MeshBindings CurrentMeshBindings() const;
+	bool AppendBoundRigidMesh(const rts::render::GameRenderCommand &command,
+		uint64_t geometry, uint64_t category, rts::render::GameRigidDrawSink *rangeSink);
+#endif
 	friend rts::render::RenderResult rts::render::FlushNativeGameRigidDraws(
 		NativeW3D2 &owner);
+	rts::render::RenderResult FlushRigidOnOwner();
 	NativeW3D2(const NativeW3D2 &);
 	NativeW3D2 &operator=(const NativeW3D2 &);
 
@@ -182,6 +310,35 @@ private:
 	uint64_t m_rigidGeometry;
 	uint64_t m_rigidCategory;
 	uint64_t m_rigidContextEpoch;
+	// Valid only together with the same continuing GameRigidMeshScope pin.
+	// Invalidate on command admission, service, flush or binding replacement.
+	bool m_drawStreamBindings = false;
+#ifdef _WIN64
+	uint64_t m_pinnedRigidWorlds = 0, m_pinnedRigidAppends = 0;
+	uint64_t m_joinedRigidDraws = 0;
+	uint64_t m_laneVisits = 0, m_laneLights = 0, m_laneLightHits = 0, m_laneWorlds = 0;
+#if defined(_M_X64) || defined(__x86_64__)
+	uint64_t m_laneAppends = 0, m_laneContinuations = 0;
+#if !defined(_M_ARM64EC)
+	bool m_ownerStream = false;
+	uint64_t m_streamMaterials = 0, m_streamCoordinates = 0, m_streamTransforms = 0;
+	uint64_t m_streamStateEdits = 0;
+	uint64_t m_mapperMaterials = 0, m_mapperStarts = 0, m_mapperComplete = 0;
+	uint64_t m_mapperServices = 0, m_mapperPatchedMeshes = 0;
+	uint64_t m_directMapWrites = 0, m_treadContinuations = 0;
+	bool m_mapWrites = false;
+	bool m_typedState = false;
+	struct TypedStateCounts
+	{
+		uint64_t matrices = 0, stages = 0, filters = 0, mapperChecks = 0;
+		uint64_t binds = 0, views = 0, draws = 0, services = 0;
+	} m_typedCounts;
+	bool m_measureMeshState = false;
+	uint64_t m_meshFull = 0, m_meshPartial = 0, m_meshFallback = 0;
+	uint64_t m_meshWritten = 0, m_meshWriterMiss = 0, m_meshWriterFailed = 0;
+#endif
+#endif
+#endif
 	bool m_borrowedBackend;
 	// Title-owned resource publication is a separate availability gate from
 	// backend initialization.  Reset/resize/recovery clear it before releasing
@@ -262,8 +419,25 @@ private:
 	rts::render::BufferDescriptor m_sortedVertexDescriptor;
 	rts::render::GpuHandle m_sortedIndexBuffer;
 	rts::render::BufferDescriptor m_sortedIndexDescriptor;
-	std::vector<unsigned char> m_gameSortedVertexBytes;
-	std::vector<unsigned char> m_gameSortedIndexBytes;
+	// The draw borrows a stable image across owner and backend callbacks.
+	// A reentrant bind writes a replacement only while a pin is outstanding.
+	class SortedCommandBytes
+	{
+		using Bytes = std::vector<unsigned char>;
+		std::shared_ptr<Bytes> image;
+	public:
+		void Assign(const void *source, size_t byteCount);
+		void clear()
+		{
+			if (image.use_count() == 1) image->clear();
+			else image.reset();
+		}
+		bool empty() const { return !image || image->empty(); }
+		size_t size() const { return image ? image->size() : 0; }
+		std::shared_ptr<const Bytes> Pin() const { return image; }
+	};
+	SortedCommandBytes m_gameSortedVertexBytes;
+	SortedCommandBytes m_gameSortedIndexBytes;
 	unsigned int m_gameSortedVertexMinimum;
 	unsigned int m_gameSortedVertexCount;
 	unsigned int m_gameSortedVertexSourceOffset;
@@ -301,11 +475,96 @@ private:
 	rts::render::RenderResult UploadTransientBuffer(
 		const rts::render::BufferDescriptor &descriptor, const void *data,
 		size_t dataBytes, rts::render::GpuHandle *buffer,
-		rts::render::BufferDescriptor *allocatedDescriptor);
+		rts::render::BufferDescriptor *allocatedDescriptor, bool reserveSprites = false);
 	void RememberThreadedFailure(
 		const rts::render::RenderFrameOutcome &outcome,
 		rts::render::NativeW3DSubmissionSequence sequence);
 	rts::render::RenderResult ServiceThreadedCompletions();
+#ifdef _WIN64
+	rts::render::RenderResult FlushRigidForCommand(bool &recheckResourceOwner);
+	bool ReadyForPinnedCommand(bool recheckResourceOwner, bool requireRigid = false,
+		const rts::render::ThreadedRenderOwnerView *checked = nullptr) const;
+#if defined(RTS_RENDERER_HAS_D3D11) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	inline bool StreamInitialized() const;
+	inline bool StreamOperational() const;
+#endif
+	rts::render::RenderResult SetTypedGameMatrix(rts::render::LegacyTransformSlot slot,
+		const rts::render::RenderMatrix4 &matrix);
+#endif
+	rts::render::RenderResult BindAdmittedSortedIndex(const rts::render::GameRenderCommand &command);
+	rts::render::RenderResult BindAdmittedSortedVertex(const rts::render::GameRenderCommand &command);
+	rts::render::RenderResult SubmitBoundCpuTriangles(const rts::render::GameRenderCommand &command,
+		const rts::render::LegacyLogicalState &state, size_t vertexByteOffset,
+		unsigned int relativeIndexStart, size_t indexCountSize);
+	// Local to one typed command. No readiness proof crosses a callback.
+	struct TypedCommandPin
+	{
+		bool eligible, pinned = false, direct = false;
+#if defined(RTS_HAS_MAPPER_STREAM) && defined(RTS_RENDERER_HAS_D3D11)
+		// Only the immediate, callback-free part of this command may use it.
+		const rts::render::ThreadedRenderOwnerView *continued = nullptr;
+#endif
+	};
+#if defined(RTS_HAS_MAPPER_STREAM) && defined(RTS_RENDERER_HAS_D3D11)
+	rts::render::RenderResult AdmitEmptyBillboard(const rts::render::ThreadedRenderOwnerView &view,
+		TypedCommandPin &command);
+	template<bool FlushRigid, class Submit> rts::render::RenderResult DispatchPinned(
+		bool eligible, Submit submit, bool fuseBind = false,
+		const rts::render::ThreadedRenderOwnerView **next = nullptr,
+		const rts::render::ThreadedRenderOwnerView *previous = nullptr);
+#endif
+#ifdef RTS_HAS_MAPPER_STREAM
+	bool TryTrackStageCommand(const rts::render::GameRenderCommand &command);
+#endif
+	rts::render::RenderResult ReadAdmittedGameTransform(unsigned int slot, rts::render::RenderMatrix4 &matrix);
+	rts::render::RenderResult BindAdmittedGameTexture(unsigned int stage, rts::render::GameRenderHandle handle,
+		const TypedCommandPin *command = nullptr);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	struct BillboardLane
+	{
+		BillboardLane();
+		bool enabled = false, measure = false;
+		bool continuePoints = false, profilePoints = false;
+		bool fusion = false;
+		bool warm = false;
+		unsigned long long warmViews = 0, warmShaders = 0, warmBinds = 0, warmDraws = 0;
+		unsigned long long fusedShaders = 0, fusedBinds = 0;
+		unsigned long long views = 0, draws = 0, pollsMissed = 0, barriers = 0, streams = 0;
+		unsigned long long continued = 0, continuedStreams = 0;
+		unsigned long long samples = 0, queueTicks = 0, clockTicks = 0;
+		bool RecordDraw()
+		{
+			if (!measure) return false;
+			++draws;
+			return profilePoints && draws % 61U == 1;
+		}
+	} m_billboardLane;
+	rts::render::RenderResult SamplePointQueue(unsigned int triangles, unsigned int vertices,
+		const rts::render::GameSortedIndexedTrianglesUPData &data, const TypedCommandPin &command);
+#endif
+	template<bool FlushRigid, bool CapturePin = false>
+	rts::render::RenderResult AdmitTypedGameCommand(TypedCommandPin *command = nullptr);
+	rts::render::RenderResult ServiceTypedGameCommand();
+	rts::render::RenderResult SetAdmittedGameMatrix(
+		rts::render::LegacyTransformSlot slot, const rts::render::RenderMatrix4 &matrix);
+	void FillBoundIndexedBindings(rts::render::NativeDrawPacket &packet,
+		const rts::render::LegacyLogicalState &state) const;
+	void FillBoundIndexedPacket(rts::render::NativeDrawPacket &packet,
+		const rts::render::GameRenderCommand &command, unsigned int indexCount,
+		const rts::render::LegacyLogicalState &state) const;
+	rts::render::RenderResult CaptureBoundIndexedPacket(
+		const rts::render::LegacyLogicalState &state, const rts::render::NativeDrawPacket &packet);
+	rts::render::RenderResult SubmitAdmittedMesh(const rts::render::GameRenderCommand &command);
+	rts::render::RenderResult QueueGameSortedIndexedUP(unsigned int triangles,
+		unsigned int vertices, unsigned int stride, unsigned int format,
+		const rts::render::GameSortedIndexedTrianglesUPData &data, bool snapshotView,
+		const TypedCommandPin *billboard = nullptr);
+	rts::render::RenderResult ExecuteAdmittedGameCommand(
+		const rts::render::GameRenderCommand &command,
+		rts::render::GpuHandle resource0, rts::render::RenderResult rigidResult);
+	rts::render::RenderResult ExecuteGameDrawOrDeviceCommand(
+		const rts::render::GameRenderCommand &command,
+		rts::render::GpuHandle resource0, rts::render::RenderResult rigidResult);
 	rts::render::RenderResult FenceThreadedRender();
 	static rts::render::RenderResult FenceBufferPublications(void *owner);
 	rts::render::RenderResult RecoverOwnedDevice();
@@ -329,7 +588,7 @@ private:
 		const rts::render::RenderCaptureHandle *handle,
 		rts::render::RenderResult reason);
 	rts::render::RenderResult FinishGameRenderFrame(bool capture,
-		bool present);
+		bool present, bool texturePass = false);
 	rts::render::RenderResult FinishGameTextureRenderFrame();
 	rts::render::RenderResult RestoreSortedContext();
 	rts::render::RenderResult AdvanceSortedPassIdentity();
@@ -342,7 +601,8 @@ private:
 		const rts::render::NativeDrawPacket &packet,
 		rts::render::NativeW3DTextureBindingCache *textureBindingCache = 0,
 		rts::render::NativeW3DSortedBatchBindingCache *sortedBatchBindingCache = 0,
-		rts::render::ThreadedSortedDrawBatch *sortedDraws = 0);
+		rts::render::ThreadedSortedDrawBatch *sortedDraws = 0,
+		const rts::render::NativeW3DSortedUpload *sortedUpload = 0);
 };
 
 #endif

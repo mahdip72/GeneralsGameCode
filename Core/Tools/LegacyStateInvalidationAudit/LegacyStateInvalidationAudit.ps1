@@ -273,10 +273,25 @@ function Test-PointParticleVertexContract {
     param([Parameter(Mandatory = $true)][string]$PointGroupImplementationText)
 
     $text = Remove-CppComments $PointGroupImplementationText
-    # The native signature has a conditional run argument. Accept only that
-    # form and the legacy signature, never an arbitrary overload or declaration.
-    $signatures = [regex]::Matches($text,
-        'void PointGroupClass::Render\(RenderInfoClass &rinfo(?:\s*#if defined\(_WIN64\)\s*, SortedBillboardRun \*run\s*#endif\s*)?\)(?=\s*\{)')
+    # The current native renderer specializes input preparation only. Require
+    # both public forwards into one body, shared with the Win32 implementation.
+    if ($text -match 'PointGroupClass::(?:Render_Internal|Render_Particle_Batch)\b') {
+        $signatures = [regex]::Matches($text,
+            '#if defined\(_WIN64\)\s*template<bool particleBatch>\s*void PointGroupClass::Render_Internal\(RenderInfoClass &rinfo, SortedBillboardRun \*run\)\s*#else\s*void PointGroupClass::Render\(RenderInfoClass &rinfo\)\s*#endif(?=\s*\{)')
+        $ordinary = [regex]::Matches($text,
+            'void PointGroupClass::Render\(RenderInfoClass &rinfo, SortedBillboardRun \*run\)\s*\{\s*Render_Internal<false>\(rinfo, run\);\s*\}')
+        $emitter = [regex]::Matches($text,
+            'void PointGroupClass::Render_Particle_Batch\(RenderInfoClass &rinfo, SortedBillboardRun &run,\s*ShareBufferClass<Vector3> \*locations, ShareBufferClass<Vector4> \*colors,\s*ShareBufferClass<float> \*sizes, ShareBufferClass<unsigned char> \*orientations, int count\)(?=\s*\{)')
+        if ($ordinary.Count -ne 1 -or $emitter.Count -ne 1 -or
+            [regex]::Matches($text, '\bRender_Internal\s*<').Count -ne 3) { return $false }
+        $batch = Get-FunctionBody $text $emitter[0].Value
+        if ($null -eq $batch -or $batch -cnotmatch
+            'if \(count > 0 && count <= MAX_QUAD_POINTS && PointDiffuse && Texture &&\s*Can_Pack_Billboard_Quads\(dynamic_fvf_type, sizeof\(VertexFormatXYZNDUV2\)\)\)\s*Render_Internal<true>\(rinfo, &run\);\s*else\s*Render_Internal<false>\(rinfo, &run\);\s*$') { return $false }
+    } else {
+        # Earlier sources and the legacy fixtures have no specialized entry.
+        $signatures = [regex]::Matches($text,
+            'void PointGroupClass::Render\(RenderInfoClass &rinfo(?:\s*#if defined\(_WIN64\)\s*, SortedBillboardRun \*run\s*#endif\s*)?\)(?=\s*\{)')
+    }
     if ($signatures.Count -ne 1) { return $false }
     $render = Get-FunctionBody $text $signatures[0].Value
     $packVertices = Get-FunctionBody $text `
@@ -483,6 +498,39 @@ RenderInfoClass &rinfo
         (Test-PointParticleVertexContract $nativePointGroup.Replace('SortedBillboardRun', 'OtherRun')) -or
         (Test-PointParticleVertexContract $nativePointGroup.Replace('Pack_Vertex_Chunk(vb);', ''))) {
         throw 'Conditional particle render signature or packing validation failed.'
+    }
+    $specialized = $validPointGroup.Replace('void PointGroupClass::Render(RenderInfoClass &rinfo)', @'
+#if defined(_WIN64)
+template<bool particleBatch>
+void PointGroupClass::Render_Internal(RenderInfoClass &rinfo, SortedBillboardRun *run)
+#else
+void PointGroupClass::Render(RenderInfoClass &rinfo)
+#endif
+'@
+    ) + @'
+void PointGroupClass::Render(RenderInfoClass &rinfo, SortedBillboardRun *run)
+{
+    Render_Internal<false>(rinfo, run);
+}
+void PointGroupClass::Render_Particle_Batch(RenderInfoClass &rinfo, SortedBillboardRun &run,
+    ShareBufferClass<Vector3> *locations, ShareBufferClass<Vector4> *colors,
+    ShareBufferClass<float> *sizes, ShareBufferClass<unsigned char> *orientations, int count)
+{
+    if (count > 0 && count <= MAX_QUAD_POINTS && PointDiffuse && Texture &&
+        Can_Pack_Billboard_Quads(dynamic_fvf_type, sizeof(VertexFormatXYZNDUV2)))
+        Render_Internal<true>(rinfo, &run);
+    else
+        Render_Internal<false>(rinfo, &run);
+}
+'@
+    if (-not (Test-PointParticleVertexContract $specialized) -or
+        (Test-PointParticleVertexContract $specialized.Replace('Render_Internal<false>(rinfo, run);', '')) -or
+        (Test-PointParticleVertexContract $specialized.Replace('Render_Internal<true>', 'Render_Internal<false>')) -or
+        (Test-PointParticleVertexContract $specialized.Replace('Render_Internal<false>(rinfo, &run);', '')) -or
+        (Test-PointParticleVertexContract $specialized.Replace('count <= MAX_QUAD_POINTS && ', '')) -or
+        (Test-PointParticleVertexContract $specialized.Replace('Pack_Vertex_Chunk(vb);', '')) -or
+        (Test-PointParticleVertexContract $specialized.Replace('Pack_Billboard_Quad_Chunk(vb)', 'false'))) {
+        throw 'Specialized particle render routes or shared packing validation failed.'
     }
     $validPublication = @'
 void Publish_Render_Texture_Stage(unsigned int stage,

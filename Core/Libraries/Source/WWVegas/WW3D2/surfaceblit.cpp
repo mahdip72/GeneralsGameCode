@@ -16,6 +16,13 @@
 #include <new>
 #include <string.h>
 
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC) && !defined(__clang__)
+#define RTS_NATIVE_DXT_ROWS
+#include "Lib/NativePerformance.h"
+#include <intrin.h>
+#include <tmmintrin.h>
+#endif
+
 namespace
 {
 const unsigned int SURFACE_BLIT_MAX_BYTES = 256U * 1024U * 1024U;
@@ -368,6 +375,73 @@ static bool Read_Pixel(const unsigned char *source, int source_pitch,
 	}
 }
 
+#if defined(RTS_NATIVE_DXT_ROWS)
+// Each byte of the BC1 color selector stream chooses one row of four
+// BGRA texels. Expand the selector byte into a single PSHUFB mask.
+struct alignas(16) DxtRowSelectors
+{
+	unsigned char row[256][16];
+	constexpr DxtRowSelectors() : row{}
+	{
+		for (unsigned byte = 0; byte < 256; ++byte)
+			for (unsigned channel = 0; channel < 16; ++channel)
+				row[byte][channel] = static_cast<unsigned char>(
+					(((byte >> ((channel / 4) * 2)) & 3) * 4) + (channel & 3));
+	}
+};
+
+static bool Enable_Dxt_Rows()
+{
+	if (!rts::performance::UseNativeDefaults()) return false;
+	static const bool enabled = [] {
+		int features[4] = {};
+		__cpuid(features, 1);
+		return (features[2] & (1 << 9)) != 0 &&
+			rts::performance::IsOne(rts::performance::Option("RTS_DXT_ROWS"));
+	}();
+	return enabled;
+}
+
+// The caller admits complete blocks only. Keep the pixel oracle's rounded
+// thirds even for selector two of a transparent BC1 block. Only selector
+// three changes to zero in that case. Do not use hardware BC interpolation.
+__declspec(noinline) static void Convert_Bc1_Rows(const unsigned char *source,
+	int pitch, unsigned width, unsigned height, unsigned char *pixels)
+{
+	static constexpr DxtRowSelectors selectors{};
+	const size_t stride = static_cast<size_t>(width) * 4;
+	for (unsigned y = 0; y < height; y += 4)
+	{
+		const unsigned char *block = source + static_cast<size_t>(y / 4) * pitch;
+		unsigned char *dst = pixels + y * stride;
+		for (unsigned x = 0; x < width; x += 4, block += 8, dst += 16)
+		{
+			const unsigned short a = Read_Word(block);
+			const unsigned short b = Read_Word(block + 2);
+			unsigned char bgra[8];
+			Read_565(a, bgra);
+			Read_565(b, bgra + 4);
+			const __m128i ends = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(bgra));
+			const __m128i both = _mm_unpacklo_epi8(ends, _mm_setzero_si128());
+			const __m128i swapped = _mm_shuffle_epi32(both, _MM_SHUFFLE(1, 0, 3, 2));
+			const __m128i weighted = _mm_add_epi16(_mm_add_epi16(both, both),
+				_mm_add_epi16(swapped, _mm_set1_epi16(1)));
+			// floor(n * 21846 / 65536) == floor(n / 3) for 0 <= n <= 766.
+			const __m128i thirds = _mm_mulhi_epu16(weighted, _mm_set1_epi16(21846));
+			const __m128i alpha = _mm_set_epi32(a > b ? -1 : 0, -1, -1, -1);
+			const __m128i palette = _mm_and_si128(_mm_packus_epi16(both, thirds), alpha);
+			for (unsigned row = 0; row < 4; ++row)
+			{
+				const __m128i mask = _mm_load_si128(reinterpret_cast<const __m128i *>(
+					selectors.row[block[4 + row]]));
+				_mm_storeu_si128(reinterpret_cast<__m128i *>(dst + row * stride),
+					_mm_shuffle_epi8(palette, mask));
+			}
+		}
+	}
+}
+#endif
+
 // Expand each BC block once, retaining the pixel reader's exact rounding and
 // stored (including DXT2/4 premultiplied) RGB. Edge mips write only valid pixels.
 static void Convert_Dxt_Blocks(const unsigned char *source, int source_pitch,
@@ -694,6 +768,13 @@ static bool Convert_To_A8R8G8B8(
 	}
 	if (use_fast_paths && Is_Dxt(source_format))
 	{
+#if defined(RTS_NATIVE_DXT_ROWS)
+		if (source_format == WW3D_FORMAT_DXT1 && !((width | height) & 3U) && Enable_Dxt_Rows())
+		{
+			Convert_Bc1_Rows(source, source_pitch, width, height, &(*pixels)[0]);
+			return true;
+		}
+#endif
 		Convert_Dxt_Blocks(source, source_pitch, width, height, source_format,
 			&(*pixels)[0]);
 		return true;

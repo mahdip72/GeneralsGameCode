@@ -192,6 +192,10 @@ class AudioManager : public SubsystemInterface
 		AsciiString nextTrackName(const AsciiString& currentTrack );
 		AsciiString prevTrackName(const AsciiString& currentTrack );
 
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+		// Optional, during loading only. No event creation or voice admission.
+		virtual void primeMusicTrack(const AsciiString &) {}
+#endif
 		// changing music tracks
 		virtual AsciiString nextMusicTrack() = 0;
 		virtual AsciiString prevMusicTrack() = 0;

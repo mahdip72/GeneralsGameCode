@@ -54,6 +54,9 @@
 #include <ctype.h>
 
 #include "Common/LocalFile.h"
+#if defined(_WIN64) && RTS_ZEROHOUR
+#include "Common/ArchiveReadTrace.h"
+#endif
 #include "Common/RAMFile.h"
 #include "Lib/BaseType.h"
 #include "Common/PerfTimer.h"
@@ -274,6 +277,16 @@ Bool LocalFile::open( const Char *filename, Int access, size_t bufferSize )
 		}
 	}
 
+#if defined(_WIN64) && RTS_ZEROHOUR
+	if (rts::archive_trace::enabled() && rts::archive_trace::isArchive(filename))
+	{
+#if USE_BUFFERED_IO
+		rts::archive_trace::mount(static_cast<File *>(this), _fileno(m_file));
+#else
+		rts::archive_trace::mount(static_cast<File *>(this), m_handle);
+#endif
+	}
+#endif
 	return TRUE;
 
 error:
@@ -311,6 +324,11 @@ void LocalFile::closeWithoutDelete()
 
 void LocalFile::closeFile()
 {
+#if defined(_WIN64) && RTS_ZEROHOUR
+	// A display name can change before close. Retire by object identity.
+	if (rts::archive_trace::enabled())
+		rts::archive_trace::unmount(static_cast<File *>(this));
+#endif
 #if USE_BUFFERED_IO
 	if (m_file)
 	{

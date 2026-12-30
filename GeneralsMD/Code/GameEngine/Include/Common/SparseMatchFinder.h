@@ -33,6 +33,19 @@
 #include "Common/BitFlags.h"
 #include "Common/STLTypedefs.h"
 
+#if defined(_WIN64) && defined(_M_X64)
+#include "Lib/NativePerformance.h"
+
+namespace rts
+{
+inline bool UseLogicRows()
+{
+	static const bool enabled = rts::performance::IsOne(rts::performance::Option("RTS_LOGIC_ROWS"));
+	return enabled;
+}
+}
+#endif
+
 #if defined(RTS_DEBUG)
 	#define SPARSEMATCH_DEBUG
 #else
@@ -79,6 +92,13 @@ private:
 	{
 		bool operator()(const BITSET& a, const BITSET& b) const
 		{
+#if defined(_WIN64) && defined(_M_X64)
+			if constexpr (requires { a.precedesByBitIndex(b); })
+			{
+				if (rts::UseLogicRows())
+					return a.precedesByBitIndex(b);
+			}
+#endif
 			int i;
 			if (a.size() < b.size()) {
 				return true;

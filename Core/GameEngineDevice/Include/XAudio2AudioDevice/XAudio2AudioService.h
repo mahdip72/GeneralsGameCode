@@ -15,6 +15,7 @@
 
 class XAudio2PcmVoice;
 class XAudio2AudioServiceOwner;
+struct XAudio2AudioOwnerState;
 
 enum class XAudio2AudioExecutionMode : std::uint8_t
 {
@@ -26,10 +27,56 @@ struct XAudio2AudioOwnerMetrics
 {
 	std::uint64_t commands = 0;
 	std::uint64_t servicePasses = 0;
+	std::uint64_t packedVoicePolls = 0;
 	std::uint64_t coalescedControls = 0;
 	std::uint64_t queueWaits = 0;
 	std::uint64_t queueWaitNanoseconds = 0;
 	std::uint64_t fenceWaits = 0;
+	std::uint64_t voiceEventWaits = 0;
+#if defined(_WIN64)
+	std::uint64_t streamedVoiceReplies = 0;
+	std::uint64_t streamedVoiceParks = 0;
+	std::uint64_t streamedVoiceNanoseconds = 0;
+	std::uint64_t transactionRequests = 0;
+	std::uint64_t transactionClaims = 0;
+	std::uint64_t transactionAppends = 0;
+	std::uint64_t transactionExtensions = 0;
+	std::uint64_t transactionParks = 0;
+	std::uint64_t transactionNanoseconds = 0;
+	std::uint64_t burstPosts = 0;
+	std::uint64_t burstNotifications = 0;
+	std::uint64_t burstWindows = 0;
+	std::uint64_t burstHits = 0;
+	std::uint64_t burstPauses = 0;
+	std::uint64_t burstNanoseconds = 0;
+	bool burstEnabled = false;
+	bool latchOnly = false;
+	std::uint64_t skippedFreeSlots = 0;
+	std::uint64_t voiceReplyClaims = 0;
+	std::uint64_t voiceReplyExtensions = 0;
+	std::uint64_t shortVoiceReplies = 0;
+	std::uint64_t batchedRetirements = 0;
+	std::uint64_t retirementGroups = 0;
+	std::uint64_t retirementWaits = 0;
+	std::uint64_t retirementGroupFailures = 0;
+	std::uint64_t streamedReplacements = 0;
+	std::uint64_t replacementWaits = 0;
+	// Together with streamedVoice* and retirementWait* these partition
+	// completed fences. Replacement waits are a subset of retirements.
+	struct FenceCost
+	{
+		std::uint64_t count = 0;
+		std::uint64_t nanoseconds = 0;
+		void add(std::uint64_t elapsed) noexcept { ++count; nanoseconds += elapsed; }
+	};
+	FenceCost openCost, shutdownCost, releaseCost, syncCost, privateCreateCost, privateDestroyCost;
+	std::uint64_t retirementWaitNanoseconds = 0;
+	std::uint64_t replacementWaitNanoseconds = 0;
+	std::uint64_t streamedSpatialUpdates = 0;
+	std::uint64_t streamedServiceRequests = 0;
+	std::uint64_t spatialGroups = 0;
+	std::uint64_t groupedSpatialUpdates = 0;
+#endif
 	std::uint64_t fenceWaitNanoseconds = 0;
 	std::uint64_t rejectedSubmissions = 0;
 	std::size_t peakQueuedCommands = 0;
@@ -121,6 +168,66 @@ public:
 	// a larger resampling range for voices that do not need one.
 	XAudio2PcmVoiceHandle createVoice(float maxFrequencyRatio = 2.0f) noexcept;
 	bool destroyVoice(XAudio2PcmVoiceHandle handle) noexcept;
+#if defined(_WIN64)
+	// Manager-only. False leaves CREATE to the caller. True returns its
+	// real handle (invalid on failure) with RESET and pitch admitted to
+	// the FIFO. Native control errors remain asynchronous.
+	bool tryStartSampleVoice(std::uint64_t generation, float pitch, XAudio2PcmVoiceHandle &handle) noexcept;
+
+	// Manager-only submission window. The original native commands and their
+	// error handling are unchanged. A rejected group admits no commands.
+	class SpatialUpdates
+	{
+	public:
+		explicit SpatialUpdates(XAudio2AudioService *service) noexcept;
+		explicit operator bool() const noexcept { return m_state != nullptr; }
+		bool tryPost(XAudio2PcmVoiceHandle handle, const XAudio2SpatializationPose &listener,
+			const XAudio2SpatializationPose &emitter, float gain, bool service) noexcept;
+
+		// Already playing voices only. No start or feedback command may
+		// intervene between the original pose/gain pairs.
+		static constexpr std::size_t MAX_GROUP = 8;
+		struct ActivePose
+		{
+			XAudio2PcmVoiceHandle handle;
+			XAudio2SpatializationPose emitter;
+			float gain;
+		};
+		bool canGroup() const noexcept;
+		bool tryPostGroup(const XAudio2SpatializationPose &listener,
+			const ActivePose *poses, std::size_t count) noexcept;
+	private:
+		bool canAppendLocked(XAudio2PcmVoiceHandle handle, std::size_t slots) const noexcept;
+		void appendLocked(XAudio2PcmVoiceHandle handle, const XAudio2SpatializationPose &listener,
+			const XAudio2SpatializationPose &emitter, float gain, bool service) noexcept;
+		std::shared_ptr<XAudio2AudioOwnerState> m_state;
+	};
+
+	// Manager-only, single-producer scope for independent, terminal sound
+	// effects. Each accepted pair enters the normal FIFO immediately. The
+	// caller retains event metadata through drain(), including on failure.
+	class VoiceRetirements
+	{
+	public:
+		enum class Scope { Terminal, Replacement };
+		explicit VoiceRetirements(XAudio2AudioService *service, Scope scope = Scope::Terminal) noexcept;
+		~VoiceRetirements() { drain(); }
+		VoiceRetirements(const VoiceRetirements &) = delete;
+		VoiceRetirements &operator=(const VoiceRetirements &) = delete;
+		explicit operator bool() const noexcept { return m_state != nullptr; }
+		// False leaves the handle untouched for synchronous fallback.
+		bool tryRetire(XAudio2PcmVoiceHandle handle) noexcept;
+		bool drain() noexcept;
+	private:
+		friend struct XAudio2AudioOwnerState;
+		std::shared_ptr<XAudio2AudioOwnerState> m_state;
+		const Scope m_scope;
+		bool m_submitted = false;
+		// The owner and producer access these only under the mailbox lock.
+		unsigned m_pending = 0;
+		bool m_success = true;
+	};
+#endif
 	AudioPcmSubmitResult submit(XAudio2PcmVoiceHandle handle, AudioPcmChunk &&chunk) noexcept;
 	// Manager-only retry path. A bounded-admission DROPPED result leaves chunk
 	// intact for a later attempt; ACCEPTED and terminal FAILED consume it. The
@@ -156,6 +263,24 @@ public:
 		std::size_t &buffers, std::size_t &bytes) const noexcept;
 
 private:
+	friend struct XAudio2AudioOwnerState;
+	struct VoiceSnapshot
+	{
+		bool open = false;
+		bool failed = false;
+		bool drained = false;
+		bool accepting = false;
+		HRESULT error = E_HANDLE;
+		std::size_t buffers = 0;
+		std::size_t bytes = 0;
+		std::int64_t sample = -1;
+	};
+	VoiceSnapshot readOwnerVoice(XAudio2PcmVoiceHandle handle, bool combined, bool exclusive) const noexcept;
+	void collectVoiceStatus(const XAudio2PcmVoice &voice, VoiceSnapshot &status,
+		bool measured) const noexcept;
+	XAudio2PcmVoice *prepareVoiceService(XAudio2PcmVoiceHandle handle) noexcept;
+	bool serviceOwnerVoice(XAudio2PcmVoiceHandle handle, VoiceSnapshot &status, std::size_t *slotEnd) noexcept;
+
 	struct VoiceRecord
 	{
 		std::unique_ptr<XAudio2PcmVoice> voice;

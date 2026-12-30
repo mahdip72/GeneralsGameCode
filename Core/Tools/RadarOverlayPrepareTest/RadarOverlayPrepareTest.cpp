@@ -1,4 +1,5 @@
 #include "Lib/RadarOverlayKernel.h"
+#include "Lib/RadarShroudUpdate.h"
 #include "W3DDevice/Common/RadarOverlayPrepare.h"
 
 #include <limits.h>
@@ -604,6 +605,83 @@ static int testEmptyCommandsPreserveExistingBytes()
 	return 0;
 }
 
+struct OverlayPublicationProbe
+{
+	unsigned char pixels[64];
+	int pitch;
+	bool stable, failLock, failCommit;
+	unsigned locks, reads, writes;
+	void *Lock(int *stride)
+	{
+		++locks;
+		*stride = pitch;
+		return failLock ? 0 : pixels;
+	}
+	bool Has_Stable_Native_CPU_Content() const { return stable; }
+	void Unlock_Read_Only() { ++reads; }
+	bool Unlock_Native_Surface() { ++writes; return !failCommit; }
+};
+
+static int testCompleteOverlayPublication(unsigned format)
+{
+	const char *testName = "complete object overlay";
+	const unsigned bpp = bytesPerPixel(format);
+	const unsigned bytes = 16 * bpp;
+	OverlayPublicationProbe surface;
+	memset(&surface, 0, sizeof(surface));
+	memset(surface.pixels, 0x99, sizeof(surface.pixels));
+	surface.pitch = static_cast<int>(4 * bpp);
+	surface.stable = true;
+	RadarObjectOverlayBatch image;
+	CHECK(testName, image.initialize(4, 4, format, 3));
+	CHECK(testName, image.append(0, 0, 0x12345678u));
+	CHECK(testName, image.append(1, 1, 0x99aabbccu));
+	CHECK(testName, image.append(-1, 3, 0x778899aau));
+	CHECK(testName, PackRadarObjectRows(image.snapshot(), 0, 4));
+	unsigned char expected[64] = {0};
+	for (unsigned i = 0; i < 4; ++i)
+		writeExpected(expected, 4 * bpp, bpp, i % 2, i / 2, 0x12345678u);
+	for (unsigned i = 0; i < 4; ++i)
+		writeExpected(expected, 4 * bpp, bpp, 1 + i % 2, 1 + i / 2, 0x99aabbccu);
+	writeExpected(expected, 4 * bpp, bpp, 0, 3, 0x778899aau);
+	CHECK(testName, PublishRadarOverlayImage(surface, surface, image) == RADAR_OVERLAY_PUBLISHED);
+	CHECK(testName, surface.writes == 1 && !memcmp(surface.pixels, expected, bytes));
+	CHECK(testName, PublishRadarOverlayImage(surface, surface, image) == RADAR_OVERLAY_UNCHANGED);
+	CHECK(testName, surface.writes == 1 && surface.reads == 1);
+	// A pending or failed upload forces publication even on exact equality.
+	surface.stable = false;
+	CHECK(testName, PublishRadarOverlayImage(surface, surface, image) == RADAR_OVERLAY_PUBLISHED);
+	CHECK(testName, surface.writes == 2);
+	surface.stable = true;
+	for (unsigned i = 0; i < bytes; ++i)
+	{
+		surface.pixels[i] ^= 1;
+		CHECK(testName, PublishRadarOverlayImage(surface, surface, image) == RADAR_OVERLAY_PUBLISHED);
+		CHECK(testName, surface.writes == 3 + i && !memcmp(surface.pixels, expected, bytes));
+	}
+	RadarObjectOverlayBatch empty;
+	CHECK(testName, empty.initialize(4, 4, format, 0));
+	const unsigned before = surface.writes;
+	++surface.pitch;
+	CHECK(testName, PublishRadarOverlayImage(surface, surface, empty) == RADAR_OVERLAY_FALLBACK);
+	CHECK(testName, surface.writes == before && surface.reads == 2 && !memcmp(surface.pixels, expected, bytes));
+	--surface.pitch;
+	surface.failLock = true;
+	CHECK(testName, PublishRadarOverlayImage(surface, surface, empty) == RADAR_OVERLAY_FAILED);
+	CHECK(testName, surface.writes == before && surface.reads == 2);
+	surface.failLock = false;
+	surface.failCommit = true;
+	CHECK(testName, PublishRadarOverlayImage(surface, surface, empty) == RADAR_OVERLAY_FAILED);
+	CHECK(testName, surface.writes == before + 1 && surface.reads == 2);
+	memset(expected, 0, bytes);
+	CHECK(testName, !memcmp(surface.pixels, expected, bytes));
+	surface.stable = false;
+	surface.failCommit = false;
+	CHECK(testName, PublishRadarOverlayImage(surface, surface, empty) == RADAR_OVERLAY_PUBLISHED);
+	CHECK(testName, surface.writes == before + 2 && surface.locks == surface.writes + surface.reads + 1);
+	return 0;
+}
+
 static int testObjectBatchStorageTracksCountAndCapacity()
 {
 	const char *testName = "testObjectBatchStorageTracksCountAndCapacity";
@@ -1071,10 +1149,291 @@ static int testOverlayOwnerFlowSourceAudit()
 	return 0;
 }
 
+#if defined(_WIN64)
+namespace {
+int testPreparedObjectRows(unsigned format)
+{
+	const char *test = "prepared radar row dispatch";
+	struct Case
+	{
+		unsigned capacity, emitted;
+		bool optIn;
+		const char *dispatch;
+	};
+	const Case cases[] = {
+		{ 0, 0, true, "empty" },
+		{ 2048, 0, true, "empty" },
+		{ 511, 511, true, "owner" },
+		{ 512, 470, false, "lease" },
+		{ 512, 470, true, "owner_modest" },
+		{ 2048, 1, true, "owner_modest" },
+		{ 2048, 1024, false, "lease" },
+		{ 2048, 1024, true, "owner_modest" },
+		{ 2048, 1025, true, "lease" }
+	};
+	RadarTerrainPrepareService &service = GetRadarTerrainPrepareService();
+	CHECK(test, service.initialize(2, 2));
+	for (const Case &item : cases)
+	{
+		RadarObjectOverlayBatch image;
+		CHECK(test, image.initialize(16, 16, format, item.capacity));
+		for (unsigned i = 0; i < item.emitted; ++i)
+		{
+			// Revisit pixels in order and cross the stripe and image edges.
+			CHECK(test, image.append(static_cast<int>(i % 17) - 1,
+				static_cast<int>((i / 17) % 17) - 1, 0x12340000u + i));
+		}
+		unsigned char expected[16 * 16 * 4] = {};
+		RadarObjectOverlaySnapshot split = image.snapshot();
+		split.output = expected;
+		CHECK(test, PackRadarObjectRows(split, 0, 8));
+		CHECK(test, PackRadarObjectRows(split, 8, 16));
+
+		const bool eligible = item.capacity >= 512;
+		const char *dispatch = nullptr;
+		CHECK(test, PackPreparedRadarObjectRows(image, eligible, item.optIn, &dispatch));
+		CHECK(test, dispatch && !strcmp(dispatch, item.dispatch));
+		CHECK(test, !service.hasLease() && image.commandCount() == item.emitted);
+		CHECK(test, !memcmp(image.output(), expected, split.rowBytes * split.height));
+
+		// No diagnostics. A busy service must retain its existing lease even
+		// when a larger batch falls back to packing the same commands locally.
+		memset(image.output(), 0, split.rowBytes * split.height);
+		CHECK(test, service.tryAcquire(59));
+		CHECK(test, PackPreparedRadarObjectRows(image, eligible, item.optIn, nullptr));
+		CHECK(test, service.hasLease() && service.activeConsumer() == 59);
+		CHECK(test, !memcmp(image.output(), expected, split.rowBytes * split.height));
+		if (!strcmp(item.dispatch, "lease"))
+		{
+			memset(image.output(), 0, split.rowBytes * split.height);
+			CHECK(test, PackPreparedRadarObjectRows(image, eligible, item.optIn, &dispatch));
+			CHECK(test, !strcmp(dispatch, "lease_fallback"));
+			CHECK(test, service.activeConsumer() == 59);
+			CHECK(test, !memcmp(image.output(), expected, split.rowBytes * split.height));
+		}
+		service.release(59);
+	}
+	service.shutdown();
+	return 0;
+}
+
+struct QueueOwner {};
+struct QueueTarget
+{
+	QueueOwner owner;
+	unsigned calls, changes, reveals, maps;
+	bool detached, fail, pending;
+};
+struct QueueSurface
+{
+	unsigned writes;
+	void Draw_Pixel(unsigned x, unsigned y, unsigned pixel, unsigned step, void *data, int pitch)
+	{
+		memcpy(static_cast<unsigned char *>(data) + y * pitch + x * step, &pixel, step);
+		++writes;
+	}
+};
+
+typedef rts::RadarShroudWalk<QueueOwner, QueueSurface, QueueTarget> TestWalk;
+
+void commitWalk(QueueSurface *, QueueTarget *target, unsigned changes, TestWalk::Origin origin)
+{
+	++target->calls;
+	target->changes += changes;
+	if (origin == TestWalk::Origin::Reveal) ++target->reveals;
+	if (origin == TestWalk::Origin::Map) ++target->maps;
+	target->detached = TestWalk::active(&target->owner) == nullptr;
+	TestWalk::flush(&target->owner); // Reentrant observer during unlock.
+	target->pending = target->fail;
+}
+
+int testShroudWalk(unsigned step)
+{
+	const char *test = "expiring radar cells";
+	QueueTarget target = {}, other = {};
+	QueueSurface surface = {};
+	const int pitch = 35;
+	unsigned char actual[pitch * 6], expected[pitch * 6];
+	memset(actual, 0x7b, sizeof(actual));
+	memcpy(expected, actual, sizeof(actual));
+	{
+		TestWalk disabled(nullptr);
+		CHECK(test, !TestWalk::active(&target.owner));
+		TestWalk empty(&target.owner);
+		CHECK(test, TestWalk::active(&target.owner) == &empty);
+		CHECK(test, !TestWalk::active(&other.owner));
+		CHECK(test, !empty.adopt(nullptr, &target, actual, pitch, 12, step, commitWalk));
+		CHECK(test, !empty.adopt(&surface, &target, actual, pitch, 12, 3, commitWalk));
+		CHECK(test, !empty.adopt(&surface, &target, actual, -1, 12, step, commitWalk));
+	}
+	CHECK(test, !target.calls);
+	{
+		TestWalk walk(&target.owner);
+		CHECK(test, walk.adopt(&surface, &target, actual, pitch, 12, step, commitWalk));
+		CHECK(test, !walk.adopt(&surface, &target, actual, pitch, 12, step, commitWalk));
+		CHECK(test, walk.owns(&target) && !walk.owns(&other) && walk.pixelFormat() == 12);
+		const unsigned dark = 0xff00f000, dim = 0x7f007000;
+		walk.write(0, 1, 5, 4, dark);
+		walk.write(2, 2, 7, 5, dim);
+		walk.write(3, 3, 3, 3, 0);
+		for (int y = 0; y < 6; ++y)
+			for (int x = 0; x < 8; ++x)
+			{
+				if (x == 3 && y == 3)
+					memset(expected + y * pitch + x * step, 0, step);
+				else if (x >= 2 && y >= 2)
+					memcpy(expected + y * pitch + x * step, &dim, step);
+				else if (x <= 5 && y >= 1 && y <= 4)
+					memcpy(expected + y * pitch + x * step, &dark, step);
+			}
+		TestWalk::flush(&other.owner);
+		CHECK(test, !target.calls && surface.writes == 49);
+		CHECK(test, !memcmp(actual, expected, sizeof(actual)));
+		target.fail = true;
+		TestWalk::flush(&target.owner);
+		CHECK(test, target.pending && target.detached && target.calls == 1 && target.changes == 3);
+		CHECK(test, !TestWalk::active(&target.owner));
+	}
+	CHECK(test, target.calls == 1 && target.pending);
+	target.fail = false;
+	{
+		TestWalk outer(&target.owner);
+		CHECK(test, outer.adopt(&surface, &target, actual, pitch, 12, step, commitWalk));
+		outer.write(3, 3, 3, 3, 0);
+		TestWalk inner(&other.owner);
+		CHECK(test, !target.pending && target.detached && target.calls == 2 && target.changes == 4);
+		CHECK(test, !TestWalk::active(&target.owner) && TestWalk::active(&other.owner) == &inner);
+	}
+	CHECK(test, target.calls == 2 && !other.calls && !memcmp(actual, expected, sizeof(actual)));
+	{
+		TestWalk normal(&target.owner);
+		CHECK(test, normal.adopt(&surface, &target, actual, pitch, 12, step, commitWalk));
+		normal.write(3, 3, 3, 3, 0);
+		CHECK(test, target.calls == 2);
+	}
+	CHECK(test, target.calls == 3 && target.changes == 5 && target.detached && !target.reveals);
+	CHECK(test, !TestWalk::active(&target.owner) && !memcmp(actual, expected, sizeof(actual)));
+	return 0;
+}
+
+int testRevealCircle(unsigned step)
+{
+	const char *test = "radar reveal circle";
+	QueueTarget target = {};
+	QueueSurface surface = {}, direct = {};
+	const int pitch = 37;
+	unsigned char actual[pitch * 5], expected[pitch * 5];
+	memset(actual, 0x7b, sizeof(actual));
+	memcpy(expected, actual, sizeof(actual));
+	{
+		TestWalk empty(&target.owner, TestWalk::Origin::Reveal);
+		CHECK(test, !empty.adopt(nullptr, &target, actual, pitch, 12, step, commitWalk));
+	}
+	CHECK(test, !target.calls);
+	{
+		TestWalk expiry(&target.owner);
+		CHECK(test, expiry.adopt(&surface, &target, actual, pitch, 12, step, commitWalk));
+		expiry.write(2, 2, 2, 2, 0x7f007000);
+		direct.Draw_Pixel(2, 2, 0x7f007000, step, expected, pitch);
+		TestWalk reveal(&target.owner, TestWalk::Origin::Reveal);
+		CHECK(test, target.calls == 1 && !target.reveals && target.detached);
+		CHECK(test, reveal.adopt(&surface, &target, actual, pitch, 12, step, commitWalk));
+		// Adjacent world cells can cover the same radar pixels.
+		for (int y = 0; y < 4; ++y)
+		{
+			reveal.write(y, y, y + 3, y + 1, 0);
+			for (int row = y; row <= y + 1; ++row)
+				for (int x = y; x <= y + 3; ++x)
+					direct.Draw_Pixel(x, row, 0, step, expected, pitch);
+		}
+		CHECK(test, target.calls == 1);
+		TestWalk::flush(&target.owner); // Draw while the reveal is still in scope.
+		CHECK(test, !TestWalk::active(&target.owner) && target.detached);
+		CHECK(test, !memcmp(actual, expected, sizeof(actual)));
+		CHECK(test, !reveal.adopt(&surface, &target, actual, pitch, 12, step, commitWalk));
+	}
+	CHECK(test, target.calls == 2 && target.reveals == 1 && target.changes == 5);
+	CHECK(test, surface.writes == direct.writes && !memcmp(actual, expected, sizeof(actual)));
+	return 0;
+}
+
+int testMapReveal(unsigned step, bool permanent)
+{
+	const char *test = "radar map reveal";
+	QueueTarget target = {};
+	QueueSurface surface = {}, direct = {};
+	const int width = 156, height = 140, size = 128, pitch = size * 4 + 3;
+	static unsigned char actual[pitch * size], expected[pitch * size];
+	const unsigned fog = step == 2 ? 0x7000u : 0x7f000000u;
+	const unsigned shroud = step == 2 ? 0xf000u : 0xff000000u;
+	memset(actual, 0x7b, sizeof(actual));
+	memcpy(expected, actual, sizeof(actual));
+	{
+		TestWalk unobserved(&target.owner, TestWalk::Origin::Map);
+	}
+	CHECK(test, !target.calls);
+	{
+		TestWalk map(&target.owner, TestWalk::Origin::Map);
+		CHECK(test, map.adopt(&surface, &target, actual, pitch, 12, step, commitWalk));
+		// More cells than pixels. The inclusive rectangles overlap, and a
+		// temporary reveal removes each looker before adding the next one.
+		for (int y = 0; y < height; ++y)
+			for (int x = 0; x < width; ++x)
+			{
+				const int left = x * size / width, top = y * size / height;
+				const int right = x + 1 == width ? size - 1 : (x + 1) * size / width;
+				const int bottom = y + 1 == height ? size - 1 : (y + 1) * size / height;
+				const unsigned restored = (x + y) % 2 ? fog : shroud;
+				map.write(left, top, right, bottom, 0);
+				if (!permanent) map.write(left, top, right, bottom, restored);
+				for (int row = top; row <= bottom; ++row)
+					for (int col = left; col <= right; ++col)
+					{
+						direct.Draw_Pixel(col, row, 0, step, expected, pitch);
+						if (!permanent) direct.Draw_Pixel(col, row, restored, step, expected, pitch);
+					}
+			}
+		CHECK(test, !target.calls);
+	}
+	CHECK(test, target.calls == 1 && target.maps == 1 && !target.reveals && target.detached);
+	CHECK(test, target.changes == static_cast<unsigned>(width * height * (permanent ? 1 : 2)));
+	CHECK(test, surface.writes == direct.writes && !memcmp(actual, expected, sizeof(actual)));
+	{
+		TestWalk interrupted(&target.owner, TestWalk::Origin::Map);
+		CHECK(test, interrupted.adopt(&surface, &target, actual, pitch, 12, step, commitWalk));
+		interrupted.write(0, 0, 0, 0, fog);
+		TestWalk nested(&target.owner, TestWalk::Origin::Reveal);
+		CHECK(test, target.calls == 2 && target.maps == 2 && target.detached);
+		CHECK(test, !interrupted.adopt(&surface, &target, actual, pitch, 12, step, commitWalk));
+		CHECK(test, nested.adopt(&surface, &target, actual, pitch, 12, step, commitWalk));
+		nested.write(0, 0, 0, 0, 0);
+		TestWalk::flush(&target.owner);
+		CHECK(test, target.calls == 3 && target.reveals == 1 && target.detached);
+	}
+	CHECK(test, target.calls == 3 && !TestWalk::active(&target.owner));
+	return 0;
+}
+}
+#endif
+
 int main()
 {
 	int result = 0;
+#if defined(_WIN64)
+	result |= testPreparedObjectRows(RADAR_OVERLAY_FORMAT_A8R8G8B8);
+	result |= testPreparedObjectRows(RADAR_OVERLAY_FORMAT_A4R4G4B4);
+	result |= testShroudWalk(2);
+	result |= testShroudWalk(4);
+	result |= testRevealCircle(2);
+	result |= testRevealCircle(4);
+	result |= testMapReveal(2, true);
+	result |= testMapReveal(4, true);
+	result |= testMapReveal(2, false);
+	result |= testMapReveal(4, false);
+#endif
 	result |= testSupportedFormatsAndPacking();
+	result |= testCompleteOverlayPublication(RADAR_OVERLAY_FORMAT_A8R8G8B8);
+	result |= testCompleteOverlayPublication(RADAR_OVERLAY_FORMAT_A4R4G4B4);
 	result |= testObjectRowsPreserveOrderClippingAndGuards(
 		RADAR_OVERLAY_FORMAT_A8R8G8B8);
 	result |= testObjectRowsPreserveOrderClippingAndGuards(

@@ -5,6 +5,9 @@
 */
 
 #include "Lib/ParallelVisibility.h"
+#if defined(_WIN64) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+#include "Lib/SceneDynamicLights.h"
+#endif
 #include "Lib/PipelineExecutionPolicy.h"
 #include "../TestSupport/LocalCapacityTestLane.h"
 
@@ -37,6 +40,169 @@ unsigned failures = 0;
 
 #define CHECK(condition) do { if (!(condition)) { ++failures; \
 	fprintf(stderr, "line %u: %s\n", static_cast<unsigned>(__LINE__), #condition); } } while (0)
+
+#if defined(_WIN64) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+void testSceneLightIndex()
+{
+	struct Tracking {
+		static bool tracking() { return true; }
+	};
+	struct Light {
+		using EnabledState = SceneLightSwitch<bool, Tracking>;
+		Light() { enabled = true; }
+		virtual ~Light() {}
+		EnabledState enabled;
+		mutable unsigned int reads = 0;
+		int value = 0;
+		Light *parent = nullptr;
+		Light *Get_Container() const { return parent; }
+		bool isEnabled() const { ++reads; return enabled; }
+	} a, b, c;
+	struct Custom : Light {} custom;
+	struct List {
+		Light *items[3];
+		unsigned int count, iterations;
+	} list = { { &b, &a, &c }, 2, 0 };
+	struct Iterator {
+		List *list;
+		unsigned int index;
+		explicit Iterator(List *source) : list(source), index(0) { ++list->iterations; }
+		void First() { index = 0; }
+		bool Is_Done() const { return index == list->count; }
+		void Next() { ++index; }
+		Light *Peek_Obj() { return list->items[index]; }
+	};
+	SceneDynamicLights<Light, 2> lights;
+	a.value = 1;
+	b.value = 2;
+	c.value = 3;
+	int order = 0;
+	auto collect = [&](Light& light) { order = order * 10 + light.value; };
+	int probes = 0, minimum = 0;
+	auto intersects = [&](Light& light) {
+		CHECK(light.enabled && !light.parent);
+		probes = probes * 10 + light.value;
+		return light.value >= minimum;
+	};
+	auto visit = [&]() {
+		probes = order = 0;
+		return lights.visit<Iterator>(list, intersects, collect);
+	};
+	CHECK(visit() && order == 21 && probes == 21);
+	minimum = 3;
+	CHECK(visit() && !order && probes == 21);
+	minimum = 2;
+	CHECK(visit() && order == 2 && probes == 21);
+	b.enabled = false;
+	a.value = 4;
+	CHECK(visit() && order == 4 && probes == 4);
+	b.enabled = true;
+	minimum = 3;
+	CHECK(visit() && order == 4 && probes == 24);
+	minimum = 0;
+	CHECK(visit() && order == 24 && probes == 24 && list.iterations == 1);
+	// Reparent the second light without touching the list. The first light
+	// must not be applied twice when the caller falls back to the iterator.
+	a.parent = &c;
+	CHECK(!visit() && !order && probes == 2 && list.iterations == 1);
+	minimum = 3;
+	CHECK(!visit() && !order && probes == 2);
+	minimum = 0;
+	a.parent = nullptr;
+	CHECK(visit() && order == 24 && list.iterations == 1);
+	lights.invalidate();
+	list.count = 3;
+	CHECK(!visit() && !order);
+	CHECK(!visit() && list.iterations == 2);
+	lights.invalidate();
+	list.count = 2;
+	list.items[1] = &custom;
+	CHECK(!visit() && !order && !probes);
+	lights.invalidate();
+	list.items[1] = &c;
+	c.parent = &a;
+	CHECK(!visit() && !order);
+	lights.invalidate();
+	c.parent = nullptr;
+	CHECK(visit() && order == 23);
+	probes = order = 0;
+	auto removeTail = [&](Light& light) {
+		collect(light);
+		lights.invalidate();
+		list.count = 1;
+	};
+	CHECK(lights.visit<Iterator>(list, intersects, removeTail) && order == 2);
+	CHECK(visit() && order == 2);
+	lights.invalidate();
+	list.count = 0;
+	CHECK(visit() && !order);
+
+	SceneDynamicLights<Light, 3> compact;
+	decltype(compact)::Counts stats;
+	auto enabled = [&]() {
+		probes = order = 0;
+		return compact.visitEnabled<Iterator>(list, intersects, collect, &stats);
+	};
+	list.items[1] = &a;
+	list.count = 3;
+	a.enabled = b.enabled = c.enabled = false;
+	a.reads = b.reads = c.reads = 0;
+	CHECK(enabled() && !order && !probes && stats.rebuilds == 1);
+	CHECK(enabled() && !order && !probes && stats.empty == 2 && stats.skipped == 6);
+	CHECK(a.reads == 1 && b.reads == 1 && c.reads == 1);
+	// Recycle in place without a list mutation. A copy of the bit and a
+	// direct expiry must both invalidate the enabled subset.
+	c.enabled = true;
+	b.enabled = c.enabled;
+	CHECK(enabled() && order == 23 && probes == 23 && stats.rebuilds == 2);
+	b.enabled = true;
+	b.value = 5;
+	minimum = 4;
+	CHECK(enabled() && order == 5 && probes == 53 && stats.rebuilds == 2);
+	c.parent = &b;
+	CHECK(!enabled() && !order && probes == 5);
+	c.enabled = false;
+	CHECK(enabled() && order == 5 && probes == 5 && stats.rebuilds == 3);
+	c.parent = nullptr;
+	minimum = 0;
+	// A contribution can enable an earlier omission in the remaining
+	// suffix. Continue at its actual slot without replaying the prefix.
+	c.enabled = true;
+	probes = order = 0;
+	auto recycleTail = [&](Light &light) {
+		collect(light);
+		if (&light == &b) { a.enabled = true; c.enabled = false; }
+	};
+	CHECK(compact.visitEnabled<Iterator>(list, intersects, recycleTail, nullptr));
+	CHECK(order == 54 && probes == 54);
+	CHECK(enabled() && order == 54 && probes == 54);
+	probes = order = 0;
+	auto clearList = [&](Light &light) {
+		collect(light);
+		compact.invalidate();
+		list.count = 0;
+	};
+	CHECK(compact.visitEnabled<Iterator>(list, intersects, clearList, nullptr));
+	CHECK(order == 5 && probes == 5);
+	CHECK(enabled() && !order && !probes);
+	compact.invalidate();
+	list.count = 2;
+	list.items[1] = &custom;
+	CHECK(!enabled() && !order && !probes);
+	compact.invalidate();
+	list.items[1] = &a;
+	list.items[0] = &b;
+	CHECK(enabled() && order == 54);
+	compact.invalidate();
+	list.items[0] = &a;
+	list.items[1] = &b;
+	CHECK(enabled() && order == 45);
+	lights.invalidate();
+	list.count = 3;
+	probes = order = 0;
+	CHECK(!lights.visitEnabled<Iterator>(list, intersects, collect, nullptr) && !order && !probes);
+}
+#endif
 
 VisibilityFrame makeFrame(bool zeroHour, bool reflection, bool markers)
 {
@@ -191,6 +357,12 @@ void checkCase(ParallelVisibilityWorkspace &workspace, unsigned count, const Vis
 	if (count != 0) EvaluateVisibilityReference(frame, &inputCopy[0], &serial[0], count);
 	CHECK(workspace.prepare(frame, count));
 	CHECK(workspace.metrics().objectCount == count);
+#if defined(VISIBILITY_TEST_MODERN)
+	if (count >= ParallelVisibilityWorkspace::MIN_PARALLEL_OBJECTS &&
+		JobSystem::instance().workerCount() > 1 && rts::UseParallelPipelines())
+		CHECK(workspace.metrics().submittedJobs == JobSystem::chooseRangeCount(
+			count, 512, JobSystem::instance().workerCount()));
+#endif
 	CHECK(JobSystem::instance().outstandingJobCount() == 0);
 	if (count != 0)
 	{
@@ -467,9 +639,12 @@ int main(int argc, char **argv)
 	}
 	rts_test::PrintTestCapacityLane(localCapacity);
 	if (serialPipelines) return testSerialPipelinePolicy();
+#if defined(_WIN64) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	testSceneLightIndex();
+#endif
 	testClipEdges();
 	const unsigned workers[] = { 1, 2, 4, 8, 16, 0 };
-	const unsigned sizes[] = { 0, 1, 511, 1023, 1024, 1031, 8192 };
+	const unsigned sizes[] = { 0, 1, 511, 1023, 1024, 1031, 4096, 4607, 4608, 8192 };
 	for (unsigned worker = 0; worker < sizeof(workers) / sizeof(workers[0]); ++worker)
 	{
 		rts::JobSystem &system = rts::JobSystem::instance();

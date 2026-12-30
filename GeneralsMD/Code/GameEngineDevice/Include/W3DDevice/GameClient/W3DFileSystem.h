@@ -69,6 +69,11 @@ public:
 	virtual rts::ResourceIoSource *Capture_Resource_Read_Source() override;
 
 protected:
+	Bool Candidate_Exists(bool art) const;
+#if defined(_WIN64) && RTS_ZEROHOUR && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && \
+	(defined(_CPPRTTI) || defined(__cpp_rtti))
+	static bool Can_Probe_Archive_First();
+#endif
 
 	File					*m_theFile; /// < The file
 	Bool					m_fileExists;		///< TRUE if the file exists

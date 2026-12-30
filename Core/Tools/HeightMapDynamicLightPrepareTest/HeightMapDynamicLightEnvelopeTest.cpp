@@ -125,8 +125,138 @@ static void benchmark(const char *name, const HeightMapDynamicLightBounds &light
 		32 * 32, checksum);
 }
 
+struct UploadVertex
+{
+	unsigned position[3], diffuse, uv[4];
+};
+
+static bool checkPublication(unsigned x, unsigned y, unsigned width, unsigned height)
+{
+	static UploadVertex expected[4096], actual[4096], staging[4098];
+	static HeightMapDynamicLightVertex staged[4096];
+	HeightMapDynamicLightUpload upload;
+	const unsigned begin = (y * 32 + x) * 4;
+	const unsigned end = ((y + height - 1) * 32 + x + width) * 4;
+	if (!upload.plan(32, 4096, x, y, width, height) ||
+		upload.firstVertex != begin || upload.vertexCount != end - begin)
+		return false;
+	memset(actual, 0x55, sizeof(actual));
+	for (unsigned i = 0; i < 4096; ++i)
+		actual[i].diffuse = 0xa4000000u + i;
+	memcpy(expected, actual, sizeof(actual));
+	unsigned next = 0;
+	for (unsigned row = y; row < y + height; ++row)
+		for (unsigned column = x; column < x + width; ++column)
+			for (unsigned corner = 0; corner < 4; ++corner)
+			{
+				const unsigned offset = (row * 32 + column) * 4 + corner;
+				staged[next].diffuse = 0x61000000u + next;
+				staged[next].applyLighting = (offset / 4) % 3 != 1;
+				if (staged[next].applyLighting)
+					expected[offset].diffuse = staged[next].diffuse;
+				++next;
+			}
+	// Simulate the exact prefilled PRESERVE span. Guard both neighboring
+	// vertices and compare the complete tile, including masked cells and UVs.
+	memset(staging, 0x39, sizeof(staging));
+	memcpy(staging + 1, actual + begin, (end - begin) * sizeof(UploadVertex));
+	upload.scatter(staging + 1, staged);
+	if (staging[0].diffuse != 0x39393939u ||
+		staging[1 + upload.vertexCount].diffuse != 0x39393939u)
+		return false;
+	memcpy(actual + begin, staging + 1, (end - begin) * sizeof(UploadVertex));
+	return memcmp(actual, expected, sizeof(expected)) == 0;
+}
+
+static bool checkUploadSpans()
+{
+	HeightMapDynamicLightUpload upload;
+	if (upload.plan(32, 4095, 0, 0, 1, 1) ||
+		upload.plan(32, 4096, 0, 0, 0, 1) ||
+		upload.plan(32, 4096, 31, 31, 2, 1) ||
+		upload.plan(32, 4096, 1, 1, 1, ~0u) ||
+		upload.plan(~0u, ~0u, 0, 0, 1, 1))
+		return false;
+	for (unsigned y = 0; y < 32; ++y)
+		for (unsigned x = 0; x < 32; ++x)
+			if (!checkPublication(x, y, 1 + (7 * x + y) % (32 - x),
+				1 + (5 * y + x) % (32 - y)))
+				return false;
+	return checkPublication(0, 0, 32, 32) && checkPublication(3, 0, 1, 32) &&
+		checkPublication(0, 31, 32, 1);
+}
+
+struct SampleWindow
+{
+	unsigned char heights[35][35];
+	bool matches(const SampleWindow &other) const
+	{
+		return !memcmp(heights, other.heights, sizeof(heights));
+	}
+};
+
+static bool checkDynamicPublication()
+{
+	HeightMapDynamicLightPublication<SampleWindow, 3> image;
+	HeightMapDynamicLightSources<3> inputs;
+	SampleWindow window;
+	memset(&window, 0, sizeof(window));
+	memset(&inputs, 0, sizeof(inputs));
+	inputs.count = 2;
+	inputs.bounds[0] = rectangle(1, 3, 5, 8, 11, 13, 15, 18);
+	inputs.bounds[1] = rectangle(0, 1, 31, 31, 29, 28, 30, 31);
+	inputs.lights[0].positionX = 1.0f;
+	inputs.lights[1].enabled = 1;
+	inputs.lights[1].midRange = 7.5;
+	inputs.area.x1 = inputs.area.y1 = 32;
+	image.generation = 0;
+	if (image.matches(0, 9, window, inputs)) return false;
+	image.remember(17, 9, window, inputs);
+	if (!image.matches(17, 9, window, inputs) ||
+		image.matches(18, 9, window, inputs) ||
+		image.matches(17, 8, window, inputs)) return false;
+	// Inactive capacity is not a dependency. All live bytes, including
+	// previous bounds, signed zeros and double ranges, must still match.
+	inputs.lights[2].enabled = 1;
+	inputs.bounds[2].maxY = 999;
+	if (!image.matches(17, 9, window, inputs)) return false;
+	for (int field = 0; field < 3; ++field)
+	{
+		unsigned char *bytes = field == 0 ? reinterpret_cast<unsigned char *>(inputs.bounds) :
+			field == 1 ? reinterpret_cast<unsigned char *>(inputs.lights) :
+			reinterpret_cast<unsigned char *>(&inputs.area);
+		const size_t size = field == 0 ? 2 * sizeof(inputs.bounds[0]) :
+			field == 1 ? 2 * sizeof(inputs.lights[0]) : sizeof(inputs.area);
+		for (size_t i = 0; i < size; ++i)
+		{
+			bytes[i] ^= 1;
+			if (image.matches(17, 9, window, inputs)) return false;
+			bytes[i] ^= 1;
+		}
+	}
+	window.heights[34][34] = 7;
+	if (image.matches(17, 9, window, inputs)) return false;
+	window.heights[34][34] = 0;
+	inputs.count = 1;
+	if (image.matches(17, 9, window, inputs)) return false;
+	inputs.count = 4;
+	image.remember(18, 9, window, inputs);
+	inputs.count = 2;
+	return !image.matches(17, 9, window, inputs) && !image.matches(18, 9, window, inputs);
+}
+
 int main()
 {
+	if (!checkDynamicPublication())
+	{
+		fprintf(stderr, "terrain lighting retained stale inputs\n");
+		return 6;
+	}
+	if (!checkUploadSpans())
+	{
+		fprintf(stderr, "terrain lighting publication differed from whole-tile scatter\n");
+		return 5;
+	}
 	// Both inclusive boundaries, including the previous footprint, matter.
 	const HeightMapDynamicLightBounds boundary = rectangle(11, 11, 11, 11,
 		21, 21, 21, 21);

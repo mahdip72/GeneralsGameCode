@@ -26,6 +26,13 @@
 
 
 #include "streakRender.h"
+#if defined(_WIN64)
+#include "Lib/NativePerformanceWin.h"
+#include "pointgr.h"
+#include "NativeQuadPack.h"
+#include <optional>
+#endif
+#include "NativeStreakGeometry.h"
 #include "ww3d.h"
 #include "rinfo.h"
 #include "w3d_file.h"
@@ -39,6 +46,55 @@
 #include "WWMath/Vector3i.h"
 #include "WWLib/RANDOM.h"
 #include "WWMath/v3_rnd.h"
+#include <typeinfo>
+#include "NativeStreakAhead.h"
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#include <cstdio>
+#include <cstdlib>
+#include <process.h>
+#include <windows.h>
+
+namespace {
+using ShortStreak = rts::streak::ShortStreak<VertexFormatXYZUV1, Vector3i>;
+struct StreakTrial
+{
+	const DWORD owner = GetCurrentThreadId();
+	const bool stream, prepare;
+	StreakTrial(bool cache, bool effects) : stream(cache), prepare(effects) {}
+	rts::streak::PlaneCoverage planes;
+	unsigned long long chunks = 0, probes = 0, hits = 0, points = 0, reusedPoints = 0;
+	ShortStreak slots[ShortStreak::Slots];
+
+	~StreakTrial()
+	{
+		const char *directory = std::getenv("RTS_PRODUCER_CPU_PHASE_DIR");
+		if (!directory || !*directory || !chunks) return;
+		char path[1024];
+		const int length = std::snprintf(path, sizeof(path), "%s\\particle-streak-%d.csv",
+			directory, _getpid());
+		if (length <= 0 || static_cast<size_t>(length) >= sizeof(path)) return;
+		if (FILE *output = std::fopen(path, "wx")) {
+			std::fprintf(output, "chunks,probes,hits,points,reused_points,candidate_segments,packed_segments\n"
+				"%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+				chunks, probes, hits, points, reusedPoints, planes.attempted, planes.packed);
+			std::fclose(output);
+		}
+	}
+};
+static_assert(sizeof(StreakTrial) <= 768 * 1024);
+
+StreakTrial *GetStreakTrial()
+{
+	static const bool stream = rts::performance::Enabled("RTS_PARTICLE_STREAM");
+	static const bool effects = rts::performance::Enabled("RTS_EFFECT_PREP");
+	if (!stream && !effects) return nullptr;
+	// One bounded producer scratch area. Other threads take the original path.
+	static StreakTrial trial(stream, effects);
+	return trial.owner == GetCurrentThreadId() ? &trial : nullptr;
+}
+}
+#endif
 
 
 /* We have chunking logic which handles N segments at a time. To simplify the subdivision logic,
@@ -314,164 +370,22 @@ void StreakRendererClass::subdivision_util(unsigned int point_cnt, const Vector3
 
 
 
-void StreakRendererClass::RenderStreak
-(
-	RenderInfoClass & rinfo,
-	const Matrix3D & transform,
-	unsigned int num_points,
-	Vector3 * points,
-	Vector4 * colors,								/////////////// DIFFERENT FROM RENDER()
-	float * widths,									/////////////// DIFFERENT FROM RENDER()
-	const SphereClass & obj_sphere,
-	unsigned int *personalities			/////////////// DIFFERENT FROM RENDER()
-)
-{
-	Matrix4x4 view;
-	rts::render::GetGameTransform(rts::render::GAME_TRANSFORM_VIEW, &view);
-
-	Matrix4x4 identity(true);
-	rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_WORLD, identity);
-	rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_VIEW, identity);
-
-	/*
-	** Handle texture UV offset animation (done once for entire line).
-	*/
-	// unsigned int delta = WW3D::Get_Sync_Time() - LastUsedSyncTime;
-	// float del = (float)delta;
-	//Vector2 uv_offset = CurrentUVOffset + UVOffsetDeltaPerMS * del;
-
-	// ensure offsets are in [0, 1] range:
-	//uv_offset.X = uv_offset.X - floorf(uv_offset.X);
-	//uv_offset.Y = uv_offset.Y - floorf(uv_offset.Y);
-
-	// Update state
-	//CurrentUVOffset = uv_offset;
-	// LastUsedSyncTime = WW3D::Get_Sync_Time();
-
-	// Used later
-	TextureMapMode map_mode = Get_Texture_Mapping_Mode();
-
-	/*
-	** Process line geometry:
-	*/
-
-	// This has been tweaked to produce empirically good results.
-	const float parallel_factor = 0.9f;
-
-	// We reduce the chunk size to take account of subdivision levels (so that the # of points
-	// after subdivision will be no higher than the allowed maximum). We know this will not reduce
-	// the chunk size below 2, since the chunk size must be at least two to the power of the
-	// maximum allowable number of subdivisions. The plus 1 is because #points = #segments + 1.
-	unsigned int chunk_size = (STREAK_CHUNK_SIZE >> SubdivisionLevel) + 1;
-	if (chunk_size > num_points) chunk_size = num_points;
-
-	// Chunk through the points (we increment by chunk_size - 1 because the last point of this
-	// chunk must be reused as the first point of the next chunk. This is also the reason we stop
-	// when chunkIndex = NumPoints - 1: the last point has already been processed in the previous
-	// iteration so we don't need another one).
-	for (unsigned int chunkIndex = 0; chunkIndex < num_points - 1; chunkIndex += (chunk_size - 1))
-	{
-		unsigned int point_cnt = num_points - chunkIndex;
-		point_cnt = MIN(point_cnt, chunk_size);
-
-		// We use these different loop indices (which loop INSIDE a chunk) to improve readability:
-		unsigned int pointIndex;	// Point index
-		unsigned int segmentIndex;	// Segment index
-		unsigned int intersectionIndex;	// Intersection index
-
-
-		/*
-		** Transform points in chunk from objectspace to eyespace:
-		*/
-
-		Vector3 xformed_pts[MAX_STREAK_POINT_BUFFER_SIZE];
-
-		Matrix3D view2(	view[0].X,view[0].Y,view[0].Z,view[0].W,
-								view[1].X,view[1].Y,view[1].Z,view[1].W,
-								view[2].X,view[2].Y,view[2].Z,view[2].W);
-
-#ifdef ALLOW_TEMPORARIES
-		Matrix3D modelview=view2*transform;
-#else
-		Matrix3D modelview;
-		modelview.mul(view2, transform);
+// Shared pure strip kernel. Subdivision and any random offsets are resolved
+// by the caller. Only the original owner path can grow a vertex buffer.
+template<class AcquireVertices>
+static void Build_Streak_Strip(Vector3 *points, unsigned point_cnt, const float *widths,
+	const float *tex_v, const float *u_values, const unsigned *personalities,
+	float Width, bool merge, float MergeAbortFactor,
+	VertexFormatXYZUV1 *&vertexArray, unsigned &vnum, Vector3i *v_index_array,
+	unsigned &triangleIndex, AcquireVertices getVertexBuffer
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	, unsigned SubdivisionLevel, rts::streak::PlaneCoverage *planeCoverage, bool shortLanes
 #endif
-
-		VectorProcessorClass::Transform(&xformed_pts[0],
-			&points[chunkIndex], modelview, point_cnt);
-
-
-		/*
-		** Prepare v parameter per point - used for texture mapping (esp. tiled mapping mode)
-		*/
-
-		float base_tex_v[MAX_STREAK_POINT_BUFFER_SIZE];
-		float u_values[2];
-
-
-		// I HAVE HARD CODED IT TO USE UNIFORM WIDTH AND LENGTH
-		for (pointIndex = 0; pointIndex < point_cnt; pointIndex++)
-		{
-			// All 0
-			base_tex_v[pointIndex] = 0.0f;
-		}
-		u_values[0] = 0.0f;
-		u_values[1] = 1.0f;
-
-
-
-
-
-
-//		switch (map_mode)
-//		{
-//			case UNIFORM_WIDTH_TEXTURE_MAP:// only non-dead case
-//				for (pointIndex = 0; pointIndex < point_cnt; pointIndex++)
-//				{
-//					// All 0
-//					base_tex_v[pointIndex] = 0.0f;
-//				}
-//				u_values[0] = 0.0f;
-//				u_values[1] = 1.0f;
-//				break;
-//			case UNIFORM_LENGTH_TEXTURE_MAP:
-//				for (pointIndex = 0; pointIndex < point_cnt; pointIndex++)
-//				{
-//					// Increasing V
-//					base_tex_v[pointIndex] = (float)(pointIndex + chunkIndex) * TextureTileFactor;
-//				}
-//				u_values[0] = 0.0f;
-//				u_values[1] = 0.0f;
-//				break;
-//			case TILED_TEXTURE_MAP:
-//				for (pointIndex = 0; pointIndex < point_cnt; pointIndex++)
-//				{
-//					// Increasing V
-//					base_tex_v[pointIndex] = (float)(pointIndex + chunkIndex) * TextureTileFactor;
-//				}
-//				u_values[0] = 0.0f;
-//				u_values[1] = 1.0f;
-//				break;
-//		}
-
-
-		/*
-		** Fractal noise recursive subdivision:
-		** We find the midpoint for each section, apply a random offset, and recurse. We also find
-		** the average V coordinate of the endpoints which is the midpoint V (for tiled texture
-		** mapping).
-		*/
-
-		Vector3 xformed_subdiv_pts[MAX_STREAK_POINT_BUFFER_SIZE];
-		float subdiv_tex_v[MAX_STREAK_POINT_BUFFER_SIZE];
-		unsigned int sub_point_cnt;
-
-		subdivision_util(point_cnt, xformed_pts, base_tex_v, &sub_point_cnt, xformed_subdiv_pts, subdiv_tex_v);
-
-		// Start using subdivided points from now on
-		Vector3 *points = xformed_subdiv_pts;
-		float *tex_v = subdiv_tex_v;
-		point_cnt = sub_point_cnt;
+	)
+{
+		const float parallel_factor = 0.9f;
+		const auto Is_Merge_Intersections = [merge] { return merge; };
+		unsigned int pointIndex, segmentIndex, intersectionIndex;
 
 
 		/*
@@ -539,75 +453,72 @@ void StreakRendererClass::RenderStreak
 		// segment.
 		LineSegmentIntersection intersection[MAX_STREAK_POINT_BUFFER_SIZE + 1][NUM_EDGES];
 
-
-
-
+		Vector3 prev_plane(0, 0, 0);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+		rts::streak::SegmentBlock block;
+		bool packed = false;
+		const bool prepare = planeCoverage && !SubdivisionLevel && point_cnt >= (shortLanes ? 4U : 5U) &&
+			(_mm_getcsr() & _MM_MASK_MASK) == _MM_MASK_MASK;
+#endif
 		for (segmentIndex = 1; segmentIndex < point_cnt; segmentIndex++)
 		{	// #segments = #points - 1 (+ 2 dummy segments)
 
 			radius = widths[segmentIndex]; /// NEW ///// // TODO: Does not work correctly when subdivision are not 0
 
-			Vector3 &curr_point = points[segmentIndex - 1];
-			Vector3 &next_point = points[segmentIndex];
-			if (Equal_Within_Epsilon(curr_point, next_point, 0.0001f))
-			{
-				next_point.X += 0.001f;
+			// Temporarily store the segment direction in StartPlane.
+			Vector3 top_normal, bottom_normal, curr_plane;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+			const unsigned lane = (segmentIndex - 1) & 3U;
+			if (prepare && !lane) {
+				packed = false;
+				if (point_cnt - segmentIndex >= 4) {
+					planeCoverage->attempted += 4;
+					packed = block.Prepare(points + segmentIndex - 1, widths + segmentIndex);
+					if (packed) planeCoverage->packed += 4;
+				} else if (shortLanes && point_cnt - segmentIndex == 3) {
+					// Fill the spare lane by retracing the final segment. Only
+					// three results are consumed. Do not read beyond the chunk.
+					const Vector3 *p = points + segmentIndex - 1;
+					const float *w = widths + segmentIndex;
+					const Vector3 tail[5] = {p[0], p[1], p[2], p[3], p[2]};
+					const float radiusTail[4] = {w[0], w[1], w[2], w[2]};
+					planeCoverage->attempted += 3;
+					packed = block.Prepare(tail, radiusTail);
+					if (packed) planeCoverage->packed += 3;
+				}
 			}
-
-			// We temporarily store the segment direction in the segment's StartPlane (since it is
-			// used to calculate the StartPlane later).
-			Vector3 &segdir = segment[segmentIndex].StartPlane;
-			segdir = next_point - curr_point;
-			segdir.Normalize();
-
-			// Find nearest point on infinite line to eye (origin)
-			Vector3 nearest = curr_point + segdir * -Vector3::Dot_Product(segdir, curr_point);
-
-			// Find top and bottom points on cylinder
-			Vector3 offset;
-			Vector3::Cross_Product(segdir, nearest, &offset);
-			offset.Normalize();
-			Vector3 top = curr_point + offset * radius;
-			Vector3 bottom = curr_point + offset * -radius;
-
-			// Find planes through top/bottom points and eyepoint. In addition to the two points, we
-			// know that the planes are parallel to the line segment.
-			Vector3 top_normal;
-			Vector3::Cross_Product(top, segdir, &top_normal);
-			top_normal.Normalize();
-			segment[segmentIndex].EdgePlane[TOP_EDGE] = top_normal;
-
-			Vector3 bottom_normal;
-			Vector3::Cross_Product(segdir, bottom, &bottom_normal);
-			bottom_normal.Normalize();
-			segment[segmentIndex].EdgePlane[BOTTOM_EDGE] = bottom_normal;
+			if (packed) {
+				segment[segmentIndex].StartPlane = block.directions[lane];
+				top_normal = block.upper[lane];
+				bottom_normal = block.lower[lane];
+				curr_plane = block.folds[lane];
+			} else
+#endif
+			{
+				Vector3 &curr_point = points[segmentIndex - 1];
+				Vector3 &next_point = points[segmentIndex];
+				if (Equal_Within_Epsilon(curr_point, next_point, 0.0001f))
+					next_point.X += 0.001f;
+				rts::streak::SegmentPlanes(curr_point, next_point, radius,
+					segment[segmentIndex].StartPlane, top_normal, bottom_normal,
+					point_cnt > 2 ? &curr_plane : 0);
+			}
 
 			// If the visual angle between the previous and current line segments (we use the angle
 			// between the planes defined by each line segment and the eyepoint) is less than 90
 			// degrees, switch the top and bottom edges for the current and subsequent segments and
 			// mark the intersection as having a fold
-			if (segmentIndex > 1)
+			if (point_cnt > 2)
 			{
-
-				Vector3 prev_plane;
-				Vector3::Cross_Product(points[segmentIndex - 2], curr_point, &prev_plane);
-				prev_plane.Normalize();
-
-				Vector3 curr_plane;
-				Vector3::Cross_Product(curr_point, next_point, &curr_plane);
-				curr_plane.Normalize();
-
-				if (Vector3::Dot_Product(prev_plane, curr_plane) < 0.0f)
+				if (segmentIndex > 1)
 				{
-					switch_edges = !switch_edges;
-					intersection[segmentIndex][TOP_EDGE].Fold = true;
-					intersection[segmentIndex][BOTTOM_EDGE].Fold = true;
+					const bool fold = Vector3::Dot_Product(prev_plane, curr_plane) < 0.0f;
+					if (fold) switch_edges = !switch_edges;
+					intersection[segmentIndex][TOP_EDGE].Fold = fold;
+					intersection[segmentIndex][BOTTOM_EDGE].Fold = fold;
 				}
-				else
-				{
-					intersection[segmentIndex][TOP_EDGE].Fold = false;
-					intersection[segmentIndex][BOTTOM_EDGE].Fold = false;
-				}
+				// Only next_point can be adjusted in the next iteration.
+				prev_plane = curr_plane;
 			}
 
 			if (switch_edges)
@@ -616,7 +527,11 @@ void StreakRendererClass::RenderStreak
 				segment[segmentIndex].EdgePlane[TOP_EDGE] = -bottom_normal;
 				segment[segmentIndex].EdgePlane[BOTTOM_EDGE] = -top_normal;
 			}
-
+			else
+			{
+				segment[segmentIndex].EdgePlane[TOP_EDGE] = top_normal;
+				segment[segmentIndex].EdgePlane[BOTTOM_EDGE] = bottom_normal;
+			}
 		}
 
 
@@ -677,18 +592,18 @@ void StreakRendererClass::RenderStreak
 		Vector3 &first_point = points[0];
 		Vector3 *first_plane = &(segment[1].EdgePlane[0]);
 		top = first_point - first_plane[TOP_EDGE] * Vector3::Dot_Product(first_plane[TOP_EDGE], first_point);
-		top.Normalize();
-		intersection[1][TOP_EDGE].Direction = top;
 		bottom = first_point - first_plane[BOTTOM_EDGE] * Vector3::Dot_Product(first_plane[BOTTOM_EDGE], first_point);
-		bottom.Normalize();
+		rts::streak::NormalizeEdges(top, bottom);
+		intersection[1][TOP_EDGE].Direction = top;
 		intersection[1][BOTTOM_EDGE].Direction = bottom;
 
-		Vector3 segdir = points[1] - points[0];
-		segdir.Normalize();	// Is this needed? Probably not - remove later when all works
+		// Preserve the last direction before overwriting segment[1] below.
+		// For a two-point streak both endpoints use that same segment.
+		const Vector3 last_dir = segment[numsegs].StartPlane;
 		Vector3 start_pl;
 		Vector3::Cross_Product(top, bottom, &start_pl);
 		start_pl.Normalize();
-		float dp = Vector3::Dot_Product(segdir, start_pl);
+		float dp = Vector3::Dot_Product(segment[1].StartPlane, start_pl);
 		if (dp > 0.0f)
 		{
 			segment[0].StartPlane = segment[0].EdgePlane[TOP_EDGE] = segment[0].EdgePlane[BOTTOM_EDGE] = start_pl;
@@ -723,17 +638,14 @@ void StreakRendererClass::RenderStreak
 		Vector3 &last_point = points[point_cnt - 1];
 		Vector3 *last_plane = &(segment[numsegs].EdgePlane[0]);
 		top = last_point - last_plane[TOP_EDGE] * Vector3::Dot_Product(last_plane[TOP_EDGE], last_point);
-		top.Normalize();
-		intersection[last_isec][TOP_EDGE].Direction = top;
 		bottom = last_point - last_plane[BOTTOM_EDGE] * Vector3::Dot_Product(last_plane[BOTTOM_EDGE], last_point);
-		bottom.Normalize();
+		rts::streak::NormalizeEdges(top, bottom);
+		intersection[last_isec][TOP_EDGE].Direction = top;
 		intersection[last_isec][BOTTOM_EDGE].Direction = bottom;
 
-		segdir = points[point_cnt - 1] - points[point_cnt - 2];
-		segdir.Normalize();	// Is this needed? Probably not - remove later when all works
 		Vector3::Cross_Product(top, bottom, &start_pl);
 		start_pl.Normalize();
-		dp = Vector3::Dot_Product(segdir, start_pl);
+		dp = Vector3::Dot_Product(last_dir, start_pl);
 		if (dp > 0.0f)
 		{
 			segment[numsegs + 1].StartPlane = segment[numsegs + 1].EdgePlane[TOP_EDGE] =
@@ -783,87 +695,13 @@ void StreakRendererClass::RenderStreak
 			// the planes are almost parallel, pick one, find the point on the plane closest to the
 			// midpoint, and convert that point to a line direction vector.
 
-			// Top:
-			vdp = Vector3::Dot_Product(segment[intersectionIndex - 1].EdgePlane[TOP_EDGE], segment[intersectionIndex].EdgePlane[TOP_EDGE]);
-			if (fabs(vdp) < parallel_factor)
-			{
-
-				// Not parallel - intersect planes to get line (get vector, normalize it, ensure it is
-				// pointing towards the midpoint)
-				Vector3::Cross_Product(segment[intersectionIndex - 1].EdgePlane[TOP_EDGE], segment[intersectionIndex].EdgePlane[TOP_EDGE],
-					&(intersection[intersectionIndex][TOP_EDGE].Direction));
-				intersection[intersectionIndex][TOP_EDGE].Direction.Normalize();
-				if (Vector3::Dot_Product(intersection[intersectionIndex][TOP_EDGE].Direction, midpoint) < 0.0f)
-				{
-					intersection[intersectionIndex][TOP_EDGE].Direction = -intersection[intersectionIndex][TOP_EDGE].Direction;
-				}
-
-				intersection[intersectionIndex][TOP_EDGE].Parallel = false;
-
-			}
-			else
-			{
-
-				// Parallel (or almost): find point on av. plane closest to midpoint, convert to line
-
-				// Ensure average calculation is numerically stable:
-				Vector3 pl;
-				if (vdp > 0.0f)
-				{
-					pl = segment[intersectionIndex - 1].EdgePlane[TOP_EDGE] + segment[intersectionIndex].EdgePlane[TOP_EDGE];
-				}
-				else
-				{
-					pl = segment[intersectionIndex - 1].EdgePlane[TOP_EDGE] - segment[intersectionIndex].EdgePlane[TOP_EDGE];
-				}
-				pl.Normalize();
-
-				intersection[intersectionIndex][TOP_EDGE].Direction = midpoint - pl * Vector3::Dot_Product(pl, midpoint);
-				intersection[intersectionIndex][TOP_EDGE].Direction.Normalize();
-
-				intersection[intersectionIndex][TOP_EDGE].Parallel = true;
-			}
-
-			// Bottom:
-			vdp = Vector3::Dot_Product(segment[intersectionIndex - 1].EdgePlane[BOTTOM_EDGE], segment[intersectionIndex].EdgePlane[BOTTOM_EDGE]);
-			if (fabs(vdp) < parallel_factor)
-			{
-
-				// Not parallel - intersect planes to get line (get vector, normalize it, ensure it is
-				// pointing towards the midpoint)
-				Vector3::Cross_Product(segment[intersectionIndex - 1].EdgePlane[BOTTOM_EDGE], segment[intersectionIndex].EdgePlane[BOTTOM_EDGE],
-					&(intersection[intersectionIndex][BOTTOM_EDGE].Direction));
-				intersection[intersectionIndex][BOTTOM_EDGE].Direction.Normalize();
-				if (Vector3::Dot_Product(intersection[intersectionIndex][BOTTOM_EDGE].Direction, midpoint) < 0.0f)
-				{
-					intersection[intersectionIndex][BOTTOM_EDGE].Direction = -intersection[intersectionIndex][BOTTOM_EDGE].Direction;
-				}
-
-				intersection[intersectionIndex][BOTTOM_EDGE].Parallel = false;
-
-			}
-			else
-			{
-
-				// Parallel (or almost): find point on av. plane closest to midpoint, convert to line
-
-				// Ensure average calculation is numerically stable:
-				Vector3 pl;
-				if (vdp > 0.0f)
-				{
-					pl = segment[intersectionIndex - 1].EdgePlane[BOTTOM_EDGE] + segment[intersectionIndex].EdgePlane[BOTTOM_EDGE];
-				}
-				else
-				{
-					pl = segment[intersectionIndex - 1].EdgePlane[BOTTOM_EDGE] - segment[intersectionIndex].EdgePlane[BOTTOM_EDGE];
-				}
-				pl.Normalize();
-
-				intersection[intersectionIndex][BOTTOM_EDGE].Direction = midpoint - pl * Vector3::Dot_Product(pl, midpoint);
-				intersection[intersectionIndex][BOTTOM_EDGE].Direction.Normalize();
-
-				intersection[intersectionIndex][BOTTOM_EDGE].Parallel = true;
-			}
+			LineSegmentIntersection &top_edge = intersection[intersectionIndex][TOP_EDGE];
+			LineSegmentIntersection &bottom_edge = intersection[intersectionIndex][BOTTOM_EDGE];
+			const Vector3 *prev = segment[intersectionIndex - 1].EdgePlane;
+			const Vector3 *next = segment[intersectionIndex].EdgePlane;
+			rts::streak::IntersectEdges(prev[TOP_EDGE], next[TOP_EDGE],
+				prev[BOTTOM_EDGE], next[BOTTOM_EDGE], midpoint, parallel_factor,
+				top_edge.Direction, top_edge.Parallel, bottom_edge.Direction, bottom_edge.Parallel);
 
 			// Find StartPlane:
 			Vector3::Cross_Product(intersection[intersectionIndex][TOP_EDGE].Direction, intersection[intersectionIndex][BOTTOM_EDGE].Direction, &start_pl);
@@ -1102,13 +940,12 @@ void StreakRendererClass::RenderStreak
 		*/
 
 		// Configure vertex array and setup renderer.
-		unsigned int vnum = num_intersections[TOP_EDGE] + num_intersections[BOTTOM_EDGE];
-		VertexFormatXYZUV1 *vertexArray = getVertexBuffer(vnum);
-		Vector3i v_index_array[MAX_STREAK_POLY_BUFFER_SIZE];
+		vnum = num_intersections[TOP_EDGE] + num_intersections[BOTTOM_EDGE];
+		vertexArray = getVertexBuffer(vnum);
 
 		// Vertex and triangle indices
 		unsigned int vertexIndex = 0;
-		unsigned int triangleIndex = 0;
+		triangleIndex = 0;
 
 
 
@@ -1283,6 +1120,332 @@ void StreakRendererClass::RenderStreak
 				break;
 			}
 		}
+} // buildGeometry
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+void rts::streak::AheadPage::selectMode(bool lanes)
+{
+	const StreakTrial *trial = GetStreakTrial();
+	shortLanes = lanes;
+	packed = trial && (trial->prepare || lanes);
+}
+
+void rts::streak::AheadPage::build(unsigned rangeIndex)
+{
+	static_assert(MaxChunk <= MAX_STREAK_POINT_BUFFER_SIZE);
+	Range &range = spans[rangeIndex];
+	const unsigned first = range.first;
+	const unsigned n = range.count;
+	Vector3 world[MaxChunk], local[MaxChunk];
+	float texV[MaxChunk] = {};
+	const float u[2] = {0.0f, 1.0f};
+	for (unsigned i = 0; i < n; ++i) {
+		const ParticleRenderInput &p = inputs[first + i];
+		if (!(fabsf(p.x) <= FLT_MAX && fabsf(p.y) <= FLT_MAX &&
+			fabsf(p.z) <= FLT_MAX && fabsf(p.size) <= FLT_MAX)) return;
+		world[i].Set(p.x, p.y, p.z);
+		widths[first + i] = p.size;
+		personalities[first + i] = p.personality;
+	}
+
+	// Never consult a render object here. The consumer rechecks the
+	// transform, exact coordinates and settings on the game thread.
+	Matrix3D view(camera[0], camera[1], camera[2], camera[3],
+		camera[4], camera[5], camera[6], camera[7],
+		camera[8], camera[9], camera[10], camera[11]);
+	if (sourceSpace) {
+		// Match StreakLineClass's unsubdivided object sphere, including
+		// enlargement by positive zero and the original min/max tie order.
+		Vector3 low = world[0], high = world[0];
+		for (unsigned i = 1; i < n; ++i) {
+			high.Update_Max(world[i]);
+			low.Update_Min(world[i]);
+		}
+		const float extra = lineWidth * 0.5f;
+		const Vector3 enlargement(extra, extra, extra);
+		high += enlargement;
+		low -= enlargement;
+		const Vector3 center = (high + low) * 0.5f;
+		range.sphere[0] = center.X;
+		range.sphere[1] = center.Y;
+		range.sphere[2] = center.Z;
+		range.sphere[3] = ((high - low) * 0.5f).Length();
+		for (unsigned i = 0; i < n; ++i) keyPoints[first + i] = world[i];
+		// Multiplication by identity is intentional. Dropping it can
+		// change signed zeros. Use the same WWMath path as RenderStreak.
+#ifdef ALLOW_TEMPORARIES
+		Matrix3D modelview = view * objectTransform;
+#else
+		Matrix3D modelview;
+		modelview.mul(view, objectTransform);
+#endif
+		modelview.mulVector3Array(world, local, n);
+	} else {
+		view.mulVector3Array(world, keyPoints + first, n);
+		// The builder can nudge coincident endpoints. Keep the original key.
+		for (unsigned i = 0; i < n; ++i) local[i] = keyPoints[first + i];
+	}
+	PlaneCoverage scratch;
+	VertexFormatXYZUV1 *output = nullptr;
+	unsigned nv, nt;
+	Build_Streak_Strip(local, n, widths + first, texV, u, personalities + first,
+		0.0f, true, 1.5f, output, nv, faces + 2 * first, nt,
+		[&](unsigned) { return vertices + 2 * first; }, 0, packed ? &scratch : nullptr, shortLanes);
+	if (nv >= 3 && nv <= 2 * n && nt == nv - 2) range.vertices = nv;
+}
+#endif
+
+void StreakRendererClass::RenderStreak
+(
+	RenderInfoClass & rinfo,
+	const Matrix3D & transform,
+	unsigned int num_points,
+	Vector3 * points,
+	Vector4 * colors,								/////////////// DIFFERENT FROM RENDER()
+	float * widths,									/////////////// DIFFERENT FROM RENDER()
+	const SphereClass & obj_sphere,
+	unsigned int *personalities			/////////////// DIFFERENT FROM RENDER()
+#if defined(_WIN64)
+	, ParticlePublicationLane *publication, const rts::streak::AheadCandidate *ahead
+#endif
+)
+{
+	Matrix4x4 view;
+#if defined(_WIN64)
+	if (!rts::render::GetGameTransformChecked(rts::render::GAME_TRANSFORM_VIEW, &view, nullptr))
+		return; // The failed read is recorded and leaves the destination untouched.
+#else
+	rts::render::GetGameTransform(rts::render::GAME_TRANSFORM_VIEW, &view);
+#endif
+
+	Matrix4x4 identity(true);
+#if defined(_WIN64)
+	const auto ordinaryTexture = [&] {
+#if defined(RTS_RENDERER_HAS_D3D11) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+		return Texture && typeid(*Texture) == typeid(TextureClass) &&
+			Texture->Is_Initialized() && !Texture->Is_Procedural();
+#else
+		return false;
+#endif
+	};
+	const bool emitterBatch = rts::render::IsEmitterBatchEnabled() &&
+		!Is_Sorting_Disabled() && Shader.Get_Dst_Blend_Func() != ShaderClass::DSTBLEND_ZERO &&
+		Shader.Get_Alpha_Test() == ShaderClass::ALPHATEST_DISABLE && ordinaryTexture();
+	if (emitterBatch) {
+		rts::render::SetGameEmitterTransform(rts::render::GAME_TRANSFORM_WORLD, identity);
+		rts::render::SetGameEmitterTransform(rts::render::GAME_TRANSFORM_VIEW, identity);
+	} else
+#endif
+	{
+		rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_WORLD, identity);
+		rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_VIEW, identity);
+	}
+
+	/*
+	** Handle texture UV offset animation (done once for entire line).
+	*/
+	// unsigned int delta = WW3D::Get_Sync_Time() - LastUsedSyncTime;
+	// float del = (float)delta;
+	//Vector2 uv_offset = CurrentUVOffset + UVOffsetDeltaPerMS * del;
+
+	// ensure offsets are in [0, 1] range:
+	//uv_offset.X = uv_offset.X - floorf(uv_offset.X);
+	//uv_offset.Y = uv_offset.Y - floorf(uv_offset.Y);
+
+	// Update state
+	//CurrentUVOffset = uv_offset;
+	// LastUsedSyncTime = WW3D::Get_Sync_Time();
+
+	// Used later
+	TextureMapMode map_mode = Get_Texture_Mapping_Mode();
+
+	/*
+	** Process line geometry:
+	*/
+
+	// We reduce the chunk size to take account of subdivision levels (so that the # of points
+	// after subdivision will be no higher than the allowed maximum). We know this will not reduce
+	// the chunk size below 2, since the chunk size must be at least two to the power of the
+	// maximum allowable number of subdivisions. The plus 1 is because #points = #segments + 1.
+	unsigned int chunk_size = (STREAK_CHUNK_SIZE >> SubdivisionLevel) + 1;
+	if (chunk_size > num_points) chunk_size = num_points;
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	StreakTrial *trial = GetStreakTrial();
+	const bool shortLanes = publication && emitterBatch;
+	auto *planeCoverage = trial && (trial->prepare || shortLanes) ? &trial->planes : nullptr;
+#endif
+	auto buildGeometry = [&](Vector3 *xformed_pts, unsigned &point_cnt, VertexFormatXYZUV1 *&vertexArray,
+		unsigned &vnum, Vector3i *v_index_array, unsigned &triangleIndex)
+	{
+		unsigned int pointIndex;
+		/*
+		** Prepare v parameter per point - used for texture mapping (esp. tiled mapping mode)
+		*/
+
+		float base_tex_v[MAX_STREAK_POINT_BUFFER_SIZE];
+		float u_values[2];
+
+
+		// I HAVE HARD CODED IT TO USE UNIFORM WIDTH AND LENGTH
+		for (pointIndex = 0; pointIndex < point_cnt; pointIndex++)
+		{
+			// All 0
+			base_tex_v[pointIndex] = 0.0f;
+		}
+		u_values[0] = 0.0f;
+		u_values[1] = 1.0f;
+
+
+
+
+
+
+//		switch (map_mode)
+//		{
+//			case UNIFORM_WIDTH_TEXTURE_MAP:// only non-dead case
+//				for (pointIndex = 0; pointIndex < point_cnt; pointIndex++)
+//				{
+//					// All 0
+//					base_tex_v[pointIndex] = 0.0f;
+//				}
+//				u_values[0] = 0.0f;
+//				u_values[1] = 1.0f;
+//				break;
+//			case UNIFORM_LENGTH_TEXTURE_MAP:
+//				for (pointIndex = 0; pointIndex < point_cnt; pointIndex++)
+//				{
+//					// Increasing V
+//					base_tex_v[pointIndex] = (float)(pointIndex + chunkIndex) * TextureTileFactor;
+//				}
+//				u_values[0] = 0.0f;
+//				u_values[1] = 0.0f;
+//				break;
+//			case TILED_TEXTURE_MAP:
+//				for (pointIndex = 0; pointIndex < point_cnt; pointIndex++)
+//				{
+//					// Increasing V
+//					base_tex_v[pointIndex] = (float)(pointIndex + chunkIndex) * TextureTileFactor;
+//				}
+//				u_values[0] = 0.0f;
+//				u_values[1] = 1.0f;
+//				break;
+//		}
+
+
+		/*
+		** Fractal noise recursive subdivision:
+		** We find the midpoint for each section, apply a random offset, and recurse. We also find
+		** the average V coordinate of the endpoints which is the midpoint V (for tiled texture
+		** mapping).
+		*/
+
+		Vector3 xformed_subdiv_pts[MAX_STREAK_POINT_BUFFER_SIZE];
+		float subdiv_tex_v[MAX_STREAK_POINT_BUFFER_SIZE];
+		// With subdivision disabled the utility only copies the transformed
+		// points and UVs. Both arrays are already local to this chunk.
+		Vector3 *points = xformed_pts;
+		float *tex_v = base_tex_v;
+		if (SubdivisionLevel != 0)
+		{
+			unsigned int sub_point_cnt;
+			subdivision_util(point_cnt, xformed_pts, base_tex_v, &sub_point_cnt, xformed_subdiv_pts, subdiv_tex_v);
+			points = xformed_subdiv_pts;
+			tex_v = subdiv_tex_v;
+			point_cnt = sub_point_cnt;
+		}
+		Build_Streak_Strip(points, point_cnt, widths, tex_v, u_values, personalities,
+			Width, Is_Merge_Intersections() != 0, MergeAbortFactor, vertexArray, vnum,
+			v_index_array, triangleIndex, [&](unsigned n) { return getVertexBuffer(n); }
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+			, SubdivisionLevel, planeCoverage, shortLanes
+#endif
+			);
+	};
+
+	// Adjacent chunks share one endpoint.
+	for (unsigned int chunkIndex = 0; chunkIndex < num_points - 1; chunkIndex += (chunk_size - 1))
+	{
+		unsigned int point_cnt = num_points - chunkIndex;
+		point_cnt = MIN(point_cnt, chunk_size);
+		Vector3 xformed_pts[MAX_STREAK_POINT_BUFFER_SIZE];
+		const auto transformPoints = [&] {
+			Matrix3D view2(view[0].X, view[0].Y, view[0].Z, view[0].W,
+				view[1].X, view[1].Y, view[1].Z, view[1].W,
+				view[2].X, view[2].Y, view[2].Z, view[2].W);
+#ifdef ALLOW_TEMPORARIES
+			Matrix3D modelview = view2 * transform;
+#else
+			Matrix3D modelview;
+			modelview.mul(view2, transform);
+#endif
+			VectorProcessorClass::Transform(xformed_pts, &points[chunkIndex], modelview, point_cnt);
+		};
+
+		VertexFormatXYZUV1 *vertexArray = nullptr;
+		Vector3i v_index_array[MAX_STREAK_POLY_BUFFER_SIZE];
+		unsigned vnum, triangleIndex;
+		const Vector3i *faces = v_index_array;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+		ShortStreak *entry = nullptr;
+		static_assert(sizeof(Matrix4x4) == 16 * sizeof(float), "packed view rows");
+		const bool source = ahead && ahead->page.sourceSpace;
+		if (!source) transformPoints();
+		const bool candidate = ahead && !chunkIndex && point_cnt == num_points && emitterBatch &&
+			!SubdivisionLevel && Is_Merge_Intersections() && MergeAbortFactor == 1.5f &&
+			Width == 0.0f && m_vertexBuffer && m_vertexBufferSize >= ahead->span.vertices && personalities;
+		if (candidate && (!source || !std::memcmp(&Width, &ahead->page.lineWidth, sizeof(Width))) &&
+			ahead->matches(&view, source ? points : xformed_pts, widths, personalities,
+				point_cnt, planeCoverage != nullptr, shortLanes, source ? &transform : nullptr)) {
+			vnum = ahead->span.vertices;
+			triangleIndex = vnum - 2;
+			vertexArray = getVertexBuffer(vnum);
+			// Keep the renderer's scratch vertices live as before. Faces
+			// are private to the immutable page held by this doParticles.
+			ahead->copy(vertexArray, source ? nullptr : v_index_array);
+			if (source) {
+				faces = ahead->page.faces + 2 * ahead->span.first;
+				if (publication && publication->streamStats) {
+					++publication->streamStats->transforms;
+					publication->streamStats->points += point_cnt;
+				}
+			}
+		} else if (source) {
+			transformPoints();
+		}
+		if (!vertexArray && trial) {
+			++trial->chunks;
+			trial->points += point_cnt;
+			const unsigned control = _mm_getcsr() & ~_MM_EXCEPT_MASK;
+			// Only probe if the complete build is free of callbacks and allocations.
+			// Keep all subdivision (including RNG) and immediate draws on the old path.
+			if (trial->stream && !SubdivisionLevel && point_cnt >= 2 && point_cnt <= ShortStreak::MaxPoints &&
+				m_vertexBuffer && m_vertexBufferSize >= 2 * point_cnt && !Is_Sorting_Disabled() &&
+				Shader.Get_Dst_Blend_Func() != ShaderClass::DSTBLEND_ZERO &&
+				Shader.Get_Alpha_Test() == ShaderClass::ALPHATEST_DISABLE &&
+				(control & _MM_MASK_MASK) == _MM_MASK_MASK) {
+				++trial->probes;
+				entry = &trial->slots[ShortStreak::Slot(xformed_pts, point_cnt)];
+				if (entry->Probe(xformed_pts, widths, personalities, point_cnt,
+					Is_Merge_Intersections() != 0, MergeAbortFactor, control)) {
+					++trial->hits;
+					trial->reusedPoints += point_cnt;
+					vnum = entry->vertexCount;
+					triangleIndex = vnum - 2;
+					vertexArray = getVertexBuffer(vnum);
+					entry->Copy(vertexArray, v_index_array);
+				}
+			}
+		}
+#else
+		transformPoints();
+#endif
+		if (!vertexArray) {
+			buildGeometry(xformed_pts, point_cnt, vertexArray, vnum, v_index_array, triangleIndex);
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+			if (entry) entry->Store(vertexArray, vnum, v_index_array, triangleIndex);
+#endif
+		}
 
 
 
@@ -1319,7 +1482,19 @@ void StreakRendererClass::RenderStreak
 
 		VertexMaterialClass *mat;
 		mat=VertexMaterialClass::Get_Preset(VertexMaterialClass::PRELIT_DIFFUSE);
-		rts::render::SetGameMaterial(mat);
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+		bool materialReused = false;
+		const bool share = publication && emitterBatch && sorting && ordinaryTexture() &&
+			num_points == chunk_size && !SubdivisionLevel;
+		if (share) {
+			++publication->streaks;
+			rts::render::NativeGameRenderOwnerScope pin;
+			materialReused = publication->ReuseMaterial(pin.Get(), mat);
+			if (materialReused) ++publication->materialHits;
+		}
+		if (!materialReused)
+#endif
+			rts::render::SetGameMaterial(mat);
 		REF_PTR_RELEASE(mat);
 
 		// If Texture is non-null enable texturing in shader - otherwise disable.
@@ -1341,9 +1516,28 @@ void StreakRendererClass::RenderStreak
 		rts::render::GameBufferType buffer_type = sorting ?
 			rts::render::GAME_BUFFER_TYPE_DYNAMIC_SORTED :
 			rts::render::GAME_BUFFER_TYPE_DYNAMIC_IMMEDIATE;
+#if defined(_WIN64)
+		std::optional<rts::render::NativeGameRenderOwnerScope> writePin;
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && !defined(_DEBUG) && !defined(DEBUG_CRASHING)
+		// The warm sorted writers only touch CPU arrays. Never pin over a
+		// pool allocation, a renderer command or a debug assertion handler.
+		if (publication && publication->quadPack && emitterBatch && sorting && rts::quad::NearestMode() &&
+			ordinaryTexture() && num_points == chunk_size && !SubdivisionLevel) {
+			writePin.emplace();
+			if (!rts::render::CanPackSortedStreak(vnum, triangleIndex * 3))
+				writePin.reset();
+		}
+#endif
+#endif
+		const auto restoreView = [&]() {
+#if defined(_WIN64)
+			writePin.reset();
+#endif
+			rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_VIEW, view);
+		};
 		DynamicVBAccessClass Verts(buffer_type, dynamic_fvf_type, vnum);
 		if (!Verts.Is_Valid()) {
-			rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_VIEW, view);
+			restoreView();
 			return;
 		}
 		// Copy in the data to the  VB
@@ -1352,7 +1546,7 @@ void StreakRendererClass::RenderStreak
 			unsigned int i;
 			unsigned char *vb=(unsigned char*)Lock.Get_Formatted_Vertex_Array();
 			if (!Lock.Is_Locked() || vb == nullptr) {
-				rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_VIEW, view);
+				restoreView();
 				return;
 			}
 			const FVFInfoClass& fvfinfo=Verts.FVF_Info();
@@ -1360,7 +1554,19 @@ void StreakRendererClass::RenderStreak
 			const unsigned diffuseOffset = fvfinfo.Get_Diffuse_Offset();
 			const unsigned textureOffset = fvfinfo.Get_Tex_Offset(0);
 			const unsigned vbSize = fvfinfo.Get_FVF_Size();
+			unsigned int diffuse = 0;
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+			if (writePin && fvfinfo.Get_FVF() == dynamic_fvf_type &&
+				vbSize == sizeof(VertexFormatXYZNDUV2) &&
+				verticesOffset == offsetof(VertexFormatXYZNDUV2, x) &&
+				diffuseOffset == offsetof(VertexFormatXYZNDUV2, diffuse) &&
+				textureOffset == offsetof(VertexFormatXYZNDUV2, u1) &&
+				rts::quad::PackStreak(reinterpret_cast<VertexFormatXYZNDUV2 *>(vb),
+					vertexArray, vnum, colors, point_cnt)) {
+				if (publication->packedStreaks) ++*publication->packedStreaks;
+			} else
+#endif
 			for (i=0; i<vnum; i++)
 			{
 				DEBUG_ASSERTCRASH(vertexArray[i].x != (float)0xdeadbeef && vertexArray[i].y != (float)0xdeadbeef && vertexArray[i].z != (float)0xdeadbeef && vertexArray[i].u1 != (float)0xdeadbeeef && vertexArray[i].v1 != (float)0xdeadbeef, ("Uninitialized vertexArray[%d]", i));
@@ -1369,24 +1575,27 @@ void StreakRendererClass::RenderStreak
 				vertex->X = vertexArray[i].x;
 				vertex->Y = vertexArray[i].y;
 				vertex->Z = vertexArray[i].z;
-				const Vector4 &color = colors[MIN((i/2), point_cnt)];
-				*reinterpret_cast<unsigned int *>(vb + diffuseOffset) =
-					rts::render::PackLegacyARGB(color.X, color.Y, color.Z,
-					color.W); // TODO: Does not work correctly when subdivision are not 0
+				// Preserve the original i/2 mapping, including any unpaired last vertex.
+				if ((i & 1U) == 0)
+				{
+					const Vector4 &color = colors[MIN((i/2), point_cnt)];
+					diffuse = rts::render::PackLegacyARGB(color.X, color.Y, color.Z, color.W);
+				}
+				*reinterpret_cast<unsigned int *>(vb + diffuseOffset) = diffuse;
 				Vector2 *texture = reinterpret_cast<Vector2 *>(vb + textureOffset);
 				texture->U = vertexArray[i].u1;
 				texture->V = vertexArray[i].v1;
 				vb += vbSize;
 			}
 			if (!Lock.Commit()) {
-				rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_VIEW, view);
+				restoreView();
 				return;
 			}
 		}
 
 		DynamicIBAccessClass ib_access(buffer_type, triangleIndex * 3);
 		if (!ib_access.Is_Valid()) {
-			rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_VIEW, view);
+			restoreView();
 			return;
 		}
 		{
@@ -1394,35 +1603,91 @@ void StreakRendererClass::RenderStreak
 			DynamicIBAccessClass::WriteLockClass lock(&ib_access);
 			unsigned short* inds=lock.Get_Index_Array();
 			if (!lock.Is_Locked() || inds == nullptr) {
-				rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_VIEW, view);
+				restoreView();
 				return;
 			}
 
 			for (i=0; i<triangleIndex; i++)
 			{
-				*inds++=v_index_array[i].I;
-				*inds++=v_index_array[i].J;
-				*inds++=v_index_array[i].K;
+				*inds++=faces[i].I;
+				*inds++=faces[i].J;
+				*inds++=faces[i].K;
 			}
 			if (!lock.Commit()) {
-				rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_VIEW, view);
+				restoreView();
 				return;
 			}
 		}
 
 
-		if (!rts::render::SetGameIndexBuffer(ib_access, 0) ||
-			!rts::render::SetGameVertexBuffer(Verts)) {
+		// Bind independently in order. A rejected VB leaves the IB visible.
+		bool bound;
+#if defined(_WIN64)
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+		const bool packedBuffers = writePin.has_value();
+#endif
+		writePin.reset();
+		const bool typed = emitterBatch && sorting && ordinaryTexture();
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+		if (typed && packedBuffers)
+			bound = rts::render::SetPackedEmitterBuffers(ib_access, Verts);
+		else
+#endif
+		if (typed)
+			bound = rts::render::SetGameEmitterBuffers(ib_access, Verts);
+		else
+#endif
+			bound = rts::render::SetGameIndexBuffer(ib_access, 0) && rts::render::SetGameVertexBuffer(Verts);
+		if (!bound) {
 			rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_VIEW, view);
 			return;
 		}
-		rts::render::SetGameTexture(0, Texture);
-		rts::render::SetGameShader(shader);
+#if defined(_WIN64)
+		if (typed && ordinaryTexture()) {
+			rts::render::NativeGameRenderOwnerScope pin;
+#if defined(RTS_RENDERER_HAS_D3D11) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+			// Reacquire the proof after both buffer commands. Apply still
+			// checks the effective sampler and LOD and republishes the stage.
+			if (share && publication->CanHintSampler(pin.Get())) {
+				if (publication->streamStats) ++publication->streamStats->samplerHints;
+				Texture->Bind_Repeated_Billboard(pin);
+			} else
+#endif
+				rts::render::SetGameTexturePinned(pin, 0, Texture);
+		} else
+#endif
+			rts::render::SetGameTexture(0, Texture);
+#if defined(_WIN64) && defined(RTS_RENDERER_HAS_D3D11) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+		if (share && typed && ordinaryTexture()) {
+			// The texture and buffer commands can service completions. Check
+			// the exact shader revision again, with a fresh live owner pin.
+			rts::render::NativeGameRenderOwnerScope pin;
+			bool shaderReused = false;
+			if (materialReused && publication->frame && publication->shader.ShaderBits() == shader.Get_Bits()) {
+				VertexMaterialClass *live = VertexMaterialClass::Get_Preset(VertexMaterialClass::PRELIT_DIFFUSE);
+				shaderReused = live && publication->ReuseShader(pin.Get(), shader.Get_Bits(),
+					live->Get_Renderer_Material_State());
+				REF_PTR_RELEASE(live);
+			}
+			if (shaderReused) {
+				++publication->streakShaderHits;
+			} else {
+				rts::render::SetGameShader(shader);
+				publication->PublishShader(pin.Get(), shader.Get_Bits());
+			}
+		} else
+#endif
+			rts::render::SetGameShader(shader);
 
 		if (sorting)
 		{
-			rts::render::DrawGameSortedTriangles(
-				ToGameBoundingSphere(obj_sphere), 0, triangleIndex, 0, vnum);
+#if defined(_WIN64)
+			if (typed)
+				rts::render::DrawGameEmitterStreak(ToGameBoundingSphere(obj_sphere), triangleIndex, vnum);
+			else
+#endif
+				rts::render::DrawGameSortedTriangles(
+					ToGameBoundingSphere(obj_sphere), 0, triangleIndex, 0, vnum);
 		}
 		else
 		{
@@ -1431,7 +1696,12 @@ void StreakRendererClass::RenderStreak
 
 	}
 
-	rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_VIEW, view);
+#if defined(_WIN64)
+	if (emitterBatch)
+		rts::render::SetGameEmitterTransform(rts::render::GAME_TRANSFORM_VIEW, view);
+	else
+#endif
+		rts::render::SetGameTransform(rts::render::GAME_TRANSFORM_VIEW, view);
 
 }
 

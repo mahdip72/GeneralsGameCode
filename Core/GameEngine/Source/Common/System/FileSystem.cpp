@@ -225,6 +225,13 @@ File*		FileSystem::openFile( const Char *filename, Int access, size_t bufferSize
 
 Bool FileSystem::doesFileExist(const Char *filename, FileInstance instance) const
 {
+#if defined(_WIN64) && RTS_ZEROHOUR && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	return queryFileExistence(filename, instance, nullptr);
+}
+
+Bool FileSystem::queryFileExistence(const Char *filename, FileInstance instance, bool (*allowArchiveFirst)()) const
+{
+#endif
 	USE_PERF_TIMER(FileSystem)
 
 #if ENABLE_FILESYSTEM_EXISTENCE_CACHE
@@ -242,7 +249,16 @@ Bool FileSystem::doesFileExist(const Char *filename, FileInstance instance) cons
 	}
 #endif
 
-	if (TheLocalFileSystem->doesFileExist(filename))
+	// A live archive hit suffices for the existence of instance zero.
+	// Both positive cache paths already establish that same lower bound.
+	// Never carry a source choice into openFile, which checks loose files first.
+#if defined(_WIN64) && RTS_ZEROHOUR && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	const bool archiveFirst = instance == 0 && allowArchiveFirst && allowArchiveFirst();
+#else
+	const bool archiveFirst = false;
+#endif
+	if ((archiveFirst && TheArchiveFileSystem->doesFileExist(filename, 0)) ||
+		TheLocalFileSystem->doesFileExist(filename))
 	{
 		if (instance == 0)
 		{
@@ -258,7 +274,7 @@ Bool FileSystem::doesFileExist(const Char *filename, FileInstance instance) cons
 		--instance;
 	}
 
-	if (TheArchiveFileSystem->doesFileExist(filename, instance))
+	if (!archiveFirst && TheArchiveFileSystem->doesFileExist(filename, instance))
 	{
 #if ENABLE_FILESYSTEM_EXISTENCE_CACHE
 		{

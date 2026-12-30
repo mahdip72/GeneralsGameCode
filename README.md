@@ -75,6 +75,15 @@ cmake --preset x64-zerohour-vcpkg-product
 cmake --build --preset x64-zerohour-vcpkg-product --parallel 4
 ```
 
+For a performance build, add `-DRTS_BUILD_OPTION_LTCG=ON` to the Windows
+configure command. This enables whole-program optimization for native MSVC
+Release games and their engine libraries. It keeps precise floating-point
+semantics and increases link time. Use a separate build directory for profiling,
+sanitizers or debug configurations.
+
+For Zero Hour, you can also [train and relink an x64 Release build with MSVC
+profile-guided optimization](tools/msvc-pgo/README.md).
+
 **Linux (device-free development graph)**
 ```bash
 cmake --preset unix

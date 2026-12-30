@@ -12,6 +12,8 @@ namespace render
 {
 class NativeW3DRenderState;
 class NativeW3DBufferOwner;
+class NativeBufferUpload;
+class ThreadedDeferredSprites;
 class NativeW3DTextureCandidate;
 class NativeW3DTextureOwner;
 class NativeW3DTextureCleanupTicket;
@@ -217,6 +219,11 @@ public:
 	// receive a non-retiring ticket; their explicit Destroy refuses while pinned.
 	RenderResult RetainTexture(GpuHandle resource,
 		NativeW3DTextureRetention *retention);
+	// Revalidate a complete, already pinned allocation set on the producer.
+	// A successful check borrows the caller's lifetime, never content authority.
+	bool MatchesRetainedTextures(
+		const GpuHandle (&textures)[LEGACY_TEXTURE_STAGE_COUNT],
+		const NativeW3DTextureRetention (&pins)[LEGACY_TEXTURE_STAGE_COUNT]) const;
 	// Passing an invalid surface acquires the requested subresource. Passing a
 	// valid cached surface validates its exact resource, attachment, backend,
 	// mip, slice, dimensions, and format; stale inputs are cleared on failure.
@@ -254,6 +261,11 @@ public:
 		NativeW3DBufferDescription *description) const;
 	RenderResult DescribeTexture(GpuHandle handle,
 		NativeW3DTextureDescription *description) const;
+#if defined(_WIN64)
+	// An accepted but uncompleted refresh cannot justify eliding a later write.
+	bool HasStableCpuTexture(NativeW3DTextureHandle handle,
+		const TextureDescriptor &expected) const;
+#endif
 	RenderResult CopyActiveColorTargetToTexture(GpuHandle handle,
 		NativeW3DGpuContentLease *lease);
 	// An invalid input lease acquires the current GPU epoch.  A valid input
@@ -293,6 +305,19 @@ public:
 
 private:
 	friend class NativeW3DTextureRetention;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	friend class NativeSortingRenderer;
+#if defined(RTS_RENDERER_HAS_D3D11) && !defined(_M_ARM64EC)
+	friend class ::NativeW3D2;
+	bool IsValidOnView(GpuHandle handle, const ThreadedRenderOwnerView &view) const;
+#endif
+	bool MatchesStreamedSprite(const NativeW3DRenderer &renderer,
+		const GpuHandle (&textures)[LEGACY_TEXTURE_STAGE_COUNT],
+		const NativeW3DTextureRetention (&pins)[LEGACY_TEXTURE_STAGE_COUNT],
+		const ThreadedRenderOwnerView *continued) const;
+#endif
+	bool MatchesRetainedSlots(const GpuHandle (&textures)[LEGACY_TEXTURE_STAGE_COUNT],
+		const NativeW3DTextureRetention (&pins)[LEGACY_TEXTURE_STAGE_COUNT]) const;
 	friend class NativeW3DRenderer;
 	friend class NativeW3DBufferOwner;
 	friend class NativeW3DTextureCandidate;
@@ -302,10 +327,20 @@ private:
 
 	struct Slot;
 	struct Impl;
+	RenderResult UpdateBufferInternal(GpuHandle handle, const void *bytes,
+		size_t byteCount, size_t destinationOffset, RenderBufferUpdateMode mode,
+		NativeBufferUpload *upload, ThreadedDeferredSprites *deferred = 0);
+	bool CanStreamBuffer(size_t capacity, bool *streamPages) const;
 	RenderResult BindState(NativeW3DRenderState *state);
 	Slot *Find(GpuHandle handle);
 	const Slot *Find(GpuHandle handle) const;
+	// Read a bound owner's fields only after establishing thread affinity.
+	enum BindingProbe { BindingRejected, BindingDirect, BindingVirtual };
+	BindingProbe QueryBufferBindingImpl(const GpuHandle &handle, const bool &failed,
+		NativeW3DBufferBinding &binding) const;
 	NativeW3DContentAuthority EffectiveAuthority(const Slot &slot) const;
+	RenderResult QuerySamplingAuthority(NativeW3DTextureHandle handle,
+		const TextureDescriptor &expected, NativeW3DContentAuthority &authority) const;
 	RenderResult CompleteMutation(IRenderDevice *device, RenderResult result);
 	RenderResult CompleteBufferMutation(IRenderDevice *device,
 		RenderResult result, Slot *affected);
@@ -314,6 +349,7 @@ private:
 	void InvalidateBufferAuthority(Slot &slot);
 	void InvalidateTextureAuthority(Slot &slot);
 	RenderResult RepublishStaticBuffers(bool advanceBufferEpoch);
+	bool HasStableVertexImage(GpuHandle handle, RenderUsage usage) const;
 	bool IsBufferRangeInitialized(const Slot &slot, size_t offset,
 		size_t byteCount) const;
 	bool IsBufferRangeInitializedForSubmission(const Slot &slot, size_t offset,
@@ -326,6 +362,9 @@ private:
 	bool IsIndexRangeValid(GpuHandle handle, RenderFormat format,
 		unsigned int offset, unsigned int startIndex,
 		unsigned int indexCount) const;
+	bool AreSortedRangesValidForSubmission(const NativeW3DSortedUpload &upload,
+		const NativeDrawPacket &packet) const;
+	bool TryRigidRangeLimits(const NativeDrawPacket &packet, size_t &vertices, size_t &indices) const;
 	bool IsVertexRangeValidForSubmission(GpuHandle handle,
 		unsigned int stride, unsigned int offset, unsigned int startVertex,
 		unsigned int vertexCount) const;

@@ -4,6 +4,7 @@
 #include "Renderer/NormalMatrixSubgroupCache.h"
 #include "Renderer/RigidInstancingPolicy.h"
 #include "TransformConstantArenaPolicy.h"
+#include "MultiplyMatrices.h"
 #include "D3D11ResultTranslation.h"
 #include "Lib/FrameTimingDiagnostics.h"
 #include <d3d11.h>
@@ -12,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <xmmintrin.h>
+#include <emmintrin.h>
 
 namespace {
 using namespace rts::render;
@@ -309,6 +311,50 @@ bool IsHit(Cache &cache, const RenderMatrix4 &matrix)
 	float output[12]; Cache::Entry pending;
 	return cache.stage(matrix, output, pending, _mm_getcsr()) == Cache::Hit;
 }
+int TestTextureModifiers()
+{
+	RestoreControls restore;
+	_mm_setcsr((restore.saved & ~0xe07fU) | 0x1f80U);
+	Fixture fixture;
+	LegacyLogicalState state;
+	for (unsigned first = 0; first < 4096; first += LEGACY_TEXTURE_STAGE_COUNT)
+	{
+		for (unsigned i = 0; i < LEGACY_TEXTURE_STAGE_COUNT; ++i)
+		{
+			LegacyTextureStageState &stage = state.pipeline.textureStages[i];
+			const unsigned bits = first + i;
+			stage.colorArgument0Complement = (bits & 1) != 0;
+			stage.colorArgument0AlphaReplicate = (bits & 2) != 0;
+			stage.colorArgument1Complement = (bits & 4) != 0;
+			stage.colorArgument1AlphaReplicate = (bits & 8) != 0;
+			stage.colorArgument2Complement = (bits & 16) != 0;
+			stage.colorArgument2AlphaReplicate = (bits & 32) != 0;
+			stage.alphaArgument0Complement = (bits & 64) != 0;
+			stage.alphaArgument0AlphaReplicate = (bits & 128) != 0;
+			stage.alphaArgument1Complement = (bits & 256) != 0;
+			stage.alphaArgument1AlphaReplicate = (bits & 512) != 0;
+			stage.alphaArgument2Complement = (bits & 1024) != 0;
+			stage.alphaArgument2AlphaReplicate = (bits & 2048) != 0;
+			stage.resultArgument = i & 1 ? RENDER_TEXTURE_ARG_TEMP : RENDER_TEXTURE_ARG_CURRENT;
+			stage.textureCoordinateIndex = i;
+		}
+		if (fixture.updateTransformConstants(state, 3U, 1U, 0U) != S_OK)
+			return Check(false, "publish texture modifiers");
+		const LegacyTransformConstants &published = fixture.m_lastTransformConstants;
+		if (memcmp(fixture.context.bytes, &published, sizeof(published)))
+			return Check(false, "texture modifiers reach the mapped constants");
+		for (unsigned i = 0; i < LEGACY_TEXTURE_STAGE_COUNT; ++i)
+		{
+			const unsigned bits = first + i;
+			const unsigned *words = published.textureModifierParameters[i];
+			if (words[0] != (bits & 63u) || words[1] != (bits >> 6) ||
+				words[2] != (i | (i & 1 ? 0x100u : 0u)))
+				return Check(false, "independent six-bit color and alpha modifiers and result argument");
+		}
+	}
+	return 0;
+}
+
 int TestPublicationAndReset()
 {
 	RestoreControls restore;
@@ -1370,6 +1416,85 @@ int TestBlendTransition()
 	return result;
 }
 
+int TestPublishedTextureStages()
+{
+	int result = 0;
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)
+	for (unsigned arena = 0; arena < 2; ++arena)
+	{
+		BlendFixture reference(arena != 0), columns(arena != 0);
+		reference.m_frameOpen = columns.m_frameOpen = true;
+		columns.m_drawColumns = true;
+		LegacyLogicalState state;
+		SelectSpriteBlend(state, false);
+		for (unsigned i = 0; i < LEGACY_TEXTURE_STAGE_COUNT; ++i)
+		{
+			auto &stage = state.pipeline.textureStages[i];
+			stage.colorArgument1Complement = (i & 1) != 0;
+			stage.alphaArgument2AlphaReplicate = (i & 2) != 0;
+			stage.textureTransformCount = i & 3;
+			stage.bumpEnvironmentMatrix00 = -float(i);
+			stage.bumpEnvironmentLuminanceOffset = FloatBits(0x7fc01234U + i);
+		}
+		const auto compare = [&](RenderResult expected, const char *message) {
+			const auto a = reference.apply(state);
+			const auto b = columns.apply(state);
+			return Check(a == expected && b == expected &&
+				reference.context.maps == columns.context.maps &&
+				reference.fullBinds == columns.fullBinds &&
+				reference.m_transformConstantsChanged == columns.m_transformConstantsChanged &&
+				!memcmp(&reference.m_lastTransformConstants, &columns.m_lastTransformConstants,
+					sizeof(LegacyTransformConstants)) &&
+				!memcmp(reference.context.bytes, columns.context.bytes, sizeof(columns.context.bytes)), message);
+		};
+		result |= compare(RENDER_RESULT_OK, "publish all texture stages");
+		state.constants.world.values[12] = 2.5f;
+		state.constants.material.emissive.z = 4.f;
+		state.constants.textureTransforms[2].values[10] = FloatBits(0x80000000U);
+		state.constants.lights[1].diffuse.x = 0.25f;
+		state.constants.vertexShaderConstants[0].z = 8.f;
+		result |= compare(RENDER_RESULT_OK, "same-pipeline publication keeps every independent value live");
+		state.constants.view.values[11] = -9.f;
+		reference.context.failMap = columns.context.failMap = true;
+		result |= compare(RENDER_RESULT_FAILED, "map failure preserves the last physical stages");
+		reference.context.failMap = columns.context.failMap = false;
+		result |= compare(RENDER_RESULT_OK, "failed map forces a clean stage rebuild on retry");
+		auto &last = state.pipeline.textureStages[LEGACY_TEXTURE_STAGE_COUNT - 1];
+		const float original = last.bumpEnvironmentLuminanceOffset;
+		last.bumpEnvironmentLuminanceOffset = 1.f;
+		reference.failResolve = columns.failResolve = true;
+		result |= compare(RENDER_RESULT_FAILED, "failed bind physically publishes different stage bytes");
+		reference.failResolve = columns.failResolve = false;
+		last.bumpEnvironmentLuminanceOffset = original;
+		state.constants.projection.values[5] = 0.125f;
+		result |= compare(RENDER_RESULT_OK, "old logical match after descriptor failure must restore original stages");
+		// Simulate the interval after packed equality on retry but before
+		// the logical descriptor bind has succeeded.
+		LegacyLogicalState pending = state;
+		pending.pipeline.textureStages[0].alphaArgument1Complement =
+			!state.pipeline.textureStages[0].alphaArgument1Complement;
+		auto unpublished = [&](BlendFixture &fixture) {
+			return SUCCEEDED(fixture.updateTransformConstants(pending, 3, 3, 0)) &&
+				SUCCEEDED(fixture.updateTransformConstants(pending, 3, 3, 0)) &&
+				!fixture.m_transformConstantsChanged && !fixture.m_stagesPublished;
+		};
+		result |= Check(unpublished(reference) && unpublished(columns), "packed equality cannot publish stages alone");
+		state.constants.world.values[13] = 3.f;
+		result |= compare(RENDER_RESULT_OK, "unpublished physical equality cannot leak into a logical match");
+		state.pipeline.pixelProgram = RENDER_LEGACY_PIXEL_TERRAIN_BASE;
+		last.resultArgument = RENDER_TEXTURE_ARG_TEMP;
+		result |= compare(RENDER_RESULT_OK, "shader change refreshes all stage parameters");
+		state.constants.globalAmbient.w = 2.f;
+		result |= compare(RENDER_RESULT_OK, "terrain publication updates constants with the same pipeline");
+		reference.invalidateContextBindings();
+		columns.invalidateContextBindings();
+		result |= Check(!columns.m_stagesPublished, "binding reset clears the stage proof");
+		result |= compare(RENDER_RESULT_OK, "binding reset requires a fresh stage publication");
+	}
+#endif
+	return result;
+}
+
 int TestFailedPipelineDrawRecovery()
 {
 	RestoreControls restore;
@@ -1494,6 +1619,7 @@ int main()
 {
 	SetEnvironmentVariableA("RTS_FRAME_TIMING_DIR", NULL);
 	int result = TestBlendTransition() | TestBlendBoundaries() | TestFailedPipelineDrawRecovery() |
+		TestTextureModifiers() | TestPublishedTextureStages() |
 		TestOrdinaryLogicalSnapshot() | TestOffscreenBegin() | TestKeysAndBytes() | TestFloatingPointDomain() |
 		TestPublicationAndReset() | TestWorldViewIsolation() | TestArenaPublicationAndReset() | TestInstancedConstantDomain() | TestOrdinaryStateRestoreRetry() | TestOriginalWorldAdmissionMemo() | TestCanonicalReuse() | TestViewBoundaryRoute() | TestLocalInstancedWorldAdmission();
 	if (!result) printf("D3D11 normal matrix cache contracts passed.\n");

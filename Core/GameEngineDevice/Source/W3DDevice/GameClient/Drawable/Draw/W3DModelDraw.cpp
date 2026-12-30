@@ -35,6 +35,13 @@
 #define NO_DEBUG_CRC
 
 #include <windows.h>
+#include "Lib/NativePerformance.h"
+#include "Lib/SkirmishCadence.h"
+#if RTS_ZEROHOUR && defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+#include "GameClient/NativeClientLane.h"
+#include "WW3D2/NativeBonePilot.h"
+#include <xmmintrin.h>
+#endif
 
 #include "Common/crc.h"
 #include "Common/CRCDebug.h"
@@ -69,6 +76,19 @@
 #include "WW3D2/meshmdl.h"
 #include "Common/BitFlagsIO.h"
 #include "Lib/RenderAssetTiming.h"
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+#include <cstdlib>
+
+static HLodClass *clientBoneOwner(RenderObjClass *object)
+{
+	static const bool enabled = [] {
+		const char *option = rts::performance::Option("RTS_BONE_VISIT");
+		return option && option[0] == '1' && !option[1];
+	}();
+	// Class_ID can be inherited by implementations with custom lookups.
+	return enabled && object && typeid(*object) == typeid(HLodClass) ? static_cast<HLodClass *>(object) : nullptr;
+}
+#endif
 
 
 //-------------------------------------------------------------------------------------------------
@@ -1728,6 +1748,11 @@ const ModelConditionInfo* W3DModelDrawModuleData::findBestInfo(const ModelCondit
 //-------------------------------------------------------------------------------------------------
 W3DModelDraw::W3DModelDraw(Thing *thing, const ModuleData* moduleData) : DrawModule(thing, moduleData)
 {
+#if RTS_ZEROHOUR && defined(_M_X64) && !defined(_M_ARM64EC)
+	static const bool filterClips = rts::performance::IsOne(rts::performance::Option("RTS_CLIP_FEEDBACK"));
+	if (filterClips && moduleData)
+		m_projectileFeedbackSlots = &getW3DModelDrawModuleData()->m_projectileBoneFeedbackEnabledSlots;
+#endif
 	int i;
 	m_animationMode = RenderObjClass::ANIM_MODE_LOOP;
 	m_hideHeadlights = true;
@@ -1888,6 +1913,15 @@ void W3DModelDraw::allocateShadows()
 //-------------------------------------------------------------------------------------------------
 void W3DModelDraw::setShadowsEnabled(Bool enable)
 {
+#if RTS_ZEROHOUR && defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	// Drawable::draw calls this before physics and the live draw-module
+	// walk. Warm the model for its animation query without retaining it.
+	if (rts::client_lane::Enabled() && m_renderObject)
+	{
+		_mm_prefetch(reinterpret_cast<const char *>(m_renderObject), _MM_HINT_T0);
+		_mm_prefetch(reinterpret_cast<const char *>(&m_weaponRecoilInfoVec[0]), _MM_HINT_T0);
+	}
+#endif
 	if (m_shadow)
 		m_shadow->enableShadowRender(enable);
 	m_shadowEnabled = enable;
@@ -2098,6 +2132,26 @@ void W3DModelDraw::doDrawModule(const Matrix3D* transformMtx)
 		}
 	}
 
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+	// Issue hints before the ordinary speed/transform work. Neither this
+	// owner nor its tree can be assumed unchanged across those callbacks.
+	if (m_curState && (m_curState->m_validStuff & (ModelConditionInfo::TURRETS_VALID | ModelConditionInfo::BARRELS_VALID)))
+	{
+#if RTS_ZEROHOUR && !defined(_M_ARM64EC)
+		// Only filter this hint. Muzzle acquisition still resolves the live owner.
+		namespace pilot = rts::animation::bone_pilot;
+		HLodClass *owner = pilot::ShouldHint(*m_curState, pilot::Current()) ? clientBoneOwner(m_renderObject) : nullptr;
+#else
+		HLodClass *owner = clientBoneOwner(m_renderObject);
+#endif
+		if (owner)
+		{
+			const bool turrets = (m_curState->m_validStuff & ModelConditionInfo::TURRETS_VALID) != 0;
+			const auto &first = m_curState->m_turrets[0];
+			owner->Prefetch_Client_Bones(turrets ? first.m_turretAngleBone : 0, turrets ? first.m_turretPitchBone : 0);
+		}
+	}
+#endif
 	adjustAnimSpeedToMovementSpeed();
 
 	// set our position in the render object to our position of the drawable
@@ -2332,11 +2386,21 @@ static void doHideShowBoneSubObjs(Bool state, Int numSubObjects, Int boneIdx, Re
 }
 
 //-------------------------------------------------------------------------------------------------
-void ModelConditionInfo::WeaponBarrelInfo::setMuzzleFlashHidden(RenderObjClass *fullObject, Bool hide) const
+static void setBarrelHidden(const ModelConditionInfo::WeaponBarrelInfo &barrel,
+	RenderObjClass *fullObject, Bool hide, bool clientVisit)
 {
 	if (fullObject)
 	{
-		RenderObjClass* childObject = fullObject->Get_Sub_Object_On_Bone(0, m_muzzleFlashBone);
+		RenderObjClass *childObject;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__)) && (defined(_CPPRTTI) || defined(__cpp_rtti))
+		HLodClass *owner = clientVisit ? clientBoneOwner(fullObject) : nullptr;
+		if (owner)
+			childObject = owner->Acquire_Client_Muzzle(barrel.m_muzzleFlashBone);
+		else
+#else
+		(void)clientVisit;
+#endif
+			childObject = fullObject->Get_Sub_Object_On_Bone(0, barrel.m_muzzleFlashBone);
 		if (childObject)
 		{
 			childObject->Set_Hidden(hide);
@@ -2344,9 +2408,14 @@ void ModelConditionInfo::WeaponBarrelInfo::setMuzzleFlashHidden(RenderObjClass *
 		}
 		else
 		{
-			DEBUG_CRASH(("*** ASSET ERROR: childObject %s not found in setMuzzleFlashHidden()",m_muzzleFlashBoneName.str()));
+			DEBUG_CRASH(("*** ASSET ERROR: childObject %s not found in setMuzzleFlashHidden()",barrel.m_muzzleFlashBoneName.str()));
 		}
 	}
+}
+
+void ModelConditionInfo::WeaponBarrelInfo::setMuzzleFlashHidden(RenderObjClass *fullObject, Bool hide) const
+{
+	setBarrelHidden(*this, fullObject, hide, false);
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -2507,7 +2576,9 @@ void W3DModelDraw::handleClientRecoil()
 		return;
 	}
 
-	// do recoil, if any
+	// A repeat only reapplies the current barrel shift to the live hierarchy.
+	// The flash was sampled before the recoil step, so leave its visibility alone.
+	const bool advance = rts::skirmish_cadence::AdvanceVisualStep();
 	for (int wslot = 0; wslot < WEAPONSLOT_COUNT; ++wslot)
 	{
 		if (!m_curState->m_hasRecoilBonesOrMuzzleFlashes[wslot])
@@ -2516,25 +2587,25 @@ void W3DModelDraw::handleClientRecoil()
 		const ModelConditionInfo::WeaponBarrelInfoVec& barrels = m_curState->m_weaponBarrelInfoVec[wslot];
 		WeaponRecoilInfoVec& recoils = m_weaponRecoilInfoVec[wslot];
 		// Other instances can populate the shared table before this instance
-		// ever fires. Establish the invariant before assertion or any iteration.
-		rts::weapon_fire_recoil::SynchronizeCount(recoils, barrels.size());
+		// ever fires. On repeats use only entries present in both tables.
+		if (advance) rts::weapon_fire_recoil::SynchronizeCount(recoils, barrels.size());
 		Int count = barrels.size();
 		Int recoilCount = recoils.size();
-		DEBUG_ASSERTCRASH(count == recoilCount, ("Barrel count != recoil count!"));
+		DEBUG_ASSERTCRASH(!advance || count == recoilCount, ("Barrel count != recoil count!"));
 		count = (count>recoilCount)?recoilCount:count;
 		for (Int i = 0; i < count; ++i)
 		{
-			if (barrels[i].m_muzzleFlashBone != 0)
+			if (advance && barrels[i].m_muzzleFlashBone != 0)
 			{
 				Bool hidden = recoils[i].m_state != WeaponRecoilInfo::RECOIL_START;
 				//DEBUG_LOG(("adjust muzzleflash %08lx for Draw %08lx state %s to %d at frame %d",subObjToHide,this,m_curState->m_description.str(),hidden?1:0,TheGameLogic->getFrame()));
-				barrels[i].setMuzzleFlashHidden(m_renderObject, hidden);
+				setBarrelHidden(barrels[i], m_renderObject, hidden, true);
 			}
 
 			const Real TINY_RECOIL = 0.01f;
 			if (barrels[i].m_recoilBone != 0)
 			{
-				switch (recoils[i].m_state )
+				switch (advance ? recoils[i].m_state : WeaponRecoilInfo::IDLE)
 				{
 					case WeaponRecoilInfo::IDLE:
 						// nothing
@@ -2576,7 +2647,7 @@ void W3DModelDraw::handleClientRecoil()
 					m_renderObject->Control_Bone( barrels[i].m_recoilBone, gunXfrm );
 				}
 			}
-			else
+			else if (advance)
 			{
 				recoils[i].m_state = WeaponRecoilInfo::IDLE;
 				//DEBUG_LOG(("reset Draw %08lx state %08lx",this,m_curState));

@@ -142,6 +142,11 @@ class FileSystem : public SubsystemInterface
   FileSystem(const FileSystem&);
   FileSystem& operator=(const FileSystem&);
 
+#if defined(_WIN64) && RTS_ZEROHOUR && (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+	friend class GameFileClass;
+	Bool queryFileExistence(const Char *filename, FileInstance instance, bool (*allowArchiveFirst)()) const;
+#endif
+
 public:
 	FileSystem();
 	virtual ~FileSystem() override;

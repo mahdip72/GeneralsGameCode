@@ -227,6 +227,12 @@ bool HeightMapDynamicLightBatch::run(RadarTerrainPrepareService &service)
 bool HeightMapDynamicLightBatch::run(RadarTerrainPrepareService &service,
 	bool *ranParallel)
 {
+	return run(service, ranParallel, false);
+}
+
+bool HeightMapDynamicLightBatch::run(RadarTerrainPrepareService &service,
+	bool *ranParallel, bool inlineSmall)
+{
 	HeightMapDynamicLightRowWork work(&m_snapshot, m_outputVertices);
 	if (ranParallel != 0)
 		*ranParallel = false;
@@ -238,6 +244,20 @@ bool HeightMapDynamicLightBatch::run(RadarTerrainPrepareService &service,
 			0, m_snapshot.height) &&
 			ValidatePreparedHeightMapDynamicLightStructure(m_snapshot,
 				m_outputVertices);
+#if defined(_WIN64)
+	// Cull before deciding whether to dispatch. A tall, thin tile may still
+	// have very few vertices or no contributing lights. Count one unit per
+	// vertex for validation and one per surviving light for diffuse work.
+	const bool inlineTile = inlineSmall && m_snapshot.lightCount <= HEIGHTMAP_DYNAMIC_LIGHT_MAX_LIGHTS &&
+		m_snapshot.vertexCount <= 4096u / (1 + m_snapshot.lightCount);
+	if ((m_snapshot.height < 2 * work.minimumRowsPerTask() || inlineTile) &&
+		service.isInitialized() && service.hasLease() &&
+		!rts::JobSystem::instance().isWorkerThread())
+		return work.executeRows(0, m_snapshot.height) &&
+			ValidatePreparedHeightMapDynamicLightStructure(m_snapshot, m_outputVertices);
+#else
+	(void)inlineSmall;
+#endif
 	if (!service.runRows(work, 0, m_snapshot.height, ranParallel))
 		return false;
 	return ValidatePreparedHeightMapDynamicLightStructure(m_snapshot,

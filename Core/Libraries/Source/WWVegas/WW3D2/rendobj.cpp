@@ -91,6 +91,9 @@
 #include "WWSaveLoad/saveload.h"
 #include "ww3dids.h"
 #include "intersec.h"
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+#include "mesh.h"
+#endif
 
 
 
@@ -378,7 +381,15 @@ void RenderObjClass::Set_Container(RenderObjClass * con)
 	// Either we arent currently in a container or we are clearing our container, otherwise
 	// Houston, there is a problem!
 	WWASSERT((con == nullptr) || (Container == nullptr));
+	Invalidate_Parent_Mesh_Publication();
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	CasterEpoch.Invalidate(rts::animation::ShadowCasterEpoch::Binding);
+	if (con) con->CasterEpoch.Invalidate(rts::animation::ShadowCasterEpoch::Binding);
+#endif
 	Container = con;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	AttachedPlainMesh = con && rts::animation::IsPlainMesh<MeshClass>(*this);
+#endif
 }
 
 #ifdef GET_CONTAINER_INLINE
@@ -416,6 +427,7 @@ RenderObjClass * RenderObjClass::Get_Container() const
  *=============================================================================================*/
 void RenderObjClass::Set_Transform(const Matrix3D &m)
 {
+	Invalidate_Parent_Mesh_Publication();
 	Transform = m;
 	IsTransformIdentity=Check_Is_Transform_Identity(m);
 	Invalidate_Cached_Bounding_Volumes();
@@ -437,6 +449,7 @@ void RenderObjClass::Set_Transform(const Matrix3D &m)
  *=============================================================================================*/
 void RenderObjClass::Set_Position(const Vector3 &v)
 {
+	Invalidate_Parent_Mesh_Publication();
 	Transform.Set_Translation(v);
 	IsTransformIdentity=Check_Is_Transform_Identity(Transform);
 	Invalidate_Cached_Bounding_Volumes();
@@ -501,7 +514,7 @@ void RenderObjClass::Validate_Transform() const
  *=============================================================================================*/
 Vector3 RenderObjClass::Get_Position() const
 {
-	Validate_Transform();
+	Validate_Transform_On_Read();
 	return Transform.Get_Translation();
 }
 

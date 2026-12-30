@@ -55,6 +55,12 @@
 #include "Common/FileSystem.h"
 #include "Common/RAMFile.h"
 #include "Common/PerfTimer.h"
+#if defined(_WIN64)
+#include "Lib/ProducerCpuPhaseDiagnostics.h"
+#if RTS_ZEROHOUR
+#include "Common/ArchiveReadTrace.h"
+#endif
+#endif
 
 
 //----------------------------------------------------------------------------
@@ -215,10 +221,29 @@ Bool RAMFile::openFromArchive(File *archiveFile, const AsciiString& filename, In
 	m_data = MSGNEW("RAMFILE") Char [size];	// pool[]ify
 	m_size = size;
 
+#if defined(_WIN64)
+	rts::producer_cpu::AssetScope io(rts::producer_cpu::ArchiveMemberRead, filename.str());
+#endif
+#if defined(_WIN64) && RTS_ZEROHOUR
+	const bool trace = rts::producer_cpu::Selected() && rts::archive_trace::enabled();
+	const LONGLONG begin = trace ? rts::archive_trace::now() : 0;
+	const auto publish = [&](Int actual) {
+		const char *archive = archiveFile->getName();
+		rts::archive_trace::record(begin, offset, size, actual,
+			rts::art_read_ahead::identify(archive, true, true, true), {}, archiveFile, archive, filename.str());
+	};
+#endif
 	if (archiveFile->seek(offset, File::START) != offset) {
+#if defined(_WIN64) && RTS_ZEROHOUR
+		if (trace) publish(-2);
+#endif
 		return FALSE;
 	}
-	if (archiveFile->read(m_data, size) != size) {
+	const Int actual = archiveFile->read(m_data, size);
+#if defined(_WIN64) && RTS_ZEROHOUR
+	if (trace) publish(actual);
+#endif
+	if (actual != size) {
 		return FALSE;
 	}
 	m_nameStr = filename;

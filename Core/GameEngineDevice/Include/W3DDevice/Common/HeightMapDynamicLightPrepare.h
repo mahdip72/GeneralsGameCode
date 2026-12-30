@@ -34,6 +34,7 @@ public:
 	bool run(RadarTerrainPrepareService &service);
 	/* Optional test evidence distinguishes the worker path from serial work. */
 	bool run(RadarTerrainPrepareService &service, bool *ranParallel);
+	bool run(RadarTerrainPrepareService &service, bool *ranParallel, bool inlineSmall);
 
 private:
 	HeightMapDynamicLightBatch(const HeightMapDynamicLightBatch &);

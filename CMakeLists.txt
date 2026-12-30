@@ -170,6 +170,11 @@ if(RTS_BUILD_GENERALS)
     add_subdirectory(Generals)
 endif()
 
+if(RTS_BUILD_OPTION_LTCG)
+    include(cmake/native-game-ltcg.cmake)
+    rts_enable_game_ltcg()
+endif()
+
 if(RTS_BUILD_OPTION_ASAN AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
     set(_rts_asan_deployment_audit_product_args)
     if(RTS_BUILD_GENERALS)

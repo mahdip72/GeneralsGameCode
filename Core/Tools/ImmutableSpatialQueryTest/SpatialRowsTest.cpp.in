@@ -1,0 +1,522 @@
+/*
+** Command & Conquer Generals Zero Hour(tm)
+** SPDX-License-Identifier: GPL-3.0-or-later
+*/
+#include "GameLogic/PartitionQueryRows.h"
+#include "GameLogic/PartitionQueryRings.h"
+
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <vector>
+
+#undef RETAIL_COMPATIBLE_CRC
+#define RETAIL_COMPATIBLE_CRC 0
+#undef DUMP_PERF_STATS
+#undef INTENSE_DEBUG
+#define FASTER_GCO
+#define DEBUG_ASSERTCRASH(condition, args) check(condition, #condition)
+#define DEBUG_CRASH(args) check(false, #args)
+using Bool = bool;
+using Real = float;
+using Int = int;
+using UnsignedInt = unsigned;
+constexpr Real HUGE_DIST = 1000000.0f;
+static void check(bool ok, const char *why)
+{
+	if (!ok) {
+		std::fprintf(stderr, "Spatial row failure: %s\n", why);
+		std::exit(1);
+	}
+}
+Real sqr(Real x) { return x * x; }
+Int minInt(Int x, Int y) { return x < y ? x : y; }
+Int absInt(Int x) { return std::abs(x); }
+struct Coord3D { Real x, y, z; };
+struct Object {
+	int id;
+	Coord3D position;
+	Real radius;
+	const Coord3D *getPosition() const { return &position; }
+	const Object &getGeometryInfo() const { return *this; }
+	Real getBoundingCircleRadius() const { return radius; }
+};
+struct CellAndObjectIntersection;
+struct PartitionCell;
+struct PartitionData {
+	Object *object;
+	int done;
+	CellAndObjectIntersection *m_coiArray;
+	int m_coiInUseCount, m_coiArrayCount;
+	void removeAllTouchedCells();
+	void doSmallFill(Real, Real, Real);
+	Object *getObject() { return object; }
+	int friend_getDoneFlag() { return done; }
+	void friend_setDoneFlag(int flag) { done = flag; }
+};
+
+static unsigned linkReads, emptyHeadReads;
+struct CellAndObjectIntersection {
+	PartitionData *m_module;
+	PartitionCell *m_cell;
+	CellAndObjectIntersection *next;
+	PartitionCell *getCell() { return m_cell; }
+	void addCoverage(PartitionCell *, PartitionData *);
+	void removeAllCoverage();
+	CellAndObjectIntersection *getNextCoi() { ++linkReads; return next; }
+	PartitionData *getModule() { return m_module; }
+	void friend_addToCellList(CellAndObjectIntersection **head)
+	{
+		next = *head;
+		*head = this;
+	}
+	void friend_removeFromCellList(CellAndObjectIntersection **head)
+	{
+		while (*head != this) {
+			check(*head != nullptr, "missing link");
+			head = &(*head)->next;
+		}
+		*head = next;
+		next = nullptr;
+	}
+};
+struct PartitionCell {
+	CellAndObjectIntersection *m_firstCoiInCell;
+	int m_coiCount;
+	int x, y;
+	int getCellX() const { return x; }
+	int getCellY() const { return y; }
+	int getCoiCount() const { return m_coiCount; }
+	CellAndObjectIntersection *getFirstCoiInCell()
+	{
+		if (!m_firstCoiInCell) ++emptyHeadReads;
+		return m_firstCoiInCell;
+	}
+	void friend_addToCellList(CellAndObjectIntersection *);
+	void friend_removeFromCellList(CellAndObjectIntersection *);
+};
+// One slot forces eviction on every transition between occupied cells.
+using ClosestObjectRows = PartitionQueryRows<PartitionCell, CellAndObjectIntersection, PartitionData, 1>;
+ClosestObjectRows *cache;
+ClosestObjectRows *closestObjectRows() { return cache; }
+PartitionQueryRings *activeRings;
+PartitionQueryRings *spatialQueryRings() { return activeRings; }
+struct TestSpatialOptions {
+	bool pack = false;
+	bool emptyCell = false;
+	PartitionQueryRings rings;
+};
+TestSpatialOptions &spatialOptions() {
+	static TestSpatialOptions options;
+	return options;
+}
+
+@link_edits@
+@coverage@
+@distances@
+
+enum DistanceCalculationType { FROM_CENTER_2D, FROM_CENTER_3D, FROM_BOUNDINGSPHERE_2D };
+using DistCalcProc = decltype(&distCalcProc_CenterAndCenter_2D);
+DistCalcProc theDistCalcProcs[] = {distCalcProc_CenterAndCenter_2D, nullptr, distCalcProc_BoundaryAndBoundary_2D};
+using PartitionFilter = std::function<bool(Object *)>;
+bool filtersAllow(PartitionFilter **filters, Object *object) { return (**filters)(object); }
+struct SimpleObjectIterator {
+	std::vector<unsigned> results;
+	void insert(Object *o, Real distance)
+	{
+		results.push_back(o->id);
+		results.push_back(std::bit_cast<unsigned>(distance));
+	}
+};
+struct Offset { Int x, y; };
+using OffsetVec = std::vector<Offset>;
+struct PartitionManager {
+	PartitionCell cells[65] = {};
+	int m_maxGcoRadius = 1;
+	OffsetVec m_radiusVec[2] = {{{-1,0}, {0,0}}, {{1,0}, {2,0}}};
+	int m_cellCountX = 65, m_totalCellCount = 65;
+	unsigned m_immutableSpatialMemberCount = 0;
+	unsigned *m_immutableSpatialCellMemberCounts = nullptr;
+	Real getCellSize() const { return 10; }
+	void worldToCell(Real wx, Real wy, Int *x, Int *y)
+	{
+		*x = static_cast<int>(std::floor(wx / getCellSize()));
+		*y = static_cast<int>(std::floor(wy / getCellSize()));
+	}
+	int worldToCellDist(Real) { return 1; }
+	PartitionCell *getCellAt(Int x, Int y)
+	{
+		return x < 0 || x >= m_cellCountX || y < 0 || y * m_cellCountX >= m_totalCellCount ?
+			nullptr : &cells[y * m_cellCountX + x];
+	}
+	using Query = Object *(const Object *, const Coord3D *, Real, DistanceCalculationType,
+		PartitionFilter **, SimpleObjectIterator *, Real *, Coord3D *);
+	Query getClosestObjects;
+	Query reference;
+};
+
+PartitionManager *ThePartitionManager;
+@clear_coverage@
+@small_fill@
+@control@
+@closest@
+
+using Trace = std::vector<unsigned>;
+void ringEviction()
+{
+	PartitionQueryRings rings;
+	PartitionQueryRings::Counts counts = {};
+	rings.counts = &counts;
+	activeRings = &rings;
+	PartitionManager first, second;
+	CellAndObjectIntersection links[2] = {};
+	first.cells[0].friend_addToCellList(&links[0]);
+	first.cells[2].friend_addToCellList(&links[1]);
+	const OffsetVec offsets = {{0,0}, {1,0}, {2,0}};
+	Trace seen;
+	auto record = [&](PartitionCell *cell) { seen.push_back(static_cast<unsigned>(cell - first.cells)); };
+	rings.visit(&first, 0, 0, 0, offsets, record);
+	check(seen == Trace{0, 2}, "cold ring contents");
+	seen.clear();
+	rings.visit(&first, 0, 0, 0, offsets, [&](PartitionCell *cell) {
+		record(cell);
+		if (cell == first.cells)
+			rings.visit(&second, 0, 0, 0, offsets, [](PartitionCell *) { check(false, "nested empty alias"); });
+	});
+	check(seen == Trace{0, 2} && counts.hits == 1 && counts.builds == 2,
+		"evicted walk lost its original mask");
+	activeRings = nullptr;
+}
+
+void ringInterruption(bool warm)
+{
+	PartitionQueryRings rings;
+	PartitionQueryRings::Counts counts = {};
+	rings.counts = &counts;
+	activeRings = &rings;
+	PartitionManager manager;
+	CellAndObjectIntersection links[3] = {};
+	manager.cells[0].friend_addToCellList(&links[0]);
+	manager.cells[62].friend_addToCellList(&links[1]);
+	OffsetVec offsets;
+	for (int x = -1; x <= 62; ++x)
+		offsets.push_back({x, 0});
+	if (warm)
+		rings.visit(&manager, 0, 0, 0, offsets, [](PartitionCell *) {});
+	Trace seen;
+	rings.visit(&manager, 0, 0, 0, offsets, [&](PartitionCell *cell) {
+		if (cell->getFirstCoiInCell())
+			seen.push_back(static_cast<unsigned>(cell - manager.cells));
+		if (cell == manager.cells) {
+			manager.cells[62].friend_removeFromCellList(&links[1]);
+			manager.cells[20].friend_addToCellList(&links[2]);
+		}
+	});
+	check(seen == Trace{0, 20} && counts.interruptions == 1 && counts.builds == (warm ? 1 : 0),
+		"interruption must finish the live suffix without caching a partial ring");
+	for (int pass = 0; pass < 2; ++pass) {
+		seen.clear();
+		rings.visit(&manager, 0, 0, 0, offsets, [&](PartitionCell *cell) {
+			seen.push_back(static_cast<unsigned>(cell - manager.cells));
+		});
+		check(seen == Trace{0, 20}, "rebuilt ring lost a replacement");
+	}
+	activeRings = nullptr;
+}
+
+void prefixBoundary(int trigger)
+{
+	ClosestObjectRows rows;
+	cache = &rows;
+	PartitionCell cell = {};
+	PartitionData modules[20] = {};
+	CellAndObjectIntersection links[20] = {};
+	for (int i = 19; i >= 0; --i) {
+		links[i].m_module = &modules[i];
+		if (i != 19) cell.friend_addToCellList(&links[i]);
+	}
+	rows.collectStable(&cell, [](PartitionData *) {});
+	linkReads = 0;
+	ClosestObjectRows::visitLive(cache, &cell, [](PartitionData *) {});
+	check(linkReads == 3, "warm 16-member prefix must resume at the first uncached link");
+	Trace expected, seen;
+	for (int i = 0; i < 19; ++i)
+		if (i != trigger + 1) expected.push_back(i);
+	ClosestObjectRows::visitLive(cache, &cell, [&](PartitionData *member) {
+		seen.push_back(static_cast<unsigned>(member - modules));
+		if (member == &modules[trigger]) {
+			// In particular, remove the saved tail while visiting the
+			// last cached entry. Refill the slot with a shifted prefix.
+			cell.friend_removeFromCellList(&links[trigger + 1]);
+			cell.friend_addToCellList(&links[19]);
+			rows.collectStable(&cell, [](PartitionData *) {});
+		}
+	});
+	check(seen == expected, "callback did not resume at the live successor");
+	expected.insert(expected.begin(), 19);
+	seen.clear();
+	rows.collectStable(&cell, [&](PartitionData *member) {
+		seen.push_back(static_cast<unsigned>(member - modules));
+	});
+	check(seen == expected, "nested refill lost the new head or tail");
+	cache = nullptr;
+}
+
+Trace smallMoves(bool stream, bool perCellCounts)
+{
+	PartitionQueryRings rings;
+	PartitionQueryRings::Counts counters = {};
+	rings.counts = &counters;
+	activeRings = stream ? &rings : nullptr;
+	ClosestObjectRows rows;
+	cache = &rows;
+	PartitionManager manager;
+	ThePartitionManager = &manager;
+	manager.m_cellCountX = 3;
+	manager.m_totalCellCount = 9;
+	unsigned members[9] = {};
+	if (perCellCounts)
+		manager.m_immutableSpatialCellMemberCounts = members;
+	for (int i = 0; i < 9; ++i) {
+		manager.cells[i].x = i % 3;
+		manager.cells[i].y = i / 3;
+	}
+	PartitionData data[2] = {};
+	CellAndObjectIntersection links[2][5] = {};
+	Trace trace;
+	auto move = [&](int owner, Real x, Real y) {
+		data[owner].m_coiArray = links[owner];
+		data[owner].m_coiArrayCount = 5;
+		data[owner].doSmallFill(x, y, 2);
+		unsigned total = 0;
+		for (int i = 0; i < 9; ++i) {
+			auto &cell = manager.cells[i];
+			auto *link = cell.getFirstCoiInCell();
+			unsigned count = 0;
+			ClosestObjectRows::visitLive(cache, &cell, [&](PartitionData *current) {
+				check(link && current == link->getModule(), "stale row after refill");
+				const int module = static_cast<int>(link->getModule() - data);
+				trace.push_back(module);
+				trace.push_back(static_cast<unsigned>(link - links[module]));
+				check(link->getCell() == &cell && ++count <= 2, "footprint ownership");
+				link = link->getNextCoi();
+			});
+			check(!link && count == static_cast<unsigned>(cell.m_coiCount), "incorrect COI count");
+			auto *expected = cell.getFirstCoiInCell();
+			rows.collectStable(&cell, [&](PartitionData *module) {
+				check(expected && expected->getModule() == module, "contact row order after a move");
+				expected = expected->getNextCoi();
+			});
+			check(!expected, "short contact row after a move");
+			check(!perCellCounts || count == members[i], "incorrect immutable cell count");
+			total += count;
+			trace.push_back(99);
+		}
+		check(total == manager.m_immutableSpatialMemberCount &&
+			total == static_cast<unsigned>(data[0].m_coiInUseCount + data[1].m_coiInUseCount),
+			"incorrect total footprint count");
+	};
+	move(0, 5, 5);
+	move(0, 6, 6);   // unchanged singleton
+	move(0, 10, 10);
+	move(1, 10, 10);
+	move(0, 11, 11); // move to front of all four cells
+	move(1, 5, 10);  // shorter matching prefix
+	move(1, 6, 10);  // unchanged pair
+	move(0, 20, 20); // same count, different cells
+	move(1, 0, 0);
+	move(1, 1, 1);   // unchanged clipped footprint
+	move(0, -10, -10);
+	move(1, -10, -10);
+	check(counters.reusedFootprints == (stream ? 4u : 0u), "unexpected footprint reuse");
+	cache = nullptr;
+	activeRings = nullptr;
+	ThePartitionManager = nullptr;
+	return trace;
+}
+
+Trace run(bool control, bool enabled, bool stream = false, bool pack = false, bool dense = false)
+{
+	ClosestObjectRows rows;
+	cache = enabled ? &rows : nullptr;
+	PartitionQueryRings rings;
+	PartitionQueryRings::Counts counts = {};
+	rings.counts = &counts;
+	activeRings = stream ? &rings : nullptr;
+	spatialOptions().pack = pack;
+	spatialOptions().rings.counts = &counts;
+	PartitionManager manager;
+	// Cover five rows with the last cell at bit 63 and a clipped first offset.
+	manager.m_cellCountX = 13;
+	unsigned members[65] = {};
+	if (dense) manager.m_immutableSpatialCellMemberCounts = members;
+	for (int i = 3; i <= 64; ++i)
+		manager.m_radiusVec[0].push_back({i % 13, i / 13});
+	auto query = control ? &PartitionManager::reference : &PartitionManager::getClosestObjects;
+	Object objects[48] = {};
+	PartitionData data[48] = {};
+	CellAndObjectIntersection links[50] = {};
+	PartitionCell &center = manager.cells[0];
+	for (int i = 0; i < 48; ++i) {
+		objects[i] = {i, {Real(i + 3), 0, 0}, 1};
+		data[i].object = &objects[i];
+		links[i].m_module = &data[i];
+	}
+	objects[0].position.x = objects[0].radius = 0;
+	objects[1].position.x = 3;
+	objects[2].position.x = -3;
+	data[13].object = nullptr;
+	for (int i = 14; i >= 0; --i)
+		center.friend_addToCellList(&links[i]);
+	links[48].m_module = &data[1];
+	manager.cells[1].friend_addToCellList(&links[48]);
+	objects[15].position.x = 1;
+	manager.cells[1].friend_addToCellList(&links[15]);
+	links[49].m_module = &data[17];
+	objects[17].position.x = 1;
+
+	Trace trace;
+	unsigned observed = 0;
+	int mutation = 0;
+	auto firstModule = [](PartitionCell *cell) {
+		PartitionData *first = nullptr;
+		ClosestObjectRows::visitLive(cache, cell, [&](PartitionData *item) {
+			if (!first) first = item;
+		});
+		return first;
+	};
+	PartitionFilter filter = [&](Object *o) {
+		trace.push_back(o->id);
+		if (mutation == 1 && o->id == 2) {
+			observed |= 1;
+			center.friend_removeFromCellList(&links[3]);
+			center.friend_addToCellList(&links[16]);
+			objects[4].position.x = 0;
+			data[5].object = nullptr;
+		} else if (mutation == 2 && o->id == 8) {
+			observed |= 2;
+			// Shrink the same row below the old index and refill during a callback.
+			for (int i : {16, 0, 1, 2, 4, 5, 6, 7, 9})
+				center.friend_removeFromCellList(&links[i]);
+			check(firstModule(&center) == &data[8], "shortened row");
+		} else if (mutation == 3 && o->id == 10) {
+			observed |= 4;
+			check(firstModule(&manager.cells[1]) == &data[15], "aliased slot");
+		} else if (mutation == 4 && o->id == 10) {
+			manager.cells[64].friend_addToCellList(&links[49]);
+			++members[64];
+		} else if (mutation == 4 && o->id == 17) {
+			observed |= 8;
+		} else if (mutation == 5 && o->id == 10) {
+			manager.cells[64].friend_removeFromCellList(&links[49]);
+			--members[64];
+			observed |= 16;
+		} else if (mutation == 5 && o->id == 17) {
+			check(false, "removed future cell was still visited");
+		}
+		return (o->id % 7) != 0;
+	};
+	PartitionFilter *filters[] = {&filter, nullptr};
+	auto step = [&](bool all, bool vector, bool position, DistanceCalculationType dc, Real range) {
+		SimpleObjectIterator list;
+		Real distance = -1;
+		Coord3D v = {};
+		trace.push_back(100);
+		// This fixture edits raw links. Mirror the coverage accounting that
+		// the game performs on fill and removal, including the filter edits.
+		for (int i = 0; i < 65; ++i)
+			members[i] = manager.cells[i].getCoiCount();
+		emptyHeadReads = 0;
+		Object *winner = (manager.*query)(position ? nullptr : objects,
+			position ? &objects[0].position : nullptr, range, dc, filters, all ? &list : nullptr,
+			&distance, vector ? &v : nullptr);
+		if (stream && dense && spatialOptions().emptyCell)
+			check(!emptyHeadReads, "dense walk loaded an empty cell head");
+		trace.push_back(101);
+		trace.push_back(winner ? winner->id : 99);
+		for (Real value : {distance, v.x, v.y, v.z})
+			trace.push_back(std::bit_cast<unsigned>(value));
+		trace.insert(trace.end(), list.results.begin(), list.results.end());
+		return winner;
+	};
+	check(step(false, true, false, FROM_BOUNDINGSPHERE_2D, 16) == &objects[1],
+		"equal-distance tie or radius stop changed");
+	check((emptyHeadReads == 0) == (stream && dense && spatialOptions().emptyCell),
+		"cold walk did not honor dense count availability and opt-in");
+	linkReads = 0;
+	check(step(false, false, false, FROM_BOUNDINGSPHERE_2D, 16) == &objects[1], "warm nearest");
+	check(enabled ? linkReads == 0 : linkReads == 15, "warm traversal was not activated as expected");
+	step(true, false, false, FROM_BOUNDINGSPHERE_2D, 16);
+	for (mutation = 1; mutation <= 3; ++mutation)
+		step(true, false, false, FROM_BOUNDINGSPHERE_2D, 16);
+	check(observed == 7, "mutation scenarios were not all reached");
+	step(true, false, false, FROM_BOUNDINGSPHERE_2D, 16); // Mutation 4 during a warm ring.
+	mutation = 0;
+	step(true, false, false, FROM_BOUNDINGSPHERE_2D, 16);
+	step(true, false, false, FROM_BOUNDINGSPHERE_2D, 16);
+	mutation = 5;
+	step(true, false, false, FROM_BOUNDINGSPHERE_2D, 16);
+	check(observed == 31, "future occupancy changes were not observed");
+	mutation = 0;
+	if (stream) {
+		check(counts.hits && counts.skipped >= 63 && counts.interruptions >= 2,
+			"ring reuse, empty skipping and live fallback");
+	}
+	manager.m_radiusVec[0].push_back({-2, 0}); // Oversized rings use the full walk.
+	for (int i = 17; i < 48; ++i)
+		center.friend_addToCellList(&links[i]);
+	if (pack) {
+		for (int pass = 0; pass < 2; ++pass) {
+			auto *link = center.getFirstCoiInCell();
+			rows.collectStable(&center, [&](PartitionData *module) {
+				check(link && module == link->getModule(), "cold or warm contact prefix mismatch");
+				link = link->getNextCoi();
+			});
+			check(!link, "uncached contact tail was truncated");
+		}
+	}
+	for (int i = 0; i < 128; ++i) {
+		objects[10].position.y = Real(i) / 7;
+		objects[10].radius = Real(i % 5);
+		data[19].object = i % 3 ? &objects[19] : nullptr;
+		step((i & 1) != 0, (i & 2) != 0, (i & 4) != 0, (i & 8) ? FROM_CENTER_2D : FROM_BOUNDINGSPHERE_2D,
+			(i & 16) ? 80.0f : std::nextafter(16.0f, (i & 32) ? 17.0f : 15.0f));
+	}
+	while (auto *head = center.getFirstCoiInCell())
+		center.friend_removeFromCellList(head);
+	step(false, true, false, FROM_BOUNDINGSPHERE_2D, 0);
+	center.friend_addToCellList(&links[3]);
+	step(true, false, false, FROM_BOUNDINGSPHERE_2D, 20);
+	if (pack && enabled) check(counts.packedSingles != 0, "missing singleton traversal");
+	spatialOptions().pack = false;
+	spatialOptions().rings.counts = nullptr;
+	cache = nullptr;
+	activeRings = nullptr;
+	return trace;
+}
+
+int main()
+{
+	ringEviction();
+	for (bool warm : {false, true})
+		ringInterruption(warm);
+	for (int trigger : {0, 14, 15, 16, 17})
+		prefixBoundary(trigger);
+	for (bool counts : {false, true})
+		check(smallMoves(true, counts) == smallMoves(false, counts), "small footprint ordering differs");
+	const Trace expected = run(true, false);
+	check(run(false, false) == expected, "disabled traversal differs");
+	check(run(false, true) == expected, "batched traversal differs");
+	check(run(false, false, true) == expected, "sparse ring traversal differs");
+	check(run(false, true, true) == expected, "sparse and batched traversal differs");
+	check(run(false, true, false, true) == expected, "packed traversal differs");
+	check(run(false, true, true, true) == expected, "packed and sparse traversal differs");
+	check(run(false, true, true, true, true) == expected, "disabled dense traversal differs");
+	spatialOptions().emptyCell = true;
+	check(run(false, true, true, true) == expected, "missing dense counts fallback differs");
+	check(run(false, false, true, false, true) == expected, "dense traversal without rows differs");
+	check(run(false, true, true, true, true) == expected, "dense traversal with packed rows differs");
+	return 0;
+}

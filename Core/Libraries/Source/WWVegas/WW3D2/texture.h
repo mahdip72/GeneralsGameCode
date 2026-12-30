@@ -58,6 +58,8 @@ class VolumeTextureClass;
 #if defined(_WIN64)
 struct NativeTextureStorage;
 namespace rts { namespace render {
+	class NativeGameRenderOwnerScope;
+	class ThreadedRenderOwnerView;
 	struct NativeW3DTextureHandle;
 	struct NativeW3DSurfaceHandle;
 	struct NativeW3DGpuContentLease;
@@ -218,6 +220,8 @@ public:
 	bool Apply_Native_Missing_Texture();
 	bool Acquire_Native_Texture(rts::render::NativeW3DTextureHandle *handle,
 		rts::render::NativeW3DGpuContentLease *gpu_lease = 0) const;
+	bool Acquire_Native_Texture_Pinned(rts::render::NativeGameRenderOwnerScope &scope,
+		rts::render::NativeW3DTextureHandle *handle) const;
 	bool Acquire_Native_Surface(unsigned int mip_level,
 		unsigned int array_slice, bool for_output,
 		rts::render::NativeW3DSurfaceHandle *surface,
@@ -229,6 +233,8 @@ public:
 		size_t slice_pitch);
 	bool Generate_Native_Mip_Levels();
 	bool Refresh_Native_CPU_Content() const;
+	// Use only with a fresh, validated CPU image. Does not pump completions.
+	bool Has_Stable_Native_CPU_Content() const;
 	bool Get_Native_Subresource_Data(unsigned int mip_level,
 		unsigned int array_slice, const unsigned char **data,
 		size_t *row_pitch, size_t *slice_pitch) const;
@@ -239,6 +245,9 @@ public:
 		unsigned int array_slice, const unsigned char *data,
 		size_t row_pitch, size_t slice_pitch);
 	size_t Get_Native_Texture_Byte_Count() const;
+private:
+	bool Acquire_Native_Texture_Under_Pin(rts::render::NativeW3DTextureHandle *handle,
+		rts::render::NativeW3DGpuContentLease *gpu_lease) const;
 #endif
 
 protected:
@@ -396,7 +405,27 @@ public:
 
 	TextureFilterClass& Get_Filter() { return Filter; }
 #if defined(_WIN64)
+	// A hint affects one Apply only, including when Apply reenters the
+	// renderer. Handle acquisition and stage publication are never cached.
+	class ScopedBillboardHint
+	{
+	public:
+		explicit ScopedBillboardHint(const TextureClass *texture) : previous(repeatedBillboardTexture)
+		{
+			repeatedBillboardTexture = texture;
+		}
+		~ScopedBillboardHint() { repeatedBillboardTexture = previous; }
+		ScopedBillboardHint(const ScopedBillboardHint &) = delete;
+		ScopedBillboardHint &operator=(const ScopedBillboardHint &) = delete;
+	private:
+		const TextureClass *previous;
+	};
+private:
+	static inline thread_local const TextureClass *repeatedBillboardTexture = nullptr;
+public:
 	void Bind_Repeated_Billboard();
+	void Bind_Repeated_Billboard(rts::render::NativeGameRenderOwnerScope &scope,
+		const rts::render::ThreadedRenderOwnerView **next = nullptr);
 #endif
 
 	WW3DFormat Get_Texture_Format() const { return TextureFormat; }

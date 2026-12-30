@@ -236,6 +236,11 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND WIN32 AND NOT IS_VS6_BUILD)
         "${CMAKE_SOURCE_DIR}/Core/Libraries/Source/WWVegas/WW3D2/nativew3drendererdebugger.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/RenderGameClientNativeTitle.cpp")
     target_sources(z_ww3d2 PRIVATE ${_z_native_title_renderer_sources})
+    include("${CMAKE_SOURCE_DIR}/cmake/native-skin-stream.cmake")
+    rts_add_native_skin_stream(z_ww3d2
+        "${CMAKE_SOURCE_DIR}/Core/Libraries/Source/WWVegas/WW3D2/nativew3dmeshrenderer.cpp")
+    include("${CMAKE_SOURCE_DIR}/cmake/native-pose-wide.cmake")
+    rts_add_native_pose_wide(z_ww3d2)
     set_source_files_properties(${_z_native_line3d}
         PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
     set_source_files_properties(${_z_native_title_renderer_sources}

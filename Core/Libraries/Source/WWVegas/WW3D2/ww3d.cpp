@@ -108,6 +108,7 @@
 #include "rddesc.h"
 #include "WWMath/Vector3i.h"
 #include "Renderer/RenderGameClient.h"
+#include "Lib/ProducerCpuPhaseDiagnostics.h"
 #if defined(RTS_RENDERER_HAS_D3D11)
 #include "Renderer/OffscreenBenchmark.h"
 #endif
@@ -1421,10 +1422,15 @@ WW3DErrorType WW3D::Begin_Render(bool clear,bool clearz,const Vector3 & color, f
 	LastFrameMemoryFrees=WWMemoryLogClass::Get_Free_Count();
 	WWMemoryLogClass::Reset_Counters();
 
-	TextureLoader::Update(network_callback);
+	{
+		rts::producer_cpu::Scope textureTiming(rts::producer_cpu::ClientTextureUpdate);
+		TextureLoader::Update(network_callback);
+	}
 //	TextureClass::_Reset_Time_Stamp();
+	rts::producer_cpu::Scope resetTiming(rts::producer_cpu::ClientResourceReset);
 	const rts::render::RenderResult resetResult =
 		rts::render::ResetGameRenderFrameResources(true);
+	resetTiming.finish();
 	if (resetResult != rts::render::RENDER_RESULT_OK)
 	{
 		return ToWW3DError(resetResult);
@@ -1440,6 +1446,7 @@ WW3DErrorType WW3D::Begin_Render(bool clear,bool clearz,const Vector3 & color, f
 	WWASSERT(!IsRendering);
 	IsRendering = true;
 
+	rts::producer_cpu::Scope iterationTiming(rts::producer_cpu::ClientDisplayIteration);
 	#if defined(RTS_RENDERER_HAS_D3D11)
 	const rts::render::RenderResult iterationResult =
 		rts::render::BeginGameDisplayIteration();
@@ -1451,6 +1458,8 @@ WW3DErrorType WW3D::Begin_Render(bool clear,bool clearz,const Vector3 & color, f
 	#else
 	rts::render::BeginGameDisplayIteration();
 	#endif
+	iterationTiming.finish();
+	rts::producer_cpu::Scope beginTiming(rts::producer_cpu::ClientRenderBegin);
 	const rts::render::GameRenderColor gameColor =
 		ToGameRenderColor(color, dest_alpha);
 	const rts::render::RenderResult beginResult =
@@ -1548,6 +1557,7 @@ WW3DErrorType WW3D::Render(SceneClass * scene,CameraClass * cam,bool clear,bool 
 	WWASSERT(scene);
 	WWASSERT(cam);
 
+	rts::producer_cpu::Scope cameraTiming(rts::producer_cpu::ClientCameraSetup);
 	cam->On_Frame_Update();
 	RenderInfoClass rinfo(*cam);
 
@@ -1594,6 +1604,7 @@ WW3DErrorType WW3D::Render(SceneClass * scene,CameraClass * cam,bool clear,bool 
 
 	rts::render::SetGameRenderCamera(static_cast<void *>(&rinfo.Camera));
 
+	cameraTiming.finish();
 	scene->Render(rinfo);
 
 	Flush(rinfo);

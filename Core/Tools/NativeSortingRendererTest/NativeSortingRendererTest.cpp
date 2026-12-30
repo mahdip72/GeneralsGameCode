@@ -6,14 +6,20 @@
 
 #include "Utility/CppMacros.h"
 #include "nativew3dsorting.h"
+#include "NativePointKeys.h"
+#include "Renderer/DeferredSortedSprites.h"
+#include "../../Libraries/Source/Renderer/DeferredSpritePack.h"
 #include "nativesorteddiagnostics.h"
 #include "Lib/JobSystem.h"
 
 #include <stdio.h>
 #include <stddef.h>
 #include <string.h>
+#include <algorithm>
+#include <functional>
 #include <new>
 #include <type_traits>
+#include <utility>
 #include <vector>
 #include <string>
 #include <limits>
@@ -21,6 +27,39 @@
 #include <xmmintrin.h>
 #endif
 
+bool NativeSortingRendererTestCompactOrder(const float *depths, unsigned count);
+void NativeSortingRendererTestSetCompact(int mode);
+void NativeSortingRendererTestSetDefer(int mode);
+void NativeSortingRendererTestSetStreakStream(bool enabled);
+unsigned NativeSortingRendererTestBindingAliases();
+void NativeSortingRendererTestSetIntern(bool enabled);
+unsigned NativeSortingRendererTestCompactBlocks();
+bool NativeSortingRendererTestCompactPair(const float *z);
+#if defined(RTS_HAS_NATIVE_POINT_KEYS)
+void NativeSortingRendererTestSetQuadSubmit(bool enabled);
+unsigned NativeSortingRendererTestFoldedNodes();
+unsigned NativeSortingRendererTestExpandedNodes();
+unsigned NativeSortingRendererTestCornerTriangles();
+bool NativeSortingRendererTestCornerDepths(const float *z, unsigned quads);
+bool NativeSortingRendererTestCornerOverlap(bool fromIndex);
+#endif
+void NativeSortingRendererTestSetDirect(int mode);
+unsigned NativeSortingRendererTestCompactCohorts();
+void NativeSortingRendererTestSetPack(int mode);
+unsigned NativeSortingRendererTestPackedCohorts();
+void NativeSortingRendererTestSetStream(int mode);
+unsigned NativeSortingRendererTestStreamBatches();
+unsigned NativeSortingRendererTestAlternateMatrixHits();
+unsigned NativeSortingRendererTestStreamFallbacks();
+void NativeSortingRendererTestSetCohort(int mode);
+unsigned int NativeSortingRendererTestPartitionJobs();
+void NativeSortingRendererTestResetStateCounts();
+unsigned int NativeSortingRendererTestStateHits();
+unsigned int NativeSortingRendererTestBillboardHits();
+unsigned int NativeSortingRendererTestStateAllocations();
+void NativeSortingRendererTestResetQuads(bool disable);
+unsigned int NativeSortingRendererTestQuadCaptures();
+unsigned int NativeSortingRendererTestQuadAllocations();
 void NativeSortingRendererTestResetGeometryHits();
 unsigned int NativeSortingRendererTestGeometryHits();
 unsigned long long NativeSortingRendererTestGeometryBytes();
@@ -29,6 +68,7 @@ bool NativeSortingRendererTestRetireMixedPending();
 unsigned int NativeSortingRendererTestLastFlushScratchAllocationCount();
 void NativeSortingRendererTestUseFormerPreparationReference(bool enabled);
 unsigned int NativeSortingRendererTestLastParallelBatches();
+unsigned int NativeSortingRendererTestLastSerialDepthBatches();
 unsigned int NativeSortingRendererTestLastFlushPreparedGrowthCount();
 unsigned long long NativeSortingRendererTestLastFlushWorkspaceCapacityBytes();
 unsigned long long NativeSortingRendererTestLastRetryOrderBytes();
@@ -44,6 +84,24 @@ unsigned long long NativeSortingRendererTestLastPreTrimDescriptorBytes();
 unsigned long long NativeSortingRendererTestLastPreTrimNodeMapBytes();
 unsigned long long NativeSortingRendererTestLastPostTrimDescriptorBytes();
 unsigned long long NativeSortingRendererTestLastPostTrimNodeMapBytes();
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+namespace rts { namespace render {
+class NativeW3DRecoveryTestAccess
+{
+public:
+	// The CPU fixture supplies the earlier owning pass after the simulated
+	// pin and revision checks. All image validation and capture are live.
+	static RenderResult QueueStreak(NativeSortingRenderer &renderer, size_t owner,
+		const LegacyLogicalState &state, const NativeDrawPacket &packet, const void *vertices,
+		size_t vertexBytes, const void *indices, size_t indexBytes, const GameBoundingSphere &sphere)
+	{
+		return renderer.QueueInternal(state, packet, vertices, vertexBytes, indices, indexBytes,
+			&sphere, nullptr, false, nullptr, owner);
+	}
+};
+} }
+#endif
 
 namespace
 {
@@ -97,11 +155,14 @@ bool SameBatchGeometry(const NativeDrawPacket &left,
 	return true;
 }
 
+using CapturedCull = std::pair<RenderCullMode, bool>;
+
 struct CapturedBatch
 {
 	CapturedBatch() : acceptedDrawCount(0) {}
 
 	std::vector<unsigned int> states;
+	std::vector<CapturedCull> culls;
 	std::vector<unsigned int> indexCounts;
 	std::vector<unsigned int> startIndices;
 	std::vector<unsigned int> vertexOffsets;
@@ -115,6 +176,7 @@ struct CapturedBatch
 struct CapturedDraw
 {
 	unsigned int state;
+	CapturedCull cull;
 	std::vector<unsigned short> indices;
 	std::vector<unsigned char> referencedVertices;
 };
@@ -140,6 +202,8 @@ public:
 		for (unsigned int index = 0; index < drawCount; ++index)
 		{
 			batch.states.push_back(draws[index].state.pipeline.shaderBits);
+			const auto &raster = draws[index].state.pipeline.rasterizer;
+			batch.culls.emplace_back(raster.cullMode, raster.frontCounterClockwise);
 			batch.indexCounts.push_back(draws[index].packet.indexCount);
 			batch.startIndices.push_back(draws[index].packet.startIndex);
 			batch.vertexOffsets.push_back(draws[index].packet.vertexOffset);
@@ -207,6 +271,7 @@ bool CaptureAcceptedDrawStream(const RecordingSink &sink,
 	{
 		const CapturedBatch &batch = sink.batches[batchIndex];
 		if (batch.acceptedDrawCount > batch.states.size() ||
+			batch.states.size() != batch.culls.size() ||
 			batch.states.size() != batch.indexCounts.size() ||
 			batch.states.size() != batch.startIndices.size() ||
 			batch.states.size() != batch.vertexOffsets.size() ||
@@ -230,6 +295,7 @@ bool CaptureAcceptedDrawStream(const RecordingSink &sink,
 
 			CapturedDraw captured;
 			captured.state = batch.states[drawIndex];
+			captured.cull = batch.culls[drawIndex];
 			for (unsigned int index = 0; index < indexCount; ++index)
 			{
 				const unsigned short vertexIndex =
@@ -258,6 +324,7 @@ void TestCapturedDrawRejectsIndexOutsideDeclaredVertexRange()
 	RecordingSink sink;
 	CapturedBatch batch;
 	batch.states.push_back(1);
+	batch.culls.emplace_back(RENDER_CULL_NONE, false);
 	batch.indexCounts.push_back(3);
 	batch.startIndices.push_back(0);
 	batch.vertexOffsets.push_back(0);
@@ -281,7 +348,7 @@ bool SameAcceptedDrawStream(const std::vector<CapturedDraw> &left,
 		return false;
 	for (size_t index = 0; index < left.size(); ++index)
 	{
-		if (left[index].state != right[index].state ||
+		if (left[index].state != right[index].state || left[index].cull != right[index].cull ||
 			left[index].referencedVertices != right[index].referencedVertices)
 			return false;
 	}
@@ -306,7 +373,7 @@ bool SameAcceptedTriangleVertexStream(const std::vector<CapturedDraw> &left,
 bool SameCapturedBatchBytes(const CapturedBatch &left,
 	const CapturedBatch &right)
 {
-	return left.states == right.states &&
+	return left.states == right.states && left.culls == right.culls &&
 		left.indexCounts == right.indexCounts &&
 		left.startIndices == right.startIndices &&
 		left.vertexOffsets == right.vertexOffsets &&
@@ -1138,6 +1205,7 @@ bool CaptureAcceptedTriangleStream(const RecordingSink &sink,
 		{
 			CapturedDraw triangle;
 			triangle.state = draw.state;
+			triangle.cull = draw.cull;
 			triangle.indices.assign(draw.indices.begin() + index,
 				draw.indices.begin() + index + 3);
 			triangle.referencedVertices.assign(
@@ -1594,6 +1662,196 @@ void TestAdjacentSameStateSourcesCoalesceWithoutChangingTriangles()
 	CHECK(CaptureAcceptedTriangleStream(coalescedSink, actual));
 	CHECK(expected.size() == count && actual.size() == count);
 	CHECK(SameAcceptedTriangleVertexStream(expected, actual));
+}
+
+#if defined(_WIN64)
+void TestBillboardStateAlternation()
+{
+	NativeSortingRenderer renderer;
+	const NativeDrawPacket packet = MakePacket(3, 3);
+	ResetTrackedLegacyState();
+	SeedTrackedLegacyPipelineState();
+	NativeSortingRendererTestResetStateCounts();
+	const RenderMatrix4 camera;
+	for (unsigned int i = 0; i < 64; ++i)
+	{
+		// Same shader key, alternating raster state. Interleave ordinary
+		// stack values to exercise both proof slots and their ownership.
+		TrackLegacyCullState((i & 1) != 0, false);
+		LegacyLogicalState copy;
+		{
+			LegacyBillboardSnapshot lease;
+			const LegacyLogicalState *held = lease.TryAcquire(camera);
+			CHECK(held && LegacyBillboardSnapshot::Identity(*held));
+			if (!held) return;
+			QueueArbitraryTriangle(renderer, *held, packet, float(i), i);
+			memcpy(&copy, held, sizeof(copy));
+		}
+		QueueArbitraryTriangle(renderer, copy, packet, float(i), i);
+	}
+	CHECK(NativeSortingRendererTestBillboardHits() == 62);
+	CHECK(NativeSortingRendererTestStateHits() == 126);
+	RenderCullMode finalMode = RENDER_CULL_NONE;
+	ResetTrackedLegacyState();
+	SeedTrackedLegacyPipelineState();
+	{
+		LegacyBillboardSnapshot lease;
+		const LegacyLogicalState *held = lease.TryAcquire(camera);
+		CHECK(held != nullptr);
+		if (!held) return;
+		finalMode = held->pipeline.rasterizer.cullMode;
+		QueueArbitraryTriangle(renderer, *held, packet, 70.f, 70);
+	}
+	CHECK(NativeSortingRendererTestBillboardHits() == 62);
+	class CullSink : public RecordingSink
+	{
+	public:
+		std::vector<RenderCullMode> modes;
+		RenderResult SubmitNativeSortedBatch(const NativeSortedDraw *draws,
+			unsigned int count, const void *vertices, size_t vertexBytes, const void *indices,
+			size_t indexBytes, unsigned int *accepted) override
+		{
+			for (unsigned int i = 0; i < count; ++i)
+				modes.push_back(draws[i].state.pipeline.rasterizer.cullMode);
+			return RecordingSink::SubmitNativeSortedBatch(draws, count, vertices,
+				vertexBytes, indices, indexBytes, accepted);
+		}
+	} sink;
+	NativeSortingRendererTestSetStream(1);
+	CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+#if defined(_M_X64) || defined(__x86_64__)
+	CHECK(NativeSortingRendererTestAlternateMatrixHits() >= 62);
+#endif
+	NativeSortingRendererTestSetStream(-1);
+	// Recover the originating triangle from its first vertex after sorting.
+	// A matching cache-hit counter alone would not detect swapped snapshots.
+	std::vector<CapturedDraw> draws;
+	CHECK(CaptureAcceptedDrawStream(sink, draws));
+	CHECK(draws.size() == sink.modes.size());
+	unsigned int seen[64] = {}, final = 0;
+	for (size_t i = 0; i < draws.size() && i < sink.modes.size(); ++i)
+	{
+		const auto &vertices = draws[i].referencedVertices;
+		const size_t size = 3 * sizeof(TestVertex);
+		CHECK(vertices.size() % size == 0);
+		for (size_t j = 0; j + size <= vertices.size(); j += size)
+		{
+			TestVertex first;
+			memcpy(&first, vertices.data() + j, sizeof(first));
+			if (first.color == 70)
+			{
+				CHECK(sink.modes[i] == finalMode);
+				++final;
+			}
+			else if (first.color < 64)
+			{
+				CHECK(sink.modes[i] == ((first.color & 1) ? RENDER_CULL_BACK : RENDER_CULL_NONE));
+				++seen[first.color];
+			}
+			else CHECK(false);
+		}
+	}
+	CHECK(final == 1);
+	for (const auto count : seen) CHECK(count == 2);
+	ResetTrackedLegacyState();
+}
+#endif
+
+void TestSortedStateSnapshotsArePinnedAndReusable()
+{
+	NativeSortingRenderer renderer;
+	LegacyLogicalState state;
+	const NativeDrawPacket packet = MakePacket(3, 3);
+	// Fill the entire ring and wrap it while every earlier source is live.
+	// The second pass must reuse storage without overwriting any live value.
+	for (unsigned int pass = 0; pass < 2; ++pass)
+	{
+		NativeSortingRendererTestResetStateCounts();
+		for (unsigned int i = 0; i < 80; ++i)
+		{
+			state.pipeline.shaderBits = 100 * pass + i;
+			QueueArbitraryTriangle(renderer, state, packet, static_cast<float>(i), 10 * i);
+		}
+		CHECK(NativeSortingRendererTestStateAllocations() == (pass ? 16U : 80U));
+		CHECK(NativeSortingRendererTestStateHits() == 0);
+		RecordingSink sink;
+		CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+		CHECK(sink.batches.size() == 1 && sink.batches[0].states.size() == 80);
+		if (sink.batches.size() == 1 && sink.batches[0].states.size() == 80)
+			for (unsigned int i = 0; i < 80; ++i)
+				CHECK(sink.batches[0].states[i] == 100 * pass + i);
+	}
+
+	// A recurring pair of states across many sources needs just two captures.
+	// Change the caller's state after admission to check snapshot ownership.
+	NativeSortingRendererTestResetStateCounts();
+	for (unsigned int i = 0; i < 128; ++i)
+	{
+		state.pipeline.shaderBits = 50 + (i % 2);
+		QueueArbitraryTriangle(renderer, state, packet, static_cast<float>(i), 10 * i);
+	}
+	state.pipeline.shaderBits = 99;
+	CHECK(NativeSortingRendererTestStateAllocations() == 0);
+	CHECK(NativeSortingRendererTestStateHits() == 126);
+	RecordingSink sink;
+	CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+	CHECK(sink.batches.size() == 1 && sink.batches[0].states.size() == 128);
+	if (sink.batches.size() == 1 && sink.batches[0].states.size() == 128)
+		for (unsigned int i = 0; i < 128; ++i)
+			CHECK(sink.batches[0].states[i] == 50 + (i % 2));
+}
+
+void TestInterleavedChunkStatesPreserveBindingsOnRetry()
+{
+	// Exercise a nonzero cohort start, two alternating states, a generation
+	// change, eviction by late constant differences, and re-entry after eviction.
+	NativeSortingRenderer renderer;
+	NativeSortedPass deferred;
+	deferred.captured = true;
+	deferred.identity = 1;
+	deferred.viewport = RenderViewport(0, 0, 256, 256, 0, 1);
+	QueueCapturedPassTriangle(renderer, deferred, 999, 0, true);
+
+	LegacyLogicalState state;
+	state.pipeline.shaderBits = 123;
+	state.texturePresenceMask = 1;
+	NativeDrawPacket packet = MakePacket(3, 3);
+	packet.texturePresenceMask = 1;
+	const float values[] = {1, 2, 1, 1, 1, 3, 4, 1, 1};
+	for (unsigned int i = 0; i < sizeof(values) / sizeof(values[0]); ++i)
+	{
+		state.constants.pixelShaderConstants[LEGACY_PIXEL_CONSTANT_COUNT - 1].w = values[i];
+		packet.textures[0] = GpuHandle(17, i < 4 ? 3 : 4);
+		QueueArbitraryTriangle(renderer, state, packet, static_cast<float>(i), 10 * i);
+	}
+
+	struct BindingSink : RecordingSink
+	{
+		RenderResult SubmitNativeSortedBatch(const NativeSortedDraw *draws,
+			unsigned int count, const void *vertices, size_t vertexBytes,
+			const void *indices, size_t indexBytes, unsigned int *accepted) override
+		{
+			const float expected[] = {1, 2, 1, 1, 3, 4, 1};
+			const unsigned int first = calls == 0 ? 0 : 3;
+			CHECK(count == 7 - first);
+			for (unsigned int i = 0; i < count && first + i < 7; ++i)
+			{
+				const unsigned int draw = first + i;
+				CHECK(draws[i].state.constants.pixelShaderConstants[
+					LEGACY_PIXEL_CONSTANT_COUNT - 1].w == expected[draw]);
+				CHECK(draws[i].packet.textures[0] == GpuHandle(17, draw < 3 ? 3 : 4));
+				CHECK(draws[i].packet.indexCount == (draw == 2 || draw == 6 ? 6U : 3U));
+			}
+			return RecordingSink::SubmitNativeSortedBatch(draws, count,
+				vertices, vertexBytes, indices, indexBytes, accepted);
+		}
+	} sink;
+	sink.failCall = 1;
+	sink.acceptedOnFailure = 3;
+	CHECK(renderer.Flush(sink) == RENDER_RESULT_FAILED);
+	CHECK(renderer.Flush(sink) == RENDER_RESULT_OK);
+	CHECK(sink.calls == 2 && !renderer.Empty());
+	renderer.Clear();
 }
 
 void TestAdjacentSameStateCoalescingKeyBoundaries()
@@ -2108,6 +2366,8 @@ public:
 			Append(bytes, &state.pipeline.shaderBits, sizeof(state.pipeline.shaderBits));
 			Append(bytes, &state.pipeline.alphaReference, sizeof(state.pipeline.alphaReference));
 			Append(bytes, &state.pipeline.alphaTestEnable, sizeof(state.pipeline.alphaTestEnable));
+			Append(bytes, &state.pipeline.clipPlaneEnableMask, sizeof(state.pipeline.clipPlaneEnableMask));
+			Append(bytes, &state.constants.clipPlanes[0], sizeof(state.constants.clipPlanes[0]));
 			Append(bytes, &draws[i].packet.vertexFormat, sizeof(draws[i].packet.vertexFormat));
 			const RenderVertexLayout &layout = draws[i].packet.vertexLayout;
 			Append(bytes, &layout.elementCount, sizeof(layout.elementCount));
@@ -2221,6 +2481,174 @@ void CheckPreparationContractSinks(const PreparationContractSink &reference,
 	}
 }
 
+void TestPackedRunBoundariesAndEveryRetryPrefix()
+{
+	auto queue = [](NativeSortingRenderer &renderer)
+	{
+		const NativeDrawPacket packet = MakePacket(3, 3);
+		LegacyLogicalState state;
+		state.pipeline.shaderBits = 7;
+		QueueArbitraryTriangle(renderer, state, packet, 1, 100);
+
+		// The first two triangles from this source need rebasing when a
+		// second source joins their run. Its last triangle starts a local run.
+		std::vector<TestVertex> vertices;
+		MakeVertices(vertices, {2, 2, 2, 3, 3, 3, 6, 6, 6});
+		QueueOne(renderer, 9, vertices, {0, 1, 2, 3, 4, 5, 6, 7, 8}, nullptr);
+		state.pipeline.shaderBits = 9;
+		QueueArbitraryTriangle(renderer, state, packet, 4, 400);
+		state.pipeline.shaderBits = 11;
+		QueueArbitraryTriangle(renderer, state, packet, 5, 500);
+
+		// Split the chunk early and reuse a longer index buffer for one triangle.
+		NativeDrawPacket other = packet;
+		other.vertexLayout.elementCount = 1;
+		QueueArbitraryTriangle(renderer, state, other, 7, 700);
+	};
+	NativeSortingRenderer reference;
+	queue(reference);
+	RecordingSink baseline;
+	CHECK(reference.Flush(baseline) == RENDER_RESULT_OK && reference.Empty());
+	CHECK(baseline.batches.size() == 2);
+	if (baseline.batches.size() != 2)
+		return;
+	const CapturedBatch &first = baseline.batches[0];
+	CHECK(first.states == std::vector<unsigned int>({7, 9, 11, 9}));
+	CHECK(first.startIndices == std::vector<unsigned int>({0, 3, 12, 15}));
+	CHECK(first.indexCounts == std::vector<unsigned int>({3, 9, 3, 3}));
+	CHECK(first.vertexCounts == std::vector<unsigned int>({3, 15, 3, 9}));
+	CHECK(first.vertexOffsets == std::vector<unsigned int>(
+		{0, 0, 15 * sizeof(TestVertex), 3 * sizeof(TestVertex)}));
+	CHECK(first.indices == std::vector<unsigned short>(
+		{0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 0, 1, 2, 6, 7, 8}));
+	CHECK(baseline.batches[1].indices == std::vector<unsigned short>({0, 1, 2}));
+	std::vector<CapturedDraw> expected;
+	CHECK(CaptureAcceptedTriangleStream(baseline, expected) && expected.size() == 7);
+	for (unsigned int accepted = 0; accepted <= 4; ++accepted)
+	{
+		NativeSortingRenderer renderer;
+		queue(renderer);
+		RecordingSink sink;
+		sink.failCall = 1;
+		sink.acceptedOnFailure = accepted;
+		CHECK(renderer.Flush(sink) == RENDER_RESULT_FAILED);
+		CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+		std::vector<CapturedDraw> actual;
+		CHECK(CaptureAcceptedTriangleStream(sink, actual));
+		CHECK(SameAcceptedDrawStream(expected, actual));
+	}
+}
+
+void TestCameraSpaceDepthPolicyAndCapturedIndices()
+{
+	// Check both dispatch policies and the first triangle after a 65535
+	// polygon slice. Its offset in the original source cannot fit in R16.
+	for (unsigned int count : {16383U, 16384U, 65536U})
+	{
+		NativeSortingRenderer reference, current;
+		LegacyLogicalState state;
+		std::vector<TestVertex> vertices;
+		MakeVertices(vertices, {1, 1, 1, 2, 2, 2});
+		NativeDrawPacket packet = MakePacket(6, count * 3);
+		packet.minimumVertexIndex = 65530U;
+		std::vector<unsigned short> indices;
+		for (unsigned int i = 0; i < count; ++i)
+		{
+			const unsigned short first = i == count - 1 ? 65530 : 65533;
+			indices.push_back(static_cast<unsigned short>(first + 2));
+			indices.push_back(first);
+			indices.push_back(static_cast<unsigned short>(first + 1));
+		}
+		for (NativeSortingRenderer *renderer : {&reference, &current})
+			CHECK(renderer->Queue(state, packet, vertices.data(),
+				vertices.size() * sizeof(TestVertex), indices.data(),
+				indices.size() * sizeof(unsigned short), nullptr) == RENDER_RESULT_OK);
+		// Repacking must read the immutable capture, never the caller's array.
+		std::fill(indices.begin(), indices.end(), 0);
+		PreparationContractSink formerSink, currentSink;
+		NativeSortingRendererTestUseFormerPreparationReference(true);
+		CHECK(reference.Flush(formerSink) == RENDER_RESULT_OK);
+		NativeSortingRendererTestUseFormerPreparationReference(false);
+		NativeSortingRendererTestSetStream(1);
+		CHECK(current.Flush(currentSink) == RENDER_RESULT_OK);
+#if defined(_M_X64) || defined(__x86_64__)
+		CHECK(NativeSortingRendererTestStreamBatches() == (count == 16383U ? 1U : 0U));
+#endif
+		NativeSortingRendererTestSetStream(-1);
+		CHECK(NativeSortingRendererTestLastParallelBatches() == (count >= 16384U ? 1U : 0U));
+		CHECK(NativeSortingRendererTestLastSerialDepthBatches() == (count == 16384U ? 0U : 1U));
+		CheckPreparationContractSinks(formerSink, currentSink);
+
+		// Independently check winding, local rebasing and depth order. The
+		// last source triangle must be drawn first, even across slice boundaries.
+		std::vector<unsigned short> expected;
+		expected.insert(expected.end(), {2, 0, 1});
+		for (unsigned int i = 1; i < count; ++i)
+			expected.insert(expected.end(), {5, 3, 4});
+		std::vector<unsigned short> actual;
+		for (const CapturedBatch &batch : currentSink.batches)
+			actual.insert(actual.end(), batch.indices.begin(), batch.indices.end());
+		CHECK(actual == expected);
+	}
+}
+
+void TestCohortScratchPrefix()
+{
+	LegacyLogicalState state;
+	const NativeDrawPacket packet = MakePacket(3, 3);
+	for (unsigned int count : {1u, 3u, 63u, 64u, 65u})
+	{
+		NativeSortedRun runs[133];
+		for (unsigned int i = 0; i < 133; ++i)
+			runs[i] = {(i * 17 + 4) % count, i * 16, 3 + i, i * 3, i * 3 + 3};
+		for (unsigned int accepted = 0; accepted <= 64; ++accepted)
+		{
+			std::vector<NativeSortedDraw> reference, compact;
+			for (unsigned int i = 0; i < count; ++i)
+			{
+				reference.emplace_back(state, packet);
+				compact.emplace_back(state, packet);
+			}
+			const NativeSortedBatch ordinary(reference.data(), count, runs, 133);
+			const NativeSortedBatch cohort(compact.data(), count, runs, 133);
+			for (unsigned int i = 0; i < 64 + accepted; ++i)
+				(void)ordinary.Resolve(i);
+			cohort.ResolvePrefix(0, 64);
+			cohort.ResolvePrefix(64, accepted);
+			for (unsigned int i = 0; i < count; ++i)
+			{
+				const NativeDrawPacket &a = reference[i].packet, &b = compact[i].packet;
+				CHECK(a.vertexOffset == b.vertexOffset && a.vertexCount == b.vertexCount &&
+					a.startIndex == b.startIndex && a.indexCount == b.indexCount);
+			}
+		}
+	}
+}
+
+void TestCohortPartitionTies()
+{
+	// Every depth is identical, but triangle indices change. Re-sorting a
+	// partially processed range after cancellation would change this stream.
+	NativeSortingRenderer oracle;
+	PreparationContractSink reference;
+	NativeSortingRendererTestSetCohort(0);
+	QueuePreparationBatchFixture(oracle, 1, 8192, false);
+	CHECK(oracle.Flush(reference) == RENDER_RESULT_OK);
+	for (int mode : {1, 2, 3})
+	{
+		NativeSortingRendererTestSetCohort(mode);
+		NativeSortingRenderer renderer;
+		PreparationContractSink candidate;
+		QueuePreparationBatchFixture(renderer, 1, 8192, false);
+		CHECK(renderer.Flush(candidate) == RENDER_RESULT_OK);
+#if defined(_M_X64) || defined(__x86_64__)
+		CHECK(NativeSortingRendererTestPartitionJobs() == 1);
+#endif
+		CheckPreparationContractSinks(reference, candidate);
+	}
+	NativeSortingRendererTestSetCohort(-1);
+}
+
 void TestBoundedPreparationBatchesMatchFormerPreparationStream()
 {
 	// The independent parent implementation bypasses new aggregate slicing,
@@ -2234,9 +2662,11 @@ void TestBoundedPreparationBatchesMatchFormerPreparationStream()
 		NativeSortingRenderer referenceRenderer, batchRenderer, referenceRetryRenderer, batchRetryRenderer;
 		QueuePreparationBatchFixture(referenceRenderer, sources[fixture], counts[fixture], fixture == 2);
 		QueuePreparationBatchFixture(batchRenderer, sources[fixture], counts[fixture], fixture == 2);
+		NativeSortingRendererTestSetCohort(0);
 		NativeSortingRendererTestUseFormerPreparationReference(true);
 		CHECK(referenceRenderer.Flush(reference) == RENDER_RESULT_OK);
 		CHECK(referenceRenderer.Empty());
+		NativeSortingRendererTestSetCohort(1);
 		NativeSortingRendererTestUseFormerPreparationReference(false);
 		CHECK(batchRenderer.Flush(batched) == RENDER_RESULT_OK);
 		CHECK(batchRenderer.Empty());
@@ -2247,14 +2677,18 @@ void TestBoundedPreparationBatchesMatchFormerPreparationStream()
 		QueuePreparationBatchFixture(batchRetryRenderer, sources[fixture], counts[fixture], fixture == 2);
 		referenceRetry.failCall = batchedRetry.failCall = 1;
 		referenceRetry.acceptedOnFailure = batchedRetry.acceptedOnFailure = 1;
+		NativeSortingRendererTestSetCohort(0);
 		NativeSortingRendererTestUseFormerPreparationReference(true);
 		CHECK(referenceRetryRenderer.Flush(referenceRetry) == RENDER_RESULT_FAILED);
+		NativeSortingRendererTestSetCohort(1);
 		NativeSortingRendererTestUseFormerPreparationReference(false);
 		CHECK(batchRetryRenderer.Flush(batchedRetry) == RENDER_RESULT_FAILED);
 		CHECK(!referenceRetryRenderer.Empty() && !batchRetryRenderer.Empty());
 		referenceRetry.failCall = batchedRetry.failCall = 0;
+		NativeSortingRendererTestSetCohort(0);
 		NativeSortingRendererTestUseFormerPreparationReference(true);
 		CHECK(referenceRetryRenderer.Flush(referenceRetry) == RENDER_RESULT_OK);
+		NativeSortingRendererTestSetCohort(1);
 		NativeSortingRendererTestUseFormerPreparationReference(false);
 		CHECK(batchRetryRenderer.Flush(batchedRetry) == RENDER_RESULT_OK);
 		CHECK(referenceRetryRenderer.Empty() && batchRetryRenderer.Empty());
@@ -2264,6 +2698,7 @@ void TestBoundedPreparationBatchesMatchFormerPreparationStream()
 		CHECK(CaptureAcceptedTriangleStream(batchedRetry, actual));
 		CHECK(SameAcceptedDrawStream(expected, actual));
 	}
+	NativeSortingRendererTestSetCohort(-1);
 }
 
 namespace {
@@ -2492,6 +2927,136 @@ void QueueCoalescedDrawReserveFixture(NativeSortingRenderer &renderer,
 	}
 }
 
+void TestRepeatedEmitterPacketsAndRetry()
+{
+	struct Sink : RecordingSink
+	{
+		RenderResult SubmitNativeSortedPassRuns(const NativeSortedPass &pass,
+			const NativeSortedBatch &batch, const void *vertices, size_t vertexBytes,
+			const void *indices, size_t indexBytes, unsigned int *accepted) override
+		{
+			const unsigned int first = calls ? 17U : 0U;
+			// Three ordinary bindings, with two additional packets on each
+			// one-off change (the change and return to the old binding).
+			CHECK(batch.sourceCount == (first ? 7U : 9U) && batch.drawCount == 96 - first);
+			for (unsigned int i = 0; i < batch.drawCount; ++i)
+			{
+				const NativeSortedDraw *draw = batch.Resolve(i);
+				if (!draw) return RENDER_RESULT_INVALID_ARGUMENT;
+				const unsigned int n = i + first;
+				CHECK(draw->state.pipeline.shaderBits == 40 + n % 3);
+				CHECK(draw->packet.textures[0] == GpuHandle(17, n == 31 ? 6 : 5));
+				CHECK(draw->packet.textures[1] == GpuHandle(n == 62 ? 20 : 19, 1));
+				CHECK(draw->packet.vertexLayout.elements[15].byteOffset == (n == 12 ? 8U : 0U));
+				CHECK(draw->packet.startIndex == i * 3 && draw->packet.indexCount == 3);
+				CHECK(draw->packet.vertexOffset == i * 3 * sizeof(TestVertex));
+			}
+			return NativeSortedGeometrySink::SubmitNativeSortedPassRuns(pass, batch,
+				vertices, vertexBytes, indices, indexBytes, accepted);
+		}
+	} sink;
+	NativeSortingRenderer renderer;
+	NativeSortingRendererTestResetStateCounts();
+	LegacyLogicalState state;
+	state.texturePresenceMask = 3;
+	NativeDrawPacket packet = MakePacket(3, 3);
+	packet.texturePresenceMask = 3;
+	for (unsigned int i = 0; i < 96; ++i)
+	{
+		state.pipeline.shaderBits = 40 + i % 3;
+		packet.textures[0] = GpuHandle(17, i == 31 ? 6 : 5);
+		packet.textures[1] = GpuHandle(i == 62 ? 20 : 19, 1);
+		packet.vertexLayout.elements[15].byteOffset = i == 12 ? 8 : 0;
+		QueueArbitraryTriangle(renderer, state, packet, static_cast<float>(i), 10 * i);
+	}
+	CHECK(NativeSortingRendererTestStateHits() == 93);
+	sink.failCall = 1;
+	sink.acceptedOnFailure = 17;
+	CHECK(renderer.Flush(sink) == RENDER_RESULT_FAILED && !renderer.Empty());
+	CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+	std::vector<CapturedDraw> stream;
+	CHECK(CaptureAcceptedDrawStream(sink, stream) && stream.size() == 96);
+	for (unsigned int i = 0; i < stream.size(); ++i)
+	{
+		TestVertex vertex;
+		CHECK(stream[i].referencedVertices.size() == 3 * sizeof(vertex));
+		if (stream[i].referencedVertices.size() < sizeof(vertex)) continue;
+		memcpy(&vertex, stream[i].referencedVertices.data(), sizeof(vertex));
+		CHECK(stream[i].state == 40 + i % 3 && vertex.color == 10 * i);
+	}
+}
+
+void TestCompactInterleavedRunsAndPrefixRetry()
+{
+	class CompactSink : public RecordingSink
+	{
+	public:
+		RenderResult SubmitNativeSortedPassRuns(const NativeSortedPass &pass,
+			const NativeSortedBatch &batch, const void *vertices, size_t vertexBytes,
+			const void *indices, size_t indexBytes, unsigned int *accepted) override
+		{
+			const unsigned int first = calls == 0 ? 0 : 17;
+			CHECK(batch.sourceCount == 2 && batch.drawCount == 64 - first);
+			CHECK(batch.runs && !batch.Resolve(batch.drawCount));
+			if (!batch.runs || batch.sourceCount != 2)
+				return RENDER_RESULT_INVALID_ARGUMENT;
+			// Resolve backwards, then replay forwards through the compatibility
+			// adapter. Neither access order may overwrite the immutable ranges.
+			for (unsigned int end = batch.drawCount; end; --end)
+			{
+				const unsigned int i = end - 1;
+				const NativeSortedDraw *draw = batch.Resolve(i);
+				CHECK(draw == &batch.sources[i % 2]);
+				if (!draw) return RENDER_RESULT_INVALID_ARGUMENT;
+				CHECK(draw->state.pipeline.shaderBits == 170 + (first + i) % 2);
+				CHECK(draw->packet.startIndex == i * 3 && draw->packet.indexCount == 3);
+				CHECK(draw->packet.vertexOffset == (i % 2) * 96 * sizeof(TestVertex));
+				CHECK(draw->packet.vertexCount == 96 && draw->packet.indexed);
+				CHECK(draw->packet.minimumVertexIndex == 0 && draw->packet.baseVertex == 0);
+			}
+			return NativeSortedGeometrySink::SubmitNativeSortedPassRuns(pass, batch,
+				vertices, vertexBytes, indices, indexBytes, accepted);
+		}
+	} sink;
+
+	NativeSortingRenderer renderer;
+	std::vector<TestVertex> vertices[2];
+	std::vector<unsigned short> indices(96);
+	for (unsigned int source = 0; source < 2; ++source)
+	{
+		vertices[source].resize(96);
+		for (unsigned int i = 0; i < 96; ++i)
+		{
+			const unsigned int depth = 2 * (i / 3) + source;
+			vertices[source][i] = {static_cast<float>(i), static_cast<float>(source),
+				static_cast<float>(depth), 0xff000000U + depth};
+			indices[i] = static_cast<unsigned short>(i);
+		}
+		QueueOne(renderer, 170 + source, vertices[source], indices, 0);
+	}
+	sink.failCall = 1;
+	sink.acceptedOnFailure = 17;
+	CHECK(renderer.Flush(sink) == RENDER_RESULT_FAILED && !renderer.Empty());
+	const unsigned long long retained = NativeSortingRendererTestLastPostTrimDrawBytes();
+	CHECK(retained >= 2 * sizeof(NativeSortedDraw) + 64 * sizeof(NativeSortedRun));
+	CHECK(retained < 32 * sizeof(NativeSortedDraw));
+	CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+	CHECK(sink.calls == 2);
+	std::vector<CapturedDraw> stream;
+	CHECK(CaptureAcceptedDrawStream(sink, stream));
+	CHECK(stream.size() == 64);
+	for (unsigned int i = 0; i < stream.size() && i < 64; ++i)
+	{
+		const unsigned int offset = (i / 2) * 3;
+		CHECK(stream[i].state == 170 + i % 2);
+		CHECK(stream[i].indices.size() == 3 &&
+			memcmp(stream[i].indices.data(), &indices[offset], 3 * sizeof(unsigned short)) == 0);
+		CHECK(stream[i].referencedVertices.size() == 3 * sizeof(TestVertex) &&
+			memcmp(stream[i].referencedVertices.data(), &vertices[i % 2][offset],
+				3 * sizeof(TestVertex)) == 0);
+	}
+}
+
 void TestDrawReserveHintRetainsCoalescedCapacityAndExactRetryBytes()
 {
 	const unsigned long long budget = 24ULL * 1024ULL * 1024ULL;
@@ -2527,7 +3092,10 @@ void TestDrawReserveHintRetainsCoalescedCapacityAndExactRetryBytes()
 	CHECK(hintRenderer.Empty());
 	const unsigned long long warmDrawBytes = NativeSortingRendererTestLastPostTrimDrawBytes();
 	const unsigned long long warmWorkspaceBytes = NativeSortingRendererTestLastFlushWorkspaceCapacityBytes();
-	CHECK(warmDrawBytes >= 2 * bytesPerDraw);
+	// The two current draws borrow pinned snapshots. The workspace retains
+	// two packets and their ranges, without two complete logical states.
+	CHECK(warmDrawBytes >= 2 * sizeof(NativeSortedDraw));
+	CHECK(warmDrawBytes < 2 * bytesPerDraw);
 	CHECK(NativeSortingRendererTestLastPreTrimDrawBytes() == warmDrawBytes);
 	CHECK(NativeSortingRendererTestLastPreTrimCapacityBytes() ==
 		NativeSortingRendererTestLastIndependentPreTrimCapacityBytes());
@@ -2611,6 +3179,1720 @@ void CheckSinglePoolBatch(const RecordingSink &sink, unsigned int state,
 	CHECK(batch.vertices.size() == vertices.size() * sizeof(TestVertex));
 	if (batch.vertices.size() == vertices.size() * sizeof(TestVertex))
 		CHECK(memcmp(batch.vertices.data(), vertices.data(), batch.vertices.size()) == 0);
+}
+
+struct BillboardVertex
+{
+	float x, y, z, normal[3];
+	unsigned int color;
+	float uv[4];
+};
+static_assert(sizeof(BillboardVertex) == 44);
+
+NativeDrawPacket BillboardPacket(unsigned int quads)
+{
+	NativeDrawPacket packet = MakePacket(quads * 4, quads * 6);
+	packet.vertexStride = packet.vertexLayout.stride = sizeof(BillboardVertex);
+	packet.vertexFormat = RENDER_VERTEX_POSITION3_NORMAL_COLOR_TEX1;
+	packet.vertexLayout.elementCount = 5;
+	auto &elements = packet.vertexLayout.elements;
+	elements[1].semantic = RENDER_VERTEX_SEMANTIC_NORMAL;
+	elements[1].format = RENDER_VERTEX_DATA_FLOAT3;
+	elements[2].semantic = RENDER_VERTEX_SEMANTIC_DIFFUSE;
+	elements[2].format = RENDER_VERTEX_DATA_COLOR_BGRA8;
+	elements[2].byteOffset = 24;
+	for (unsigned int i = 0; i < 2; ++i)
+	{
+		elements[i + 3].semantic = RENDER_VERTEX_SEMANTIC_TEXTURE_COORDINATE;
+		elements[i + 3].semanticIndex = i;
+		elements[i + 3].format = RENDER_VERTEX_DATA_FLOAT2;
+		elements[i + 3].byteOffset = 28 + i * 8;
+	}
+	return packet;
+}
+
+void QueueBillboards(NativeSortingRenderer &renderer, unsigned int id,
+	unsigned int quads, bool changeLast = false, bool waitForBegin = false,
+	bool transform = false)
+{
+	NativeDrawPacket packet = BillboardPacket(quads);
+	LegacyLogicalState state;
+	state.pipeline.shaderBits = 100 + id % 2;
+	if (transform)
+	{
+		state.constants.world.values[10] = 0.95f;
+		state.constants.view.values[14] = 0.25f;
+	}
+	NativeSortedPass pass;
+	pass.captured = true;
+	pass.identity = 78;
+	pass.viewport = RenderViewport(0, 0, 1920, 1080, 0, 1);
+	std::vector<BillboardVertex> vertices(packet.vertexCount);
+	// Vary depth and payload even when the index view and state match.
+	for (unsigned int i = 0; i < vertices.size(); ++i)
+	{
+		vertices[i].z = static_cast<float>((id + i / 4) % 23);
+		vertices[i].color = (id << 16) | i;
+		vertices[i].uv[2] = static_cast<float>(i);
+	}
+	const unsigned int corners[] = { 0, 1, 2, 2, 3, 0 };
+	std::vector<unsigned char> bytes(1 + packet.indexCount * sizeof(unsigned short));
+	for (unsigned int i = 0; i < packet.indexCount; ++i)
+	{
+		const unsigned short value = static_cast<unsigned short>(
+			i / 6 * 4 + corners[i % 6] + (changeLast && i + 1 == packet.indexCount));
+		memcpy(bytes.data() + 1 + i * sizeof(value), &value, sizeof(value));
+	}
+	CHECK(renderer.Queue(state, packet, vertices.data(), vertices.size() * sizeof(BillboardVertex),
+		bytes.data() + 1, bytes.size() - 1, nullptr, &pass, waitForBegin) == RENDER_RESULT_OK);
+	memset(vertices.data(), 0xff, vertices.size() * sizeof(BillboardVertex));
+	memset(bytes.data(), 0xff, bytes.size());
+}
+
+void TestSortedStream()
+{
+#if defined(_M_X64) || defined(__x86_64__)
+	struct RestoreControl
+	{
+		unsigned saved = _mm_getcsr();
+		~RestoreControl() { _mm_setcsr(saved); }
+	} control;
+	// A captured canonical prefix does not imply equal Z. Force cancellation
+	// in one corner order and leave a finite value in the other. Also include
+	// a transformed source and an explicitly narrowed, noncanonical view.
+	auto queue = [](NativeSortingRenderer &renderer, unsigned triangles, bool invalid)
+	{
+		LegacyLogicalState state;
+		NativeDrawPacket packet = BillboardPacket(63);
+		std::vector<BillboardVertex> vertices(packet.vertexCount);
+		std::vector<unsigned short> indices(packet.indexCount);
+		const unsigned corners[] = {0, 1, 2, 2, 3, 0};
+		for (unsigned i = 0; i < vertices.size(); ++i)
+		{
+			const float depths[] = {1.0e10f, -1.0e10f, 3.0f, -1.0e10f};
+			vertices[i].z = i % 4 == 2 ? static_cast<float>(i % 7) : depths[i % 4];
+			vertices[i].color = i;
+		}
+		if (invalid) vertices.back().z = std::numeric_limits<float>::quiet_NaN();
+		for (unsigned i = 0; i < indices.size(); ++i)
+			indices[i] = static_cast<unsigned short>(i / 6 * 4 + corners[i % 6]);
+		CHECK(renderer.Queue(state, packet, vertices.data(), vertices.size() * sizeof(BillboardVertex),
+			indices.data(), indices.size() * sizeof(unsigned short), nullptr) == RENDER_RESULT_OK);
+
+		const TestVertex extra[3] = {{1, 1, -1, 5}, {2, 3, 2, 6}, {3, 4, 2, 7}};
+		const unsigned short narrowed[3] = {65534, 65535, 65533};
+		packet = MakePacket(3, 3);
+		packet.minimumVertexIndex = 65533;
+		for (unsigned i = 126; i < triangles; ++i)
+		{
+			state.constants.world.values[2] = i % 2 ? 0.5f : 0;
+			state.constants.world.values[14] = i % 2 ? -0.25f : 0;
+			CHECK(renderer.Queue(state, packet, extra, sizeof(extra), narrowed, sizeof(narrowed),
+				nullptr) == RENDER_RESULT_OK);
+		}
+	};
+	NativeSortingRendererTestResetQuads(false);
+	NativeSortingRendererTestSetCohort(0);
+	for (unsigned mode : {_MM_ROUND_NEAREST, _MM_ROUND_DOWN, _MM_ROUND_UP, _MM_ROUND_TOWARD_ZERO})
+	{
+		_mm_setcsr(((control.saved | _MM_MASK_MASK) & ~_MM_ROUND_MASK) | mode);
+		for (unsigned count : {127U, 128U, 129U, 256U})
+		{
+			NativeSortingRenderer ordinary, direct;
+			PreparationContractSink reference, candidate;
+			NativeSortingRendererTestSetStream(0);
+			queue(ordinary, count, false);
+			CHECK(ordinary.Flush(reference) == RENDER_RESULT_OK);
+			NativeSortingRendererTestSetStream(1);
+			queue(direct, count, false);
+			CHECK(direct.Flush(candidate) == RENDER_RESULT_OK);
+			CHECK(NativeSortingRendererTestStreamBatches() == (count >= 128 ? 1U : 0U));
+			CHECK(NativeSortingRendererTestStreamFallbacks() == 0);
+			if (count >= 128)
+			{
+				CHECK(NativeSortingRendererTestLastFlushScratchAllocationCount() == 0);
+				CHECK(NativeSortingRendererTestLastFlushPreparedGrowthCount() == 0);
+			}
+			CheckPreparationContractSinks(reference, candidate);
+		}
+	}
+	FailureTraceEnvironment env;
+	env.set("metadata-only-no-file");
+	NativeSortingRenderer invalid;
+	RecordingSink unused;
+	NativeSortingRendererTestSetStream(1);
+	queue(invalid, 128, true);
+	for (unsigned i = 0; i < 2; ++i)
+	{
+		sorted_diag::Scope scope(TestOriginClock);
+		CHECK(invalid.Flush(unused) == RENDER_RESULT_INVALID_ARGUMENT);
+		CHECK(!unused.calls && !invalid.Empty());
+		CHECK(NativeSortingRendererTestStreamFallbacks() == i + 1);
+		const auto &origin = scope.origin();
+		CHECK(origin.present && strcmp(origin.reason, "output-depth") == 0);
+		CHECK(origin.depth.present && origin.depth.outputSlot == 125 &&
+			origin.depth.outputNode == 0 && origin.depth.batchCount == 128);
+	}
+	NativeSortingRendererTestSetStream(-1);
+	NativeSortingRendererTestSetCohort(-1);
+#endif
+}
+
+void TestBillboardPageParityAndRetry()
+{
+	auto render = [](PreparationContractSink &sink, bool reference)
+	{
+		NativeSortingRendererTestResetQuads(reference);
+		NativeSortingRendererTestSetStream(reference ? 0 : 1);
+		NativeSortingRenderer renderer;
+		for (unsigned int i = 0; i < 1300; ++i)
+			QueueBillboards(renderer, i, 1 + i % 8);
+		CHECK(NativeSortingRendererTestQuadCaptures() == (reference ? 0U : 1300U));
+		CHECK(NativeSortingRendererTestQuadAllocations() == (reference ? 0U : 8U));
+		// A legal alternative final index and an over-table view require copies.
+		QueueBillboards(renderer, 1300, 2, true);
+		QueueBillboards(renderer, 1301, 513);
+		CHECK(NativeSortingRendererTestQuadCaptures() == (reference ? 0U : 1300U));
+		sink.failCall = 1;
+		sink.acceptedOnFailure = 2;
+		CHECK(renderer.Flush(sink) == RENDER_RESULT_FAILED && !renderer.Empty());
+		QueueBillboards(renderer, 1302, 512);
+		CHECK(renderer.Flush(sink, true) == RENDER_RESULT_OK && !renderer.Empty());
+		// Retiring the retry prefix must not recycle a page containing the tail.
+		QueueBillboards(renderer, 1303, 512);
+		CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+		CHECK(NativeSortingRendererTestQuadCaptures() == (reference ? 0U : 1302U));
+
+		// A waiting prefix at offset zero stays live when a later pass drains.
+		QueueBillboards(renderer, 1304, 512, false, true);
+		QueueBillboards(renderer, 1305, 512);
+		CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && !renderer.Empty());
+		QueueBillboards(renderer, 1306, 512);
+		renderer.ActivateMatchingPass(RenderTargetBinding(), 78);
+		CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+	};
+	PreparationContractSink reference, actual;
+	render(reference, true);
+	render(actual, false);
+#if defined(_M_X64) || defined(__x86_64__)
+	CHECK(NativeSortingRendererTestStreamBatches() >= 3);
+#endif
+	NativeSortingRendererTestSetStream(-1);
+	CheckPreparationContractSinks(reference, actual);
+}
+
+void TestBillboardPageValidation()
+{
+	NativeSortingRendererTestResetQuads(false);
+	NativeSortingRenderer renderer;
+	LegacyLogicalState state;
+	BillboardVertex vertices[4] = {};
+	unsigned short indices[] = { 0, 1, 2, 2, 3, 0 };
+	NativeDrawPacket packet = BillboardPacket(1);
+	auto queue = [&](size_t bytes)
+	{
+		return renderer.Queue(state, packet, vertices, sizeof(vertices), indices, bytes, nullptr);
+	};
+	CHECK(queue(sizeof(indices) - 1) == RENDER_RESULT_INVALID_ARGUMENT);
+	packet.indexCount = std::numeric_limits<unsigned int>::max();
+	CHECK(queue(sizeof(indices)) == RENDER_RESULT_INVALID_ARGUMENT);
+	packet = BillboardPacket(1);
+	packet.minimumVertexIndex = 65533;
+	CHECK(queue(sizeof(indices)) == RENDER_RESULT_INVALID_ARGUMENT && renderer.Empty());
+	RecordingSink sink;
+	for (unsigned int invalid = 0; invalid < 3; ++invalid)
+	{
+		packet = BillboardPacket(1);
+		if (invalid == 0) packet.minimumVertexIndex = 1;
+		if (invalid == 1) packet.vertexCount = 3;
+		if (invalid == 2) indices[5] = 0x100;
+		CHECK(queue(sizeof(indices)) == RENDER_RESULT_OK);
+		indices[5] = 0;
+		CHECK(renderer.Flush(sink) == RENDER_RESULT_INVALID_ARGUMENT && !renderer.Empty());
+		renderer.Clear();
+	}
+	CHECK(sink.calls == 0 && NativeSortingRendererTestQuadCaptures() == 0);
+	CHECK(queue(sizeof(indices)) == RENDER_RESULT_OK);
+	indices[5] = 0xffff;
+	CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+	CHECK(NativeSortingRendererTestQuadCaptures() == 1);
+	// Same address, stale last word: the prior proof cannot authorize it.
+	CHECK(queue(sizeof(indices)) == RENDER_RESULT_OK);
+	CHECK(renderer.Flush(sink) == RENDER_RESULT_INVALID_ARGUMENT && !renderer.Empty());
+	CHECK(NativeSortingRendererTestQuadCaptures() == 1);
+}
+
+void TestBillboardPageReentrantClear()
+{
+	struct ClearSink : RecordingSink
+	{
+		explicit ClearSink(NativeSortingRenderer &renderer) : owner(renderer) {}
+		NativeSortingRenderer &owner;
+		RenderResult SubmitNativeSortedBatch(const NativeSortedDraw *draws,
+			unsigned int count, const void *vb, size_t vbBytes, const void *ib,
+			size_t ibBytes, unsigned int *accepted) override
+		{
+			if (calls == 0)
+			{
+				owner.Clear();
+				QueueBillboards(owner, 51, 512);
+			}
+			return RecordingSink::SubmitNativeSortedBatch(draws, count, vb, vbBytes,
+				ib, ibBytes, accepted);
+		}
+	};
+	NativeSortingRenderer renderer;
+	ClearSink sink(renderer);
+	NativeSortingRendererTestResetQuads(false);
+	QueueBillboards(renderer, 50, 512);
+	CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && !renderer.Empty());
+	CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+	CHECK(NativeSortingRendererTestQuadCaptures() == 2);
+	CHECK(NativeSortingRendererTestQuadAllocations() == 1);
+	CHECK(sink.batches.size() == 2);
+	for (size_t i = 0; i < sink.batches.size(); ++i)
+	{
+		const auto &bytes = sink.batches[i].vertices;
+		CHECK(bytes.size() == 2048 * sizeof(BillboardVertex));
+		if (bytes.size() < sizeof(BillboardVertex)) continue;
+		BillboardVertex first;
+		memcpy(&first, bytes.data(), sizeof(first));
+		CHECK(first.color == (50U + i) << 16);
+	}
+}
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+#if defined(RTS_HAS_DEFERRED_SPRITE_PACK)
+void TestSpritePacketGeometry()
+{
+	using Batch = DeferredSortedSprites;
+	using Triangle = triangle_order::CompactTriangle;
+	// The second input uses a narrowed R16 view. The bias wraps back to
+	// the first four vertices. Both packet slices start at an odd address.
+	Batch::Source source[] = {{0, 6, 4, 7}, {6, 3, 4, 255}};
+	const unsigned short original[] = {0, 1, 2, 2, 3, 0, 65532, 65533, 65535};
+	Triangle triangles[] = {{0, 3, 0.f}, {1, 0, 0.f}, {0, 0, 1.f}};
+	alignas(unsigned short) unsigned char packet[1 + sizeof(source) + sizeof(original)] = {};
+	auto *sources = packet + 1;
+	auto *indices = sources + sizeof(source);
+	memcpy(sources, source, sizeof(source));
+	memcpy(indices, original, sizeof(original));
+	unsigned short order[3], rebased[9];
+	const auto decode = [&](unsigned vertices, size_t sourceBytes, size_t indexBytes) {
+		return rts::render::detail::DecodeSpriteIndices(triangles, {sources, sourceBytes},
+			{indices, indexBytes}, vertices, order, rebased);
+	};
+	CHECK(decode(8, sizeof(source), sizeof(original)));
+	const unsigned short expectedOrder[] = {7, 255, 7};
+	const unsigned short expectedIndices[] = {6, 7, 4, 0, 1, 3, 4, 5, 6};
+	CHECK(!memcmp(order, expectedOrder, sizeof(order)));
+	CHECK(!memcmp(rebased, expectedIndices, sizeof(rebased)));
+	CHECK(!decode(7, sizeof(source), sizeof(original)));
+	CHECK(!decode(8, sizeof(source) - 1, sizeof(original)));
+	CHECK(!decode(8, sizeof(source), sizeof(original) - 1));
+	triangles[1].submissionIndex = 2;
+	CHECK(!decode(8, sizeof(source), sizeof(original)));
+	triangles[1].submissionIndex = 1;
+	triangles[1].firstIndex = 65535;
+	CHECK(!decode(8, sizeof(source), sizeof(original)));
+	triangles[1].firstIndex = 0;
+	source[1].indexBase = 65535;
+	memcpy(sources, source, sizeof(source));
+	CHECK(!decode(8, sizeof(source), sizeof(original)));
+}
+
+void TestSpriteTextureTails()
+{
+	constexpr unsigned count = DeferredSortedSprites::MaxBindings;
+	struct Binding { GpuHandle handles[LEGACY_TEXTURE_STAGE_COUNT]; };
+	Binding bindings[count];
+	for (unsigned i = 0; i < count; ++i)
+	{
+		auto &textures = bindings[i].handles;
+		textures[0] = GpuHandle(1, i % 5 + 1);
+		// Include hash collisions, different generations, inactive handle
+		// images and distinct final stages even at the maximum slot number.
+		if (i % 7) textures[1] = GpuHandle(2 + 16 * (i / 32), 1 + i / 64);
+		if (!(i % 11)) textures[2] = GpuHandle(i, 0);
+		if (!(i % 3)) textures[LEGACY_TEXTURE_STAGE_COUNT - 1] = GpuHandle(17, i + 1);
+	}
+	rts::render::detail::SpriteTextureTails tails;
+	tails.Prepare(bindings, count);
+	for (unsigned i = 0; i < count; ++i)
+		for (unsigned j = 0; j < count; ++j)
+		{
+			unsigned mask = 0;
+			for (unsigned stage = 0; stage < LEGACY_TEXTURE_STAGE_COUNT; ++stage)
+				if (bindings[i].handles[stage] != bindings[j].handles[stage]) mask |= 1U << stage;
+			CHECK(tails.Changes(bindings, i, j) == mask);
+		}
+}
+
+void TestDeferredSpritePack()
+{
+	using Pack = rts::render::detail::DeferredSpritePack;
+	using Relations = rts::render::detail::SpriteStateRelations;
+	LegacyLogicalState alpha, additive;
+	alpha.pipeline.blend.blendEnable = true;
+	alpha.pipeline.blend.sourceColor = RENDER_BLEND_SOURCE_ALPHA;
+	alpha.pipeline.blend.destinationColor = RENDER_BLEND_INVERSE_SOURCE_ALPHA;
+	memcpy(&additive, &alpha, sizeof(alpha));
+	CHECK(Relations::Compare(alpha, additive) == Relations::Identical);
+	additive.pipeline.shaderBits ^= 0x20U;
+	additive.pipeline.blend.destinationColor = RENDER_BLEND_ONE;
+	CHECK(Relations::Compare(alpha, additive) == Relations::Blend);
+
+	// Every other byte must remain exact, including late constants and
+	// inactive stage data. A real blend change without a matching shader
+	// delta also goes through ordinary state validation.
+	auto reject = [&](auto mutate) {
+		LegacyLogicalState different;
+		memcpy(&different, &additive, sizeof(different));
+		mutate(different);
+		CHECK(Relations::Compare(alpha, different) == Relations::Full);
+		CHECK(Relations::Compare(different, alpha) == Relations::Full);
+	};
+	reject([](auto &s) { s.pipeline.blend.blendEnable = false; });
+	reject([](auto &s) { s.pipeline.blend.colorWriteMask ^= 8U; });
+	reject([](auto &s) { s.pipeline.shaderBits ^= 0x20U; });
+	reject([](auto &s) { s.pipeline.shaderBits ^= 1U; });
+	reject([](auto &s) { s.pipeline.alphaReference ^= 1U; });
+	reject([](auto &s) { s.texturePresenceMask ^= 0x80U; });
+	reject([](auto &s) { s.constants.lights[LEGACY_LIGHT_COUNT - 1].range = 53.f; });
+	reject([](auto &s) {
+		auto &value = s.constants.pixelShaderConstants[LEGACY_PIXEL_CONSTANT_COUNT - 1].w;
+		unsigned bits;
+		memcpy(&bits, &value, sizeof(bits));
+		bits ^= 0x80000000U;
+		memcpy(&value, &bits, sizeof(bits));
+	});
+
+	Pack pack;
+	const unsigned last = Relations::Capacity - 1;
+	CHECK(pack.previous == Pack::None && pack.blendSlots[last] == 0);
+	CHECK(pack.relations.Lookup(0, last, alpha, additive) == Relations::Blend);
+	CHECK(pack.relations.Lookup(last, 0, additive, alpha) == Relations::Blend);
+	CHECK(pack.relations.Lookup(last, last, additive, additive) == Relations::Identical);
+	pack.previous = 0;
+	pack.blendSlots[last] = 3;
+	pack.BeginOrdinary(false);
+	CHECK(pack.previous == Pack::None && pack.blendSlots[last] == 3);
+	pack.previous = last;
+	pack.BeginOrdinary(true);
+	CHECK(pack.previous == Pack::None && !pack.blendSlots[last]);
+	CHECK(pack.relations.Lookup(last, 0, additive, alpha) == Relations::Blend);
+	CHECK(Pack::MatchControls(0x1f80U, 0x1fbfU));
+	CHECK(!Pack::MatchControls(0x1f80U, 0x3f80U));
+	CHECK(!Pack::MatchControls(0x1f80U, 0x9f80U));
+	CHECK(!Pack::MatchControls(0x1f80U, 0x1fc0U));
+	CHECK(!Pack::MatchControls(0, 0));
+
+	// The next packet may reuse these same slot numbers with new images.
+	Pack next;
+	additive.pipeline.alphaReference ^= 1U;
+	CHECK(next.relations.Lookup(last, 0, additive, alpha) == Relations::Full);
+}
+#endif
+
+#if defined(RTS_HAS_NATIVE_POINT_KEYS)
+void TestWarmCornerCapture()
+{
+	const unsigned saved = _mm_getcsr();
+	NativeSortingRendererTestSetCompact(1);
+	CHECK(NativeSortingRendererTestCornerOverlap(false));
+	CHECK(NativeSortingRendererTestCornerOverlap(true));
+
+	const float tiny = std::numeric_limits<float>::denorm_min();
+	const float huge = (std::numeric_limits<float>::max)();
+	for (unsigned round : {0U, 0x2000U, 0x4000U, 0x6000U})
+		for (unsigned mode : {0U, 64U, 0x8000U, 0x8040U})
+			for (unsigned quads : {1U, 2U, 3U, 4U})
+			{
+				_mm_setcsr(((saved | _MM_MASK_MASK) & ~(0xe040U | _MM_EXCEPT_MASK)) | round | mode);
+				float z[] = {1e20f, -1e20f, 3.f, -3.f, -0.f, tiny, -tiny, 0.f,
+					-0.f, -0.f, -0.f, -0.f, 3.f, -7.f, -0.25f, 9.f};
+				CHECK(NativeSortingRendererTestCornerDepths(z, quads));
+				z[4 * quads - 2] = z[4 * quads - 1] = huge;
+				CHECK(NativeSortingRendererTestCornerDepths(z, quads));
+				const unsigned signaling = 0x7f800001U;
+				memcpy(z + 1, &signaling, sizeof(signaling));
+				CHECK(NativeSortingRendererTestCornerDepths(z, quads));
+			}
+
+	// One owning sphere sorts behind the appended sources. The location
+	// of a captured Z slice is independent of its final triangle ordinal.
+	const auto render = [&](bool stream, PreparationContractSink &sink) {
+		_mm_setcsr((saved | _MM_MASK_MASK) & ~_MM_ROUND_MASK);
+		ResetTrackedLegacyState();
+		SeedTrackedLegacyPipelineState();
+		CHECK(TrackLegacyTexturePresence(0, true));
+		NativeSortingRenderer renderer;
+		NativeSortedPass pass;
+		pass.captured = true;
+		pass.identity = 57;
+		pass.viewport = RenderViewport(0, 0, 1920, 1080, 0, 1);
+		const RenderMatrix4 camera;
+		GameBoundingSphere sphere = {};
+		sphere.radius = 1.f;
+		sphere.centerZ = -1.f;
+		unsigned short indices[512 * 6];
+		const unsigned corners[] = {0, 1, 2, 2, 3, 0};
+		for (unsigned i = 0; i < 512 * 6; ++i)
+			indices[i] = static_cast<unsigned short>(i / 6 * 4 + corners[i % 6]);
+		bool seed = true;
+		for (unsigned quads : {1U, 1U, 2U, 3U, 4U, 511U, 512U})
+		{
+			LegacyBillboardSnapshot lease;
+			const auto *held = lease.TryAcquire(camera);
+			CHECK(held != nullptr);
+			if (!held) return;
+			auto packet = BillboardPacket(quads);
+			packet.textures[0] = GpuHandle(23, 4);
+			packet.texturePresenceMask = 1;
+			std::vector<unsigned char> bytes(1 + packet.vertexCount * sizeof(BillboardVertex));
+			for (unsigned v = 0; v < packet.vertexCount; ++v)
+			{
+				BillboardVertex vertex = {};
+				vertex.z = static_cast<float>((v + quads) % 11) - 5.f;
+				vertex.color = (quads << 16) | v;
+				vertex.uv[3] = -0.f;
+				memcpy(bytes.data() + 1 + v * sizeof(vertex), &vertex, sizeof(vertex));
+			}
+			if (!stream || seed)
+				CHECK(renderer.Queue(*held, packet, bytes.data() + 1, bytes.size() - 1, indices,
+					packet.indexCount * sizeof(unsigned short), seed ? &sphere : nullptr, &pass) == RENDER_RESULT_OK);
+			else
+				CHECK(renderer.TestSpriteStream(pass, *held, packet, bytes.data() + 1, indices, true));
+			if (stream && seed) renderer.TestSeedSpriteStream();
+			seed = false;
+			memset(bytes.data(), 0xff, bytes.size());
+		}
+		// The current controls, including the new rounding mode, take effect at Flush.
+		_mm_setcsr(((saved | _MM_MASK_MASK) & ~(_MM_ROUND_MASK | _MM_EXCEPT_MASK)) | _MM_ROUND_DOWN);
+		CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+	};
+	PreparationContractSink ordinary, streamed;
+	render(false, ordinary);
+	CHECK(!NativeSortingRendererTestCornerTriangles());
+	render(true, streamed);
+	CHECK(NativeSortingRendererTestCornerTriangles() == 2U * (1 + 2 + 3 + 4 + 511 + 512));
+	CheckPreparationContractSinks(ordinary, streamed);
+	NativeSortingRendererTestSetCompact(0);
+	ResetTrackedLegacyState();
+	_mm_setcsr(saved);
+}
+
+void TestWarmCornerFailureOrder()
+{
+	const unsigned saved = _mm_getcsr();
+	const unsigned mode = (saved | _MM_MASK_MASK) & ~(_MM_ROUND_MASK | _MM_EXCEPT_MASK);
+	NativeSortingRendererTestSetCompact(1);
+	NativeSortingRendererTestSetStream(1);
+	FailureTraceEnvironment env;
+	env.set("metadata-only-no-file");
+	enum class Run { InvalidTail, Nearest, Upward, Retry };
+	const auto run = [&](Run scenario, RecordingSink &sink) {
+		_mm_setcsr(mode);
+		ResetTrackedLegacyState();
+		SeedTrackedLegacyPipelineState();
+		CHECK(TrackLegacyTexturePresence(0, true));
+		const RenderMatrix4 camera;
+		NativeSortingRenderer renderer;
+		NativeSortedPass pass;
+		pass.captured = true;
+		pass.identity = 450;
+		pass.viewport = RenderViewport(0, 0, 1920, 1080, 0, 1);
+		auto packet = BillboardPacket(1);
+		packet.textures[0] = GpuHandle(17, 3);
+		packet.texturePresenceMask = 1;
+		const unsigned short indices[] = {0, 1, 2, 2, 3, 0};
+		for (unsigned i = 0; i < 96; ++i)
+		{
+			TrackLegacyCullState((i & 1) != 0, false);
+			LegacyBillboardSnapshot lease;
+			const auto *held = lease.TryAcquire(camera);
+			CHECK(held);
+			if (!held) return;
+			BillboardVertex v[4] = {};
+			for (auto &corner : v)
+			{
+				corner.z = i < 2 ? 10.f - static_cast<float>(i) : 0.5f;
+				corner.color = i;
+			}
+			if (i >= 2 && (i & 1))
+			{
+				// (2^24 + 1 - 2^24)/3 straddles the 0.5 depth above.
+				v[0].z = 16777216.f;
+				v[1].z = 1.f;
+				v[2].z = -16777216.f;
+			}
+			if (scenario == Run::InvalidTail && i == 95)
+				v[3].z = std::numeric_limits<float>::quiet_NaN();
+			if (i < 2)
+			{
+				CHECK(renderer.Queue(*held, packet, v, sizeof(v), indices, sizeof(indices),
+					nullptr, &pass) == RENDER_RESULT_OK);
+				if (i == 1) renderer.TestSeedSpriteStream();
+			}
+			else CHECK(renderer.TestSpriteStream(pass, *held, packet, v, indices, true));
+			memset(v, 0xff, sizeof(v));
+		}
+		if (scenario == Run::InvalidTail)
+		{
+			for (unsigned attempt = 0; attempt < 2; ++attempt)
+			{
+				sorted_diag::Scope scope(TestOriginClock);
+				CHECK(renderer.Flush(sink) == RENDER_RESULT_INVALID_ARGUMENT);
+				const auto &origin = scope.origin();
+				CHECK(origin.present && !strcmp(origin.reason, "output-depth"));
+				CHECK(origin.depth.present && origin.depth.outputSlot == 191 && origin.depth.batchCount == 192);
+				CHECK(!sink.calls && !renderer.Empty() && !NativeSortingRendererTestCornerTriangles());
+			}
+			renderer.Clear();
+			return;
+		}
+		if (scenario == Run::Retry)
+		{
+			sink.failCall = sink.acceptedOnFailure = 1;
+			CHECK(renderer.Flush(sink) == RENDER_RESULT_FAILED && !renderer.Empty());
+			CHECK(NativeSortingRendererTestLastRetryOrderBytes() != 0);
+			sink.failCall = 0;
+		}
+		if (scenario != Run::Nearest) _mm_setcsr(mode | _MM_ROUND_UP);
+		CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+	};
+
+	RecordingSink invalid, nearest, upward, retry;
+	run(Run::InvalidTail, invalid);
+	run(Run::Nearest, nearest);
+	run(Run::Upward, upward);
+	run(Run::Retry, retry);
+	_mm_setcsr(saved);
+	std::vector<CapturedDraw> original, changed, resumed;
+	CHECK(CaptureAcceptedTriangleStream(nearest, original) && original.size() == 192);
+	CHECK(CaptureAcceptedTriangleStream(upward, changed) && changed.size() == 192);
+	CHECK(CaptureAcceptedTriangleStream(retry, resumed));
+	// Source colors encode the requested cull mode. Verify the baseline
+	// independently so a consistently stale rasterizer cannot pass parity.
+	for (const auto &triangle : original)
+	{
+		CHECK(triangle.referencedVertices.size() == 3 * sizeof(BillboardVertex));
+		if (triangle.referencedVertices.size() != 3 * sizeof(BillboardVertex)) continue;
+		BillboardVertex corner;
+		memcpy(&corner, triangle.referencedVertices.data(), sizeof(corner));
+		CHECK(triangle.cull == CapturedCull((corner.color & 1) ? RENDER_CULL_BACK : RENDER_CULL_NONE, false));
+	}
+	CHECK(!SameAcceptedTriangleVertexStream(original, changed));
+	CHECK(SameAcceptedDrawStream(original, resumed));
+	CHECK(NativeSortingRendererTestCornerTriangles() == 3 * 94U * 2);
+	NativeSortingRendererTestSetStream(-1);
+	NativeSortingRendererTestSetCompact(0);
+	ResetTrackedLegacyState();
+}
+
+void TestSubmittedQuadOrder()
+{
+	const auto saved = _mm_getcsr();
+	const unsigned mode = (saved | _MM_MASK_MASK) & ~(_MM_ROUND_MASK | _MM_EXCEPT_MASK);
+	NativeSortingRendererTestSetCompact(1);
+	const auto render = [&](bool fold, unsigned rows, unsigned controls, PreparationContractSink &sink) -> unsigned {
+		_mm_setcsr(mode);
+		NativeSortingRendererTestSetQuadSubmit(fold);
+		ResetTrackedLegacyState();
+		SeedTrackedLegacyPipelineState();
+		CHECK(TrackLegacyTexturePresence(0, true));
+		NativeSortingRenderer renderer;
+		NativeSortedPass pass;
+		pass.captured = true;
+		pass.identity = 78;
+		pass.viewport = RenderViewport(0, 0, 1920, 1080, 0, 1);
+		const RenderMatrix4 camera;
+		unsigned short indices[24];
+		const unsigned corners[] = {0, 1, 2, 2, 3, 0};
+		for (unsigned i = 0; i < 24; ++i)
+			indices[i] = static_cast<unsigned short>(i / 6 * 4 + corners[i % 6]);
+
+		// Equal positive sphere centers bracket two non-positive centers
+		// in queue order. A single warm source and ordinary transformed,
+		// noncanonical geometry interrupt the longer captured runs.
+		const float centers[] = {4.f, -2.f, 0.f, 4.f};
+		for (unsigned group = 0; group < 4; ++group)
+		{
+			if (group) QueueBillboards(renderer, 1000 + group, 1, true, false, true);
+			TrackLegacyCullState((group & 1) != 0, false);
+			LegacyBillboardSnapshot lease;
+			const auto *held = lease.TryAcquire(camera);
+			CHECK(held);
+			if (!held) return 0U;
+			GameBoundingSphere sphere = {};
+			sphere.radius = 1.f;
+			sphere.centerZ = centers[group];
+			for (unsigned i = 0; i < (group == 1 ? 2U : rows); ++i)
+			{
+				auto packet = BillboardPacket(1 + i % 4);
+				packet.textures[0] = GpuHandle(17, 3 + group);
+				packet.texturePresenceMask = 1;
+				BillboardVertex v[16] = {};
+				for (unsigned j = 0; j < packet.vertexCount; ++j)
+				{
+					v[j].z = static_cast<float>((i + j) % 5);
+					if (i == 1 && j == 0) v[j].z = -0.f;
+					if (i == 1 && j == 1) v[j].z = std::numeric_limits<float>::denorm_min();
+					v[j].color = (group << 16) | (i << 8) | j;
+				}
+				if (!i)
+				{
+					if (!group && rows == 25)
+					{
+						// A separately retired first pass leaves a hole at the start
+						// of the vertex arena. Expand even with enough triangles.
+						auto prefix = pass;
+						--prefix.identity;
+						CHECK(renderer.Queue(*held, packet, v, packet.vertexCount * sizeof(v[0]),
+							indices, packet.indexCount * sizeof(indices[0]), nullptr, &prefix) == RENDER_RESULT_OK);
+					}
+					CHECK(renderer.Queue(*held, packet, v, packet.vertexCount * sizeof(v[0]),
+						indices, packet.indexCount * sizeof(indices[0]), &sphere, &pass) == RENDER_RESULT_OK);
+					renderer.TestSeedSpriteStream();
+				}
+				else CHECK(renderer.TestSpriteStream(pass, *held, packet, v, indices, true));
+				memset(v, 0xff, sizeof(v));
+			}
+		}
+		_mm_setcsr(controls);
+		CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+		const auto omitted = fold && (controls & _MM_MASK_MASK) == _MM_MASK_MASK ? 3 * (rows - 2) : 0U;
+		CHECK(NativeSortingRendererTestFoldedNodes() == omitted);
+		CHECK(NativeSortingRendererTestExpandedNodes() == (rows == 24 ? 0U : omitted));
+		return _mm_getcsr();
+	};
+	for (unsigned controls : {mode, mode | static_cast<unsigned>(_MM_ROUND_UP),
+		mode | static_cast<unsigned>(_MM_ROUND_DOWN | _MM_EXCEPT_OVERFLOW | _MM_FLUSH_ZERO_ON),
+		mode & ~static_cast<unsigned>(_MM_MASK_DIV_ZERO)})
+		for (unsigned rows : {4U, 24U, 25U})
+		{
+			PreparationContractSink ordinary, folded;
+			const unsigned status = render(false, rows, controls, ordinary);
+			CHECK(render(true, rows, controls, folded) == status);
+			CheckPreparationContractSinks(ordinary, folded);
+		}
+	NativeSortingRendererTestSetQuadSubmit(false);
+	NativeSortingRendererTestSetCompact(0);
+	ResetTrackedLegacyState();
+	_mm_setcsr(saved);
+}
+
+void TestPointKeySlice()
+{
+	using namespace rts::point;
+	const unsigned saved = _mm_getcsr();
+	const unsigned mode = (saved | _MM_MASK_MASK) & ~(_MM_ROUND_MASK | _MM_EXCEPT_MASK);
+	_mm_setcsr(mode);
+	BillboardVertex packed[12] = {}, live[12], captured[12];
+	for (unsigned i = 0; i < 4; ++i) packed[i].z = -0.0f;
+	packed[4].z = 16777216.f;
+	packed[5].z = 1.f;
+	packed[6].z = -16777216.f;
+	packed[7].z = -16.f;
+	packed[8].z = (std::numeric_limits<float>::max)();
+	memcpy(live, packed, sizeof(live));
+	QuadKeys worker[3], copied[3];
+	BuildKeys(packed, 3, worker);
+	const float negativeZero = -0.0f;
+	CHECK(!memcmp(&worker[0].left, &negativeZero, sizeof(float)));
+	CHECK(!memcmp(&worker[0].right, &negativeZero, sizeof(float)));
+	CHECK(worker[1].left == 0.f && worker[1].right == -16.f / 3.f);
+	CHECK(worker[2].controls == ~0U);
+	{
+		KeyScope scope(live, packed, 2, worker, mode);
+		CHECK(KeyScope::Capture(live, captured, 2, copied));
+		CHECK(!memcmp(captured, live, 8 * sizeof(BillboardVertex)));
+		CHECK(!memcmp(copied, worker, 2 * sizeof(QuadKeys)));
+		CHECK(!KeyScope::Capture(live, captured, 1, copied));
+		CHECK(!KeyScope::Capture(packed, captured, 2, copied));
+		live[0].z = 0.f;
+		CHECK(!KeyScope::Capture(live, captured, 2, copied));
+		CHECK(!memcmp(captured, live, 8 * sizeof(BillboardVertex)));
+		live[0].z = negativeZero;
+		live[7].uv[3] = 1.f;
+		CHECK(!KeyScope::Capture(live, captured, 2, copied));
+		CHECK(!memcmp(captured, live, 8 * sizeof(BillboardVertex)));
+		live[7].uv[3] = 0.f;
+		{
+			KeyScope inner(live, packed, 3, worker, mode);
+			CHECK(!KeyScope::Capture(live, captured, 2, copied));
+			CHECK(!KeyScope::Capture(live, captured, 3, copied));
+		}
+		CHECK(KeyScope::Capture(live, captured, 2, copied));
+		KeyScope changed(live, packed, 2, worker, mode | _MM_ROUND_UP);
+		CHECK(!KeyScope::Capture(live, captured, 2, copied));
+	}
+	CHECK(!KeyScope::Capture(live, captured, 2, copied));
+	_mm_setcsr(mode | _MM_ROUND_DOWN);
+	BuildKeys(packed, 1, worker);
+	CHECK(worker[0].controls == ~0U);
+	_mm_setcsr(saved);
+}
+#endif
+
+void TestWarmSpriteStream()
+{
+	struct Sink : PreparationContractSink
+	{
+		NativeSortingRenderer *clear = nullptr;
+		RenderResult SubmitNativeSortedPassBatch(const NativeSortedPass &pass, const NativeSortedDraw *draws,
+			unsigned int count, const void *vertices, size_t vertexBytes, const void *indices,
+			size_t indexBytes, unsigned int *accepted) override
+		{
+			if (clear)
+			{
+				auto *owner = clear;
+				clear = nullptr;
+				owner->Clear();
+				for (unsigned i = 0; i < 4; ++i) QueueBillboards(*owner, i, 1);
+			}
+			return PreparationContractSink::SubmitNativeSortedPassBatch(pass, draws, count,
+				vertices, vertexBytes, indices, indexBytes, accepted);
+		}
+	};
+	auto render = [](Sink &sink, bool stream, bool clear, bool alternate = false, bool changeFP = false) {
+		NativeSortingRenderer renderer;
+		ResetTrackedLegacyState();
+		SeedTrackedLegacyPipelineState();
+		CHECK(TrackLegacyTexturePresence(0, true));
+		const RenderMatrix4 camera;
+		NativeSortedPass pass;
+		pass.captured = true;
+		pass.identity = 450;
+		pass.viewport = RenderViewport(0, 0, 1920, 1080, 0, 1);
+		auto packet = BillboardPacket(1);
+		packet.textures[0] = GpuHandle(17, 3);
+		packet.texturePresenceMask = 1;
+		const unsigned short indices[] = {0, 1, 2, 2, 3, 0};
+		BillboardVertex vertices[4] = {};
+		for (unsigned i = 0; i < 96; ++i)
+		{
+			TrackLegacyCullState((i & 1) != 0, false);
+			LegacyBillboardSnapshot lease;
+			const auto *held = lease.TryAcquire(camera);
+			CHECK(held && held->texturePresenceMask == 1);
+			if (!held) return;
+			for (auto &v : vertices)
+			{
+				v.z = static_cast<float>(i % 9);
+				v.color = i;
+			}
+			if (alternate)
+			{
+				vertices[1].z += 1.f;
+				vertices[3].z -= 0.5f;
+			}
+			if (!stream || i < 2)
+			{
+				CHECK(renderer.Queue(*held, packet, vertices, sizeof(vertices), indices,
+					sizeof(indices), nullptr, &pass) == RENDER_RESULT_OK);
+				if (stream && i == 1) renderer.TestSeedSpriteStream();
+			}
+			else
+			{
+				if (i == 2)
+				{
+					auto changed = pass;
+					++changed.identity;
+					CHECK(!renderer.TestSpriteStream(changed, *held, packet, vertices, indices, true));
+					changed = pass;
+					changed.viewport.x = 4;
+					CHECK(!renderer.TestSpriteStream(changed, *held, packet, vertices, indices, true));
+					changed = pass;
+					changed.target.useBackBufferDepth = false;
+					CHECK(!renderer.TestSpriteStream(changed, *held, packet, vertices, indices, true));
+					auto stale = packet;
+					stale.textures[0] = GpuHandle(17, 4);
+					CHECK(!renderer.TestSpriteStream(pass, *held, stale, vertices, indices, true));
+					stale = packet;
+					stale.textures[LEGACY_TEXTURE_STAGE_COUNT - 1] = GpuHandle(8, 0);
+					CHECK(!renderer.TestSpriteStream(pass, *held, stale, vertices, indices, true));
+					CHECK(!renderer.TestSpriteStream(pass, *held, packet, vertices, indices, false));
+					auto unleased = *held;
+					CHECK(!renderer.TestSpriteStream(pass, unleased, packet, vertices, indices, true));
+					const unsigned short different[] = {0, 1, 2, 2, 3, 1};
+					CHECK(!renderer.TestSpriteStream(pass, *held, packet, vertices, different, true));
+				}
+#if defined(RTS_HAS_NATIVE_POINT_KEYS)
+				BillboardVertex worker[4];
+				rts::point::QuadKeys depth;
+				if (rts::point::UseKeys())
+				{
+					memcpy(worker, vertices, sizeof(vertices));
+					// A late change to committed bytes must invalidate
+					// the supplied keys without rejecting the live draw.
+					if (i == 55) worker[3].z += 111.f;
+					rts::point::BuildKeys(worker, 1, &depth);
+					rts::point::KeyScope scope(vertices, worker, 1, &depth, _mm_getcsr());
+					CHECK(renderer.TestSpriteStream(pass, *held, packet, vertices, indices, true));
+					memset(&depth, 0xff, sizeof(depth));
+					memset(worker, 0xff, sizeof(worker));
+				}
+				else
+#endif
+					CHECK(renderer.TestSpriteStream(pass, *held, packet, vertices, indices, true));
+			}
+			memset(vertices, 0xff, sizeof(vertices));
+		}
+		CHECK(renderer.TestBorrowedStates() == (stream ? 47U : 0U));
+		if (changeFP) _mm_setcsr((_mm_getcsr() & ~_MM_ROUND_MASK) | _MM_ROUND_DOWN);
+		if (clear) sink.clear = &renderer;
+		else
+		{
+			sink.failCall = 1;
+			sink.acceptedOnFailure = 1;
+			CHECK(renderer.Flush(sink) == RENDER_RESULT_FAILED && !renderer.Empty());
+			sink.failCall = 0;
+			LegacyBillboardSnapshot lease;
+			const auto *held = lease.TryAcquire(camera);
+			CHECK(held && !renderer.TestSpriteStream(pass, *held, packet, vertices, indices, true));
+		}
+		CHECK(renderer.Flush(sink) == RENDER_RESULT_OK);
+		if (clear) CHECK(!renderer.Empty() && renderer.Flush(sink) == RENDER_RESULT_OK);
+		CHECK(renderer.Empty());
+	};
+	NativeSortingRendererTestSetCompact(1);
+	for (bool clear : {false, true})
+	{
+		Sink reference, candidate;
+		render(reference, false, clear);
+#if defined(RTS_HAS_NATIVE_POINT_KEYS)
+		const unsigned previous = NativeSortingRendererTestCornerTriangles();
+#endif
+		render(candidate, true, clear);
+		CheckPreparationContractSinks(reference, candidate);
+#if defined(RTS_HAS_NATIVE_POINT_KEYS)
+		// Only the original warm cohort prepares depths. Acknowledged
+		// retries and a reentrant Clear must not replay any part of it.
+		CHECK(NativeSortingRendererTestCornerTriangles() - previous == 94U * 2);
+		for (bool changeFP : {false, true})
+		{
+			const unsigned saved = _mm_getcsr();
+			const auto mode = (saved | _MM_MASK_MASK | _MM_EXCEPT_INEXACT) & ~_MM_ROUND_MASK;
+			Sink ordinary, keyed;
+			_mm_setcsr(mode);
+			render(ordinary, false, clear, true, changeFP);
+			_mm_setcsr(mode);
+			rts::point::testKeys = true;
+			rts::point::testReused = rts::point::testLayouts = 0;
+			render(keyed, true, clear, true, changeFP);
+			rts::point::testKeys = false;
+			_mm_setcsr(saved);
+			CHECK(rts::point::testReused == (changeFP ? 0U : 93U * 2));
+			CHECK(rts::point::testLayouts > 0);
+			CheckPreparationContractSinks(ordinary, keyed);
+		}
+#endif
+	}
+	NativeSortingRendererTestSetCompact(0);
+	ResetTrackedLegacyState();
+}
+
+#if !defined(_M_ARM64EC)
+// Only the device is simulated. The resource table, allocation pins, owner
+// lookup and revision check all run as they do for a custom backend.
+struct StreakProbeDevice final : IRenderDevice, IRenderContext
+{
+	GpuHandleAllocator handles{1};
+	mutable std::function<void()> onProbe;
+	mutable unsigned probes = 0;
+	bool isOperational() const override
+	{
+		++probes;
+		if (auto probe = std::exchange(onProbe, nullptr)) probe();
+		return true;
+	}
+	RenderBackend backend() const override { return RENDER_BACKEND_D3D11; }
+	IRenderContext *immediateContext() override { return this; }
+	RenderResult createTexture(const TextureDescriptor &, const TextureSubresourceData *,
+		unsigned, GpuHandle *texture) override
+	{
+		*texture = handles.allocate();
+		return texture->isValid() ? RENDER_RESULT_OK : RENDER_RESULT_OUT_OF_MEMORY;
+	}
+	bool destroyResource(GpuHandle resource) override { return handles.release(resource); }
+	void shutdown() override {}
+	RenderResult initialize(const RenderDeviceParameters &) override { return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult createBuffer(const BufferDescriptor &, const void *, size_t, GpuHandle *) override
+	{ return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult refreshTexture(GpuHandle, const TextureDescriptor &, const TextureSubresourceData *, unsigned) override
+	{ return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult copyActiveColorTargetToTexture(GpuHandle) override { return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult recoverDevice() override { return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult resize(unsigned, unsigned) override { return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult present() override { return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult getBackBufferInfo(RenderBackBufferInfo *) const override { return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult captureBackBuffer(void *, size_t, size_t, RenderFormat *) override
+	{ return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult getDebugValidationErrorCount(unsigned *) const override { return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult reportDebugLiveObjects() override { return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult beginFrame() override { return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult updateBuffer(GpuHandle, const void *, size_t, size_t, RenderBufferUpdateMode) override
+	{ return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult clear(const RenderFloat4 &, float, unsigned) override { return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult clearTargets(unsigned, const RenderFloat4 &, float, unsigned) override
+	{ return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult setRenderTargets(const RenderTargetBinding &) override { return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult setRenderTargets(GpuHandle, GpuHandle) override { return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult setViewport(float, float, float, float, float, float) override
+	{ return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult setLegacyState(const LegacyLogicalState &, LegacyVertexFormat, unsigned) override
+	{ return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult setLegacyStateForLayout(const LegacyLogicalState &, const LegacyVertexLayout &, unsigned) override
+	{ return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult setVertexBuffer(GpuHandle, unsigned, unsigned) override { return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult setIndexBuffer(GpuHandle, RenderFormat, unsigned) override { return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult setTexture(unsigned, GpuHandle) override { return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult setPrimitiveTopology(RenderPrimitiveTopology) override { return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult draw(unsigned, unsigned) override { return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult drawIndexed(unsigned, unsigned, int) override { return RENDER_RESULT_UNSUPPORTED; }
+	RenderResult endFrame() override { return RENDER_RESULT_UNSUPPORTED; }
+};
+
+void TestStreakProbeReentry()
+{
+	StreakProbeDevice device;
+	NativeW3DResourceHost host(8);
+	NativeW3DResources resources(1);
+	CHECK(host.Attach(&device, device.immediateContext()) == RENDER_RESULT_OK);
+	CHECK(resources.BindHost(&host) == RENDER_RESULT_OK);
+	TextureDescriptor layout;
+	layout.width = layout.height = layout.mipCount = layout.arrayCount = 1;
+	layout.dimension = RENDER_TEXTURE_2D;
+	layout.binding = RENDER_TEXTURE_SHADER_RESOURCE;
+	layout.format = RENDER_FORMAT_B8G8R8A8_UNORM;
+	layout.usage = RENDER_USAGE_IMMUTABLE;
+	const unsigned value = 7;
+	TextureSubresourceData pixel;
+	pixel.data = &value;
+	pixel.rowPitch = pixel.slicePitch = sizeof(value);
+
+	ResetTrackedLegacyState();
+	SeedTrackedLegacyPipelineState();
+	CHECK(TrackLegacyTexturePresence(0, true));
+	const RenderMatrix4 camera;
+	LegacyBillboardSnapshot lease;
+	const auto *held = lease.TryAcquire(camera);
+	CHECK(held);
+	if (!held) return;
+	const RenderViewport viewport(0, 0, 1920, 1080, 0, 1);
+	const GameBoundingSphere sphere(0.f, 0.f, 1.f, 1.f);
+	const unsigned short strip[] = {0,1,2,2,1,3, 3,4,5,5,4,6, 7,8,9,9,10,11};
+	BillboardVertex vertices[12] = {};
+	for (bool replaceTexture : {false, true})
+	{
+		NativeSortingRendererTestSetDefer(1);
+		NativeSortingRenderer renderer;
+		auto packet = BillboardPacket(3);
+		packet.texturePresenceMask = 1;
+		CHECK(resources.CreateTexture(layout, &pixel, 1, &packet.textures[0]) == RENDER_RESULT_OK);
+		auto queue = [&](const NativeDrawPacket &draw) {
+			return renderer.QueueBackBufferSprites(resources, 78, RenderTargetBinding(), viewport,
+				*held, draw, vertices, sizeof(vertices), strip, sizeof(strip), &sphere);
+		};
+		// Keep the reserved vector capacity, but establish the actual owner
+		// through the resource table after discarding the synthetic seed.
+		QueueBillboards(renderer, 0, 1);
+		renderer.TestSeedSpriteStream();
+		renderer.Clear();
+		CHECK(queue(packet) == RENDER_RESULT_OK);
+		auto replacement = packet;
+		unsigned afterReplacement = 0;
+		device.onProbe = [&] {
+			renderer.Clear();
+			if (replaceTexture)
+			{
+				CHECK(resources.Destroy(packet.textures[0]));
+				CHECK(resources.CreateTexture(layout, &pixel, 1, &replacement.textures[0]) == RENDER_RESULT_OK);
+				CHECK(replacement.textures[0].index() == packet.textures[0].index() &&
+					replacement.textures[0].generation() != packet.textures[0].generation());
+			}
+			// Same queue index, lease, pass and declaration. Only the revision
+			// proves that the outer call's successful probe refers to a dead row.
+			CHECK(queue(replacement) == RENDER_RESULT_OK);
+			afterReplacement = device.probes;
+		};
+		CHECK(queue(packet) == (replaceTexture ? RENDER_RESULT_INVALID_ARGUMENT : RENDER_RESULT_OK));
+		CHECK(afterReplacement && !device.onProbe);
+		if (!replaceTexture) CHECK(device.probes > afterReplacement); // Independent retention.
+		device.onProbe = nullptr;
+		CHECK(!resources.Destroy(replacement.textures[0]));
+		// A still-valid texture must reacquire its own pin. A stale one must
+		// add no row. Subsequent live probes can borrow the new owner again.
+		const unsigned owners = replaceTexture ? 1U : 2U;
+		for (unsigned i = owners; i < 96; ++i)
+			CHECK(queue(replacement) == RENDER_RESULT_OK);
+		struct ProbeSink : PassRecordingSink
+		{
+			GpuHandle expected;
+			RenderResult TrySubmitNativeDeferredSprites(const NativeSortedPass &pass,
+				const DeferredSortedSprites &sprites, bool &accepted) override
+			{
+				CHECK(pass.identity == 78 && pass.textures[0].IsValid());
+				CHECK(sprites.sources.size() == 96 && sprites.bindings.size() == 1 &&
+					sprites.bindings[0].textures[0] == expected);
+				accepted = false;
+				return RENDER_RESULT_OK;
+			}
+		} sink;
+		sink.expected = replacement.textures[0];
+		CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+		CHECK(NativeSortingRendererTestBindingAliases() == 96 - owners);
+		CHECK(sink.batches.size() == 1 && sink.batches[0].indices.size() == 96 * 18);
+		CHECK(resources.Destroy(replacement.textures[0]));
+	}
+	CHECK(resources.Shutdown() == RENDER_RESULT_OK && host.Detach() == RENDER_RESULT_OK);
+}
+#endif
+
+void TestDeferredSpriteAdmission()
+{
+	struct Sink : PreparationContractSink
+	{
+		NativeSortingRenderer *clear = nullptr;
+		unsigned attempts = 0;
+		bool admit = true, fail = false, throwAfterAdmission = false;
+		RenderResult TrySubmitNativeDeferredSprites(const NativeSortedPass &pass,
+			const DeferredSortedSprites &sprites, bool &accepted) override
+		{
+			++attempts;
+			accepted = admit;
+			if (!admit) return fail ? RENDER_RESULT_FAILED : RENDER_RESULT_OK;
+			if (clear)
+			{
+				clear->Clear();
+				QueueBillboards(*clear, 91, 1);
+			}
+			CHECK(pass.identity == 78 && pass.captured);
+			CHECK(((sprites.mxcsr ^ _mm_getcsr()) & 0xffc0U) == 0);
+			// Reconstruct the scalar reference using only the borrowed view,
+			// after any reentrant Clear. Compare every packed byte and run.
+			struct Triangle { unsigned source, first; float depth; };
+			std::vector<Triangle> order;
+			for (auto t : sprites.triangles)
+				order.push_back({t.submissionIndex, t.firstIndex, t.depth});
+			triangle_order::Sort(order.data(), order.data() + order.size());
+			std::vector<unsigned short> indices;
+			std::vector<NativeSortedDraw> draws;
+			unsigned group = ~0U;
+			for (auto t : order)
+			{
+				const auto &source = sprites.sources[t.source];
+				const auto &binding = sprites.bindings[source.binding];
+				if (group != binding.group)
+				{
+					group = binding.group;
+					draws.emplace_back(*binding.state, sprites.declaration);
+					auto &packet = draws.back().packet;
+					packet.texturePresenceMask = binding.mask;
+					std::copy_n(binding.textures, LEGACY_TEXTURE_STAGE_COUNT, packet.textures);
+					packet.vertexOffset = 0;
+					packet.vertexCount = static_cast<unsigned>(sprites.vertices.size() / packet.vertexStride);
+					packet.startIndex = static_cast<unsigned>(indices.size());
+					packet.indexCount = 0;
+				}
+				draws.back().packet.indexCount += 3;
+				for (unsigned i = 0; i < 3; ++i)
+					indices.push_back(static_cast<unsigned short>(source.bias +
+						sprites.indices[source.indexBase + t.first + i]));
+			}
+			unsigned submitted = 0;
+			CHECK(SubmitNativeSortedPassBatch(pass, draws.data(), static_cast<unsigned>(draws.size()),
+				sprites.vertices.data(), sprites.vertices.size(), indices.data(),
+				indices.size() * sizeof(unsigned short), &submitted) == RENDER_RESULT_OK);
+			CHECK(submitted == draws.size());
+			if (throwAfterAdmission) throw RENDER_RESULT_FAILED;
+			return fail ? RENDER_RESULT_FAILED : RENDER_RESULT_OK;
+		}
+	};
+	auto queue = [](NativeSortingRenderer &renderer) {
+		for (unsigned i = 0; i < 100; ++i)
+			QueueBillboards(renderer, i, 1 + i % 12, i % 7 == 0, false, i % 5 == 0);
+		NativeSortedPass pass;
+		pass.captured = true;
+		pass.identity = 78;
+		pass.viewport = RenderViewport(0, 0, 1920, 1080, 0, 1);
+		NativeDrawPacket packet = BillboardPacket(1);
+		packet.minimumVertexIndex = 65532;
+		const unsigned short narrowed[] = {65532, 65533, 65534, 65534, 65535, 65532};
+		BillboardVertex vertices[4] = {};
+		LegacyLogicalState state;
+		state.pipeline.shaderBits = 100;
+		GameBoundingSphere sphere = {};
+		sphere.radius = 2;
+		sphere.centerZ = 1;
+		CHECK(renderer.Queue(state, packet, vertices, sizeof(vertices), narrowed, sizeof(narrowed),
+			&sphere, &pass) == RENDER_RESULT_OK);
+	};
+	NativeSortingRendererTestSetCohort(0);
+	NativeSortingRendererTestSetCompact(1);
+	NativeSortingRendererTestSetDefer(0);
+	NativeSortingRenderer reference;
+	queue(reference);
+	Sink expected;
+	CHECK(reference.Flush(expected) == RENDER_RESULT_OK && reference.Empty());
+	CHECK(!expected.attempts && expected.calls == 1);
+	NativeSortingRendererTestSetDefer(1);
+	for (unsigned mode = 0; mode < 6; ++mode)
+	{
+		NativeSortingRenderer renderer;
+		Sink sink;
+		queue(renderer);
+		sink.admit = mode != 1 && mode != 2;
+		sink.fail = mode == 2 || mode == 3 || mode == 5;
+		sink.throwAfterAdmission = mode == 5;
+		if (mode == 4) sink.clear = &renderer;
+		CHECK(renderer.Flush(sink) == (sink.fail ? RENDER_RESULT_FAILED : RENDER_RESULT_OK));
+		CHECK(sink.attempts == 1);
+		if (sink.fail)
+		{
+			CHECK(!renderer.Empty() && !NativeSortingRendererTestLastRetryOrderBytes());
+			sink.fail = false;
+			sink.admit = true;
+			CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+			CHECK(sink.attempts == (mode == 2 ? 2U : 1U));
+		}
+		CheckPreparationContractSinks(expected, sink);
+		if (mode == 4)
+		{
+			CHECK(!renderer.Empty() && renderer.Flush(sink) == RENDER_RESULT_OK);
+			CHECK(sink.attempts == 1 && sink.calls == 2);
+		}
+		CHECK(renderer.Empty());
+	}
+
+	// Reuse the packet only with its exact state. Half the continuations
+	// alternate to a different cull mode. A generation change halfway
+	// through the cohort replaces the anchor even though its slot is unchanged.
+	auto warm = [](NativeSortingRenderer &renderer, bool stream, bool streak = false) {
+		ResetTrackedLegacyState();
+		SeedTrackedLegacyPipelineState();
+		CHECK(TrackLegacyTexturePresence(0, true));
+		const RenderMatrix4 camera;
+		NativeSortedPass pass;
+		pass.captured = true;
+		pass.identity = 78;
+		pass.viewport = RenderViewport(0, 0, 1920, 1080, 0, 1);
+		auto packet = BillboardPacket(3);
+		packet.texturePresenceMask = 1;
+		const unsigned short indices[] = {0,1,2,2,3,0, 4,5,6,6,7,4, 8,9,10,10,11,8};
+		for (unsigned i = 0; i < 96; ++i)
+		{
+			packet.textures[0] = GpuHandle(17, 3 + i / 48);
+			TrackLegacyCullState((i & 1) != 0, false);
+			LegacyBillboardSnapshot lease;
+			const auto *held = lease.TryAcquire(camera);
+			CHECK(held);
+			if (!held) return;
+			BillboardVertex vertices[12] = {};
+			for (unsigned j = 0; j < 12; ++j)
+			{
+				vertices[j].z = static_cast<float>((i + j) % 7);
+				vertices[j].color = i;
+			}
+			if (streak)
+			{
+				unsigned short strip[] = {0,1,2,2,1,3, 3,4,5,5,4,6, 7,8,9,9,10,11};
+				GameBoundingSphere sphere(0.f, 0.f, static_cast<float>(i % 5) - 2.f, i % 3 ? 1.f : 0.f);
+				if (!stream || i % 48 < 2)
+				{
+					CHECK(renderer.Queue(*held, packet, vertices, sizeof(vertices), strip, sizeof(strip),
+						&sphere, &pass) == RENDER_RESULT_OK);
+					if (stream && i % 48 == 1) renderer.TestSeedSpriteStream();
+				}
+				else
+				{
+					// The copied state has no lease even though every byte matches.
+					const auto copy = *held;
+					CHECK(NativeW3DRecoveryTestAccess::QueueStreak(renderer, i / 48 * 48 + 2,
+						i == 5 ? copy : *held, packet, vertices, sizeof(vertices), strip,
+						sizeof(strip), sphere) == RENDER_RESULT_OK);
+				}
+				memset(vertices, 0xff, sizeof(vertices));
+				memset(strip, 0xff, sizeof(strip));
+			}
+			else if (!stream || i % 48 < 2)
+			{
+				CHECK(renderer.Queue(*held, packet, vertices, sizeof(vertices), indices, sizeof(indices),
+					nullptr, &pass) == RENDER_RESULT_OK);
+				if (stream && i % 48 == 1) renderer.TestSeedSpriteStream();
+			}
+			else CHECK(renderer.TestSpriteStream(pass, *held, packet, vertices, indices, true));
+		}
+		CHECK(renderer.TestBorrowedStates() == (stream && !streak ? 46U : 0U));
+	};
+	struct WarmSink : Sink
+	{
+		RenderResult TrySubmitNativeDeferredSprites(const NativeSortedPass &pass,
+			const DeferredSortedSprites &sprites, bool &accepted) override
+		{
+			CHECK(sprites.sources.size() == 96 && sprites.bindings.size() == 4);
+			for (unsigned i = 0; i < sprites.sources.size(); ++i)
+			{
+				const auto &binding = sprites.bindings[sprites.sources[i].binding];
+				CHECK(binding.textures[0] == GpuHandle(17, 3 + i / 48));
+				CHECK(binding.state->pipeline.rasterizer.cullMode == ((i & 1) ? RENDER_CULL_BACK : RENDER_CULL_NONE));
+			}
+			return Sink::TrySubmitNativeDeferredSprites(pass, sprites, accepted);
+		}
+	};
+	NativeSortingRendererTestSetDefer(0);
+	NativeSortingRenderer cold;
+	warm(cold, false);
+	Sink normal;
+	CHECK(cold.Flush(normal) == RENDER_RESULT_OK && cold.Empty());
+#if defined(RTS_HAS_NATIVE_POINT_KEYS)
+	NativeSortingRendererTestSetQuadSubmit(true);
+#endif
+	for (bool intern : {false, true})
+		for (bool admit : {false, true})
+		{
+			NativeSortingRendererTestSetDefer(1);
+			NativeSortingRendererTestSetIntern(intern);
+			NativeSortingRenderer renderer;
+			if (intern)
+			{
+				// Retiring this unrelated, non-arena prefix moves both owners
+				// and all borrowed rows before the deferred pass is resolved.
+				std::vector<TestVertex> prefix;
+				MakeVertices(prefix, {1.f, 2.f, 3.f});
+				QueueOne(renderer, 9000, prefix, {0, 1, 2}, nullptr);
+			}
+			warm(renderer, true);
+			if (intern)
+			{
+				RecordingSink prefix;
+				CHECK(renderer.Flush(prefix, true) == RENDER_RESULT_OK && !renderer.Empty());
+				CHECK(prefix.calls == 1);
+			}
+			WarmSink sink;
+			sink.admit = admit;
+			CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+			CHECK(sink.attempts == 1 && NativeSortingRendererTestBindingAliases() == 46);
+			CheckPreparationContractSinks(normal, sink);
+		}
+#if defined(RTS_HAS_NATIVE_POINT_KEYS)
+	// Two 46-row warm intervals per cohort, including after prefix retirement.
+	CHECK(NativeSortingRendererTestFoldedNodes() == 4U * 2 * 45);
+	CHECK(!NativeSortingRendererTestExpandedNodes());
+	NativeSortingRendererTestSetQuadSubmit(false);
+#endif
+	NativeSortingRendererTestSetIntern(false);
+#if !defined(_M_ARM64EC)
+	NativeSortingRendererTestSetDefer(0);
+	NativeSortingRenderer ordinaryStreaks;
+	warm(ordinaryStreaks, false, true);
+	Sink streakReference;
+	CHECK(ordinaryStreaks.Flush(streakReference) == RENDER_RESULT_OK && ordinaryStreaks.Empty());
+	NativeSortingRendererTestSetStreakStream(true);
+	for (bool retry : {false, true})
+	{
+		NativeSortingRendererTestSetDefer(1);
+		NativeSortingRenderer renderer;
+		warm(renderer, true, true);
+		WarmSink sink;
+		sink.fail = retry;
+		sink.admit = retry;
+		CHECK(renderer.Flush(sink) == (retry ? RENDER_RESULT_FAILED : RENDER_RESULT_OK));
+		CHECK(sink.attempts == 1 && NativeSortingRendererTestBindingAliases() == 45);
+		if (retry)
+		{
+			sink.fail = false;
+			CHECK(!renderer.Empty() && renderer.Flush(sink) == RENDER_RESULT_OK);
+		}
+		CHECK(renderer.Empty() && sink.attempts == 1);
+		CheckPreparationContractSinks(streakReference, sink);
+	}
+	TestStreakProbeReentry();
+	NativeSortingRendererTestSetStreakStream(false);
+#endif
+	ResetTrackedLegacyState();
+
+	// Three states collide in the single shader slot and evict one another
+	// from the recent pair. Even if the last shader slot remains a hit
+	// after the 64 pooled states fill, 384 sources exceed 256 bindings.
+	// Interning needs three byte images and six (image, generation) pairs.
+	static constexpr unsigned sourceCount = 384;
+	static constexpr unsigned patterns[] = {0U, 0x80000000U, 0x3f800000U};
+	auto queueCollisions = [](NativeSortingRenderer &renderer, bool uniqueTextures) {
+		NativeSortedPass pass;
+		pass.captured = true;
+		pass.identity = 78;
+		pass.viewport = RenderViewport(0, 0, 1920, 1080, 0, 1);
+		NativeDrawPacket packet = BillboardPacket(1);
+		LegacyLogicalState state;
+		state.pipeline.shaderBits = 100;
+		packet.texturePresenceMask = state.texturePresenceMask = 1;
+		const unsigned short indices[] = {0, 1, 2, 2, 3, 0};
+		for (unsigned i = 0; i < sourceCount; ++i)
+		{
+			memcpy(&state.constants.pixelShaderConstants[LEGACY_PIXEL_CONSTANT_COUNT - 1].w,
+				&patterns[i % 3], sizeof(unsigned));
+			packet.textures[0] = GpuHandle(17, 1 + (uniqueTextures ? i : i % 2));
+			BillboardVertex vertices[4] = {};
+			for (auto &v : vertices)
+			{
+				v.z = static_cast<float>(i % 11);
+				v.color = i;
+			}
+			CHECK(renderer.Queue(state, packet, vertices, sizeof(vertices), indices,
+				sizeof(indices), nullptr, &pass) == RENDER_RESULT_OK);
+		}
+	};
+	struct InternSink : Sink
+	{
+		RenderResult TrySubmitNativeDeferredSprites(const NativeSortedPass &pass,
+			const DeferredSortedSprites &sprites, bool &accepted) override
+		{
+			CHECK(sprites.sources.size() == sourceCount && sprites.bindings.size() == 6);
+			const LegacyLogicalState *images[3] = {};
+			for (size_t i = 0; i < sprites.sources.size(); ++i)
+			{
+				const auto &binding = sprites.bindings[sprites.sources[i].binding];
+				CHECK(binding.mask == 1 && binding.textures[0] == GpuHandle(17, 1 + unsigned(i % 2)));
+				CHECK(binding.group == i % 6);
+				CHECK(!memcmp(&binding.state->constants.pixelShaderConstants[LEGACY_PIXEL_CONSTANT_COUNT - 1].w,
+					&patterns[i % 3], sizeof(unsigned)));
+				if (i < 3) images[i] = binding.state;
+				else CHECK(images[i % 3] == binding.state);
+			}
+			return Sink::TrySubmitNativeDeferredSprites(pass, sprites, accepted);
+		}
+	};
+	NativeSortingRenderer original;
+	queueCollisions(original, false);
+	Sink ordinary;
+	CHECK(original.Flush(ordinary) == RENDER_RESULT_OK && original.Empty() && !ordinary.attempts);
+	NativeSortingRendererTestSetIntern(true);
+	for (unsigned mode = 0; mode < 3; ++mode)
+	{
+		NativeSortingRenderer renderer;
+		queueCollisions(renderer, false);
+		InternSink sink;
+		sink.admit = mode != 1;
+		if (mode == 2) sink.clear = &renderer;
+		CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && sink.attempts == 1);
+		CheckPreparationContractSinks(ordinary, sink);
+		CHECK(renderer.Empty() == (mode != 2));
+	}
+	NativeSortingRenderer distinct;
+	queueCollisions(distinct, true);
+	Sink overflow;
+	CHECK(distinct.Flush(overflow) == RENDER_RESULT_OK && distinct.Empty());
+	CHECK(!overflow.attempts && overflow.calls == 1);
+	NativeSortingRendererTestSetIntern(false);
+	NativeSortingRendererTestSetDefer(0);
+	NativeSortingRendererTestSetCompact(0);
+	NativeSortingRendererTestSetCohort(-1);
+}
+#endif
+
+void TestCompactSorting()
+{
+#if defined(_M_X64) || defined(__x86_64__)
+	struct RestoreControl
+	{
+		unsigned saved = _mm_getcsr();
+		~RestoreControl() { _mm_setcsr(saved); }
+	} control;
+
+	// Compare input ordinal, original first index and exact depth bits.
+	// Include uneven partitions and depth ties at both SIMD block edges.
+	unsigned seed = 0x72fac923U;
+	for (unsigned n : {1U, 16U, 17U, 18U, 19U, 20U, 33U, 34U, 35U, 36U, 63U, 64U, 65U, 79U, 80U, 95U, 96U,
+		111U, 127U, 128U, 129U, 257U, 769U, 4096U, 8191U, 16383U})
+	{
+		std::vector<float> depths(n);
+		for (unsigned shape = 0; shape < 8; ++shape)
+		{
+			for (unsigned i = 0; i < n; ++i)
+			{
+				seed = seed * 1664525U + 1013904223U;
+				switch (shape)
+				{
+					case 0: depths[i] = (i & 1U) ? -0.0f : 0.0f; break;
+					case 1: depths[i] = static_cast<float>(i / 2); break;
+					case 2: depths[i] = static_cast<float>((n - i) / 4); break;
+					case 3: depths[i] = static_cast<float>(seed >> 29); break;
+					case 4: depths[i] = i % 16 == 15 ? 1.f : -1.f; break;
+					case 5: depths[i] = static_cast<float>(seed >> 8); break;
+					case 6: depths[i] = (seed & 256U) ? 0.f : std::numeric_limits<float>::denorm_min(); break;
+					default: depths[i] = (i & 15U) ? -0.25f : static_cast<float>(seed % 23); break;
+				}
+			}
+			for (unsigned daz : {0U, 64U})
+			{
+				_mm_setcsr(((control.saved | _MM_MASK_MASK) & ~64U) | daz);
+				CHECK(NativeSortingRendererTestCompactOrder(depths.data(), n));
+			}
+		}
+	}
+
+	// Exercise every eight-position pattern of below/equal/above, including
+	// a center stop, a crossed scan, and an exhausted mask after a swap.
+	// The first, middle and last records force the same zero pivot.
+	for (unsigned code = 0; code < 6561; ++code)
+	{
+		float depths[35] = {};
+		const unsigned n = 17 + code % 19;
+		unsigned digits = code;
+		for (unsigned i = 0; i < 8; ++i, digits /= 3)
+			depths[2 + i * (n - 4) / 7] = static_cast<float>(digits % 3) - 1.f;
+		depths[1] = depths[n / 2];
+		depths[n / 2] = -1.f;
+		depths[n - 1] = 1.f;
+		CHECK(NativeSortingRendererTestCompactOrder(depths, n));
+	}
+	const float tiny = std::numeric_limits<float>::denorm_min();
+	const float huge = (std::numeric_limits<float>::max)();
+	for (unsigned round : {0U, 0x2000U, 0x4000U, 0x6000U})
+		for (unsigned mode : {0U, 64U, 0x8000U, 0x8040U})
+		{
+			_mm_setcsr(((control.saved | _MM_MASK_MASK) & ~0xe040U) | round | mode);
+			float z[8] = {1e20f, -1e20f, 3.f, -3.f, -0.f, tiny, -tiny, 0.f};
+			CHECK(NativeSortingRendererTestCompactPair(z));
+			z[5] = z[6] = huge;
+			CHECK(NativeSortingRendererTestCompactPair(z));
+			z[7] = std::numeric_limits<float>::quiet_NaN();
+			CHECK(NativeSortingRendererTestCompactPair(z));
+		}
+
+	NativeSortingRendererTestSetCohort(0);
+	NativeSortingRendererTestSetStream(1);
+	NativeSortingRendererTestSetPack(1);
+	NativeSortingRendererTestResetQuads(false);
+	for (bool retry : {false, true})
+	{
+		auto run = [&](bool direct, bool fast, PreparationContractSink &sink)
+		{
+			_mm_setcsr(control.saved | _MM_MASK_MASK);
+			NativeSortingRendererTestSetDirect(direct ? 1 : 0);
+			NativeSortingRendererTestSetCompact(fast ? 1 : 0);
+			NativeSortingRenderer renderer;
+			for (unsigned i = 0; i < 800; ++i)
+				QueueBillboards(renderer, i, 1 + i % 10, i % 9 == 0, false, i % 5 == 0);
+			if (retry)
+			{
+				sink.failCall = 1;
+				sink.acceptedOnFailure = 4;
+				CHECK(renderer.Flush(sink) == RENDER_RESULT_FAILED && !renderer.Empty());
+				CHECK(NativeSortingRendererTestLastRetryOrderBytes() != 0);
+				sink.failCall = 0;
+				_mm_setcsr(_mm_getcsr() ^ _MM_FLUSH_ZERO_MASK);
+				QueueBillboards(renderer, 800, 1);
+			}
+			CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+			CHECK(NativeSortingRendererTestCompactCohorts() == (direct || fast ? 1U : 0U));
+			CHECK((NativeSortingRendererTestCompactBlocks() > 0) == fast);
+			CHECK(NativeSortingRendererTestLastFlushWorkspaceCapacityBytes() <= 24ULL * 1024ULL * 1024ULL);
+		};
+		PreparationContractSink expected, actual, fast;
+		run(false, false, expected);
+		run(true, false, actual);
+		run(false, true, fast);
+		CheckPreparationContractSinks(expected, actual);
+		CheckPreparationContractSinks(expected, fast);
+	}
+	FailureTraceEnvironment env;
+	env.set("metadata-only-no-file");
+	NativeSortingRendererTestSetDirect(1);
+	NativeSortingRendererTestSetCompact(0);
+	NativeSortingRenderer invalid;
+	QueueBillboards(invalid, 1, 64);
+	NativeSortedPass pass;
+	pass.captured = true;
+	pass.identity = 78;
+	pass.viewport = RenderViewport(0, 0, 1920, 1080, 0, 1);
+	BillboardVertex bad[4] = {};
+	bad[3].z = std::numeric_limits<float>::quiet_NaN();
+	const unsigned short ib[] = {0, 1, 2, 2, 3, 0};
+	LegacyLogicalState state;
+	CHECK(invalid.Queue(state, BillboardPacket(1), bad, sizeof(bad), ib, sizeof(ib), nullptr,
+		&pass) == RENDER_RESULT_OK);
+	RecordingSink unused;
+	for (unsigned i = 0; i < 2; ++i)
+	{
+		sorted_diag::Scope scope(TestOriginClock);
+		CHECK(invalid.Flush(unused) == RENDER_RESULT_INVALID_ARGUMENT);
+		const auto &origin = scope.origin();
+		CHECK(origin.present && strcmp(origin.reason, "output-depth") == 0);
+		CHECK(origin.depth.present && origin.depth.outputSlot == 129 && origin.depth.batchCount == 130);
+		CHECK(!NativeSortingRendererTestCompactCohorts() && !unused.calls && !invalid.Empty());
+	}
+	invalid.Clear();
+	NativeSortingRendererTestSetCompact(1);
+	QueueBillboards(invalid, 1, 64);
+	BillboardVertex badPair[8] = {};
+	badPair[7].z = std::numeric_limits<float>::quiet_NaN();
+	const unsigned short pairIndices[] = {0, 1, 2, 2, 3, 0, 4, 5, 6, 6, 7, 4};
+	CHECK(invalid.Queue(state, BillboardPacket(2), badPair, sizeof(badPair), pairIndices,
+		sizeof(pairIndices), nullptr, &pass) == RENDER_RESULT_OK);
+	for (unsigned i = 0; i < 2; ++i)
+	{
+		sorted_diag::Scope scope(TestOriginClock);
+		CHECK(invalid.Flush(unused) == RENDER_RESULT_INVALID_ARGUMENT);
+		const auto &origin = scope.origin();
+		CHECK(origin.present && strcmp(origin.reason, "output-depth") == 0);
+		CHECK(origin.depth.present && origin.depth.outputSlot == 131 && origin.depth.batchCount == 132);
+		CHECK(!NativeSortingRendererTestCompactCohorts() && !unused.calls && !invalid.Empty());
+		CHECK(NativeSortingRendererTestCompactBlocks() == (i + 1) * 32);
+	}
+	invalid.Clear();
+	TestBillboardPageReentrantClear();
+	CHECK(NativeSortingRendererTestCompactCohorts() == 1);
+	NativeSortingRendererTestSetDirect(0);
+	NativeSortingRendererTestSetCompact(0);
+	NativeSortingRendererTestSetStream(-1);
+	NativeSortingRendererTestSetCohort(-1);
+	NativeSortingRendererTestSetPack(0);
+#endif
+}
+
+void TestCapturedSpritePacking()
+{
+	// Every selected index view starts near the R16 ceiling. Vertex and
+	// index byte spans have already been narrowed by the caller. Sorting
+	// touches the last source first, with intervening equal-depth groups,
+	// merged runs, clipping and intentionally repeated corner references.
+	auto queue = [](NativeSortingRenderer &renderer, unsigned sources, unsigned count,
+		unsigned vertices, bool splitLayout, bool badIndex)
+	{
+		NativeSortedPass pass;
+		pass.captured = true;
+		pass.identity = 85;
+		pass.viewport = RenderViewport(3, 4, 100, 87, .125f, .75f);
+		for (unsigned i = 0; i < sources; ++i)
+		{
+			LegacyLogicalState state;
+			state.pipeline.shaderBits = 41 + i / 2;
+			state.pipeline.clipPlaneEnableMask = 1;
+			state.constants.clipPlanes[0].x = 1.0f;
+			state.constants.clipPlanes[0].w = -0.5f;
+			NativeDrawPacket packet = BillboardPacket(1);
+			packet.vertexOffset = 44;
+			packet.indexOffset = 4;
+			packet.startIndex = 3;
+			packet.minimumVertexIndex = 65536U - vertices;
+			packet.indexCount = count * 3;
+			packet.vertexCount = vertices;
+			if (splitLayout && i == 1) --packet.vertexLayout.elementCount;
+			std::vector<BillboardVertex> vb(vertices);
+			for (unsigned v = 0; v < vertices; ++v)
+			{
+				vb[v].x = float(v % 2);
+				vb[v].z = i == 2 ? -1.f : -float(i);
+				vb[v].color = (i << 16) | v;
+			}
+			std::vector<unsigned short> ib(count * 3);
+			const unsigned corners[] = {0, 1, vertices - 1, 1, 1, 2};
+			for (unsigned j = 0; j < ib.size(); ++j)
+				ib[j] = static_cast<unsigned short>(packet.minimumVertexIndex + corners[j % 6]);
+			if (badIndex && i + 1 == sources) ib.back() = 0;
+			GameBoundingSphere sphere = {};
+			sphere.centerZ = float(i);
+			sphere.radius = 1;
+			CHECK(renderer.Queue(state, packet, vb.data(), vb.size() * sizeof(BillboardVertex),
+				ib.data(), ib.size() * sizeof(unsigned short), i % 2 ? &sphere : nullptr, &pass)
+				== RENDER_RESULT_OK);
+			memset(vb.data(), 0xff, vb.size() * sizeof(BillboardVertex));
+			std::fill(ib.begin(), ib.end(), 0);
+		}
+	};
+
+	auto compare = [&](unsigned sources, unsigned count, unsigned vertices,
+		bool splitLayout, bool direct, unsigned prefix)
+	{
+		PreparationContractSink reference, candidate;
+		auto render = [&](PreparationContractSink &sink, bool enabled)
+		{
+			NativeSortingRenderer renderer;
+			NativeSortingRendererTestSetPack(enabled ? 1 : 0);
+			NativeSortingRendererTestSetDirect(enabled ? 1 : 0);
+			queue(renderer, sources, count, vertices, splitLayout, false);
+			if (prefix)
+			{
+				sink.failCall = 1;
+				sink.acceptedOnFailure = prefix;
+				CHECK(renderer.Flush(sink) == RENDER_RESULT_FAILED && !renderer.Empty());
+				sink.failCall = 0;
+			}
+			CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+			CHECK(NativeSortingRendererTestPackedCohorts() == (enabled && direct ? 1U : 0U));
+#if defined(_M_X64) || defined(__x86_64__)
+			CHECK(NativeSortingRendererTestCompactCohorts() == (enabled && direct ? 1U : 0U));
+#endif
+			CHECK(NativeSortingRendererTestGeometryBytes() <= 4ULL * 1024ULL * 1024ULL);
+		};
+		render(reference, false);
+		render(candidate, true);
+		CHECK(reference.calls == candidate.calls && reference.passIdentities == candidate.passIdentities);
+		CHECK(reference.batches.size() == candidate.batches.size());
+		CHECK(reference.stateBytes == candidate.stateBytes);
+		for (size_t i = 0; i < reference.batches.size() && i < candidate.batches.size(); ++i)
+		{
+			const CapturedBatch &a = reference.batches[i], &b = candidate.batches[i];
+			CHECK(a.states == b.states && a.indexCounts == b.indexCounts && a.startIndices == b.startIndices);
+			CHECK(a.acceptedDrawCount == b.acceptedDrawCount && a.vertices.size() == b.vertices.size());
+			if (!direct || i) CHECK(SameCapturedBatchBytes(a, b));
+			else
+			{
+				CHECK(a.vertices != b.vertices);
+				for (unsigned offset : b.vertexOffsets) CHECK(offset == 0);
+			}
+		}
+		std::vector<CapturedDraw> a, b;
+		CHECK(CaptureAcceptedDrawStream(reference, a) && CaptureAcceptedDrawStream(candidate, b));
+		CHECK(SameAcceptedDrawStream(a, b));
+	};
+	NativeSortingRendererTestResetQuads(false);
+	for (unsigned prefix : {0U, 1U, 2U}) compare(8, 24, 4, false, true, prefix);
+	compare(2, 64, 32768, false, true, 0);
+	compare(2, 64, 32769, false, false, 0);
+	compare(2, 10923, 4, false, false, 0);
+	compare(2, 64, 4, true, false, 0);
+	compare(2, 63, 4, false, false, 0);
+	NativeSortingRendererTestSetPack(1);
+	NativeSortingRenderer invalid;
+	RecordingSink unused;
+	queue(invalid, 8, 24, 4, false, true);
+	CHECK(invalid.Flush(unused) == RENDER_RESULT_INVALID_ARGUMENT && !unused.calls);
+	CHECK(!NativeSortingRendererTestPackedCohorts());
+	invalid.Clear();
+
+	// Clear and requeue inside the sink before it reads the borrowed bytes.
+	TestBillboardPageReentrantClear();
+	CHECK(NativeSortingRendererTestPackedCohorts() == 1);
+#if defined(_M_X64) || defined(__x86_64__)
+	CHECK(NativeSortingRendererTestCompactCohorts() == 1);
+#endif
+	NativeSortingRendererTestSetDirect(0);
+	NativeSortingRendererTestSetPack(0);
+}
+
+void TestBillboardPageCeilingAndReuse()
+{
+	NativeSortingRendererTestResetQuads(false);
+	NativeSortingRenderer renderer;
+	// Each full source needs more than half a page. Spill one source into
+	// ordinary owned vectors when the combined retention budget is exhausted.
+	for (unsigned int i = 0; i < 33; ++i)
+		QueueBillboards(renderer, i, 512);
+	CHECK(NativeSortingRendererTestQuadCaptures() == 32);
+	CHECK(NativeSortingRendererTestQuadAllocations() == 32);
+	renderer.Clear();
+	CHECK(NativeSortingRendererTestGeometryBytes() == 4ULL * 1024ULL * 1024ULL);
+	QueueBillboards(renderer, 80, 512);
+	RecordingSink sink;
+	CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+	QueueBillboards(renderer, 81, 512);
+	CHECK(renderer.Flush(sink) == RENDER_RESULT_OK && renderer.Empty());
+	CHECK(NativeSortingRendererTestQuadCaptures() == 34);
+	CHECK(NativeSortingRendererTestQuadAllocations() == 32);
 }
 
 void TestGeometryPoolReuseAndClear()
@@ -2869,6 +5151,40 @@ int main()
 	// Keep this focused test within the project validation budget even when the
 	// host exposes more logical processors.
 	rts::JobSystem::setStartupWorkerCount(6);
+	TestSortedStream();
+	TestBillboardPageParityAndRetry();
+	TestBillboardPageValidation();
+	TestBillboardPageReentrantClear();
+	TestBillboardPageCeilingAndReuse();
+	TestCapturedSpritePacking();
+	TestCompactSorting();
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	TestDeferredSpriteAdmission();
+#if defined(RTS_HAS_DEFERRED_SPRITE_PACK)
+	TestDeferredSpritePack();
+	TestSpritePacketGeometry();
+	TestSpriteTextureTails();
+#endif
+	TestWarmSpriteStream();
+#if defined(RTS_HAS_NATIVE_POINT_KEYS)
+	TestWarmCornerCapture();
+	TestWarmCornerFailureOrder();
+	TestSubmittedQuadOrder();
+	NativeSortingRendererTestSetQuadSubmit(true);
+	TestWarmSpriteStream();
+	// Reentrant Clear and partial acknowledgement fold the raw streams
+	// once each. Key pages are a different representation and must decline.
+	CHECK(NativeSortingRendererTestFoldedNodes() == 2U * 93);
+	CHECK(!NativeSortingRendererTestExpandedNodes());
+	NativeSortingRendererTestSetQuadSubmit(true);
+	TestWarmCornerFailureOrder();
+	// Two declined bad tails expand. The accepted retry keeps its first order.
+	CHECK(NativeSortingRendererTestFoldedNodes() == 5U * 93);
+	CHECK(NativeSortingRendererTestExpandedNodes() == 2U * 93);
+	NativeSortingRendererTestSetQuadSubmit(false);
+	TestPointKeySlice();
+#endif
+#endif
 	TestGeometryPoolReuseAndClear();
 	TestGeometryPoolPartialFailureAndRetry();
 	TestGeometryPoolOversizeAndBudget();
@@ -2878,8 +5194,14 @@ int main()
 	TestNonfiniteDepthSnapshot();
 	TestDepthSnapshotMissingBounds();
 	TestImmutableDrawStateLifetime();
+	TestCompactInterleavedRunsAndPrefixRetry();
+	TestRepeatedEmitterPacketsAndRetry();
 	TestDrawReserveHintRetainsCoalescedCapacityAndExactRetryBytes();
 	TestBoundedPreparationBatchesMatchFormerPreparationStream();
+	TestCohortPartitionTies();
+	TestCohortScratchPrefix();
+	TestCameraSpaceDepthPolicyAndCapturedIndices();
+	TestPackedRunBoundariesAndEveryRetryPrefix();
 	TestNodeOrderingAndFlushBoundary();
 	TestStableNodeOrderingPreservesEqualDepthAndSplice();
 	TestPerTriangleDepthOrder();
@@ -2902,6 +5224,11 @@ int main()
 	TestCapturedDrawRejectsIndexOutsideDeclaredVertexRange();
 	TestAdjacentSameStateSourcesCoalesceWithoutChangingTriangles();
 	TestAdjacentSameStateCoalescingKeyBoundaries();
+	TestSortedStateSnapshotsArePinnedAndReusable();
+#if defined(_WIN64)
+	TestBillboardStateAlternation();
+#endif
+	TestInterleavedChunkStatesPreserveBindingsOnRetry();
 	TestAdjacentSameStateStrideDifferenceDoesNotCoalesce();
 	TestUnsupportedGeometryStillFailsQueueValidation();
 	TestPartialMergedDrawAcknowledgementAcrossSources();

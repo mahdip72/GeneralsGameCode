@@ -54,6 +54,7 @@
 #include "Common/FileSystem.h" // for typedefs, etc.
 #include "Common/STLTypedefs.h"
 #if defined(_WIN64) && RTS_ZEROHOUR
+#include <memory>
 #include <set>
 #endif
 
@@ -154,6 +155,7 @@ public:
 	// at lower resolutions. Kept here so archive lookup and its test share a rule.
 	static Bool isArchiveEligibleForResolution(
 		const AsciiString& archiveName, Int width, Int height);
+	void finishArtReadAhead();
 #endif
 
 	void loadMods();
@@ -180,6 +182,10 @@ protected:
 	// Populated once as archives are indexed. Asset opens avoid name copies.
 	std::set<const ArchiveFile *> m_2160Archives;
 	std::set<const ArchiveFile *> m_zeroHourRootArchives;
+
+private:
+	struct ArtReadAhead;
+	std::unique_ptr<ArtReadAhead> m_artReadAhead;
 #endif
 };
 

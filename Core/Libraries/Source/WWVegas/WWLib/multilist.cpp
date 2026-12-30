@@ -86,12 +86,16 @@ bool GenericMultiListClass::Contains(MultiListObjectClass * obj)
 
 int GenericMultiListClass::Count()
 {
+#if defined(_WIN64)
+	return MemberCount;
+#else
 	int counter = 0;
 	GenericMultiListIterator it(this);
 	for (it.First(); !it.Is_Done(); it.Next()) {
 		counter++;
 	}
 	return counter;
+#endif
 }
 
 bool GenericMultiListClass::Internal_Add(MultiListObjectClass *obj, bool onlyonce)
@@ -119,6 +123,7 @@ bool GenericMultiListClass::Internal_Add(MultiListObjectClass *obj, bool onlyonc
 
 	// identify this node as being part of this list
 	node->List = this;
+	Record_Insert();
 
 	return true;
 }
@@ -148,6 +153,7 @@ bool GenericMultiListClass::Internal_Add_Tail(MultiListObjectClass * obj,bool on
 
 	// identify this node as being part of this list
 	node->List = this;
+	Record_Insert();
 
 	return true;
 }
@@ -164,7 +170,7 @@ bool GenericMultiListClass::Internal_Add_After(MultiListObjectClass * obj,const 
 
 	// find the node hanging off 'existing_list_member' that corresponds to this list (O(numlists))
 	MultiListNodeClass * existing_node = existing_list_member->Get_List_Node();
-	while ((existing_node->List != this) && (existing_node)) {
+	while (existing_node && existing_node->List != this) {
 		existing_node = existing_node->NextList;
 	}
 
@@ -186,6 +192,7 @@ bool GenericMultiListClass::Internal_Add_After(MultiListObjectClass * obj,const 
 	node->Next->Prev = node;
 	node->Prev->Next = node;
 	node->List = this;
+	Record_Insert();
 
 	return true;
 }
@@ -218,6 +225,11 @@ bool GenericMultiListClass::Internal_Remove(MultiListObjectClass *obj)
 		obj->Set_List_Node(lnode->NextList);
 	}
 
+#if defined(_WIN64)
+	assert(MemberCount > 0);
+	--MemberCount;
+	++Revision;
+#endif
 	// delete the link
 	delete lnode;
 

@@ -44,6 +44,22 @@
 #include "Common/RandomValue.h"
 #include "Common/GlobalData.h"
 #include "Common/GameLOD.h"
+#if defined(_WIN64)
+#include "Common/GameThreadOwnership.h"
+#include "Common/Player.h"
+#include "Common/PlayerList.h"
+#include "GameClient/ControlBar.h"
+#include "GameClient/Display.h"
+#include "GameLogic/GameLogic.h"
+#include "GameLogic/Object.h"
+#include "GameLogic/ObjectCreationList.h"
+#include "GameLogic/Module/SlowDeathBehavior.h"
+#include "GameLogic/Module/SupplyCenterDockUpdate.h"
+#include "GameLogic/SidesList.h"
+#include "Lib/ProducerCpuPhaseDiagnostics.h"
+#include "Lib/SkirmishStructureModels.h"
+#include "W3DDevice/GameClient/Module/W3DModelDraw.h"
+#endif
 #include "GameClient/Drawable.h"
 #include "GameClient/GameClient.h"
 #include "GameClient/ParticleSys.h"
@@ -83,6 +99,154 @@ void W3DGameClient::init()
 	GameClient::init();
 
 }
+
+#if defined(_WIN64)
+// Map-load hints only. Leave object selection, random rolls, and creation
+// to the original death path, including fallback for uncached prototypes.
+static void collectSkirmishDebris(rts::SkirmishStructureModels &models)
+{
+	char enabled[2] = {};
+	if (GetEnvironmentVariableA("RTS_DEBRIS_WARM", enabled, sizeof(enabled)) != 1 ||
+		enabled[0] != '1' || TheGlobalData->m_preloadAssets) return;
+
+	constexpr unsigned budget = 32;
+	const std::size_t start = models.size();
+	for (const ThingTemplate *unit = TheThingFactory->firstTemplate(); unit; unit = unit->friend_getNextTemplate())
+	{
+		if (!unit->isKindOf(KINDOF_VEHICLE) || !unit->isKindOf(KINDOF_CAN_ATTACK) ||
+			unit->isKindOf(KINDOF_AIRCRAFT) || unit->getBuildable() == BSTATUS_NO ||
+			unit->getDefaultOwningSide().isEmpty()) continue;
+		bool activeSide = false;
+		for (Int i = 0; i < ThePlayerList->getPlayerCount(); ++i)
+		{
+			const Player *player = ThePlayerList->getNthPlayer(i);
+			if (player && player->isPlayerActive() && player->getSide() == unit->getDefaultOwningSide())
+			{
+				activeSide = true;
+				break;
+			}
+		}
+		if (!activeSide) continue;
+		const ModuleInfo &behavior = unit->getBehaviorModuleInfo();
+		for (Int j = 0; j < behavior.getCount(); ++j)
+		{
+			const auto *death = dynamic_cast<const SlowDeathBehaviorModuleData *>(behavior.getNthData(j));
+			if (!death) continue;
+			for (const ObjectCreationList *list : death->m_ocls[SDPHASE_FINAL])
+			{
+				if (!list) continue;
+				const char *names[budget];
+				const unsigned count = list->getDebrisModelNames(names, budget);
+				for (unsigned k = 0; k < count; ++k)
+				{
+					models.add(names[k], true, true);
+					if (models.size() - start == budget || models.size() == models.Capacity) return;
+				}
+			}
+		}
+	}
+}
+
+void W3DGameClient::preloadSkirmishStructures()
+{
+	ASSERT_GAME_THREAD("W3DGameClient::preloadSkirmishStructures");
+	if (!TheDisplay || !TheThingFactory || !TheGameLODManager || !ThePlayerList) return;
+	char disabled[2] = {};
+	if (GetEnvironmentVariableA("RTS_DISABLE_AI_STRUCTURE_PRELOAD", disabled, sizeof(disabled)) == 1 &&
+		disabled[0] == '1') return;
+
+	rts::producer_cpu::Scope timing(rts::producer_cpu::SkirmishStructurePreload);
+	const Bool night = TheGlobalData->m_timeOfDay == TIME_OF_DAY_NIGHT;
+	const Bool snowy = TheGlobalData->m_weather == WEATHER_SNOWY;
+	rts::SkirmishStructureModels models;
+	using Candidate = rts::SkirmishStructureCandidate;
+	const auto collect = [&](const ThingTemplate *plan, Candidate::Source source)
+	{
+		if (!plan) return;
+		Candidate candidate;
+		candidate.structure = plan->isKindOf(KINDOF_STRUCTURE);
+		candidate.buildable = plan->getBuildable() != BSTATUS_NO;
+		candidate.hasVariations = !plan->getBuildVariations().empty();
+		candidate.supplyCenter = plan->isKindOf(KINDOF_FS_SUPPLY_CENTER);
+		candidate.power = plan->isKindOf(KINDOF_FS_POWER);
+		candidate.cashGenerator = plan->isKindOf(KINDOF_CASH_GENERATOR);
+		if (source == Candidate::Source::BuilderCommand && !candidate.supplyCenter)
+		{
+			// Some variants are cash generators without the supply-center flag.
+			// Inspect parsed data only. Do not instantiate a logic module.
+			const ModuleInfo &behavior = plan->getBehaviorModuleInfo();
+			for (Int j = 0; j < behavior.getCount(); ++j)
+				if (dynamic_cast<const SupplyCenterDockUpdateModuleData *>(behavior.getNthData(j)))
+				{
+					candidate.supplyDock = true;
+					break;
+				}
+		}
+		if (!candidate.eligible(source)) return;
+
+		const ModuleInfo &draw = plan->getDrawModuleInfo();
+		for (Int j = 0; j < draw.getCount(); ++j)
+		{
+			const ModuleData *module = draw.getNthData(j);
+			if (!module || (TheGlobalData->m_useDrawModuleLOD &&
+				module->getMinimumRequiredGameLOD() > TheGameLODManager->getStaticLODLevel())) continue;
+			const W3DModelDrawModuleData *data = module->getAsW3DModelDrawModuleData();
+			if (!data) continue;
+
+			// Match the normal and current states visited by the draw module.
+			// Leave logical bones, transitions and animations to construction.
+			for (const ModelConditionInfo &state : data->m_conditionStates)
+				models.add(state.m_modelName.str(), state.matchesMode(false, false), state.matchesMode(night, snowy));
+		}
+	};
+
+	const auto eligiblePlayer = [](Player *player)
+	{
+		return player && player->isPlayerActive() && player->isSkirmishAIPlayer() &&
+			player->getCanBuildBase();
+	};
+	for (Int i = 0; i < ThePlayerList->getPlayerCount(); ++i)
+	{
+		Player *player = ThePlayerList->getNthPlayer(i);
+		if (!eligiblePlayer(player)) continue;
+		for (BuildListInfo *item = player->getBuildList(); item; item = item->getNext())
+		{
+			if (item->isInitiallyBuilt() || !item->isBuildable()) continue;
+			collect(TheThingFactory->findTemplate(item->getTemplateName(), FALSE), Candidate::Source::BuildList);
+		}
+	}
+
+	// Supply placement can be requested after newMap, without a build-list
+	// entry. Use only the construction commands of this match's live builders.
+	if (TheGameLogic && TheControlBar)
+	{
+		for (const Object *builder = TheGameLogic->getFirstObject(); builder; builder = builder->getNextObject())
+		{
+			if (!builder->isKindOf(KINDOF_DOZER) || builder->isEffectivelyDead() || builder->isDestroyed() ||
+				builder->testStatus(OBJECT_STATUS_SOLD) || builder->testStatus(OBJECT_STATUS_UNDER_CONSTRUCTION) ||
+				!eligiblePlayer(builder->getControllingPlayer())) continue;
+			const AsciiString &name = builder->getCommandSetString();
+			// findControlBarOverride uses a 256-byte key with a one-byte slot prefix.
+			if (name.isEmpty() || name.getLength() > 254) continue;
+			const CommandSet *commands = TheControlBar->findCommandSet(name);
+			if (!commands) continue;
+			for (Int slot = 0; slot < MAX_COMMANDS_PER_SET; ++slot)
+			{
+				const CommandButton *button = commands->getCommandButton(slot);
+				if (button && button->getCommandType() == GUI_COMMAND_DOZER_CONSTRUCT)
+					collect(button->getThingTemplate(), Candidate::Source::BuilderCommand);
+			}
+		}
+	}
+
+	collectSkirmishDebris(models);
+	if (!models.size()) return;
+	TheDisplay->beginModelPreload();
+	for (std::size_t i = 0; i < models.size(); ++i)
+		TheDisplay->preloadModelAssets(AsciiString(models[i]));
+	TheDisplay->endModelPreload();
+}
+#endif
 
 //-------------------------------------------------------------------------------------------------
 /** Per frame update, note we are extending functionality */

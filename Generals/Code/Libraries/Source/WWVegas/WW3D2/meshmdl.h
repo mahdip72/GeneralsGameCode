@@ -52,6 +52,9 @@
 #include "meshgeometry.h"
 #include "meshmatdesc.h"
 #include "WW3D2/dx8list.h"
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+#include "WW3D2/NativeMeshTemplates.h"
+#endif
 
 class TextureClass;
 class RenderInfoClass;
@@ -339,6 +342,9 @@ protected:
 
 	// DX8 Mesh rendering system data
 	DX8PolygonRendererList								PolygonRendererList;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	rts::render::MeshPolygonTemplate<DX8PolygonRendererClass> PolygonTemplate;
+#endif
 
 	friend class MeshClass;
 	friend class MeshDeformSetClass;

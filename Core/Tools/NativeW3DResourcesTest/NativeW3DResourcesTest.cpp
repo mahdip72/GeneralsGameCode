@@ -7,6 +7,7 @@
 #include "dx8vertexbuffer.h"
 #include "nativew3dtextureowner.h"
 #include "nativew3d2.h"
+#include "WWLib/multilist.h"
 
 #include <climits>
 #include <chrono>
@@ -32,6 +33,49 @@ int Check(bool condition, const char *message)
 	}
 	std::fprintf(stderr, "FAIL: %s\n", message);
 	return 1;
+}
+
+int TestRenderListMembership()
+{
+	struct Item : MultiListObjectClass
+	{
+		int refs = 1;
+		void Add_Ref() { ++refs; }
+		void Release_Ref() { --refs; }
+	};
+	Item a, b, c, absent;
+	RefMultiListClass<Item> objects, other;
+	int result = Check(objects.Count() == 0 && objects.Is_Empty(), "empty render list");
+	result |= Check(objects.Add(&a) && objects.Add_Tail(&b) && other.Add(&absent) &&
+		objects.Add_After(&c, &a) && objects.Count() == 3, "head, tail and interior insertion");
+	const unsigned initial = objects.Membership_Revision();
+	result |= Check(!objects.Add(&a) && !objects.Add_After(&a, &b) && !objects.Add_Tail(&a) &&
+		!objects.Remove(&absent) && !objects.Add_After(&absent, &absent) &&
+		objects.Count() == 3 && objects.Membership_Revision() == initial, "failed operations preserve membership");
+	other.Reset_List();
+	result |= Check(!objects.Add_After(&absent, &absent) && absent.refs == 1, "unlinked insertion anchor");
+	result |= Check(objects.Add(&b, false) && objects.Count() == 4 && b.refs == 3, "duplicate node counted");
+	RefMultiListIterator<Item> it(&objects);
+	it.Remove_Current_Object();
+	result |= Check(it.Peek_Obj() == &a && objects.Count() == 3 && b.refs == 2, "iterator removal");
+#if defined(_WIN64)
+	result |= Check(objects.Membership_Revision() != initial, "same count still records membership changes");
+#endif
+	result |= Check(objects.Remove_Head() == &a && a.refs == 2 && objects.Count() == 2, "head reference transfer");
+	a.Release_Ref();
+	objects.Reset_List();
+	result |= Check(objects.Is_Empty() && !objects.Release_Head() && objects.Count() == 0 &&
+		a.refs == 1 && b.refs == 1 && c.refs == 1, "reset releases each remaining reference");
+	MultiListClass<Item> first, second;
+	{
+		Item transient;
+		first.Add(&transient);
+		second.Add_Tail(&transient);
+		first.Add(&transient, false);
+		result |= Check(first.Count() == 2 && second.Count() == 1, "separate memberships");
+	}
+	result |= Check(first.Count() == 0 && second.Count() == 0, "destruction retires all memberships");
+	return result;
 }
 
 class FakeRenderDevice;
@@ -674,7 +718,27 @@ DWORD WINAPI UpdateFromWrongOwner(void *parameter)
 int TestResourceLookupHints()
 {
 	int result = 0;
-	FakeRenderDevice device;
+	struct ProbedDevice final : FakeRenderDevice
+	{
+		mutable unsigned probes = 0;
+		unsigned rejectAt = 0;
+		bool reject = false;
+		mutable NativeW3DResources *onProbe = nullptr;
+		mutable unsigned skip = 0;
+		GpuHandle retire;
+		mutable bool changed = false;
+		bool isOperational() const override
+		{
+			++probes;
+			if (skip) --skip;
+			else if (auto *resources = onProbe) {
+				onProbe = nullptr;
+				changed = retire.isValid() ? resources->Destroy(retire) :
+					resources->Shutdown() == RENDER_RESULT_OK;
+			}
+			return !reject && probes != rejectAt && FakeRenderDevice::isOperational();
+		}
+	} device;
 	NativeW3DResourceHost host(8);
 	NativeW3DResources resources(8);
 	if (host.Attach(&device, device.immediateContext()) != RENDER_RESULT_OK ||
@@ -697,14 +761,33 @@ int TestResourceLookupHints()
 	if (alignedCreated)
 	{
 		const NativeW3DResources &readOnly = resources;
+		device.probes = 0;
 		for (unsigned int repeat = 0; repeat < 8; ++repeat)
 			result |= Check(readOnly.IsValid(aligned),
 				"aligned lookup preserves resource identity");
 		const GpuHandle stale(aligned.index(), aligned.generation() + 1);
-		result |= Check(!readOnly.IsValid(stale),
-			"lookup hint rejects a different handle generation");
+		result |= Check(!readOnly.IsValid(stale) && device.probes == 9,
+			"both live and stale handles observe the backend once per lookup");
+		GpuHandle textures[LEGACY_TEXTURE_STAGE_COUNT];
+		NativeW3DTextureRetention pins[LEGACY_TEXTURE_STAGE_COUNT];
+		device.reject = true;
+		result |= Check(!readOnly.IsValid(aligned) && !readOnly.MatchesRetainedTextures(textures, pins) &&
+			device.probes == 11, "live lookups and retained sets observe backend loss");
+		device.reject = false;
+		result |= Check(readOnly.MatchesRetainedTextures(textures, pins) && device.probes == 12,
+			"a retained set rechecks the recovered backend");
+		textures[LEGACY_TEXTURE_STAGE_COUNT - 1] = aligned;
+		result |= Check(!readOnly.MatchesRetainedTextures(textures, pins) && device.probes == 12,
+			"a missing final texture pin rejects before any backend call");
+#ifdef _WIN64
+		device.retire = aligned;
+		device.onProbe = &resources;
+		result |= Check(!readOnly.IsValid(aligned) && device.changed && !device.onProbe,
+			"probe-time destruction invalidates a slot even after its retired flag resets");
+#else
 		result |= Check(resources.Destroy(aligned),
 			"aligned lookup still destroys the exact resource");
+#endif
 	}
 
 	GpuHandle external;
@@ -775,9 +858,100 @@ int TestResourceLookupHints()
 	if (externalRecreated)
 		result |= Check(device.destroyResource(externalReuse),
 			"fixture removes the reused out-of-band allocation");
+#ifdef _WIN64
+	TextureDescriptor layout;
+	layout.width = layout.height = layout.mipCount = layout.arrayCount = 1;
+	layout.dimension = RENDER_TEXTURE_2D;
+	layout.binding = RENDER_TEXTURE_SHADER_RESOURCE;
+	layout.format = RENDER_FORMAT_B8G8R8A8_UNORM;
+	layout.usage = RENDER_USAGE_IMMUTABLE;
+	TextureSubresourceData pixel;
+	pixel.data = &value;
+	pixel.rowPitch = pixel.slicePitch = sizeof(value);
+	NativeW3DTextureHandle texture;
+	result |= Check(resources.CreateTexture(layout, &pixel, 1, &texture) == RENDER_RESULT_OK,
+		"create the custom backend sampling fixture");
+	device.probes = 0;
+	device.rejectAt = 2;
+	result |= Check(!resources.HasStableCpuTexture(texture, layout) && device.probes == 2 &&
+		resources.HasStableCpuTexture(texture, layout) && device.probes == 4,
+		"sampling observes a second-probe failure and fresh recovery on custom devices");
+	NativeW3DTextureHandle stale = texture;
+	++stale.attachmentGeneration;
+	result |= Check(!resources.HasStableCpuTexture(stale, layout) && device.probes == 5,
+		"a stale attachment rejects between the two sampling probes");
+	device.rejectAt = 0;
+	device.FailDestroy(true);
+	device.retire = texture.resource;
+	device.skip = 1;
+	device.changed = false;
+	device.onProbe = &resources;
+	result |= Check(!resources.HasStableCpuTexture(texture, layout) && !device.changed &&
+		!device.onProbe && resources.IsValid(texture),
+		"a failed retirement during the second probe revokes CPU authority on the live texture");
+	device.FailDestroy(false);
+	result |= Check(resources.DestroyTexture(texture), "release the custom backend sampling fixture");
+	GpuHandle probed;
+	NativeW3DBufferBinding observed;
+	for (unsigned int detach = 0; detach < 2; ++detach)
+	{
+		result |= Check(resources.CreateBuffer(descriptor, &value, sizeof(value), &probed) == RENDER_RESULT_OK &&
+			resources.QueryBufferBinding(probed, observed) && observed.stride == descriptor.stride,
+			"prime a live binding before a custom probe");
+		device.retire = detach ? GpuHandle() : probed;
+		device.changed = false;
+		device.onProbe = &resources;
+		observed.authorityFailure = true;
+		result |= Check(!resources.QueryBufferBinding(probed, observed) && device.changed && !device.onProbe &&
+			!observed.binding && !observed.stride && !observed.authorityFailure,
+			"a successful probe cannot publish a destroyed or detached binding");
+		device.onProbe = nullptr;
+	}
+	result |= Check(resources.BindHost(&host) == RENDER_RESULT_OK, "restore the table after probe-time detach");
+	GpuHandle empty[LEGACY_TEXTURE_STAGE_COUNT];
+	NativeW3DTextureRetention noPins[LEGACY_TEXTURE_STAGE_COUNT];
+	device.retire = GpuHandle();
+	device.onProbe = &resources;
+	device.changed = false;
+	result |= Check(!resources.MatchesRetainedTextures(empty, noPins) &&
+		device.changed && !device.onProbe, "a retained set cannot outlive probe-time detach");
+#endif
 	result |= Check(resources.Shutdown() == RENDER_RESULT_OK &&
 		host.Detach() == RENDER_RESULT_OK && device.LiveCount() == 0,
 		"lookup fixture closes without retained resources");
+
+	// Probe through a real borrowed facade. Use a separate resource table
+	// so its shutdown cannot invalidate the bridge's internal bindings.
+	NativeW3D2 bridge;
+	NativeW3DResources externalTable(8);
+	if (bridge.AttachBackend(&device, device.immediateContext()) != RENDER_RESULT_OK ||
+		externalTable.Bind(&bridge.Renderer()) != RENDER_RESULT_OK)
+		return result | Check(false, "probe fixture attaches the borrowed renderer");
+	device.retire = GpuHandle();
+	device.changed = false;
+	device.onProbe = &externalTable;
+	const RenderResult submitted = bridge.Renderer().SubmitExternal(
+		externalTable, LegacyLogicalState(), NativeDrawPacket());
+	result |= Check(submitted == RENDER_RESULT_INVALID_ARGUMENT &&
+		device.changed && !device.onProbe && !externalTable.IsOwnerThread(),
+		"submission rejects a table detached by the operational probe");
+	device.onProbe = nullptr;
+	for (unsigned probe = 0; probe != 2; ++probe)
+	{
+		if (externalTable.Bind(&bridge.Renderer()) != RENDER_RESULT_OK)
+			return result | Check(false, "rebind the external table before shutdown");
+		device.changed = true;
+		device.skip = probe;
+		device.onProbe = &externalTable;
+		result |= Check(externalTable.Shutdown() == RENDER_RESULT_OK &&
+			!device.changed && !device.onProbe && !externalTable.IsOwnerThread(),
+			"only the outer shutdown detaches the table under either device probe");
+		device.onProbe = nullptr;
+		device.skip = 0;
+	}
+	result |= Check(externalTable.Shutdown() == RENDER_RESULT_OK &&
+		bridge.Shutdown() == RENDER_RESULT_OK && device.LiveCount() == 0,
+		"probe fixture releases the borrowed renderer");
 	return result;
 }
 
@@ -2812,6 +2986,19 @@ int TestThreadedResourceCompletion()
 		RENDER_RESULT_OK &&
 		textureDescription.authority == NATIVE_W3D_CONTENT_CPU,
 		"threaded texture starts with confirmed CPU authority");
+#if defined(_WIN64)
+	NativeW3DTextureHandle retainedTexture;
+	result |= Check(resources.AcquireTexture(streamTexture, &retainedTexture) == RENDER_RESULT_OK &&
+		resources.HasStableCpuTexture(retainedTexture, streamTextureDescriptor),
+		"the initial complete CPU texture is stable");
+	NativeW3DTextureHandle wrongAttachment = retainedTexture;
+	++wrongAttachment.attachmentGeneration;
+	TextureDescriptor wrongLayout = streamTextureDescriptor;
+	++wrongLayout.width;
+	result |= Check(!resources.HasStableCpuTexture(wrongAttachment, streamTextureDescriptor) &&
+		!resources.HasStableCpuTexture(retainedTexture, wrongLayout),
+		"stale attachments and mismatched descriptors cannot prove a retained image");
+#endif
 	const unsigned int textureCreateEpoch = textureDescription.authorityEpoch;
 	unsigned int firstRefreshPixels[16];
 	unsigned int secondRefreshPixels[16];
@@ -2851,6 +3038,10 @@ int TestThreadedResourceCompletion()
 		ReadCount(&control.refreshCalls) == refreshCallsBeforeFrame + 2 &&
 		ReadCount(&control.refreshPixelSequence) == 0x11 * 257 + 0x22,
 		"threaded owner consumes distinct refresh pixels in FIFO order");
+#if defined(_WIN64)
+	result |= Check(!resources.HasStableCpuTexture(retainedTexture, streamTextureDescriptor),
+		"owner drain alone does not publish a pending texture refresh");
+#endif
 	ThreadedRenderFrameCompletion textureRefreshCompletion;
 	result |= Check(PollThreadedRenderCompletion(device,
 		&textureRefreshCompletion) &&
@@ -2862,6 +3053,10 @@ int TestThreadedResourceCompletion()
 		textureDescription.authority == NATIVE_W3D_CONTENT_CPU &&
 		textureDescription.authorityEpoch > textureCreateEpoch,
 		"matching completion publishes the coalesced texture refresh epoch");
+#if defined(_WIN64)
+	result |= Check(resources.HasStableCpuTexture(retainedTexture, streamTextureDescriptor),
+		"published texture bytes become stable after matching completion");
+#endif
 	const unsigned int cpuEpochBeforeCopy = textureDescription.authorityEpoch;
 	NativeW3DGpuContentLease refreshThenCopyLease;
 	result |= Check(context->beginFrame() == RENDER_RESULT_OK &&
@@ -3016,6 +3211,10 @@ int TestThreadedResourceCompletion()
 		textureDescription.authority == NATIVE_W3D_CONTENT_CPU &&
 		textureDescription.authorityEpoch > firstPublishedTextureEpoch,
 		"first completion publishes A while failed B remains pending");
+#if defined(_WIN64)
+	result |= Check(!resources.HasStableCpuTexture(retainedTexture, streamTextureDescriptor),
+		"an earlier CPU success does not authorize skipping a pending texture write");
+#endif
 	result |= Check(resources.PublishThreadedCompletion(
 		failedQueuedTextureCompletion.sequence, true) == RENDER_RESULT_OK &&
 		resources.DescribeTexture(streamTexture, &textureDescription) ==
@@ -3495,6 +3694,8 @@ int TestThreadedBetweenFrameBufferUpdates()
 	NativeW3DBufferOwner owner;
 	result |= Check(owner.Create(descriptor) == RENDER_RESULT_OK,
 		"terrain-shaped DEFAULT buffer is created");
+	result |= Check(!owner.CanPreserveDefaultVertices(4, 4),
+		"unwritten terrain storage requires a first complete publication");
 	void *bytes = 0;
 	result |= Check(product.Renderer().BeginFrame() == RENDER_RESULT_OK &&
 		owner.Lock(0, 0, RENDER_BUFFER_UPDATE_PRESERVE, &bytes) ==
@@ -3505,6 +3706,8 @@ int TestThreadedBetweenFrameBufferUpdates()
 		product.Renderer().EndFrame(false) == RENDER_RESULT_OK &&
 		SubmitThreadedRenderFrame(device, false) == RENDER_RESULT_OK,
 		"terrain upload submits without consuming its frame completion");
+	result |= Check(!owner.CanPreserveDefaultVertices(4, 4),
+		"an unresolved full publication cannot justify a partial successor");
 	// Deliberately do not poll completion or begin another frame. Dynamic
 	// lighting runs at this same point in the animated shell update.
 	result |= Check(owner.Lock(4, 4, RENDER_BUFFER_UPDATE_PRESERVE, &bytes) ==
@@ -3520,6 +3723,8 @@ int TestThreadedBetweenFrameBufferUpdates()
 		product.Resources().DescribeBuffer(handle, &description) ==
 			RENDER_RESULT_OK && description.authority == NATIVE_W3D_CONTENT_CPU,
 		"completion fence orders the lighting write without poisoning terrain");
+	result |= Check(owner.CanPreserveDefaultVertices(4, 4),
+		"successfully fenced terrain has a stable complete image");
 	ThreadedRenderFrameCompletion consumed;
 	result |= Check(!PollThreadedRenderCompletion(device, &consumed),
 		"product completion owner consumed the preceding frame exactly once");
@@ -3537,6 +3742,7 @@ int TestThreadedBetweenFrameBufferUpdates()
 			RENDER_RESULT_OK && owner.Unlock() == RENDER_RESULT_OK &&
 		product.Renderer().EndFrame(false) == RENDER_RESULT_OK &&
 		SubmitThreadedRenderFrame(device, false) == RENDER_RESULT_OK &&
+		!owner.CanPreserveDefaultVertices(4, 4) &&
 		owner.Lock(4, 4, RENDER_BUFFER_UPDATE_PRESERVE, &bytes) ==
 			RENDER_RESULT_OK,
 		"failed preceding upload is still pending when lighting acquires staging");
@@ -3545,6 +3751,8 @@ int TestThreadedBetweenFrameBufferUpdates()
 		owner.Lock(0, 0, RENDER_BUFFER_UPDATE_PRESERVE, &bytes) ==
 			RENDER_RESULT_FAILED && bytes == 0,
 		"fence publishes real upload failure and continues rejecting stale preserve");
+	result |= Check(!owner.CanPreserveDefaultVertices(4, 4),
+		"failed publication no longer admits range-limited lighting");
 	InterlockedExchange(&control.failUpdate, 0);
 	result |= Check(owner.Reset() == RENDER_RESULT_OK &&
 		product.Shutdown() == RENDER_RESULT_OK,
@@ -4226,6 +4434,7 @@ int main(int argc, char **argv)
 		sizeof(benchmark)) == 1 && benchmark[0] == '1')
 		return BenchmarkThreadedAdjacentBufferPublication();
 	int result = 0;
+	result |= TestRenderListMembership();
 	result |= TestRigidBatchOwnerCpu();
 	result |= TestRigidUnlockFailureCpu();
 	result |= TestPinnedResourceRetirementCpu();

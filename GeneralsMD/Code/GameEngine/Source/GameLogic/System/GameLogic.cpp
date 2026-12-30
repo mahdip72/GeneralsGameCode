@@ -32,9 +32,19 @@
 #include "Common/AudioAffect.h"
 #include "Common/AudioHandleSpecialValues.h"
 #include "Common/BuildAssistant.h"
+#if defined(_WIN64)
+#include "Common/ArchiveFileSystem.h"
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+#include "Common/AudioEventInfo.h"
+#include "Common/AudioSettings.h"
+#include "Common/FileSystem.h"
+#include "Lib/NativePerformance.h"
+#endif
+#endif
 #include "Common/CRCDebug.h"
 #include "Common/DeterministicCrcLiveVerifier.h"
 #include "Common/FramePacer.h"
+#include "Lib/SkirmishCadence.h"
 #include "Lib/FrameTimingDiagnostics.h"
 #include "Lib/ProducerCpuPhaseDiagnostics.h"
 #include "Common/GameAudio.h"
@@ -120,6 +130,19 @@
 #include "GameLogic/VictoryConditions.h"
 #include "GameLogic/Weapon.h"
 #include "GameLogic/GhostObject.h"
+#if defined(_WIN64) && defined(_M_X64)
+#include "UpdateStream.h"
+#include <xmmintrin.h>
+#if RTS_ZEROHOUR && !defined(_M_ARM64EC)
+#include "Lib/OwnerPhysicsPrefixes.h"
+#include "GameLogic/LogicDefaultOptions.h"
+#define RTS_HAS_OWNER_PHYSICS
+#if defined(DIRECT_UPDATEMODULE_ACCESS) && defined(_CPPRTTI)
+#include "SleepyTrace.h"
+#define RTS_HAS_SLEEPY_TRACE
+#endif
+#endif
+#endif
 
 #include "Common/DataChunk.h"
 #include "GameLogic/Scripts.h"
@@ -140,6 +163,65 @@
 struct QuitGameException {};
 
 DECLARE_PERF_TIMER(SleepyMaintenance)
+
+#if defined(RTS_HAS_SLEEPY_TRACE)
+static zh_update::SleepyTrace<> s_sleepyTrace = {};
+#endif
+
+#if defined(_WIN64) && defined(_M_X64)
+#if defined(DIRECT_UPDATEMODULE_ACCESS)
+namespace zh_update {
+static bool physicsKeysEnabled()
+{
+	static const bool enabled = rts::performance::UseNativeDefaults() &&
+		rts::performance::IsOne(std::getenv("RTS_PHYSICS_KEYS"));
+	return enabled;
+}
+
+static bool wakePathEnabled()
+{
+	static const bool enabled = rts::performance::UseNativeDefaults() &&
+		rts::performance::IsOne(std::getenv("RTS_WAKE_PATH"));
+	return enabled;
+}
+
+#if RTS_ZEROHOUR && !defined(_M_ARM64EC)
+static bool readSchedulePrefixEnabled()
+{
+	const bool ownerEnabled = rts::performance::UseNativeDefaults();
+	if (!ownerEnabled)
+		return false;
+	const zh_logic_defaults::FeatureSetting setting =
+		zh_logic_defaults::readSetting("RTS_SCHEDULE_PREFIX");
+	// Preserve an explicitly selected wake path when no prefix is selected.
+	const bool wakeEnabled = setting == zh_logic_defaults::FEATURE_UNSET && wakePathEnabled();
+	return zh_logic_defaults::schedulePrefix(ownerEnabled, setting, wakeEnabled);
+}
+
+static bool schedulePrefixEnabled()
+{
+	static const bool enabled = readSchedulePrefixEnabled();
+	return enabled;
+}
+#endif
+}
+#endif
+
+void Object::friend_prefetchUpdateFields(bool finalPhase) const
+{
+	_mm_prefetch(reinterpret_cast<const char *>(&m_disabledMask), _MM_HINT_T0);
+	_mm_prefetch(reinterpret_cast<const char *>(&m_status), _MM_HINT_T0);
+	if (finalPhase)
+	{
+		_mm_prefetch(reinterpret_cast<const char *>(&m_weaponSet), _MM_HINT_T0);
+		_mm_prefetch(reinterpret_cast<const char *>(&m_lastWeaponCondition), _MM_HINT_T0);
+	}
+	else
+	{
+		_mm_prefetch(reinterpret_cast<const char *>(&m_ai), _MM_HINT_T0);
+	}
+}
+#endif
 
 namespace
 {
@@ -540,6 +622,7 @@ void prepareImmutableSpatialQueryCollection(
 	const std::vector<UpdateModulePtr> &queryUpdates, UnsignedInt now,
 	UnsignedInt queueableQueryCount)
 {
+	rts::producer_cpu::Scope spatialPrepare(rts::producer_cpu::SpatialPrepare);
 	static NameKeyType autoHealNameKey = NAMEKEY("AutoHealBehavior");
 	static NameKeyType pointDefenseNameKey = NAMEKEY("PointDefenseLaserUpdate");
 	if (!BeginLiveImmutableSpatialQueryCollection(queueableQueryCount))
@@ -570,7 +653,7 @@ void prepareImmutableSpatialQueryCollection(
 struct PreparedPhysicsIntegrationBatch
 {
 	PreparedPhysicsIntegrationBatch()
-		: owners(nullptr), ownerIndex(nullptr), snapshots(nullptr), outputs(nullptr),
+		: owners(nullptr), snapshots(nullptr), outputs(nullptr),
 		  scratch(nullptr), count(0), committed(0), storageBytes(0), storageCapacityBytes(0),
 		  storageAllocations(0), ready(FALSE)
 #if defined(_WIN64)
@@ -624,7 +707,7 @@ struct PreparedPhysicsIntegrationBatch
 #endif
 
 	PhysicsBehavior **owners;
-	rts::PhysicsIntegrationOwnerIndexEntry *ownerIndex;
+	rts::PhysicsIntegrationOwnerLookup ownerLookup;
 	rts::PhysicsIntegrationSnapshot *snapshots;
 	rts::PhysicsIntegrationOutput *outputs;
 	rts::PhysicsIntegrationOutput *scratch;
@@ -635,6 +718,13 @@ struct PreparedPhysicsIntegrationBatch
 	UnsignedInt storageCapacityBytes;
 	UnsignedInt storageAllocations;
 	Bool ready;
+#if defined(RTS_HAS_OWNER_PHYSICS)
+	bool allowOwner = false;
+	bool ownerPrepared = false;
+	rts::owner_physics::DirectMode directMode = rts::owner_physics::DirectMode::Off;
+	bool directActive = false;
+	unsigned directCompleted = 0;
+#endif
 #if defined(_WIN64)
 	rts::performance::KernelPerformanceBatch performanceBatch;
 	Bool performanceBatchActive;
@@ -663,6 +753,20 @@ Bool preparePhysicsIntegrationBatch(GameLogic *logic,
 			rts::performance::KERNEL_PERFORMANCE_PHYSICS, 0,
 		logic->getFrame(), nextKernelPerformanceOrdinal());
 	batch.performanceBatchActive = batch.performanceBatch.valid();
+#if defined(RTS_HAS_OWNER_PHYSICS)
+	// Preserve ledger admission before deciding whether to take snapshots.
+	// An unprepared batch leaves every enabled wake on its live update()
+	// path, in heap order and in the game's existing floating-point mode.
+	if (batch.directMode != rts::owner_physics::DirectMode::Off && !batch.performanceBatchActive &&
+		rts::performance::KernelPerformanceLedger::instance().runRole() ==
+			rts::performance::KERNEL_PERFORMANCE_PIPELINE &&
+		rts::performance::KernelPerformanceReferenceLedger::instance().runMode() ==
+			rts::performance::KERNEL_REFERENCE_DISABLED)
+	{
+		batch.directActive = true;
+		return FALSE;
+	}
+#endif
 	batch.performanceBatchAdmitted = FALSE;
 	batch.performanceReferenceLedger = 0;
 	batch.performanceReferenceBatch =
@@ -689,8 +793,31 @@ Bool preparePhysicsIntegrationBatch(GameLogic *logic,
 #endif
 
 	UnsignedInt candidateCount = 0;
+#if defined(_WIN64)
+	// The heap is unchanged between this census and snapshot capture.
+	// Keep the original heap ordinals for the common case. A larger batch
+	// uses the full second scan, with the same admission and storage limits.
+	enum { candidateIndexCapacity = 2048 };
+	UnsignedInt candidateIndices[candidateIndexCapacity];
+#if defined(_M_X64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+	const bool scanKeys = zh_update::physicsKeysEnabled();
+#endif
+#endif
 	for (UnsignedInt countIndex = 0; countIndex != sleepyUpdates.size(); ++countIndex)
 	{
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+#if defined(_M_X64)
+		if (scanKeys)
+		{
+			countIndex = logic->getSleepyPriorities().nextDue(countIndex,
+				static_cast<unsigned>(sleepyUpdates.size()), now, PHASE_PHYSICS);
+			if (countIndex == sleepyUpdates.size()) break;
+		}
+		else
+#endif
+		if (!logic->getSleepyPriorities().mayBeDue(countIndex, now, PHASE_PHYSICS))
+			continue;
+#endif
 		UpdateModulePtr update = sleepyUpdates[countIndex];
 		if (update == nullptr || update->friend_getNextCallFrame() > now ||
 			update->friend_getNextCallPhase() != PHASE_PHYSICS)
@@ -700,6 +827,10 @@ Bool preparePhysicsIntegrationBatch(GameLogic *logic,
 		if (physics == nullptr || physics != update ||
 			physics->getModuleNameKey() != physicsNameKey)
 			continue;
+#if defined(_WIN64)
+		if (candidateCount < candidateIndexCapacity)
+			candidateIndices[candidateCount] = countIndex;
+#endif
 		++candidateCount;
 	}
 	if (candidateCount == 0 ||
@@ -734,7 +865,8 @@ Bool preparePhysicsIntegrationBatch(GameLogic *logic,
 		logic->getPhysicsIntegrationStorage());
 	batch.owners = reinterpret_cast<PhysicsBehavior **>(storage);
 	storage += candidateCount * sizeof(PhysicsBehavior *);
-	batch.ownerIndex = reinterpret_cast<rts::PhysicsIntegrationOwnerIndexEntry *>(storage);
+	rts::PhysicsIntegrationOwnerIndexEntry *ownerIndex =
+		reinterpret_cast<rts::PhysicsIntegrationOwnerIndexEntry *>(storage);
 	storage += candidateCount * sizeof(rts::PhysicsIntegrationOwnerIndexEntry);
 	batch.snapshots = reinterpret_cast<rts::PhysicsIntegrationSnapshot *>(storage);
 	storage += candidateCount * sizeof(rts::PhysicsIntegrationSnapshot);
@@ -752,8 +884,34 @@ Bool preparePhysicsIntegrationBatch(GameLogic *logic,
 #endif
 
 	UnsignedInt captured = 0;
+#if defined(_WIN64)
+	const Bool indexed = candidateCount <= candidateIndexCapacity;
+	const UnsignedInt captureCount = indexed ? candidateCount : static_cast<UnsignedInt>(sleepyUpdates.size());
+#if defined(_M_X64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+	zh_update::Stream *captureStream = indexed ? zh_update::stream() : nullptr;
+#endif
+	for (UnsignedInt index = 0; index != captureCount; ++index)
+	{
+		const UnsignedInt captureIndex = indexed ? candidateIndices[index] : index;
+#if defined(_M_X64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+		// The census has already selected these live candidates. Keep
+		// snapshot validation and its original ordinal at the point of use.
+		if (captureStream && index + 6 < captureCount)
+		{
+			const UnsignedInt ahead = candidateIndices[index + 6];
+			UpdateModulePtr next = ahead < sleepyUpdates.size() ? sleepyUpdates[ahead] : nullptr;
+			const Object *nextOwner = next ? next->friend_getObject() : nullptr;
+			if (nextOwner)
+			{
+				nextOwner->friend_prefetchUpdateFields(false);
+				if (captureStream->counts) ++captureStream->counts->physicsHints;
+			}
+		}
+#endif
+#else
 	for (UnsignedInt captureIndex = 0; captureIndex != sleepyUpdates.size(); ++captureIndex)
 	{
+#endif
 		UpdateModulePtr update = sleepyUpdates[captureIndex];
 		if (update == nullptr || update->friend_getNextCallFrame() > now ||
 			update->friend_getNextCallPhase() != PHASE_PHYSICS)
@@ -771,8 +929,7 @@ Bool preparePhysicsIntegrationBatch(GameLogic *logic,
 	}
 	if (captured == 0)
 		return FALSE;
-	if (!rts::BuildPhysicsIntegrationOwnerIndex(batch.snapshots, captured,
-		batch.ownerIndex, candidateCount))
+	if (!batch.ownerLookup.build(batch.snapshots, captured, ownerIndex, candidateCount))
 	{
 		rts::RecordPhysicsIntegrationUnexpectedFallback();
 		return FALSE;
@@ -782,6 +939,22 @@ Bool preparePhysicsIntegrationBatch(GameLogic *logic,
 		rts::PhysicsIntegrationClockNowNanoseconds() - captureStart;
 #if defined(_WIN64)
 	captureScope.close();
+#endif
+
+#if defined(RTS_HAS_OWNER_PHYSICS)
+	// Keep the original census, cache fills, heap ordinals and live commit
+	// checks. Only substitute for the worker dispatch, never a proof run.
+	if (batch.allowOwner && !batch.performanceBatchActive &&
+		rts::performance::KernelPerformanceReferenceLedger::instance().runMode() ==
+			rts::performance::KERNEL_REFERENCE_DISABLED &&
+		rts::PreflightPhysicsIntegrationPrefixes() == rts::PHYSICS_INTEGRATION_PARALLEL &&
+		rts::owner_physics::prepare(batch.snapshots, batch.count, batch.outputs,
+			rts::JobSystem::instance().workerCount()))
+	{
+		batch.ownerPrepared = true;
+		batch.ready = TRUE;
+		return TRUE;
+	}
 #endif
 
 	rts::PhysicsIntegrationOptions options;
@@ -819,7 +992,16 @@ Bool preparePhysicsIntegrationBatch(GameLogic *logic,
 		if (result == rts::PHYSICS_INTEGRATION_POLICY_INELIGIBLE)
 			rts::RecordPhysicsIntegrationIneligibleSlice();
 		else
+		{
 			rts::RecordPhysicsIntegrationUnexpectedFallback();
+#if defined(_WIN64)
+			if (TheGlobalData && TheGlobalData->m_headless)
+				printf("PHYSICS_BATCH_REJECTED frame=%u result=%d captured=%u submitted=%u completed=%u "
+					"physical=%u owner=%u wait_ns=%llu\n", now, static_cast<int>(result), batch.count,
+					batch.metrics.submittedJobs, batch.metrics.completedJobs, batch.metrics.physicalWorkerJobs,
+					batch.metrics.ownerHelpedJobs, static_cast<unsigned long long>(batch.metrics.waitNanoseconds));
+#endif
+		}
 		return FALSE;
 	}
 
@@ -867,8 +1049,7 @@ Bool consumePhysicsIntegrationPrefix(GameLogic *logic,
 
 	const UnsignedInt objectID = static_cast<UnsignedInt>(rootOwner->getID());
 	UnsignedInt entry = 0;
-	if (!rts::FindPhysicsIntegrationOwnerIndex(batch.ownerIndex, batch.count,
-		objectID, &entry))
+	if (!batch.ownerLookup.find(objectID, &entry))
 		return FALSE;
 	PhysicsBehavior *physics = rootOwner->getPhysics();
 	if (physics == nullptr || physics != update || batch.owners[entry] != physics)
@@ -1189,6 +1370,9 @@ void GameLogic::destroyAllObjectsImmediate()
 // ------------------------------------------------------------------------------------------------
 GameLogic::~GameLogic()
 {
+#if defined(RTS_HAS_SLEEPY_TRACE)
+	s_sleepyTrace.finish();
+#endif
 	delete[] m_physicsIntegrationStorage;
 	m_physicsIntegrationStorage = nullptr;
 	m_physicsIntegrationStorageCapacity = 0;
@@ -1347,6 +1531,9 @@ void GameLogic::reset()
 		(*it)->friend_setIndexInLogic(-1);
 	}
 	m_sleepyUpdates.clear();
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+	m_sleepyPriorities.invalidate();
+#endif
 	m_curUpdateModule = nullptr;
 
 	m_isScoringEnabled = TRUE;
@@ -1996,6 +2183,74 @@ void GameLogic::setGameMode( GameMode mode )
 
 	updateDisplayBusyState();
 }
+
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+static void primeSkirmishMusic(Int localSide)
+{
+	if (!rts::performance::UseNativeDefaults() || !rts::performance::IsOne(std::getenv("RTS_AUDIO_PRIME")) ||
+		!TheAudio || !TheAudio->isOn(AudioAffect_Music) || !TheArchiveFileSystem || !TheSidesList)
+		return;
+	const AudioSettings *settings = TheAudio->getAudioSettings();
+	if (!settings || settings->m_audioRoot.isEmpty() || settings->m_musicFolder.isEmpty()) return;
+
+	// Only inspect already parsed actions. Never evaluate a condition or
+	// prepare a play request here. A localized filename or other override
+	// chosen at actual admission simply misses the unlocalized hint.
+	// Limit starts as well as retained entries. Stop scheduling more
+	// work after 32 ms. An already started synchronous read may run over.
+	const DWORD started = timeGetTime();
+	AsciiString seen[4];
+	unsigned attempts = 0, examined = 0, probes = 0;
+	auto collect = [&](Script *script) {
+		for (; script && attempts < 4 && examined < 4096; script = script->getNext()) {
+			++examined;
+			for (int branch = 0; branch < 2; ++branch) {
+				ScriptAction *action = branch ? script->getFalseAction() : script->getAction();
+				for (; action && attempts < 4 && examined < 4096; action = action->getNext()) {
+					++examined;
+					if (action->getActionType() != ScriptAction::MUSIC_SET_TRACK || !action->getParameter(0))
+						continue;
+					const AsciiString &name = action->getParameter(0)->getString();
+					if (name.isEmpty()) continue;
+					const AudioEventInfo *info = TheAudio->findAudioEventInfo(name);
+					if (!info || info->m_soundType != AT_Music || info->m_filename.isEmpty()) continue;
+					AsciiString path = settings->m_audioRoot;
+					path.concat("\\");
+					path.concat(settings->m_musicFolder);
+					path.concat("\\");
+					path.concat(info->m_filename);
+					unsigned index = 0;
+					while (index < attempts && seen[index] != path) ++index;
+					if (index != attempts) continue;
+					if (++probes > 16 || timeGetTime() - started >= 32U) {
+						attempts = 4;
+						return;
+					}
+					FileInfo file = {};
+					if (!TheArchiveFileSystem->getFileInfo(path, &file) ||
+						file.sizeHigh || file.sizeLow <= 0 || file.sizeLow > 8 * 1024 * 1024) continue;
+					seen[attempts++] = path;
+					TheAudio->primeMusicTrack(path);
+				}
+			}
+		}
+	};
+	// The local player's scripts and the shared map scripts run on
+	// separate sides. AI-specific script sets are deliberately excluded.
+	for (int pass = 0; pass < 2 && attempts < 4 && examined < 4096; ++pass) {
+		const int side = pass ? 0 : localSide;
+		if (side < 0 || side >= TheSidesList->getNumSides() || (pass && localSide == 0)) continue;
+		ScriptList *list = TheSidesList->getSideInfo(side)->getScriptList();
+		if (!list) continue;
+		collect(list->getScript());
+		for (ScriptGroup *group = list->getScriptGroup(); group && attempts < 4 && examined < 4096;
+			group = group->getNext()) {
+			++examined;
+			collect(group->getScript());
+		}
+	}
+}
+#endif
 
 // ------------------------------------------------------------------------------------------------
 /** Entry point for starting a new game, the engine is already in clean state at this
@@ -2964,6 +3219,12 @@ void GameLogic::tryStartNewGame( Bool loadingSaveGame )
 
 	// update the loadscreen
 	updateLoadProgress(LOAD_PROGRESS_POST_PRELOAD_ASSETS);
+#if defined(_WIN64)
+	// End speculative file-cache traffic while the loading screen is still
+	// active, even if the first playable map loaded unusually quickly.
+	if (m_gameMode != GAME_SHELL && TheArchiveFileSystem)
+		TheArchiveFileSystem->finishArtReadAhead();
+#endif
 
 	TheTacticalView->setAngleToDefault();
 	TheTacticalView->setPitchToDefault();
@@ -3032,7 +3293,25 @@ void GameLogic::tryStartNewGame( Bool loadingSaveGame )
 
 	// final step, run newMap for all players
 	if( loadingSaveGame == FALSE )
+	{
 		ThePlayerList->newMap();
+#if defined(_WIN64)
+		// Skirmish players only have their actual, adjusted plans after newMap.
+		if (isInSkirmishGame() && !TheGlobalData->m_headless && localPlayer &&
+			localPlayer->isPlayerActive() && TheGameClient)
+			TheGameClient->preloadSkirmishStructures();
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+		if (isInSkirmishGame() && !TheGlobalData->m_headless && !TheNetwork &&
+			TheRecorder && !TheRecorder->isPlaybackMode() && localPlayer && localPlayer->isPlayerActive()) {
+			try {
+				primeSkirmishMusic(localPlayer->getPlayerIndex());
+			} catch (...) {
+				// Optional hints must never prevent map loading.
+			}
+		}
+#endif
+#endif
+	}
 
 	if ( isChallengeCampaign )
 	{
@@ -3291,6 +3570,18 @@ void GameLogic::tryStartNewGame( Bool loadingSaveGame )
 	//ReAllows quit menu to work during loading scene
 	//setGameLoading(FALSE);
 	setLoadingMap( FALSE );
+#ifdef RTS_HAS_SKIRMISH_CADENCE
+	// Wait through deferred map setup. A load can have cleared its local
+	// loadingSaveGame flag while the outer GameState transaction is active.
+	if (rts::skirmish_cadence::Current().begin(*TheFramePacer,
+		!loadingSaveGame && !isLoadingSave() && !TheGameState->isInLoadGame() &&
+		isInSkirmishGame() && !TheNetwork && !TheGlobalData->m_headless &&
+		TheGlobalData->m_useFpsLimit && TheGlobalData->m_framesPerSecondLimit == LOGICFRAMES_PER_SECOND &&
+		TheRecorder && !TheRecorder->isPlaybackMode() && !rts::skirmish_cadence::ExplicitSpeed()))
+	{
+		TheFramePacer->reset();
+	}
+#endif
 
 #ifdef DUMP_PERF_STATS
 	GetPrecisionTimer(&endTime64);
@@ -3853,6 +4144,9 @@ Int GameLogic::rebalanceParentSleepyUpdate(Int i)
 		m_sleepyUpdates[i] = a;
 		m_sleepyUpdates[parent] = b;
 
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+		m_sleepyPriorities.set(i, a->friend_getPriority());
+#endif
 		a->friend_setIndexInLogic(i);
 		b->friend_setIndexInLogic(parent);
 
@@ -3860,6 +4154,9 @@ Int GameLogic::rebalanceParentSleepyUpdate(Int i)
 		parent = ((parent+1)>>1)-1;
 	}
 
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+	m_sleepyPriorities.set(i, m_sleepyUpdates[i]->friend_getPriority());
+#endif
 	return i;
 }
 
@@ -3871,33 +4168,20 @@ Int GameLogic::rebalanceChildSleepyUpdate(Int i)
 	DEBUG_ASSERTCRASH(i >= 0 && i < m_sleepyUpdates.size(), ("bad sleepy idx"));
 
 #if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
-	// Promote children along the original swap path. Only the final slot
-	// needs the displaced module and its index. Ties still choose the left
-	// child and a tie with the displaced module still ends the descent.
-	const Int size = static_cast<Int>(m_sleepyUpdates.size());
-	// remakeSleepyUpdate starts at size / 2, including zero for an empty heap.
-	if (i >= size / 2)
-		return i;
-	const Int start = i;
-	UpdateModulePtr moving = m_sleepyUpdates[i];
-	const UnsignedInt priority = moving->friend_getPriority();
-	while (i < size / 2)
+#if defined(_M_X64)
+#if RTS_ZEROHOUR && !defined(_M_ARM64EC)
+	if (i == 0 && zh_update::schedulePrefixEnabled())
 	{
-		Int child = 2 * i + 1;
-		UpdateModulePtr best = m_sleepyUpdates[child];
-		if (child + 1 < size && isLowerPriority(best, m_sleepyUpdates[child + 1]))
-			best = m_sleepyUpdates[++child];
-		if (priority <= best->friend_getPriority())
-			break;
-		m_sleepyUpdates[i] = best;
-		best->friend_setIndexInLogic(i);
-		i = child;
+		bool reused;
+		const int end = m_sleepyPriorities.siftPrefixRoot(m_sleepyUpdates, reused);
+		zh_update::recordSchedulePrefix(reused);
+		return end;
 	}
-	if (i != start)
-	{
-		m_sleepyUpdates[i] = moving;
-		moving->friend_setIndexInLogic(i);
-	}
+#endif
+	if (i == 0 && zh_update::wakePathEnabled())
+		return m_sleepyPriorities.siftWakeRoot(m_sleepyUpdates);
+#endif
+	i = m_sleepyPriorities.siftDown(m_sleepyUpdates, i);
 #else
 // this function gets the brunt of the work (we frequently
 // balance down, not up), so this one is hand-unrolled for
@@ -3980,7 +4264,10 @@ void GameLogic::rebalanceSleepyUpdate(Int i)
 {
 	USE_PERF_TIMER(SleepyMaintenance)
 
-	i = rebalanceParentSleepyUpdate(i);
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+	if (i != 0)
+#endif
+		i = rebalanceParentSleepyUpdate(i);
 	i = rebalanceChildSleepyUpdate(i);
 }
 
@@ -3989,6 +4276,10 @@ void GameLogic::remakeSleepyUpdate()
 {
 	USE_PERF_TIMER(SleepyMaintenance)
 
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+	m_sleepyPriorities.invalidate();
+	m_sleepyPriorities.extend(m_sleepyUpdates);
+#endif
 	Int parent = m_sleepyUpdates.size() / 2;
   while (true)
 	{
@@ -5122,6 +5413,7 @@ Bool GameLogic::runOwnerIntakePhase( UnsignedInt &now )
 
 	if (generateForSolo || generateForMP)
 	{
+		rts::producer_cpu::Scope producerCpuCrc(rts::producer_cpu::LogicCrc);
 		m_CRC = getCRC( CRC_RECALC );
 		bool isPlayback = (TheRecorder && TheRecorder->isPlaybackMode());
 
@@ -5153,6 +5445,7 @@ Bool GameLogic::runOwnerIntakePhase( UnsignedInt &now )
 
 	// process client commands
 	{
+		rts::producer_cpu::Scope producerCpuCommands(rts::producer_cpu::ProcessCommands);
 		processCommandList( TheCommandList );
 	}
 
@@ -5202,6 +5495,19 @@ void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 	}
 #endif
 
+	rts::producer_cpu::Scope sleepyUpdates(rts::producer_cpu::SleepyUpdates);
+#if defined(RTS_HAS_SLEEPY_TRACE)
+	const auto *producer = rts::producer_cpu::Selected();
+	const bool traceSleepy = s_sleepyTrace.active(producer);
+	if (traceSleepy)
+		s_sleepyTrace.beginFrame(producer->frame, now);
+#endif
+#if defined(_WIN64) && defined(_M_X64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+	zh_update::Stream *updateStream = zh_update::stream();
+	m_sleepyPriorities.extend(m_sleepyUpdates, zh_update::physicsKeysEnabled());
+#elif defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+	m_sleepyPriorities.extend(m_sleepyUpdates);
+#endif
 	PreparedPhysicsIntegrationBatch physicsBatch;
 	Bool physicsBatchAttempted = FALSE;
 	PreparedHordeObjectComputationIsland hordeObjectBatch;
@@ -5209,6 +5515,10 @@ void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 #if defined(_WIN64)
 	Bool immutableSpatialArenaCaptured = FALSE;
 	UnsignedInt immutableSpatialPreparedOrdinal = 0;
+	UnsignedInt immutableSpatialPolicyEpoch = 0;
+#endif
+#if defined(RTS_HAS_SLEEPY_TRACE)
+	const auto runSleepyUpdates = [&](auto &trace)
 #endif
 	{
 		while (!m_sleepyUpdates.empty())
@@ -5227,7 +5537,16 @@ void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 			{
 				break;
 			}
+			#if defined(RTS_HAS_SLEEPY_TRACE)
+			trace.due(*u);
+			#endif
 			#if defined(_WIN64)
+			// A scalar owner can invalidate the policy decision even if the
+			// next predicted owner still matches. Recheck the remaining heap
+			// through normal admission. Never retry a prepared or failed batch.
+			if (immutableSpatialArenaCaptured && immutableSpatialPolicyEpoch != 0 &&
+				immutableSpatialPolicyEpoch != GetLiveImmutableSpatialCollectionEpoch())
+				s_immutableSpatialQueries.clear();
 			if (immutableSpatialArenaCaptured &&
 				(s_immutableSpatialQueries.empty() ||
 				immutableSpatialPreparedOrdinal >=
@@ -5241,14 +5560,41 @@ void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 				u->friend_getNextCallPhase() == PHASE_PHYSICS)
 			{
 				physicsBatchAttempted = TRUE;
+				rts::producer_cpu::Scope physicsPrepare(rts::producer_cpu::PhysicsPrepare);
 				if (rts::ShouldPrepareLiveSimulationKernelOffThread(
 					rts::MULTIPLAYER_SIMULATION_KERNEL_PHYSICS))
 				{
 					const rts::PhysicsIntegrationBatchResult physicsPreflight =
 						rts::PreflightPhysicsIntegrationPrefixes();
 					if (physicsPreflight == rts::PHYSICS_INTEGRATION_PARALLEL)
+					{
+#if defined(RTS_HAS_OWNER_PHYSICS)
+						static const auto options = rts::owner_physics::Options::read(
+							rts::performance::UseNativeDefaults(), std::getenv("RTS_LOGIC_REUSE"),
+							std::getenv("RTS_LOGIC_REUSE_HEADLESS"), std::getenv("RTS_LOGIC_DIRECT"),
+							std::getenv("RTS_LOGIC_DIRECT_REPLAY"));
+						if ((options.enabled || options.direct) && TheGlobalData && TheRecorder && !TheNetwork)
+						{
+							// Recorder::isMultiplayer also includes local skirmishes.
+							const bool playback = TheRecorder->isPlaybackMode();
+							const bool skirmish = playback ?
+								(isInReplayGame() || isInSkirmishGame()) && TheRecorder->getGameMode() == GAME_SKIRMISH :
+								!TheGlobalData->m_headless && isInSkirmishGame();
+							const bool parallel = rts::UseParallelSimulation();
+							const bool shadow = rts::UseSimulationShadowOracle();
+							const bool observing = m_performanceReceiptRuntime != nullptr;
+							if (options.direct)
+								physicsBatch.directMode = options.selectDirect(
+									skirmish && (!playback || TheRecorder->replayUsesSkirmishAICounterRng()),
+									playback, TheGlobalData->m_headless, parallel, shadow, observing);
+							else
+								physicsBatch.allowOwner = options.allows(skirmish, TheGlobalData->m_headless,
+									parallel, shadow, observing);
+						}
+#endif
 						preparePhysicsIntegrationBatch(this, m_sleepyUpdates,
 							now, physicsBatch);
+					}
 					else if (physicsPreflight ==
 						rts::PHYSICS_INTEGRATION_POLICY_INELIGIBLE)
 						rts::RecordPhysicsIntegrationIneligibleSlice();
@@ -5262,8 +5608,11 @@ void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 				hordeObjectBatchAttempted = TRUE;
 				if (TheNetwork == nullptr &&
 					rts::PrepareSimulationCommandsOffThread())
+				{
+					rts::producer_cpu::Scope hordePrepare(rts::producer_cpu::HordePrepare);
 					PrepareHordeObjectComputationIsland(this, m_sleepyUpdates,
 						now, hordeObjectBatch);
+				}
 			}
 
 #if defined(_WIN64)
@@ -5282,6 +5631,7 @@ void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 			{
 				immutableSpatialArenaCaptured = TRUE;
 				immutableSpatialPreparedOrdinal = 0;
+				immutableSpatialPolicyEpoch = 0;
 				s_immutableSpatialHeap.clear();
 				s_immutableSpatialQueries.clear();
 				if (rts::ShouldPrepareLiveSimulationKernelOffThread(
@@ -5332,8 +5682,12 @@ void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 						}
 					}
 					else
+					{
 						PublishLiveImmutableSpatialNoCaptureState(preflight,
 							ThePartitionManager, now);
+						if (preflight == LIVE_IMMUTABLE_SPATIAL_COLLECTION_POLICY_FALLBACK)
+							immutableSpatialPolicyEpoch = GetLiveImmutableSpatialCollectionEpoch();
+					}
 				}
 				s_immutableSpatialHeap.clear();
 			}
@@ -5341,6 +5695,25 @@ void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 
 			UpdateSleepTime sleepLen = UPDATE_SLEEP_NONE;	// default, if it is disabled.
 
+#if defined(_WIN64) && defined(_M_X64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+			// Hint only while the heap is live. The callback can wake,
+			// move or erase that child, so retain nothing across it.
+			if (updateStream)
+			{
+				const unsigned child = m_sleepyPriorities.dueChildHint(
+					static_cast<unsigned>(m_sleepyUpdates.size()), now);
+				if (child)
+				{
+					UpdateModulePtr next = m_sleepyUpdates[child];
+					const Object *owner = next ? next->friend_getObject() : nullptr;
+					if (owner)
+					{
+						owner->friend_prefetchUpdateFields(next->friend_getNextCallPhase() == PHASE_FINAL);
+						if (updateStream->counts) ++updateStream->counts->prefetchedOwners;
+					}
+				}
+			}
+#endif
 			DisabledMaskType dis = u->friend_getObject()->getDisabledFlags();
 #if RETAIL_COMPATIBLE_CRC
 			if (!dis.any() || dis.anyIntersectionWith(u->getDisabledTypesToProcess()))
@@ -5357,11 +5730,43 @@ void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 				//DEBUG_LOG(("calling update %08lx (%d %d)...",update,update->friend_getNextCallFrame(),update->friend_getNextCallPhase()));
 				m_curUpdateModule = u;
 
+#if defined(RTS_HAS_SLEEPY_TRACE)
+				trace.dispatch();
+#endif
+#if defined(_WIN64) && defined(_M_X64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+				if (updateStream)
+				{
+					// Both consumers reject all other phases before any
+					// observable operation. Keep update() as the sole fallback.
+					const SleepyUpdatePhase phase = u->friend_getNextCallPhase();
+					if (updateStream->counts)
+					{
+						if (phase == PHASE_PHYSICS) ++updateStream->counts->physicsDispatches;
+						else if (phase == PHASE_NORMAL) ++updateStream->counts->normalDispatches;
+						else ++updateStream->counts->directDispatches;
+					}
+					if (!(phase == PHASE_PHYSICS && consumePhysicsIntegrationPrefix(this,
+							physicsBatch, u, now, sleepLen)) &&
+						!(u->friend_getNextCallPhase() == PHASE_NORMAL && ConsumeHordeObjectComputationIsland(this,
+							hordeObjectBatch, u, now, sleepLen)))
+						sleepLen = u->update();
+#if defined(RTS_HAS_OWNER_PHYSICS)
+					// Count completed physics-phase callbacks only. The callback
+					// can replace the root, so use the phase saved before dispatch.
+					if (phase == PHASE_PHYSICS && physicsBatch.directActive && updateStream->counts)
+						++physicsBatch.directCompleted;
+#endif
+				}
+				else
+#endif
 				if (!consumePhysicsIntegrationPrefix(this, physicsBatch, u,
 					now, sleepLen) &&
 					!ConsumeHordeObjectComputationIsland(this, hordeObjectBatch,
 						u, now, sleepLen))
 					sleepLen = u->update();
+#if defined(RTS_HAS_SLEEPY_TRACE)
+				trace.returned();
+#endif
 				DEBUG_ASSERTCRASH(sleepLen > 0, ("you may not return 0 from update"));
 				if (sleepLen < 1)
 					sleepLen = UPDATE_SLEEP_NONE;
@@ -5372,6 +5777,12 @@ void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 
 			// else defer it till next frame and re-push it
 				u->friend_setNextCallFrame(now + sleepLen);
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+				// An update can wake another module or insert one before it.
+				// Preserve the original root rebalance even if u moved.
+				if (u->friend_getIndexInLogic() != 0)
+					m_sleepyPriorities.set(u->friend_getIndexInLogic(), u->friend_getPriority());
+#endif
 			#if defined(_WIN64)
 				if (immutableSpatialArenaCaptured)
 				{
@@ -5391,18 +5802,46 @@ void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 			#endif
 				rebalanceSleepyUpdate(0);
 		}
+#if defined(RTS_HAS_SLEEPY_TRACE)
+	};
+	if (traceSleepy)
+	{
+		runSleepyUpdates(s_sleepyTrace);
+		s_sleepyTrace.endLoop();
 	}
+	else
+	{
+		zh_update::UntracedSleepy untraced;
+		runSleepyUpdates(untraced);
+	}
+#else
+	}
+#endif
 #if defined(_WIN64)
 	EndLiveImmutableSpatialQueryCollection();
 	physicsBatch.finishPerformanceBatch(
 		physicsBatch.ready && physicsBatch.count != 0 &&
 		physicsBatch.committed == physicsBatch.count);
 #endif
+#if defined(RTS_HAS_OWNER_PHYSICS)
+	// A local computation submitted no jobs and earned no worker credit.
+	if (physicsBatch.directActive)
+		zh_update::recordDirectPhysics(physicsBatch.directMode == rts::owner_physics::DirectMode::Replay,
+			physicsBatch.directCompleted);
+	else if (physicsBatch.ownerPrepared)
+		zh_update::recordOwnerPhysics(physicsBatch.count, physicsBatch.committed);
+	else
+#endif
 	if (physicsBatch.committed != 0)
 		rts::RecordPhysicsIntegrationAuthoritativeSlice(physicsBatch.committed,
 			physicsBatch.metrics);
 
 	validateSleepyUpdate();
+#if defined(RTS_HAS_SLEEPY_TRACE)
+	if (traceSleepy)
+		s_sleepyTrace.endFrame();
+#endif
+	sleepyUpdates.finish();
 
 	// update the Artificial Intelligence system
 	{
@@ -5411,6 +5850,7 @@ void GameLogic::runLegacyMutableIslandPhase( UnsignedInt now )
 
 	// production updates
 	{
+		rts::producer_cpu::Scope buildAssistant(rts::producer_cpu::BuildAssistantUpdate);
 		TheBuildAssistant->UPDATE();
 	}
 
@@ -7295,6 +7735,9 @@ void GameLogic::loadPostProcess()
 		(*it)->friend_setIndexInLogic(-1);
 	}
 	m_sleepyUpdates.clear();
+#if defined(_WIN64) && defined(DIRECT_UPDATEMODULE_ACCESS)
+	m_sleepyPriorities.invalidate();
+#endif
 #ifdef ALLOW_NONSLEEPY_UPDATES
 	m_normalUpdates.clear();
 #else

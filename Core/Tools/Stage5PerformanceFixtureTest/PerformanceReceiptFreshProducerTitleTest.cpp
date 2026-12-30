@@ -23,6 +23,7 @@
 #include "Lib/PhysicsIntegrationKernel.h"
 #include "Lib/PipelineExecutionPolicy.h"
 #include "Lib/RenderedBattleBenchmarkOptions.h"
+#include "Lib/RigidMetricsCsv.h"
 #include "Lib/SimulationExecutionPolicy.h"
 #include "Renderer/RenderGameClient.h"
 #include "W3DDevice/GameClient/W3DScreenshot.h"
@@ -371,6 +372,9 @@ Int FinalizeStage5PerformanceFixtureRunner(Int code) { return code; }
 Int CleanupThroughActualGameMain(Int exitcode)
 {
 	const Bool performanceFixtureRequested = FALSE;
+#if defined(_WIN64) && RTS_ZEROHOUR
+	rts::rigid_csv::Session rigidMetrics;
+#endif
 #include "FreshProducerGameMainCleanup.inc"
 	return exitcode;
 }

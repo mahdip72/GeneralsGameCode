@@ -47,6 +47,9 @@
 #include "WWSaveLoad/persist.h"
 #include "WWLib/multilist.h"
 #include "robjlist.h"
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+#include "NativeHierarchy.h"
+#endif
 #include <float.h>
 
 class	Vector3;
@@ -425,6 +428,11 @@ public:
 	virtual MaterialInfoClass * Get_Material_Info() 													{ return nullptr; }
 	virtual void					Set_User_Data(void *value, bool recursive = false)					{ User_Data = value; };
 	virtual void *					Get_User_Data()																{ return User_Data; };
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	// Set_Container proves the exact type, not just an inherited Class_ID.
+	bool Is_Attached_Plain_Mesh() const { return AttachedPlainMesh; }
+	bool Is_Plain_Mesh_Of(const RenderObjClass *owner) const { return AttachedPlainMesh && Container == owner; }
+#endif
 	virtual int						Get_Num_Snap_Points()													{ return 0; }
 	virtual void					Get_Snap_Point(int index,Vector3 * set)								{ }
 //	virtual float					Calculate_Texture_Reduction_Factor(float norm_screensize);
@@ -450,9 +458,20 @@ public:
 //	virtual void					Set_VisibleWithCheatSpy(int onoff)								{ if (onoff) { Bits |= IS_VISIBLE|0x80; } else { Bits &= ~IS_VISIBLE; } }
 
 	virtual int						Is_Hidden() const														{ return !(Bits & IS_NOT_HIDDEN); }
-	virtual void					Set_Hidden(int onoff)														{ if (onoff) { Bits &= ~IS_NOT_HIDDEN; } else { Bits |= IS_NOT_HIDDEN; } }
+	virtual void					Set_Hidden(int onoff)
+	{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		if (AttachedPlainMesh)
+			Container->CasterEpoch.OnHiddenWrite(!(Bits & IS_NOT_HIDDEN), onoff != 0);
+#endif
+		if (onoff) { Bits &= ~IS_NOT_HIDDEN; } else { Bits |= IS_NOT_HIDDEN; }
+	}
 	virtual int						Is_Animation_Hidden() const											{ return !(Bits & IS_NOT_ANIMATION_HIDDEN); }
-	virtual void					Set_Animation_Hidden(int onoff)											{ if (onoff) { Bits &= ~IS_NOT_ANIMATION_HIDDEN; } else { Bits |= IS_NOT_ANIMATION_HIDDEN; } }
+	virtual void					Set_Animation_Hidden(int onoff)
+	{
+		Invalidate_Parent_Mesh_Publication();
+		if (onoff) { Bits &= ~IS_NOT_ANIMATION_HIDDEN; } else { Bits |= IS_NOT_ANIMATION_HIDDEN; }
+	}
 	virtual int						Is_Force_Visible() const												{ return Bits & IS_FORCE_VISIBLE; }
 	virtual void					Set_Force_Visible(int onoff)          									{ if (onoff) { Bits |= IS_FORCE_VISIBLE; } else { Bits &= ~IS_FORCE_VISIBLE; } }
 
@@ -502,7 +521,21 @@ protected:
 
 	bool								Bounding_Volumes_Valid() const										{ return (Bits & BOUNDING_VOLUMES_VALID) != 0; }
 	void								Invalidate_Cached_Bounding_Volumes() const						{ Bits &= ~BOUNDING_VOLUMES_VALID; }
-	void								Validate_Cached_Bounding_Volumes()	const							{ Bits |= BOUNDING_VOLUMES_VALID; }
+	void								Validate_Cached_Bounding_Volumes() const
+	{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		if (AttachedPlainMesh) Container->MeshBoundsRefreshed = true;
+#endif
+		Bits |= BOUNDING_VOLUMES_VALID;
+	}
+
+	void Invalidate_Mesh_Publication()
+	{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		PublishedMeshes.Invalidate();
+		CasterEpoch.Invalidate(rts::animation::ShadowCasterEpoch::Binding);
+#endif
+	}
 
 	enum
 	{
@@ -534,6 +567,12 @@ protected:
 	mutable AABoxClass			CachedBoundingBox;
 	float								NativeScreenSize;		// The screen size at which the object was designed to be viewed (used in texture resizing).
 	mutable bool					IsTransformIdentity;
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	bool AttachedPlainMesh = false;
+	bool MeshBoundsRefreshed = false;
+	rts::animation::MeshPublication PublishedMeshes;
+	mutable rts::animation::ShadowCasterEpoch CasterEpoch;
+#endif
 
 	SceneClass *					Scene;
 	RenderObjClass *				Container;
@@ -543,6 +582,34 @@ protected:
 
 	friend class SceneClass;
 	friend class RenderObjProxyClass;
+
+private:
+	WWINLINE void Invalidate_Parent_Mesh_Publication() const
+	{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		if (AttachedPlainMesh) {
+			Container->PublishedMeshes.Invalidate();
+			Container->CasterEpoch.Invalidate(rts::animation::ShadowCasterEpoch::External);
+		}
+#endif
+	}
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+	friend class rts::animation::MeshPublication;
+
+	WWINLINE void Set_Mesh_Bone_Transform(const Matrix3D &matrix, bool visible)
+	{
+		rts::animation::WriteMeshTransform(matrix, visible, Transform, IsTransformIdentity,
+			Bits, BOUNDING_VOLUMES_VALID, IS_NOT_ANIMATION_HIDDEN,
+			AttachedPlainMesh ? &Container->CasterEpoch : nullptr);
+	}
+#endif
+	WWINLINE void Validate_Transform_On_Read() const
+	{
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+		if (rts::animation::CleanMeshParent(AttachedPlainMesh, Container)) return;
+#endif
+		Validate_Transform();
+	}
 };
 
 WWINLINE const SphereClass & RenderObjClass::Get_Bounding_Sphere() const
@@ -597,20 +664,20 @@ WWINLINE float Bound_Degrees(float angle)
  *=============================================================================================*/
 WWINLINE const Matrix3D & RenderObjClass::Get_Transform() const
 {
-	Validate_Transform();
+	Validate_Transform_On_Read();
 	return Transform;
 }
 
 WWINLINE const Matrix3D & RenderObjClass::Get_Transform(bool &is_transform_identity) const
 {
-	Validate_Transform();
+	Validate_Transform_On_Read();
 	is_transform_identity=IsTransformIdentity;
 	return Transform;
 }
 
 WWINLINE bool RenderObjClass::Is_Transform_Identity() const
 {
-	Validate_Transform();
+	Validate_Transform_On_Read();
 	return IsTransformIdentity;
 }
 

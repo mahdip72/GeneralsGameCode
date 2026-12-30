@@ -37,6 +37,7 @@
 #include "Common/ClientUpdateModule.h"
 #include "Common/DrawModule.h"
 #include "Common/FramePacer.h"
+#include "Lib/LocalMotion.h"
 #include "Common/GameAudio.h"
 #include "Common/GameLOD.h"
 #include "Common/GameState.h"
@@ -75,10 +76,14 @@
 #include "GameClient/InGameUI.h"
 #include "GameClient/Image.h"
 #include "GameClient/ParticleSys.h"
+#if RTS_ZEROHOUR && defined(_M_X64) && !defined(_M_ARM64EC)
+#include "GameClient/ProjectileClipFeedback.h"
+#endif
 #include "GameClient/LanguageFilter.h"
 #include "GameClient/Shadow.h"
 #include "GameClient/GameText.h"
 
+#include "Lib/SkirmishCadence.h"
 #include "WW3D2/ww3d.h"
 
 #define VERY_TRANSPARENT_MATERIAL_PASS_OPACITY (0.001f)
@@ -341,6 +346,9 @@ Drawable::Drawable( const ThingTemplate *thingTemplate, DrawableStatusBits statu
 
 	m_nextDrawable = nullptr;
 	m_prevDrawable = nullptr;
+	// Registration publishes the links before the module lists exist.
+	// Client lookahead follows only bound drawables.
+	m_object = nullptr;
 
   m_customSoundAmbientInfo = nullptr;
 
@@ -408,9 +416,6 @@ Drawable::Drawable( const ThingTemplate *thingTemplate, DrawableStatusBits statu
 	//Real scaleFuzziness = thingTemplate->getInstanceScaleFuzziness();
 	//Real fuzzyScale = ( 1.0f + GameClientRandomValueReal( -scaleFuzziness, scaleFuzziness ));
 	m_instanceScale = thingTemplate->getAssetScale();// * fuzzyScale;
-
-	// initially not bound to an object
-	m_object = nullptr;
 
 	// tintStatusTracking
 	m_tintStatus = 0;
@@ -896,10 +901,21 @@ void Drawable::allocateShadows()
 }
 
 //-------------------------------------------------------------------------------------------------
+#ifdef RTS_HAS_LOCAL_MOTION
+static void ForgetLocalMotion(const Object *obj)
+{
+	if (rts::local_motion::live && obj)
+		rts::local_motion::Invalidate(static_cast<unsigned>(obj->getID()));
+}
+#endif
+
 void Drawable::setFullyObscuredByShroud(Bool fullyObscured)
 {
 	if (m_drawableFullyObscuredByShroud != fullyObscured)
 	{
+#ifdef RTS_HAS_LOCAL_MOTION
+		ForgetLocalMotion(m_object);
+#endif
 		for (DrawModule** dm = getDrawModules(); *dm; ++dm)
 		{
 			(*dm)->setFullyObscuredByShroud(fullyObscured);
@@ -916,6 +932,9 @@ void Drawable::friend_setSelected()
 {
 	if(isSelected() == false)
 	{
+#ifdef RTS_HAS_LOCAL_MOTION
+		ForgetLocalMotion(m_object);
+#endif
 		m_selected = TRUE;
 		onSelected();
 	}
@@ -1141,27 +1160,27 @@ void Drawable::updateDrawable()
 		}
 	}
 
+	// Extra renders share a client tick. Only advance frame-counted effects
+	// once, while client modules and time-scaled envelopes run every update.
+	const bool advanceVisualStep = rts::skirmish_cadence::AdvanceVisualStep();
+	if (advanceVisualStep && m_fadeMode != FADING_NONE)
 	{
+		Real numer = (m_fadeMode == FADING_IN) ? (m_timeElapsedFade) : (m_timeToFade-m_timeElapsedFade);
 
-		// handle fading in or out
-		if (m_fadeMode != FADING_NONE)
-		{
-			Real numer = (m_fadeMode == FADING_IN) ? (m_timeElapsedFade) : (m_timeToFade-m_timeElapsedFade);
+		setDrawableOpacity(numer/(Real)m_timeToFade);
+		++m_timeElapsedFade;
 
-			setDrawableOpacity(numer/(Real)m_timeToFade);
-			++m_timeElapsedFade;
-
-			if (m_timeElapsedFade > m_timeToFade)
-				m_fadeMode = FADING_NONE;
-		}
+		if (m_timeElapsedFade > m_timeToFade)
+			m_fadeMode = FADING_NONE;
 	}
 
 
 	if ( getTerrainDecalType() != TERRAIN_DECAL_NONE )
 	{
+		// Resolving dirty model conditions is still required between ticks.
 		DrawModule** dm = getDrawModules();
 
-		if (*dm)
+		if (advanceVisualStep && *dm)
 		{
 			if (m_decalOpacityFadeRate != 0)
 			{
@@ -1186,7 +1205,7 @@ void Drawable::updateDrawable()
 
 		}
 	}
-	else
+	else if (advanceVisualStep)
 		m_decalOpacity = 0;
 
 
@@ -1200,20 +1219,17 @@ void Drawable::updateDrawable()
 		}
 	}
 
+	if (advanceVisualStep && m_flashCount > 0 && (TheGameClient->getFrame() % DRAWABLE_FRAMES_PER_FLASH) == 0)
 	{
-
-		if (m_flashCount > 0  && (TheGameClient->getFrame() % DRAWABLE_FRAMES_PER_FLASH) == 0)
-		{
-			RGBColor tmp;
-			tmp.setFromInt(m_flashColor);
-			colorFlash(&tmp);
-			m_flashCount--;
-		}
+		RGBColor tmp;
+		tmp.setFromInt(m_flashColor);
+		colorFlash(&tmp);
+		m_flashCount--;
 	}
 
 	//Lets figure out whether we should be changing colors right about now
 	// we'll use an ifelseif ladder since we are scanning bits
-	if( m_prevTintStatus != m_tintStatus )// edge test
+	if (advanceVisualStep && m_prevTintStatus != m_tintStatus)
 	{
 		if ( testTintStatus( TINT_STATUS_DISABLED ) )
 		{
@@ -1257,11 +1273,10 @@ void Drawable::updateDrawable()
 			m_colorTintEnvelope->release(); // head on back to normal, now
 		}
 
+		m_prevTintStatus = m_tintStatus;
 	}
 
-	m_prevTintStatus = m_tintStatus;//for next frame
-
-	if ( obj )
+	if (advanceVisualStep && obj)
 	{
 		if ( ! obj->isEffectivelyDead() )
 			clearTintStatus( TINT_STATUS_IRRADIATED); // so the res glow stops when not exposed
@@ -2502,6 +2517,9 @@ void Drawable::setStealthLook(StealthLookType look)
 {
 	if (look != m_stealthLook)
 	{
+#ifdef RTS_HAS_LOCAL_MOTION
+		ForgetLocalMotion(m_object);
+#endif
 
 		m_stealthOpacity = 1.0f;	//assume not transparent
 		switch (look)
@@ -4084,6 +4102,10 @@ DrawableID Drawable::getID() const
 //-------------------------------------------------------------------------------------------------
 void Drawable::friend_bindToObject( Object *obj ) ///< bind this drawable to an object ID
 {
+#ifdef RTS_HAS_LOCAL_MOTION
+	ForgetLocalMotion(m_object);
+	ForgetLocalMotion(obj);
+#endif
 	m_object = obj;
 	if (getObject())
 	{
@@ -4619,6 +4641,9 @@ void Drawable::setDrawableHidden( Bool hidden )
 {
 	if (hidden != m_hidden)
 	{
+#ifdef RTS_HAS_LOCAL_MOTION
+		ForgetLocalMotion(m_object);
+#endif
 		m_hidden = hidden;
 		updateHiddenStatus();
 	}
@@ -4627,12 +4652,16 @@ void Drawable::setDrawableHidden( Bool hidden )
 //-------------------------------------------------------------------------------------------------
 void Drawable::updateDrawableClipStatus( UnsignedInt shotsRemaining, UnsignedInt maxShots, WeaponSlotType slot )
 {
+#if RTS_ZEROHOUR && defined(_M_X64) && !defined(_M_ARM64EC)
+	rts::DispatchProjectileClips<ObjectDrawInterface>(getDrawModulesNonDirty(), shotsRemaining, maxShots, slot, WEAPONSLOT_COUNT);
+#else
 	for (DrawModule** dm = getDrawModulesNonDirty(); *dm; ++dm)
 	{
 		ObjectDrawInterface* di = (*dm)->getObjectDrawInterface();
 		if (di)
 			di->updateProjectileClipStatus(shotsRemaining, maxShots, slot);
 	}
+#endif
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -5378,6 +5407,9 @@ void Drawable::xfer( Xfer *xfer )
 // ------------------------------------------------------------------------------------------------
 void Drawable::loadPostProcess()
 {
+#ifdef RTS_HAS_LOCAL_MOTION
+	rts::local_motion::Reset();
+#endif
 		// if we have an object, we don't need to save/load the pos, just restore it.
 		// if we don't, we'd better save it!
 	if (m_object != nullptr)

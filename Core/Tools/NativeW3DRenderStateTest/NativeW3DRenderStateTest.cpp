@@ -1,22 +1,115 @@
 #include "Renderer/NativeW3DRenderState.h"
 #include "Renderer/NativeW3DRenderer.h"
 
-#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <windows.h>
 
 namespace rts
 {
 namespace render
 {
+namespace
+{
+// Binding may inspect the dynamic type of the backend. Supply both interface
+// subobjects, but fail if the cleanup paths actually invoke the backend.
+class SentinelBackend final : public IRenderDevice, public IRenderContext
+{
+	[[noreturn]] static void UnexpectedCall()
+	{
+		std::fprintf(stderr, "FAIL: render state cleanup called the sentinel backend\n");
+		std::exit(EXIT_FAILURE);
+	}
+
+public:
+	RenderBackend backend() const override { UnexpectedCall(); }
+	bool isOperational() const override { UnexpectedCall(); }
+	bool supportsRigidRanges() const override { UnexpectedCall(); }
+	bool supportsLitRigidRanges() const override { UnexpectedCall(); }
+	bool supportsRigidInstancing() const override { UnexpectedCall(); }
+	bool supportsShadowBatch() const override { UnexpectedCall(); }
+	bool supportsImmutableShadowBatch() const override { UnexpectedCall(); }
+	RenderResult initialize(const RenderDeviceParameters &) override { UnexpectedCall(); }
+	void shutdown() override { UnexpectedCall(); }
+	IRenderContext *immediateContext() override { UnexpectedCall(); }
+	void PublishPendingDraws() override { UnexpectedCall(); }
+	ThreadedRenderDevice *threadedDevice() override { UnexpectedCall(); }
+	const ThreadedRenderDevice *threadedDevice() const override { UnexpectedCall(); }
+	RenderResult createBuffer(const BufferDescriptor &, const void *, size_t,
+		GpuHandle *) override { UnexpectedCall(); }
+	RenderResult createTexture(const TextureDescriptor &, const TextureSubresourceData *,
+		unsigned int, GpuHandle *) override { UnexpectedCall(); }
+	RenderResult updateBufferResource(GpuHandle, const void *, size_t, size_t,
+		RenderBufferUpdateMode) override { UnexpectedCall(); }
+	RenderResult refreshTexture(GpuHandle, const TextureDescriptor &,
+		const TextureSubresourceData *, unsigned int) override { UnexpectedCall(); }
+	RenderResult copyActiveColorTargetToTexture(GpuHandle) override { UnexpectedCall(); }
+	bool destroyResource(GpuHandle) override { UnexpectedCall(); }
+	RenderResult recoverDevice() override { UnexpectedCall(); }
+	RenderResult resize(unsigned int, unsigned int) override { UnexpectedCall(); }
+	RenderResult resizeWithRecovery(unsigned int, unsigned int, bool *) override { UnexpectedCall(); }
+	RenderResult present() override { UnexpectedCall(); }
+	RenderResult setSwapInterval(unsigned int) override { UnexpectedCall(); }
+	RenderResult getSwapInterval(unsigned int *) const override { UnexpectedCall(); }
+	RenderResult setGamma(float, float, float, bool, bool) override { UnexpectedCall(); }
+	RenderResult getGamma(float *, float *, float *, bool *, bool *) const override
+		{ UnexpectedCall(); }
+	RenderResult getBackBufferInfo(RenderBackBufferInfo *) const override { UnexpectedCall(); }
+	RenderResult getTextureFilterCapabilities(RenderTextureFilterCapabilities *) const override
+		{ UnexpectedCall(); }
+	RenderResult captureBackBuffer(void *, size_t, size_t, RenderFormat *) override
+		{ UnexpectedCall(); }
+	RenderResult getDebugValidationErrorCount(unsigned int *) const override { UnexpectedCall(); }
+	RenderResult configureResourceFaultInjection(RenderResourceFaultPoint, unsigned int,
+		RenderResult) override { UnexpectedCall(); }
+	RenderResult getDebugResourceStatistics(RenderResourceStatistics *) const override
+		{ UnexpectedCall(); }
+	RenderResult getDebugTextureBinding(GpuHandle, unsigned int, bool *) const override
+		{ UnexpectedCall(); }
+	RenderResult reportDebugLiveObjects() override { UnexpectedCall(); }
+
+	RenderResult beginFrame() override { UnexpectedCall(); }
+	RenderResult updateBuffer(GpuHandle, const void *, size_t, size_t,
+		RenderBufferUpdateMode) override { UnexpectedCall(); }
+	RenderResult clear(const RenderFloat4 &, float, unsigned int) override { UnexpectedCall(); }
+	RenderResult clearTargets(unsigned int, const RenderFloat4 &, float, unsigned int) override
+		{ UnexpectedCall(); }
+	RenderResult setRenderTargets(const RenderTargetBinding &) override { UnexpectedCall(); }
+	RenderResult setRenderTargets(GpuHandle, GpuHandle) override { UnexpectedCall(); }
+	RenderResult setViewport(float, float, float, float, float, float) override { UnexpectedCall(); }
+	RenderResult setLegacyState(const LegacyLogicalState &, LegacyVertexFormat, unsigned int) override
+		{ UnexpectedCall(); }
+	RenderResult setLegacyStateForLayout(const LegacyLogicalState &, const LegacyVertexLayout &,
+		unsigned int) override { UnexpectedCall(); }
+	RenderResult setLegacyStateForInstancedDraw(const LegacyLogicalState &, const LegacyVertexLayout &,
+		unsigned int) override { UnexpectedCall(); }
+	RenderResult setVertexBuffer(GpuHandle, unsigned int, unsigned int) override { UnexpectedCall(); }
+	RenderResult setIndexBuffer(GpuHandle, RenderFormat, unsigned int) override { UnexpectedCall(); }
+	RenderResult setTexture(unsigned int, GpuHandle) override { UnexpectedCall(); }
+	RenderResult setPrimitiveTopology(RenderPrimitiveTopology) override { UnexpectedCall(); }
+	RenderResult draw(unsigned int, unsigned int) override { UnexpectedCall(); }
+	RenderResult drawIndexed(unsigned int, unsigned int, int) override { UnexpectedCall(); }
+	RenderResult drawIndexedInstanced(unsigned int, unsigned int, int, const RenderMatrix4 *,
+		unsigned int) override { UnexpectedCall(); }
+	RenderResult drawRigidRanges(const RenderMatrix4 *, const RenderRigidRange *,
+		unsigned int) override { UnexpectedCall(); }
+	RenderResult drawLitRigidRanges(const RenderMatrix4 *, const RenderRigidRange *, unsigned int,
+		const RenderRigidLightRun *, unsigned int) override { UnexpectedCall(); }
+	RenderResult drawShadowBatch(const RenderShadowVolume *, unsigned int) override
+		{ UnexpectedCall(); }
+	RenderResult drawImmutableShadowBatch(const ImmutableShadowDraw *, unsigned int) override
+		{ UnexpectedCall(); }
+	RenderResult endFrame() override { UnexpectedCall(); }
+};
+}
+
 class NativeW3DRecoveryTestAccess
 {
 public:
-	static RenderResult AttachSentinelBackend(NativeW3DRenderState *state)
+	static RenderResult AttachSentinelBackend(NativeW3DRenderState *state,
+		SentinelBackend &backend)
 	{
-		return state->AttachBackend(
-			reinterpret_cast<IRenderDevice *>(static_cast<uintptr_t>(1)),
-			reinterpret_cast<IRenderContext *>(static_cast<uintptr_t>(1)));
+		return state->AttachBackend(&backend, &backend);
 	}
 
 	static RenderResult DrainFailedRecoveryCleanup(
@@ -136,6 +229,7 @@ DWORD WINAPI DrainFromWrongOwner(void *parameter)
 int main()
 {
 	int result = 0;
+	rts::render::SentinelBackend backend;
 	rts::render::NativeW3DRenderState *state =
 		rts::render::NativeW3DRenderState::Create(2);
 	result |= Check(state != 0, "render state can be allocated");
@@ -146,10 +240,10 @@ int main()
 	result |= Check(state->BindOwner() == rts::render::RENDER_RESULT_OK &&
 		state->IsOwnerThread() && state->IsAcceptingCleanup(),
 		"render state binds one cleanup owner before accepting producer work");
-	result |= Check(rts::render::NativeW3DRecoveryTestAccess::AttachSentinelBackend(state) ==
+	result |= Check(rts::render::NativeW3DRecoveryTestAccess::AttachSentinelBackend(state, backend) ==
 		rts::render::RENDER_RESULT_OK &&
 		rts::render::NativeW3DRecoveryTestAccess::IsOperational(state),
-		"attached state admits its owner without dereferencing the opaque backend");
+		"attached state admits its owner without calling the backend");
 
 	ReleaseStats stats;
 	rts::render::NativeW3DOwnerToken *token =
@@ -242,7 +336,7 @@ int main()
 		result |= Check(recoveryState->BindOwner() ==
 			rts::render::RENDER_RESULT_OK &&
 			rts::render::NativeW3DRecoveryTestAccess::AttachSentinelBackend(
-				recoveryState) == rts::render::RENDER_RESULT_OK,
+				recoveryState, backend) == rts::render::RENDER_RESULT_OK,
 			"failed-recovery fixture attaches an opaque backend");
 		RecoveryCleanupStats recoveryStats;
 		recoveryStats.state = recoveryState;
